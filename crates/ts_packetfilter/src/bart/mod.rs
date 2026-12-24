@@ -469,9 +469,13 @@ impl FilterStorage for BartFilter {
 }
 
 impl BartFilter {
+    #[inline]
     fn fast_match(&self, info: &PacketInfo) -> Option<RuleId> {
         let min_inexact = self.inexact_rules.first_set().unwrap_or(usize::MAX);
         let exact = self.exact.match_first(info, min_inexact);
+        if self.wildcard.is_empty() {
+            return exact;
+        }
         let wildcard = self.wildcard.match_first(info, min_inexact);
         match (exact, wildcard) {
             (Some(a), Some(b)) => Some(a.min(b)),

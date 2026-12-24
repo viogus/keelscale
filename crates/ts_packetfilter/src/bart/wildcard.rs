@@ -54,6 +54,12 @@ pub struct WildcardRuleIndex {
 }
 
 impl WildcardRuleIndex {
+    /// Whether no wildcard-source rule is currently compiled into the fast list.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
     /// Estimated structural words for budget accounting.
     #[inline]
     pub fn bitset_words(&self) -> usize {
@@ -101,6 +107,7 @@ impl WildcardRuleIndex {
 
     /// Return the lowest-id compiled wildcard rule that matches `info`, stopping before any
     /// rule id that must be handled by the general path.
+    #[inline]
     pub fn match_first(&self, info: &PacketInfo, min_general_rule_id: usize) -> Option<usize> {
         for (rule_id, rule) in &self.rules {
             if *rule_id >= min_general_rule_id {
