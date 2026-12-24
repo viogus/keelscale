@@ -1445,3 +1445,57 @@ async fn global_session_table_evicts_oldest_session_instead_of_rejecting_new_pai
     }
     srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn full_table_quota_refusal_does_not_evict_a_live_session() {
+    let srv = UdpRelayServer::bind_on(
+        "127.0.0.1:0".parse().unwrap(),
+        DiscoPrivateKey::random(),
+        Vec::new(),
+        Arc::new(|| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+    )
+    .await
+    .unwrap();
+    let t0 = Instant::now();
+    let a = DiscoPrivateKey::random().public_key();
+    let mut original_vnis = Vec::new();
+    for i in 0..MAX_RELAY_SESSIONS {
+        let pair = if i < MAX_RELAY_SESSIONS_PER_CLIENT {
+            [a, DiscoPrivateKey::random().public_key()]
+        } else {
+            [
+                DiscoPrivateKey::random().public_key(),
+                DiscoPrivateKey::random().public_key(),
+            ]
+        };
+        let ep = srv
+            .allocate_endpoint_at(pair, t0 + Duration::from_millis(i as u64))
+            .expect("filling to cap must succeed");
+        original_vnis.push(ep.vni);
+    }
+    assert_eq!(original_vnis.len(), MAX_RELAY_SESSIONS);
+
+    let refused = srv.allocate_endpoint_at(
+        [a, DiscoPrivateKey::random().public_key()],
+        t0 + Duration::from_millis(MAX_RELAY_SESSIONS as u64),
+    );
+    assert!(
+        refused.is_none(),
+        "client already at per-client cap must be refused"
+    );
+    {
+        let st = lock_state(&srv.inner.state);
+        assert_eq!(
+            st.sessions_by_vni.len(),
+            MAX_RELAY_SESSIONS,
+            "a refused allocation must not evict any live session"
+        );
+        for vni in original_vnis {
+            assert!(
+                st.sessions_by_vni.contains_key(&vni),
+                "session {vni} must survive the refused allocation"
+            );
+        }
+    }
+    srv.shutdown().await;
+}

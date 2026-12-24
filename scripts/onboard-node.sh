@@ -1414,6 +1414,13 @@ if [ "$AUTH_KEY_ENV" = "0" ]; then
   esac
   if [ "$CTRL_MODE" = "keel" ]; then
     [ -n "$CTRL_MANIFEST" ] || die "Keel control host '$CONTROL_HOST' has no tailnet.hujson manifest"
+    # A follower's manifest is overwritten by HA sync; minting there loses the key.
+    # Legacy single-node keel-control hosts without the HA script remain supported.
+    CTRL_HA_ROLE=$(ssh_resolved_n "$CONTROL_SSH" "${CTRL_SUDO}sh -c 'if command -v keel-control-ha.sh >/dev/null 2>&1; then keel-control-ha.sh status 2>/dev/null | grep -Eq \"(^| )role=leader( |$)\" && echo leader || echo notleader; else echo legacy; fi'" 2>/dev/null || true)
+    case "$CTRL_HA_ROLE" in
+      leader|legacy) ;;
+      *) die "Control host '$CONTROL_HOST' is not the active keel-control HA leader; refusing to mint pre-auth key (pass --control-host with the leader or fix leader discovery)" ;;
+    esac
   else
     [ "$2" = "0" ] || die "Control host '$CONTROL_HOST' has /etc/headscale/SYNC_PAUSED; refusing to mint key there (pass active standby via --control-host)"
   fi

@@ -188,7 +188,10 @@ in_word_list() {
   return 1
 }
 
-if [ -n "${FLEET_SSH_KNOWN_HOSTS:-}" ]; then
+if [ -n "$LOCAL_DIR" ]; then
+  # Offline --local-dir mode never uses SSH; do not require SSH host-key config.
+  SSH_BASE=""
+elif [ -n "${FLEET_SSH_KNOWN_HOSTS:-}" ]; then
   case "$FLEET_SSH_KNOWN_HOSTS" in
     /*) ;;
     *) echo "ERROR: FLEET_SSH_KNOWN_HOSTS must be an absolute path: $FLEET_SSH_KNOWN_HOSTS" >&2; exit 2 ;;

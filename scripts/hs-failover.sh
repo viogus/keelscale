@@ -42,6 +42,7 @@ FAILOVER_PAUSED_PRIMARY=""
 FAILOVER_PROMOTED_TARGET=""
 FAILOVER_OTHER_STANDBY=""
 FAILOVER_RESTART_PRIMARY=""
+FAILOVER_DNS_ATTEMPTED=0
 DERP_SYNC_TMPD=""
 
 load_fleet_env() {
@@ -383,7 +384,7 @@ restore_primary_pre_failback_db() {
 cleanup_failover() {
   local tmpd="$FAILBACK_TMPD" stopped="$FAILBACK_STOPPED_SRC" started="$FAILBACK_STARTED_PRIMARY" derp_tmpd="$DERP_SYNC_TMPD"
   local fb_paused="$FAILBACK_PAUSED_PRIMARY" fb_dns_attempted="$FAILBACK_DNS_ATTEMPTED"
-  local fo_paused="$FAILOVER_PAUSED_PRIMARY" fo_target="$FAILOVER_PROMOTED_TARGET" fo_other="$FAILOVER_OTHER_STANDBY" fo_restart="$FAILOVER_RESTART_PRIMARY"
+  local fo_paused="$FAILOVER_PAUSED_PRIMARY" fo_target="$FAILOVER_PROMOTED_TARGET" fo_other="$FAILOVER_OTHER_STANDBY" fo_restart="$FAILOVER_RESTART_PRIMARY" fo_dns_attempted="$FAILOVER_DNS_ATTEMPTED"
   local abort_unsafe=0 restored=""
   FAILBACK_TMPD=""
   FAILBACK_STOPPED_SRC=""
@@ -394,6 +395,7 @@ cleanup_failover() {
   FAILOVER_PROMOTED_TARGET=""
   FAILOVER_OTHER_STANDBY=""
   FAILOVER_RESTART_PRIMARY=""
+  FAILOVER_DNS_ATTEMPTED=0
   DERP_SYNC_TMPD=""
   if [ -n "$tmpd" ]; then
     rm -rf "$tmpd"
@@ -456,7 +458,24 @@ EOF
       fi
     fi
   fi
-  if [ -n "$fo_target" ] || [ -n "$fo_other" ]; then
+  local fo_rollback_ok=1
+  if [ "$fo_dns_attempted" = "1" ] && { [ -n "$fo_restart" ] || [ -n "$fo_paused" ] || [ -n "$fo_target" ]; }; then
+    local fo_dns_ip="" fo_dns_out="" fo_dns_line=""
+    if fo_dns_out=$(cf_api_with_fallback "$fo_target" read "" 2>/dev/null); then
+      while IFS= read -r fo_dns_line; do
+        case "$fo_dns_line" in
+          content=*) fo_dns_ip="${fo_dns_line#content=}" ;;
+        esac
+      done <<EOF
+$fo_dns_out
+EOF
+    fi
+    if [ "$fo_dns_ip" != "$PRIMARY_IP" ]; then
+      warn "CRITICAL: failover interrupted during/after DNS update attempt (authoritative A='${fo_dns_ip:-unknown}'); leaving $PRIMARY_HOST fenced and promotion markers intact to avoid split-brain; manual intervention required"
+      fo_rollback_ok=0
+    fi
+  fi
+  if [ "$fo_rollback_ok" = "1" ] && { [ -n "$fo_target" ] || [ -n "$fo_other" ]; }; then
     warn "failover aborted before DNS cutover; clearing promotion markers..."
     if [ -n "$fo_target" ]; then
       run_root "$fo_target" 'rm -f /etc/headscale/PROMOTED_PRIMARY' 2>/dev/null \
@@ -467,7 +486,7 @@ EOF
         || warn "failed to clear stale PROMOTED_PRIMARY on $fo_other"
     fi
   fi
-  if [ -n "$fo_restart" ]; then
+  if [ "$fo_rollback_ok" = "1" ] && [ -n "$fo_restart" ]; then
     warn "failover aborted before DNS cutover; restarting headscale on $fo_restart..."
     if is_systemd_host "$fo_restart"; then
       run_root "$fo_restart" 'systemctl start headscale' 2>/dev/null \
@@ -477,7 +496,7 @@ EOF
         || warn "failed to restart headscale on $fo_restart"
     fi
   fi
-  if [ -n "$fo_paused" ]; then
+  if [ "$fo_rollback_ok" = "1" ] && [ -n "$fo_paused" ]; then
     warn "failover aborted before DNS cutover; restoring standby sync guard on $fo_paused..."
     run_root "$fo_paused" 'rm -f /etc/headscale/SYNC_PAUSED; if [ -f /etc/crontabs/root ]; then sed -i "s/^# PAUSED_BY_FAILOVER # //" /etc/crontabs/root; fi' 2>/dev/null \
       || warn "failed to restore standby sync guard on $fo_paused"
@@ -942,6 +961,7 @@ EOF
   log "  $PRIMARY_HOST headscale fenced (inactive)"
 
   log "Updating Cloudflare A record $DOMAIN -> $target_ip..."
+  FAILOVER_DNS_ATTEMPTED=1
   local cf_upd
   if ! cf_upd=$(cf_api_with_fallback "$target" update "$target_ip"); then
     warn "Cloudflare DNS update call failed; re-reading authoritative A record before deciding rollback..."

@@ -23,6 +23,7 @@ REPO_ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 CLI_NODE=""
 CLI_ENV=""
 COMMAND=""
+HEALTH_DEADLINE_EPOCH=0
 
 log()  { printf '[keel-control-ha] %s\n' "$*"; }
 warn() { printf '[keel-control-ha] WARN: %s\n' "$*" >&2; }
@@ -39,8 +40,13 @@ with_timeout() {
     gtimeout "$_wt_secs" "$@"
     return $?
   fi
-  "$@" &
+  # Background jobs in a non-interactive POSIX shell get stdin from /dev/null. Preserve
+  # the caller's stdin explicitly for pipelines such as cf_api_script | with_timeout python3
+  # and peer state tar | with_timeout ssh.
+  exec 3<&0
+  "$@" <&3 3<&- &
   _wt_pid=$!
+  exec 3<&-
   _wt_elapsed=0
   while kill -0 "$_wt_pid" 2>/dev/null; do
     if [ "$_wt_elapsed" -ge "$_wt_secs" ]; then
@@ -873,9 +879,22 @@ service_force_stop() {
   esac
 }
 
+health_remaining_secs() {
+  if [ "${HEALTH_DEADLINE_EPOCH:-0}" -le 0 ]; then
+    printf '999999\n'
+    return 0
+  fi
+  _hrs_now=$(now_epoch)
+  printf '%s\n' $((HEALTH_DEADLINE_EPOCH - _hrs_now))
+}
+
 health_check() {
+  _hc_budget=$(health_remaining_secs)
+  [ "$_hc_budget" -gt 0 ] || return 1
   if [ -n "${KEEL_HA_HEALTH_CHECK_CMD:-}" ]; then
-    if ! with_timeout 10 sh -c "$KEEL_HA_HEALTH_CHECK_CMD" >/dev/null 2>&1; then
+    _hc_timeout=10
+    [ "$_hc_budget" -lt "$_hc_timeout" ] && _hc_timeout="$_hc_budget"
+    if ! with_timeout "$_hc_timeout" sh -c "$KEEL_HA_HEALTH_CHECK_CMD" >/dev/null 2>&1; then
       return 1
     fi
   else
@@ -891,24 +910,32 @@ health_check() {
     if [ -n "$_hc_ca" ]; then
       file_is_trusted_known_hosts "$_hc_ca" || { warn "KEEL_HA_CA_CERT must be a trusted regular file: $_hc_ca"; return 1; }
     fi
+    _hc_budget=$(health_remaining_secs)
+    [ "$_hc_budget" -gt 0 ] || return 1
+    _hc_curl=3
+    [ "$_hc_budget" -lt "$_hc_curl" ] && _hc_curl="$_hc_budget"
     if [ -n "${KEEL_HA_HEALTH_URL:-}" ]; then
       if [ -n "$_hc_ca" ]; then
-        curl -fsS --max-time 3 --cacert "$_hc_ca" --url "$_hu" 2>/dev/null | grep -q '"status"[[:space:]]*:[[:space:]]*"pass"' || return 1
+        curl -fsS --max-time "$_hc_curl" --cacert "$_hc_ca" --url "$_hu" 2>/dev/null | grep -q '"status"[[:space:]]*:[[:space:]]*"pass"' || return 1
       else
-        curl -fsS --max-time 3 --url "$_hu" 2>/dev/null | grep -q '"status"[[:space:]]*:[[:space:]]*"pass"' || return 1
+        curl -fsS --max-time "$_hc_curl" --url "$_hu" 2>/dev/null | grep -q '"status"[[:space:]]*:[[:space:]]*"pass"' || return 1
       fi
     else
       if [ -n "$_hc_ca" ]; then
-        curl -fsS --max-time 3 --cacert "$_hc_ca" --resolve "${DOMAIN}:${CONTROL_PORT}:127.0.0.1" --url "$_hu" 2>/dev/null \
+        curl -fsS --max-time "$_hc_curl" --cacert "$_hc_ca" --resolve "${DOMAIN}:${CONTROL_PORT}:127.0.0.1" --url "$_hu" 2>/dev/null \
           | grep -q '"status"[[:space:]]*:[[:space:]]*"pass"' || return 1
       else
-        curl -fsS --max-time 3 --resolve "${DOMAIN}:${CONTROL_PORT}:127.0.0.1" --url "$_hu" 2>/dev/null \
+        curl -fsS --max-time "$_hc_curl" --resolve "${DOMAIN}:${CONTROL_PORT}:127.0.0.1" --url "$_hu" 2>/dev/null \
           | grep -q '"status"[[:space:]]*:[[:space:]]*"pass"' || return 1
       fi
     fi
   fi
   if [ -n "${KEEL_HA_PUBLIC_HEALTH_CHECK_CMD:-}" ]; then
-    if ! with_timeout 10 sh -c "$KEEL_HA_PUBLIC_HEALTH_CHECK_CMD" >/dev/null 2>&1; then
+    _hc_budget=$(health_remaining_secs)
+    [ "$_hc_budget" -gt 0 ] || return 1
+    _hc_timeout=10
+    [ "$_hc_budget" -lt "$_hc_timeout" ] && _hc_timeout="$_hc_budget"
+    if ! with_timeout "$_hc_timeout" sh -c "$KEEL_HA_PUBLIC_HEALTH_CHECK_CMD" >/dev/null 2>&1; then
       warn "public health check failed on $NODE"
       return 1
     fi
@@ -946,12 +973,17 @@ stop_service_and_fence() {
 }
 
 ensure_service_started_healthy() {
+  if [ "$(health_remaining_secs)" -le 0 ]; then
+    warn "lease deadline reached before checking $SERVICE_NAME health on $NODE"
+    return 1
+  fi
   if ! service_active; then
     log "starting $SERVICE_NAME on $NODE"
     service_start || { warn "failed to start $SERVICE_NAME on $NODE"; return 1; }
   fi
   _i=0
   while [ "$_i" -lt 5 ]; do
+    [ "$(health_remaining_secs)" -le 0 ] && { warn "lease deadline reached during $SERVICE_NAME health check on $NODE"; return 1; }
     if health_check; then return 0; fi
     _i=$((_i + 1))
     [ "$_i" -lt 5 ] && sleep 1
@@ -1190,6 +1222,7 @@ ensure_dns_points_to_self() {
 
 schedule_dns_refresh() {
   _sd_term="${1:-$HA_TERM}"
+  _sd_verify="${2:-0}"
   _sd_lock="$KEEL_HA_STATE_DIR/dns.lock"
   if ! mkdir -m 0700 "$_sd_lock" 2>/dev/null; then
     _sd_pid=$(cat "$_sd_lock/pid" 2>/dev/null || true)
@@ -1217,6 +1250,12 @@ schedule_dns_refresh() {
     done
     _sd_rc=0
     ensure_dns_points_to_self "$_sd_term" || _sd_rc=$?
+    if [ "$_sd_rc" -eq 0 ] && [ "$_sd_verify" = "1" ] && [ -z "${KEEL_HA_DNS_READ_CMD:-}" ]; then
+      # A stale worker from a deposed leader can land its PUT after the new
+      # leader's initial update. Reconcile once after a short settle window.
+      sleep 5
+      ensure_dns_points_to_self "$_sd_term" || _sd_rc=$?
+    fi
     if lock_state; then
       load_state
       if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && [ "$HA_TERM" = "$_sd_term" ]; then
@@ -2005,8 +2044,31 @@ release_peers() {
 dns_and_service_after_win() {
   _dsw_term="${1:-$HA_TERM}"
   is_leader_for_term "$_dsw_term" || return 1
+  _dsw_deadline=0
+  if lock_state; then
+    load_state
+    if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && [ "$HA_TERM" = "$_dsw_term" ] && [ "$HA_LEASE_UNTIL" -gt 1 ]; then
+      _dsw_deadline=$((HA_LEASE_UNTIL - 1))
+    fi
+    unlock_state
+  fi
+  if [ "$_dsw_deadline" -gt 0 ]; then
+    if [ "$(now_epoch)" -ge "$_dsw_deadline" ]; then
+      warn "lease deadline reached before starting $SERVICE_NAME on $NODE; fencing"
+      stop_service_and_fence || warn "failed to stop $SERVICE_NAME after lease expiry"
+      return 1
+    fi
+    HEALTH_DEADLINE_EPOCH="$_dsw_deadline"
+  fi
   if ! ensure_service_started_healthy; then
+    HEALTH_DEADLINE_EPOCH=0
     stop_service_and_fence || warn "failed to stop $SERVICE_NAME after failed promotion"
+    return 1
+  fi
+  HEALTH_DEADLINE_EPOCH=0
+  if [ "$_dsw_deadline" -gt 0 ] && [ "$(now_epoch)" -ge "$_dsw_deadline" ]; then
+    warn "lease expired while starting $SERVICE_NAME on $NODE; fencing"
+    stop_service_and_fence || warn "failed to stop $SERVICE_NAME after lease expiry"
     return 1
   fi
   if ! is_leader_for_term "$_dsw_term"; then
@@ -2018,7 +2080,7 @@ dns_and_service_after_win() {
   # provider timeout can otherwise outlast the lease and allow a second
   # leader to start while this node already owns the service. The async
   # worker records HA_LAST_DNS_CHECK only after a successful update.
-  if ! schedule_dns_refresh "$_dsw_term"; then
+  if ! schedule_dns_refresh "$_dsw_term" 1; then
     warn "initial DNS update could not be scheduled; will retry"
   fi
   if ! is_leader_for_term "$_dsw_term"; then
@@ -2282,9 +2344,23 @@ tick_leader() {
       return 0
     fi
 
+    _tl_safe_deadline=$((_tl_started + LEASE_SECS - 1))
+    [ "$_tl_safe_deadline" -le "$_tl_started" ] && _tl_safe_deadline="$_tl_started"
+    if [ "$(now_epoch)" -ge "$_tl_safe_deadline" ]; then
+      warn "lease deadline reached before health check on $NODE; fencing self"
+      fence_self "lease deadline reached during tick" || warn "failed to fence on lease expiry"
+      return 0
+    fi
+    HEALTH_DEADLINE_EPOCH="$_tl_safe_deadline"
     _tl_healthy=1
     if ! ensure_service_started_healthy; then
       _tl_healthy=0
+    fi
+    HEALTH_DEADLINE_EPOCH=0
+    if [ "$(now_epoch)" -ge "$_tl_safe_deadline" ]; then
+      warn "lease expired while checking $SERVICE_NAME health on $NODE; fencing self"
+      fence_self "lease expired during tick" || warn "failed to fence on lease expiry"
+      return 0
     fi
     _tl_now=$(now_epoch)
     _tl_still_leader=0

@@ -700,6 +700,26 @@ fn retain_better_relay_upgrade_candidates(
     eligible.retain(|srv| srv.score_ms < best_active_score);
 }
 
+fn relay_candidate_eligible_for_target(
+    srv: &RelayServerCandidate,
+    target_node: &NodePublicKey,
+    target_disco: &DiscoPublicKey,
+    healthy_or_inflight: &[DiscoPublicKey],
+    live_usable: &[DiscoPublicKey],
+    degraded_for_target: &[DiscoPublicKey],
+) -> bool {
+    if srv.node_key == *target_node
+        || srv.disco == *target_disco
+        || healthy_or_inflight.contains(&srv.disco)
+        || live_usable.contains(&srv.disco)
+    {
+        return false;
+    }
+    // Degraded slots must not win an upgrade race against a healthy/in-flight relay, but if no
+    // healthy/in-flight slot exists they remain eligible so allocation can recover.
+    !(degraded_for_target.contains(&srv.disco) && !healthy_or_inflight.is_empty())
+}
+
 async fn drive_relay_alloc_round(
     sock: &MagicSock,
     peer_db: &RwLock<Option<Arc<PeerDb>>>,
@@ -773,26 +793,17 @@ async fn drive_relay_alloc_round(
         let (healthy_or_inflight, degraded_for_target) =
             sock.relay_server_health_for_target(&target_disco, now);
         let live_usable = sock.relay_usable_servers_for_target(&target_disco, now);
-        let prior_attempts = attempts_by_target.get(&target_disco).copied().unwrap_or(0);
         let mut eligible_servers: Vec<&RelayServerCandidate> = relay_servers
             .iter()
             .filter(|srv| {
-                if srv.node_key == target_node
-                    || srv.disco == target_disco
-                    || healthy_or_inflight.contains(&srv.disco)
-                    || live_usable.contains(&srv.disco)
-                {
-                    return false;
-                }
-                // A degraded/stalled slot must never keep winning an upgrade race against a
-                // healthy active relay, and once we have tried a degraded-only candidate set we
-                // do not churn-reallocate it every reselect interval while the slot still exists.
-                if degraded_for_target.contains(&srv.disco)
-                    && (!healthy_or_inflight.is_empty() || prior_attempts > 0)
-                {
-                    return false;
-                }
-                true
+                relay_candidate_eligible_for_target(
+                    srv,
+                    &target_node,
+                    &target_disco,
+                    &healthy_or_inflight,
+                    &live_usable,
+                    &degraded_for_target,
+                )
             })
             .collect();
         if eligible_servers.is_empty() {
@@ -1168,6 +1179,39 @@ mod tests {
         assert_eq!(*relay.attempts.lock().unwrap(), 2);
         assert_eq!(relay.sent.lock().unwrap().as_slice(), &[target_node]);
         assert!(sock.drain_via_announcements().is_empty());
+    }
+
+    #[test]
+    fn degraded_candidate_remains_eligible_without_a_healthy_or_inflight_slot() {
+        let target_disco = DiscoPrivateKey::random().public_key();
+        let target_node = NodePrivateKey::random().public_key();
+        let degraded_disco = DiscoPrivateKey::random().public_key();
+        let healthy_disco = DiscoPrivateKey::random().public_key();
+        let srv = RelayServerCandidate {
+            id: "n".to_owned(),
+            hostname: "h".to_owned(),
+            node_key: NodePrivateKey::random().public_key(),
+            disco: degraded_disco,
+            derp_region: None,
+            score_ms: 50,
+            score_source: "live-direct",
+        };
+        assert!(relay_candidate_eligible_for_target(
+            &srv,
+            &target_node,
+            &target_disco,
+            &[],
+            &[],
+            &[degraded_disco],
+        ));
+        assert!(!relay_candidate_eligible_for_target(
+            &srv,
+            &target_node,
+            &target_disco,
+            &[healthy_disco],
+            &[],
+            &[degraded_disco],
+        ));
     }
 
     #[test]

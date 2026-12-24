@@ -710,7 +710,27 @@ impl UdpRelayServerInner {
             return None;
         }
 
-        // Enforce per-pair quota (`MAX_RELAY_SESSIONS_PER_PAIR`) BEFORE per-client quota so one
+        // Enforce per-client quota before any eviction: a requester already at its cap must be
+        // refused without dropping another client's live session or its own existing pair.
+        let count_a = st
+            .sessions_by_vni
+            .values()
+            .filter(|s| s.involves(&a))
+            .count();
+        let count_b = st
+            .sessions_by_vni
+            .values()
+            .filter(|s| s.involves(&b))
+            .count();
+        if count_a >= MAX_RELAY_SESSIONS_PER_CLIENT || count_b >= MAX_RELAY_SESSIONS_PER_CLIENT {
+            tracing::warn!(
+                max_per_client = MAX_RELAY_SESSIONS_PER_CLIENT,
+                "udp relay server: per-client session cap reached; refusing allocation"
+            );
+            return None;
+        }
+
+        // Enforce per-pair quota (`MAX_RELAY_SESSIONS_PER_PAIR`) BEFORE global eviction so one
         // malicious peer repeatedly requesting allocations for `{attacker, victim}` evicts its own
         // older `{attacker, victim}` session rather than exhausting victim's 32-session budget.
         loop {
@@ -751,23 +771,6 @@ impl UdpRelayServerInner {
                 vni = ev,
                 "udp relay server: global session table full; evicted oldest session"
             );
-        }
-        let count_a = st
-            .sessions_by_vni
-            .values()
-            .filter(|s| s.involves(&a))
-            .count();
-        let count_b = st
-            .sessions_by_vni
-            .values()
-            .filter(|s| s.involves(&b))
-            .count();
-        if count_a >= MAX_RELAY_SESSIONS_PER_CLIENT || count_b >= MAX_RELAY_SESSIONS_PER_CLIENT {
-            tracing::warn!(
-                max_per_client = MAX_RELAY_SESSIONS_PER_CLIENT,
-                "udp relay server: per-client session cap reached; refusing allocation"
-            );
-            return None;
         }
 
         let vni = st.next_free_vni()?;
