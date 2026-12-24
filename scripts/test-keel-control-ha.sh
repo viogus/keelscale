@@ -162,6 +162,13 @@ for n in primary standby-cn standby-intl; do
 done
 ok "all nodes start as inactive followers"
 
+# Unit files must keep the hung-daemon fence bounded: HA daemon watchdog
+# notifications are enabled and control service stop is bounded.
+grep -qx 'WatchdogSec=20' "$ROOT/scripts/init/keel-control-ha.service" || fail "HA unit missing WatchdogSec"
+grep -qx 'NotifyAccess=main' "$ROOT/scripts/init/keel-control-ha.service" || fail "HA unit missing NotifyAccess"
+grep -qx 'TimeoutStopSec=10' "$ROOT/scripts/init/keel-control.service" || fail "control unit missing TimeoutStopSec"
+ok "systemd units bound hung daemon fencing and stop time"
+
 # Advance beyond election timeout: primary campaigns and wins a majority.
 advance 10
 run_node primary tick
@@ -251,6 +258,13 @@ if ! grep -q 'force-stop primary' "$TMP/service.log"; then
 fi
 rm -f "$TMP/nodes/primary/state/service.stop_fail"
 ok "partitioned leader force-fences after quorum grace"
+
+# A stale DNS lock whose worker PID is dead but whose daemon owner is still
+# alive must be reclaimed, otherwise promotion can never verify DNS.
+mkdir -p "$TMP/nodes/standby-cn/state/dns.lock"
+printf '999999\n' > "$TMP/nodes/standby-cn/state/dns.lock/pid"
+printf '%s\n' "$$" > "$TMP/nodes/standby-cn/state/dns.lock/owner"
+printf '1.999999.%s\n' "$(cat "$TMP/now")" > "$TMP/nodes/standby-cn/state/dns.lock/token"
 
 # A connected standby wins the next term, updates DNS, and starts serving.
 advance 1

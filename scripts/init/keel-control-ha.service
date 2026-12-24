@@ -6,6 +6,8 @@ ConditionPathExists=/etc/keelscale/ha.env
 
 [Service]
 Type=simple
+WatchdogSec=20
+NotifyAccess=main
 Environment=KEEL_HA_ENV_FILE=/etc/keelscale/ha.env
 ExecStartPre=/usr/local/bin/keel-control-ha.sh fence-local
 ExecStart=/usr/local/bin/keel-control-ha.sh daemon

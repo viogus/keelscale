@@ -21,6 +21,7 @@ ExecReload=/usr/local/bin/keel-control check --manifest /etc/keelscale/tailnet.h
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=3
+TimeoutStopSec=10
 StateDirectory=keelscale
 StateDirectoryMode=0700
 ConfigurationDirectory=keelscale

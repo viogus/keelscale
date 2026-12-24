@@ -1357,7 +1357,25 @@ schedule_dns_refresh() {
       _sd_owner=$(cat "$_sd_lock/owner" 2>/dev/null || true)
       case "$_sd_pid" in ""|*[!0-9]*) _sd_pid="" ;; esac
       case "$_sd_owner" in ""|*[!0-9]*) _sd_owner="" ;; esac
-      if { [ -n "$_sd_pid" ] && kill -0 "$_sd_pid" 2>/dev/null; } || { [ -n "$_sd_owner" ] && kill -0 "$_sd_owner" 2>/dev/null; }; then
+      _sd_live=0
+      if [ -n "$_sd_pid" ]; then
+        if kill -0 "$_sd_pid" 2>/dev/null; then
+          _sd_live=1
+        fi
+      elif [ -n "$_sd_owner" ] && kill -0 "$_sd_owner" 2>/dev/null; then
+        # The owner is the daemon, not the worker. Only treat it as a live
+        # owner during the short window before the worker records its pid;
+        # a dead worker must not leave the lock wedged for the daemon lifetime.
+        _sd_tok=$(cat "$_sd_lock/token" 2>/dev/null || true)
+        _sd_ts="${_sd_tok##*.}"
+        case "$_sd_ts" in ""|*[!0-9]*) _sd_ts="" ;; esac
+        _sd_stale="${KEEL_HA_DNS_LOCK_STALE_SECS:-120}"
+        case "$_sd_stale" in ""|*[!0-9]*) _sd_stale=120 ;; esac
+        if [ -z "$_sd_ts" ] || [ $(( $(now_epoch) - _sd_ts )) -lt "$_sd_stale" ]; then
+          _sd_live=1
+        fi
+      fi
+      if [ "$_sd_live" = "1" ]; then
         if [ "$_sd_verify" = "1" ]; then
           warn "DNS refresh worker already active on $NODE; cannot verify initial update"
           return 1
@@ -2812,7 +2830,7 @@ cmd_assert_leader_state() {
   _als_lease="$HA_LEASE_UNTIL"
   _als_now=$(now_epoch)
   unlock_state
-  if [ "$_als_role" != "leader" ] || [ "$_als_leader" != "$NODE" ] || [ "$_als_lease" -le "$_als_now" ]; then
+  if [ "$_als_role" != "leader" ] || [ "$_als_leader" != "$NODE" ] || [ "$_als_lease" -le $((_als_now + 1)) ]; then
     die "not active HA leader state on $NODE (role=$_als_role leader=${_als_leader:--} term=$_als_term lease_until=$_als_lease now=$_als_now)"
   fi
   ha_daemon_active || die "HA daemon is not active on $NODE"
@@ -2845,6 +2863,12 @@ cmd_preauth_create() {
   rm -f "$_pc_tmp" 2>/dev/null || true
 }
 
+notify_watchdog() {
+  if [ -n "${NOTIFY_SOCKET:-}" ] && command -v systemd-notify >/dev/null 2>&1; then
+    systemd-notify WATCHDOG=1 2>/dev/null || true
+  fi
+}
+
 cmd_daemon() {
   # On agent startup always clear any stale leadership claim and stop the
   # local control service; only a fresh quorum election may start it again.
@@ -2855,8 +2879,10 @@ cmd_daemon() {
   trap '' HUP
   trap 'daemon_cleanup' EXIT INT TERM
   log "starting HA daemon on $NODE (cluster: $CLUSTER_HOSTS)"
+  notify_watchdog
   while :; do
     tick || warn "tick failed"
+    notify_watchdog
     sleep "$TICK_SECS"
   done
 }
