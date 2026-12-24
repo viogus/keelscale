@@ -23,7 +23,7 @@ load_rc_config "$name"
 
 pidfile="/var/run/${name}.pid"
 command="/usr/sbin/daemon"
-command_args="-f -p \"${pidfile}\" -o \"${keel_control_ha_logfile}\" -- /usr/bin/env KEEL_HA_ENV_FILE=\"${keel_control_ha_env}\" \"${keel_control_ha_bin}\" daemon"
+command_args="-f -R 2 -p \"${pidfile}\" -o \"${keel_control_ha_logfile}\" -- /usr/bin/env KEEL_HA_ENV_FILE=\"${keel_control_ha_env}\" \"${keel_control_ha_bin}\" daemon"
 start_precmd="keel_control_ha_prestart"
 stop_postcmd="keel_control_ha_poststop"
 

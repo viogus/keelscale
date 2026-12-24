@@ -578,11 +578,37 @@ for _cb in "$STAGE_DIR"/certblocks/*.pem; do
         echo "Certificate block is already expired: $_cb" >&2
         exit 1
     }
+    _cb_start=$(openssl x509 -startdate -noout -in "$_cb" 2>/dev/null || true)
+    case "$_cb_start" in
+        notBefore=*) _cb_start="${_cb_start#notBefore=}" ;;
+        *) echo "Certificate block is missing a valid notBefore date: $_cb" >&2; exit 1 ;;
+    esac
+    _cb_start_epoch=$(date -u -d "$_cb_start" +%s 2>/dev/null || true)
+    case "$_cb_start_epoch" in
+        ""|*[!0-9]*) echo "Certificate block has an unparseable notBefore date: $_cb" >&2; exit 1 ;;
+    esac
+    if [ "$_cb_start_epoch" -gt "$(date +%s)" ]; then
+        echo "Certificate block is not yet valid: $_cb" >&2
+        exit 1
+    fi
 done
 openssl x509 -checkend 0 -noout -in "$STAGE_DIR/certblocks/001.pem" >/dev/null 2>&1 || {
     echo "Leaf certificate failed X.509 validation or is already expired" >&2
     exit 1
 }
+_leaf_start=$(openssl x509 -startdate -noout -in "$STAGE_DIR/certblocks/001.pem" 2>/dev/null || true)
+case "$_leaf_start" in
+    notBefore=*) _leaf_start="${_leaf_start#notBefore=}" ;;
+    *) echo "Leaf certificate is missing a valid notBefore date" >&2; exit 1 ;;
+esac
+_leaf_start_epoch=$(date -u -d "$_leaf_start" +%s 2>/dev/null || true)
+case "$_leaf_start_epoch" in
+    ""|*[!0-9]*) echo "Leaf certificate has an unparseable notBefore date" >&2; exit 1 ;;
+esac
+if [ "$_leaf_start_epoch" -gt "$(date +%s)" ]; then
+    echo "Leaf certificate is not yet valid" >&2
+    exit 1
+fi
 
 CANON_CRT="$STAGE_DIR/fullchain.canon.pem"
 CANON_KEY="$STAGE_DIR/privkey.canon.pem"

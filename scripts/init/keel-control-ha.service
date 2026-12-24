@@ -6,8 +6,9 @@ ConditionPathExists=/etc/keelscale/ha.env
 
 [Service]
 Type=simple
+# Keep WatchdogSec synchronized with KEEL_HA_WATCHDOG_SECS (default 120).
 WatchdogSec=120
-NotifyAccess=main
+NotifyAccess=exec
 Environment=KEEL_HA_ENV_FILE=/etc/keelscale/ha.env
 ExecStartPre=/usr/local/bin/keel-control-ha.sh fence-local
 ExecStart=/usr/local/bin/keel-control-ha.sh daemon

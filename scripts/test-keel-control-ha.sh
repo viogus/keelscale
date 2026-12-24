@@ -170,7 +170,7 @@ ok "vote rejects term jumps beyond next election term"
 # Unit files must keep the hung-daemon fence bounded: HA daemon watchdog
 # notifications are enabled and control service stop is bounded.
 grep -qx 'WatchdogSec=120' "$ROOT/scripts/init/keel-control-ha.service" || fail "HA unit missing WatchdogSec"
-grep -qx 'NotifyAccess=main' "$ROOT/scripts/init/keel-control-ha.service" || fail "HA unit missing NotifyAccess"
+grep -qx 'NotifyAccess=exec' "$ROOT/scripts/init/keel-control-ha.service" || fail "HA unit missing NotifyAccess"
 grep -qx 'TimeoutStopSec=10' "$ROOT/scripts/init/keel-control.service" || fail "control unit missing TimeoutStopSec"
 ok "systemd units bound hung daemon fencing and stop time"
 
@@ -510,4 +510,16 @@ if (
   fail "oversized election budget was not rejected by watchdog validation"
 fi
 ok "watchdog cross-validation rejects oversized election budget"
+
+# A hung leader must not leave the cluster with an unreachable active member:
+# supervise the daemon and maintain an internal watchdog heartbeat.
+grep -q 'start_daemon_watchdog' "$HA_SCRIPT" || fail "internal daemon watchdog missing"
+grep -q 'watchdog.heartbeat' "$HA_SCRIPT" || fail "watchdog heartbeat missing"
+grep -q 'supervisor="supervise-daemon"' scripts/init/keel-control-ha.openrc || fail "OpenRC supervisor missing"
+grep -q -- '-R 2' packaging/freebsd/keel_control_ha || fail "FreeBSD daemon restart missing"
+grep -q 'WatchdogSec=120' "$ROOT/scripts/init/keel-control-ha.service" || fail "systemd watchdog missing"
+grep -q 'headscale_active_on_host' "$ROOT/scripts/hs-failover.sh" || fail "failback active-host validation missing"
+grep -q 'Failed to install failback bundle' "$ROOT/scripts/hs-failover.sh" || fail "failback restore failure guard missing"
+grep -q 'notBefore' "$ROOT/scripts/control/derp-recv-cert" || fail "certificate notBefore validation missing"
+ok "daemon supervision, watchdog, and failback/cert guards are installed"
 printf 'PASS: keel-control HA tests\n'

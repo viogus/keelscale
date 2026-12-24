@@ -169,10 +169,26 @@ for var, body in hooks.items():
     failures += sh_n(body, f"package-openwrt.sh embedded {var}")
 
 mk = open(f"{repo}/packaging/openwrt/keelscale/Makefile", encoding="utf-8").read()
+expected_makefile_shas = {
+    "Package/keelscale/postinst": "409a499f44bf393a9d385f40a825d80bbcb386d86fe9174381f94edcfaeb7f7a",
+    "Package/keelscale/prerm": "442cfbea3974c4db81b0f2e77891e1f509d727a0374ba21d7c337e0fbdca226a",
+}
+seen_makefile = set()
 for m in re.finditer(
     r"^define\s+(Package/keelscale/(?:prerm|postinst))\s*\n(.*?)^endef", mk, re.M | re.S
 ):
-    failures += sh_n(m.group(2).replace("$$", "$"), f"Makefile {m.group(1)}")
+    member = m.group(1)
+    normalized = m.group(2).replace("$$", "$")
+    seen_makefile.add(member)
+    got = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    if got != expected_makefile_shas.get(member):
+        print(f"FAIL: Makefile {member} SHA-256 {got} != pinned {expected_makefile_shas.get(member)}")
+        failures += 1
+    failures += sh_n(normalized, f"Makefile {member}")
+for member in expected_makefile_shas:
+    if member not in seen_makefile:
+        print(f"FAIL: Makefile hook {member} missing (expected pinned SHA-256)")
+        failures += 1
 
 if failures:
     raise SystemExit(f"{failures} validator pin/syntax invariant(s) violated")

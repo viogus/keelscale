@@ -608,8 +608,10 @@ setup_runtime_paths() {
   ELECTION_JITTER_SECS="${KEEL_HA_ELECTION_JITTER_SECS:-5}"
   SSH_TIMEOUT_SECS="${KEEL_HA_SSH_TIMEOUT_SECS:-8}"
   DNS_CHECK_SECS="${KEEL_HA_DNS_CHECK_SECS:-60}"
+  DNS_SETTLE_SECS="${KEEL_HA_DNS_SETTLE_SECS:-20}"
+  DNS_LOCK_STALE_SECS="${KEEL_HA_DNS_LOCK_STALE_SECS:-30}"
   CF_API_TIMEOUT_SECS="${KEEL_HA_CF_API_TIMEOUT_SECS:-8}"
-  for _num in "$TICK_SECS" "$LEASE_SECS" "$QUORUM_GRACE_SECS" "$ELECTION_TIMEOUT_SECS" "$ELECTION_BUDGET_SECS" "$PROMOTION_DELAY_SECS" "$SYNC_SECS" "$HEALTH_GRACE_SECS" "$ELECTION_JITTER_SECS" "$SSH_TIMEOUT_SECS" "$DNS_CHECK_SECS" "$CF_API_TIMEOUT_SECS" "$WATCHDOG_SECS"; do
+  for _num in "$TICK_SECS" "$LEASE_SECS" "$QUORUM_GRACE_SECS" "$ELECTION_TIMEOUT_SECS" "$ELECTION_BUDGET_SECS" "$PROMOTION_DELAY_SECS" "$SYNC_SECS" "$HEALTH_GRACE_SECS" "$ELECTION_JITTER_SECS" "$SSH_TIMEOUT_SECS" "$DNS_CHECK_SECS" "$DNS_SETTLE_SECS" "$DNS_LOCK_STALE_SECS" "$CF_API_TIMEOUT_SECS" "$WATCHDOG_SECS"; do
     case "$_num" in
       ""|*[!0-9]*) die "HA timing values must be non-negative integers: '$_num'" ;;
     esac
@@ -624,6 +626,8 @@ setup_runtime_paths() {
   [ "$HEALTH_GRACE_SECS" -gt 0 ] || die "KEEL_HA_HEALTH_GRACE_SECS must be >= 1"
   [ "$SSH_TIMEOUT_SECS" -gt 0 ] || die "KEEL_HA_SSH_TIMEOUT_SECS must be >= 1"
   [ "$DNS_CHECK_SECS" -gt 0 ] || die "KEEL_HA_DNS_CHECK_SECS must be >= 1"
+  [ "$DNS_SETTLE_SECS" -ge 0 ] && [ "$DNS_SETTLE_SECS" -le 300 ] || die "KEEL_HA_DNS_SETTLE_SECS must be 0..300"
+  [ "$DNS_LOCK_STALE_SECS" -gt 0 ] || die "KEEL_HA_DNS_LOCK_STALE_SECS must be >= 1"
   [ "$CF_API_TIMEOUT_SECS" -gt 0 ] || die "KEEL_HA_CF_API_TIMEOUT_SECS must be >= 1"
   [ "$QUORUM_GRACE_SECS" -lt "$LEASE_SECS" ] || die "KEEL_HA_QUORUM_GRACE_SECS must be < KEEL_HA_LEASE_SECS"
   [ "$QUORUM_GRACE_SECS" -lt "$ELECTION_TIMEOUT_SECS" ] || die "KEEL_HA_QUORUM_GRACE_SECS must be < KEEL_HA_ELECTION_TIMEOUT_SECS"
@@ -1235,6 +1239,7 @@ _cf_api_script() {
   cat <<'PY_HA_CF'
 import json
 import os
+import stat
 import sys
 import urllib.error
 import urllib.parse
@@ -1242,14 +1247,23 @@ import urllib.request
 
 op, zone_name, domain, new_ip = sys.argv[1:5]
 tok_path = "/root/.secrets/cf.ini"
-if os.path.islink(tok_path):
-    sys.stderr.write("Refusing symlinked Cloudflare token file: /root/.secrets/cf.ini\n")
+try:
+    st = os.lstat(tok_path)
+except OSError as exc:
+    sys.stderr.write(f"Cannot stat {tok_path}: {exc}\n")
     sys.exit(11)
-if os.stat(tok_path).st_mode & 0o077:
+if not stat.S_ISREG(st.st_mode):
+    sys.stderr.write("Refusing non-regular or symlinked Cloudflare token file: /root/.secrets/cf.ini\n")
+    sys.exit(11)
+if os.geteuid() == 0 and st.st_uid != 0:
+    sys.stderr.write("Cloudflare token file must be owned by root: /root/.secrets/cf.ini\n")
+    sys.exit(11)
+if st.st_mode & 0o077:
     sys.stderr.write("Cloudflare token file must not be group/world readable: chmod 0600 /root/.secrets/cf.ini\n")
     sys.exit(11)
 tok = ""
-with open(tok_path, "r", encoding="utf-8") as f:
+fd = os.open(tok_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+with os.fdopen(fd, "r", encoding="utf-8") as f:
     for line in f:
         line = line.strip()
         if not line or line.startswith("#"):
@@ -1468,7 +1482,7 @@ schedule_dns_refresh() {
         _sd_tok=$(cat "$_sd_lock/token" 2>/dev/null || true)
         _sd_ts="${_sd_tok##*.}"
         case "$_sd_ts" in ""|*[!0-9]*) _sd_ts="" ;; esac
-        _sd_stale="${KEEL_HA_DNS_LOCK_STALE_SECS:-30}"
+        _sd_stale="$DNS_LOCK_STALE_SECS"
         case "$_sd_stale" in ""|*[!0-9]*) _sd_stale=30 ;; esac
         if [ -z "$_sd_ts" ] || [ $(( $(now_epoch) - _sd_ts )) -lt "$_sd_stale" ]; then
           _sd_live=1
@@ -1487,11 +1501,70 @@ schedule_dns_refresh() {
       sleep 0.2 2>/dev/null || sleep 1
       _sd_wait=$((_sd_wait + 1))
     done
+    _sd_stale="$DNS_LOCK_STALE_SECS"
     if [ -z "$_sd_pid" ] && [ -z "$_sd_owner" ]; then
-      warn "DNS refresh lock on $NODE has no live or recorded owner after grace; reclaiming stale lock"
+      # The lock directory is created before its owner/token files are written.
+      # Do not reclaim an ownerless directory until its mtime is older than the
+      # stale threshold, otherwise a slow acquirer can have its live lock removed
+      # in that window.
+      _sd_mtime=$(stat -c '%Y' "$_sd_lock" 2>/dev/null || stat -f '%m' "$_sd_lock" 2>/dev/null || true)
+      case "$_sd_mtime" in ""|*[!0-9]*) _sd_mtime=0 ;; esac
+      if [ "$_sd_mtime" -eq 0 ] || [ $(( $(now_epoch) - _sd_mtime )) -lt "$_sd_stale" ]; then
+        if [ "$_sd_verify" = "1" ]; then
+          warn "DNS refresh lock on $NODE is still initializing; cannot verify initial update"
+          return 1
+        fi
+        return 0
+      fi
+      warn "DNS refresh lock on $NODE has no live or recorded owner after stale threshold; reclaiming stale lock"
+    fi
+    _sd_reclaim="$KEEL_HA_STATE_DIR/dns.lock.reclaim"
+    if ! mkdir -m 0700 "$_sd_reclaim" 2>/dev/null; then
+      if [ "$_sd_verify" = "1" ]; then
+        warn "DNS refresh lock reclaim already in progress on $NODE; cannot verify initial update"
+        return 1
+      fi
+      return 0
+    fi
+    # Re-check under the reclaim mutex: another process may have replaced the
+    # stale lock or published a new owner since the wait loop above.
+    _sd_pid2=$(cat "$_sd_lock/pid" 2>/dev/null || true)
+    _sd_owner2=$(cat "$_sd_lock/owner" 2>/dev/null || true)
+    case "$_sd_pid2" in ""|*[!0-9]*) _sd_pid2="" ;; esac
+    case "$_sd_owner2" in ""|*[!0-9]*) _sd_owner2="" ;; esac
+    _sd_live2=0
+    if [ -n "$_sd_pid2" ]; then
+      if kill -0 "$_sd_pid2" 2>/dev/null; then
+        _sd_live2=1
+      fi
+    elif [ -n "$_sd_owner2" ] && kill -0 "$_sd_owner2" 2>/dev/null; then
+      _sd_tok2=$(cat "$_sd_lock/token" 2>/dev/null || true)
+      _sd_ts2="${_sd_tok2##*.}"
+      case "$_sd_ts2" in ""|*[!0-9]*) _sd_ts2="" ;; esac
+      _sd_stale2="$DNS_LOCK_STALE_SECS"
+      if [ -z "$_sd_ts2" ] || [ $(( $(now_epoch) - _sd_ts2 )) -lt "$_sd_stale2" ]; then
+        _sd_live2=1
+      fi
+    fi
+    if [ "$_sd_live2" = "1" ]; then
+      rmdir "$_sd_reclaim" 2>/dev/null || true
+      if [ "$_sd_verify" = "1" ]; then
+        warn "DNS refresh worker already active on $NODE; cannot verify initial update"
+        return 1
+      fi
+      return 0
     fi
     rm -rf "$_sd_lock" 2>/dev/null || true
-    mkdir -m 0700 "$_sd_lock" 2>/dev/null || return 1
+    if ! mkdir -m 0700 "$_sd_lock" 2>/dev/null; then
+      rmdir "$_sd_reclaim" 2>/dev/null || true
+      return 1
+    fi
+    if ! printf '%s\n' "$_sd_token" > "$_sd_lock/token" 2>/dev/null || ! printf '%s\n' "$$" > "$_sd_lock/owner" 2>/dev/null; then
+      rm -rf "$_sd_lock" 2>/dev/null || true
+      rmdir "$_sd_reclaim" 2>/dev/null || true
+      return 1
+    fi
+    rmdir "$_sd_reclaim" 2>/dev/null || true
     _sd_got=1
   fi
   [ "$_sd_got" = "1" ] || return 1
@@ -1512,9 +1585,7 @@ schedule_dns_refresh() {
       # A stale worker from a deposed leader can land its PUT asynchronously
       # after the new leader's initial update. Wait out the oldest request
       # timeout, then always re-read/reconcile (including custom read commands).
-      _sd_settle="${KEEL_HA_DNS_SETTLE_SECS:-20}"
-      case "$_sd_settle" in ""|*[!0-9]*) _sd_settle=20 ;; esac
-      [ "$_sd_settle" -le 300 ] || _sd_settle=300
+      _sd_settle="$DNS_SETTLE_SECS"
       [ "$_sd_settle" -gt 0 ] && sleep "$_sd_settle"
       ensure_dns_points_to_self "$_sd_term" || _sd_rc=$?
     fi
@@ -1676,6 +1747,8 @@ heartbeat_has_quorum_proof() {
 peer_heartbeat() {
   [ "$#" -eq 3 ] || die "peer heartbeat requires term leader lease_until"
   _ph_term="$1" _ph_leader="$2" _ph_lease="$3"
+  # _ph_lease is validated for wire compatibility; followers recompute their
+  # local fence deadline from their own clock + LEASE_SECS, never the sender's.
   [ "${KEEL_HA_CALLER:-}" = "$_ph_leader" ] || { printf 'REJECT caller\n'; return 1; }
   caller_source_ok "$_ph_leader" || { printf 'REJECT source\n'; return 1; }
   [ "$_ph_leader" != "$NODE" ] || { printf 'REJECT self\n'; return 1; }
@@ -2954,9 +3027,16 @@ tick() {
   return 0
 }
 
+DAEMON_WATCHDOG_PID=""
+
 daemon_cleanup() {
   _dc_rc=$?
   trap - EXIT INT TERM HUP
+  if [ -n "${DAEMON_WATCHDOG_PID:-}" ]; then
+    kill "$DAEMON_WATCHDOG_PID" 2>/dev/null || true
+    wait "$DAEMON_WATCHDOG_PID" 2>/dev/null || true
+    DAEMON_WATCHDOG_PID=""
+  fi
   if [ -n "${_HA_WT_TMP:-}" ]; then
     rm -f "$_HA_WT_TMP" 2>/dev/null || true
   fi
@@ -3052,9 +3132,35 @@ cmd_preauth_create() {
 }
 
 notify_watchdog() {
+  _nw_hb="$KEEL_HA_STATE_DIR/watchdog.heartbeat"
+  date +%s > "$_nw_hb" 2>/dev/null || true
   if [ -n "${NOTIFY_SOCKET:-}" ] && command -v systemd-notify >/dev/null 2>&1; then
     systemd-notify WATCHDOG=1 2>/dev/null || true
   fi
+}
+
+start_daemon_watchdog() {
+  _dw_hb="$KEEL_HA_STATE_DIR/watchdog.heartbeat"
+  date +%s > "$_dw_hb" 2>/dev/null || die "cannot initialize HA daemon watchdog heartbeat"
+  _dw_parent=$$
+  (
+    trap '' HUP
+    while :; do
+      sleep 1 2>/dev/null || sleep "$TICK_SECS"
+      _dw_last=$(cat "$_dw_hb" 2>/dev/null || true)
+      case "$_dw_last" in ""|*[!0-9]*) _dw_last=0 ;; esac
+      _dw_now=$(date +%s 2>/dev/null || true)
+      case "$_dw_now" in ""|*[!0-9]*) _dw_now=0 ;; esac
+      if [ "$_dw_now" -gt 0 ] && [ $((_dw_now - _dw_last)) -ge "$WATCHDOG_SECS" ]; then
+        printf '[%s] ERROR: HA daemon watchdog expired after %ss without heartbeat; forcing exit\n' "$NODE" "$WATCHDOG_SECS" >&2
+        kill -TERM "$_dw_parent" 2>/dev/null || true
+        sleep 2 2>/dev/null || true
+        kill -KILL "$_dw_parent" 2>/dev/null || true
+        exit 0
+      fi
+    done
+  ) &
+  DAEMON_WATCHDOG_PID=$!
 }
 
 cmd_daemon() {
@@ -3072,6 +3178,7 @@ cmd_daemon() {
     warn "strict SSH source-IP verification is active: peer SSH TCP source must equal each node's configured control IP; set KEEL_HA_ALLOW_SSH_SOURCE_MISMATCH=1 for NAT/bastion/multi-homed/override links"
   fi
   log "starting HA daemon on $NODE (cluster: $CLUSTER_HOSTS)"
+  start_daemon_watchdog
   notify_watchdog
   while :; do
     tick || warn "tick failed"

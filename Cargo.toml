@@ -90,7 +90,7 @@ zrip-core = { version = "0.14.0", default-features = false, features = ["std"] }
 zrip-decode = { version = "0.8.18", default-features = false, features = ["std"] }
 
 # Local workspace crates
-keelscale-engine = { path = "crates/keelscale-engine", package = "keelscale-engine" }
+keelscale-engine = { path = "crates/keelscale-engine", package = "keelscale-engine", default-features = false }
 ts_bart = { path = "crates/ts_bart", package = "keelscale_bart" }
 ts_bitset = { path = "crates/ts_bitset", package = "keelscale_bitset", default-features = false }
 ts_capability = { path = "crates/ts_capability", package = "keelscale_capability" }

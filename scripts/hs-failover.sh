@@ -352,6 +352,18 @@ stop_headscale_verified() {
   return 1
 }
 
+headscale_active_on_host() {
+  local host="$1"
+  if is_systemd_host "$host"; then
+    run_root "$host" 'systemctl is-active --quiet headscale' 2>/dev/null
+  else
+    if run_root "$host" 'rc-service headscale status >/dev/null 2>&1' 2>/dev/null; then
+      return 0
+    fi
+    run_root "$host" 'pidof headscale >/dev/null 2>&1' 2>/dev/null
+  fi
+}
+
 restore_primary_pre_failback_db() {
   local host="$1"
   run_root "$host" '
@@ -1371,7 +1383,7 @@ EOF
     fi
     rm -f /var/lib/headscale/db.sqlite-wal /var/lib/headscale/db.sqlite-shm
     $primary_start_cmd
-  "
+  " || die "Failed to install failback bundle or start headscale on $PRIMARY_HOST"
 
   local health_primary health_cn _hi=0
   health_primary=""
@@ -1491,11 +1503,18 @@ EOF
   local promoted_list="" h="" count=0
   for h in "$STANDBY_CN_HOST" "$STANDBY_INTL_HOST"; do
     if ssh_run_n "$h" 'true' 2>/dev/null && run_root "$h" 'test -f /etc/headscale/PROMOTED_PRIMARY' 2>/dev/null; then
-      promoted_list="$h"
-      count=$((count + 1))
+      if headscale_active_on_host "$h"; then
+        promoted_list="$h"
+        count=$((count + 1))
+      else
+        warn "Ignoring stale PROMOTED_PRIMARY on $h: headscale is not active"
+      fi
     fi
   done
   if [ "$count" -eq 1 ]; then
+    if headscale_active_on_host "$PRIMARY_HOST"; then
+      die "Both $promoted_list and $PRIMARY_HOST appear active (or Cloudflare is ambiguous); pass --from <control-host>"
+    fi
     printf '%s\n' "$promoted_list"
     return 0
   fi
