@@ -860,7 +860,8 @@ service_possibly_active() {
 kill_process_tree() {
   _kpt_pid="$1"
   _kpt_sig="${2:-TERM}"
-  _kpt_children=$(ps -eo pid=,ppid= 2>/dev/null | awk -v parent="$_kpt_pid" '$2 == parent {print $1}' || true)
+  _kpt_table=$(ps -ax -o pid=,ppid= 2>/dev/null || ps -eo pid=,ppid= 2>/dev/null || true)
+  _kpt_children=$(printf '%s\n' "$_kpt_table" | awk -v parent="$_kpt_pid" '$2 == parent {print $1}' || true)
   for _kpt_child in $_kpt_children; do
     kill_process_tree "$_kpt_child" "$_kpt_sig"
   done
@@ -1668,6 +1669,12 @@ peer_vote() {
     printf 'DENY term=%s\n' "$_pv_local"
     return 1
   fi
+  if [ "$_pv_term" -gt $((HA_TERM + 1)) ]; then
+    _pv_local="$HA_TERM"
+    unlock_state
+    printf 'DENY term_jump=%s\n' "$_pv_local"
+    return 1
+  fi
   if [ "$_pv_term" -eq "$HA_TERM" ]; then
     if [ "$HA_VOTED_TERM" -eq "$_pv_term" ] && [ "$HA_VOTED_FOR" = "$_pv_cand" ]; then
       if ! stop_service_and_fence; then
@@ -2271,13 +2278,14 @@ dns_and_service_after_win() {
     _dsw_wait="${KEEL_HA_DNS_SCHEDULE_WAIT_SECS:-5}"
     case "$_dsw_wait" in ""|*[!0-9]*) _dsw_wait=5 ;; esac
     [ "$_dsw_wait" -le 30 ] || _dsw_wait=30
+    _dsw_ticks=$((_dsw_wait * 5))
     _dsw_i=0
-    while [ "$_dsw_i" -lt "$_dsw_wait" ]; do
+    while [ "$_dsw_i" -lt "$_dsw_ticks" ]; do
       sleep 0.2 2>/dev/null || sleep 1
       if schedule_dns_refresh "$_dsw_term" 1; then break; fi
       _dsw_i=$((_dsw_i + 1))
     done
-    if [ "$_dsw_i" -ge "$_dsw_wait" ]; then
+    if [ "$_dsw_i" -ge "$_dsw_ticks" ]; then
       warn "initial DNS verification worker still busy on $NODE; failing promotion rather than serving with unverified DNS"
       if lock_state; then
         load_state
@@ -2406,17 +2414,20 @@ attempt_election() {
       fi
       unlock_state
     fi
+    release_peers "$_ae_term" "$NODE" || true
     return 1
   fi
 
   if ! lock_state; then
     warn "cannot lock state for promotion"
+    release_peers "$_ae_term" "$NODE" || true
     return 1
   fi
   load_state
   if [ "$HA_ROLE" != "candidate" ] || [ "$HA_TERM" != "$_ae_term" ]; then
     unlock_state
     warn "state changed during promotion; not starting $SERVICE_NAME"
+    release_peers "$_ae_term" "$NODE" || true
     return 1
   fi
   HA_ROLE="leader"

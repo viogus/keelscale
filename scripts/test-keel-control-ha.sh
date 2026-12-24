@@ -162,6 +162,11 @@ for n in primary standby-cn standby-intl; do
 done
 ok "all nodes start as inactive followers"
 
+# A forged multi-term jump must not force peers to rewrite/serve a huge term.
+out=$(KEEL_HA_TEST_CALLER=standby-cn run_node standby-intl peer vote 99 standby-cn 0 2>/dev/null || true)
+case "$out" in DENY*term_jump*) ;; *) fail "vote accepted a term jump: $out" ;; esac
+ok "vote rejects term jumps beyond next election term"
+
 # Unit files must keep the hung-daemon fence bounded: HA daemon watchdog
 # notifications are enabled and control service stop is bounded.
 grep -qx 'WatchdogSec=20' "$ROOT/scripts/init/keel-control-ha.service" || fail "HA unit missing WatchdogSec"
