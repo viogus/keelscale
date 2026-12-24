@@ -173,22 +173,28 @@ expected_makefile_shas = {
     "Package/keelscale/postinst": "409a499f44bf393a9d385f40a825d80bbcb386d86fe9174381f94edcfaeb7f7a",
     "Package/keelscale/prerm": "442cfbea3974c4db81b0f2e77891e1f509d727a0374ba21d7c337e0fbdca226a",
 }
-seen_makefile = set()
+seen_makefile = {}
 for m in re.finditer(
     r"^define\s+(Package/keelscale/(?:prerm|postinst))\s*\n(.*?)^endef", mk, re.M | re.S
 ):
     member = m.group(1)
     normalized = m.group(2).replace("$$", "$")
-    seen_makefile.add(member)
+    seen_makefile[member] = seen_makefile.get(member, 0) + 1
     got = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
     if got != expected_makefile_shas.get(member):
         print(f"FAIL: Makefile {member} SHA-256 {got} != pinned {expected_makefile_shas.get(member)}")
         failures += 1
     failures += sh_n(normalized, f"Makefile {member}")
 for member in expected_makefile_shas:
-    if member not in seen_makefile:
-        print(f"FAIL: Makefile hook {member} missing (expected pinned SHA-256)")
+    if seen_makefile.get(member, 0) != 1:
+        print(f"FAIL: Makefile hook {member} must appear once via define block (count={seen_makefile.get(member, 0)})")
         failures += 1
+mk_without_defines = re.sub(
+    r"^define\s+(Package/keelscale/(?:prerm|postinst))\s*\n.*?^endef\n?", "", mk, flags=re.M | re.S
+)
+if re.search(r"^\s*Package/keelscale/(?:postinst|prerm)\s*(?:\+?=|:=)", mk_without_defines, re.M):
+    print("FAIL: Makefile assigns Package/keelscale postinst/prerm outside the pinned define blocks")
+    failures += 1
 
 if failures:
     raise SystemExit(f"{failures} validator pin/syntax invariant(s) violated")

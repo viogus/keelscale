@@ -17,6 +17,24 @@ DST_KEY="$2"
 INIT_SYS="$3"
 SERVICE="$4"
 
+cert_date_to_epoch() {
+    printf '%s\n' "$1" | awk '
+        BEGIN { split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec", _m, " ") }
+        {
+            if (NF < 5) exit 1
+            _mon = 0
+            for (_i = 1; _i <= 12; _i++) if ($1 == _m[_i]) { _mon = _i; break }
+            if (_mon == 0) exit 1
+            _day = $2 + 0; _year = $4 + 0
+            if (split($3, _t, ":") != 3) exit 1
+            _h = _t[1] + 0; _mi = _t[2] + 0; _s = _t[3] + 0
+            if (_day < 1 || _day > 31 || _year < 1970 || _year > 9999 || _h < 0 || _h > 23 || _mi < 0 || _mi > 59 || _s < 0 || _s > 59) exit 1
+            _a = int((14 - _mon) / 12); _y = _year + 4800 - _a; _mm = _mon + 12 * _a - 3
+            _jdn = _day + int((153 * _mm + 2) / 5) + 365 * _y + int(_y / 4) - int(_y / 100) + int(_y / 400) - 32045
+            printf "%.0f\n", (_jdn - 2440588) * 86400 + _h * 3600 + _mi * 60 + _s
+        }'
+}
+
 validate_abs_path() {
     _vap_label="$1"
     _vap_path="$2"
@@ -583,11 +601,11 @@ for _cb in "$STAGE_DIR"/certblocks/*.pem; do
         notBefore=*) _cb_start="${_cb_start#notBefore=}" ;;
         *) echo "Certificate block is missing a valid notBefore date: $_cb" >&2; exit 1 ;;
     esac
-    _cb_start_epoch=$(date -u -d "$_cb_start" +%s 2>/dev/null || true)
+    _cb_start_epoch=$(cert_date_to_epoch "$_cb_start" 2>/dev/null || true)
     case "$_cb_start_epoch" in
         ""|*[!0-9]*) echo "Certificate block has an unparseable notBefore date: $_cb" >&2; exit 1 ;;
     esac
-    if [ "$_cb_start_epoch" -gt "$(date +%s)" ]; then
+    if [ "$_cb_start_epoch" -gt $(( $(date +%s) + 300 )) ]; then
         echo "Certificate block is not yet valid: $_cb" >&2
         exit 1
     fi
@@ -601,11 +619,11 @@ case "$_leaf_start" in
     notBefore=*) _leaf_start="${_leaf_start#notBefore=}" ;;
     *) echo "Leaf certificate is missing a valid notBefore date" >&2; exit 1 ;;
 esac
-_leaf_start_epoch=$(date -u -d "$_leaf_start" +%s 2>/dev/null || true)
+_leaf_start_epoch=$(cert_date_to_epoch "$_leaf_start" 2>/dev/null || true)
 case "$_leaf_start_epoch" in
     ""|*[!0-9]*) echo "Leaf certificate has an unparseable notBefore date" >&2; exit 1 ;;
 esac
-if [ "$_leaf_start_epoch" -gt "$(date +%s)" ]; then
+if [ "$_leaf_start_epoch" -gt $(( $(date +%s) + 300 )) ]; then
     echo "Leaf certificate is not yet valid" >&2
     exit 1
 fi

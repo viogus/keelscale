@@ -344,7 +344,7 @@ stop_headscale_verified() {
   fi
   run_root "$host" 'rc-service headscale stop >/dev/null 2>&1 || true' >/dev/null 2>&1 || true
   while [ "$i" -lt 15 ]; do
-    state=$(run_root "$host" 'if pidof headscale >/dev/null 2>&1; then echo running; else echo stopped; fi' 2>/dev/null || echo err)
+    state=$(run_root "$host" 'if pgrep -x headscale >/dev/null 2>&1 || pidof headscale >/dev/null 2>&1; then echo running; else echo stopped; fi' 2>/dev/null || echo err)
     [ "$state" = "stopped" ] && return 0
     sleep 1
     i=$((i + 1))
@@ -353,15 +353,53 @@ stop_headscale_verified() {
 }
 
 headscale_active_on_host() {
-  local host="$1"
+  local host="$1" out=""
   if is_systemd_host "$host"; then
-    run_root "$host" 'systemctl is-active --quiet headscale' 2>/dev/null
-  else
-    if run_root "$host" 'rc-service headscale status >/dev/null 2>&1' 2>/dev/null; then
-      return 0
-    fi
-    run_root "$host" 'pidof headscale >/dev/null 2>&1' 2>/dev/null
+    out=$(run_root "$host" 'systemctl is-active headscale 2>/dev/null || true') || die "cannot probe headscale state on $host"
+    case "$out" in
+      active|activating|deactivating|reloading) return 0 ;;
+      inactive|failed|unknown|"") : ;;
+      *) die "unexpected headscale state on $host: $out" ;;
+    esac
   fi
+  out=$(run_root "$host" '
+    hs_uid=$(id -u headscale 2>/dev/null || true)
+    hs_active=0
+    for p in $(pgrep -x headscale 2>/dev/null || pidof headscale 2>/dev/null || true); do
+      _uid=""
+      _zombie=0
+      if [ -r "/proc/$p/status" ]; then
+        while read -r _k _v _rest; do
+          case "$_k" in
+            Uid:) _uid="$_v" ;;
+            State:) case "$_v" in Z*) _zombie=1 ;; esac ;;
+          esac
+        done < "/proc/$p/status" 2>/dev/null || true
+      elif [ -r "/proc/$p/stat" ]; then
+        _st=$(awk "{print \$3}" "/proc/$p/stat" 2>/dev/null || true)
+        if [ "$_st" = "Z" ]; then _zombie=1; fi
+      fi
+      if [ -z "$_uid" ]; then
+        _uid=$(ps -o uid= -p "$p" 2>/dev/null | tr -d " " || true)
+      fi
+      if [ "$_zombie" = "0" ]; then
+        _zst=$(ps -o stat= -p "$p" 2>/dev/null | tr -d " " || true)
+        case "$_zst" in Z*) _zombie=1 ;; esac
+      fi
+      if [ "$_zombie" = "0" ]; then
+        if [ "$_uid" = "0" ] || { [ -n "$hs_uid" ] && [ "$_uid" = "$hs_uid" ]; }; then
+          hs_active=1
+          break
+        fi
+      fi
+    done
+    [ "$hs_active" = "1" ] && echo active || echo inactive
+  ') || die "cannot probe headscale process on $host"
+  case "$out" in
+    active) return 0 ;;
+    inactive) return 1 ;;
+    *) die "unexpected headscale process state on $host: $out" ;;
+  esac
 }
 
 restore_primary_pre_failback_db() {
@@ -1117,7 +1155,7 @@ EOF
       hs_uid=$(id -u headscale 2>/dev/null || true)
       while :; do
         hs_alive=0
-        for p in $(pidof headscale 2>/dev/null || true); do
+        for p in $(pgrep -x headscale 2>/dev/null || pidof headscale 2>/dev/null || true); do
           _uid=""
           if [ ! -r "/proc/$p/status" ]; then
             [ -d "/proc/$p" ] && _uid="0" || true
@@ -1283,7 +1321,7 @@ EOF
     hs_uid=\$(id -u headscale 2>/dev/null || true)
     while :; do
       hs_alive=0
-      for p in \$(pidof headscale 2>/dev/null || true); do
+      for p in \$(pgrep -x headscale 2>/dev/null || pidof headscale 2>/dev/null || true); do
         _uid=\"\"
         if [ ! -r \"/proc/\$p/status\" ]; then
           [ -d \"/proc/\$p\" ] && _uid=\"0\" || true

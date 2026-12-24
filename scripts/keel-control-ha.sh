@@ -628,6 +628,7 @@ setup_runtime_paths() {
   [ "$DNS_CHECK_SECS" -gt 0 ] || die "KEEL_HA_DNS_CHECK_SECS must be >= 1"
   [ "$DNS_SETTLE_SECS" -ge 0 ] && [ "$DNS_SETTLE_SECS" -le 300 ] || die "KEEL_HA_DNS_SETTLE_SECS must be 0..300"
   [ "$DNS_LOCK_STALE_SECS" -gt 0 ] || die "KEEL_HA_DNS_LOCK_STALE_SECS must be >= 1"
+  [ "$DNS_LOCK_STALE_SECS" -le 300 ] || die "KEEL_HA_DNS_LOCK_STALE_SECS must be <= 300"
   [ "$CF_API_TIMEOUT_SECS" -gt 0 ] || die "KEEL_HA_CF_API_TIMEOUT_SECS must be >= 1"
   [ "$QUORUM_GRACE_SECS" -lt "$LEASE_SECS" ] || die "KEEL_HA_QUORUM_GRACE_SECS must be < KEEL_HA_LEASE_SECS"
   [ "$QUORUM_GRACE_SECS" -lt "$ELECTION_TIMEOUT_SECS" ] || die "KEEL_HA_QUORUM_GRACE_SECS must be < KEEL_HA_ELECTION_TIMEOUT_SECS"
@@ -635,7 +636,12 @@ setup_runtime_paths() {
   ELECTION_TIMEOUT_EFFECTIVE=$((ELECTION_TIMEOUT_SECS + (_node_hash % (ELECTION_JITTER_SECS + 1))))
   [ "$ELECTION_BUDGET_SECS" -ge "$ELECTION_TIMEOUT_EFFECTIVE" ] || die "KEEL_HA_ELECTION_BUDGET_SECS must be >= effective ELECTION_TIMEOUT (${ELECTION_TIMEOUT_EFFECTIVE}s)"
   [ "$WATCHDOG_SECS" -gt 0 ] || die "KEEL_HA_WATCHDOG_SECS must be >= 1"
+  # Only blocking tick work counts here; DNS settlement runs in the detached
+  # refresh worker, while synchronous state sync blocks the tick when enabled.
   _ha_worst=$((ELECTION_BUDGET_SECS + (SSH_TIMEOUT_SECS * 2) + HEALTH_GRACE_SECS + 10))
+  if [ "${KEEL_HA_SYNC_STATE:-0}" = "1" ]; then
+    _ha_worst=$((_ha_worst + (SSH_TIMEOUT_SECS * 2)))
+  fi
   [ "$_ha_worst" -lt "$WATCHDOG_SECS" ] || die "HA worst-case tick (${_ha_worst}s) must be < WATCHDOG_SECS (${WATCHDOG_SECS}s)"
   if [ $((TICK_SECS + SSH_TIMEOUT_SECS + 3)) -ge "$LEASE_SECS" ] || [ $((TICK_SECS + SSH_TIMEOUT_SECS + 3)) -ge "$ELECTION_TIMEOUT_EFFECTIVE" ]; then
     warn "HA timing risk: TICK(${TICK_SECS}s)+SSH_TIMEOUT(${SSH_TIMEOUT_SECS}s)+health margin >= LEASE(${LEASE_SECS}s) or ELECTION(${ELECTION_TIMEOUT_EFFECTIVE}s), budget=${ELECTION_BUDGET_SECS}s"
@@ -1458,6 +1464,10 @@ schedule_dns_refresh() {
   _sd_verify="${2:-0}"
   _sd_lock="$KEEL_HA_STATE_DIR/dns.lock"
   _sd_token="${_sd_term}.$$.$(now_epoch)"
+  # A live worker may spend CF_API_TIMEOUT on the provider plus DNS_SETTLE on
+  # reconciliation after writing its token. All liveness checks must allow that
+  # full budget before treating an alive PID/token as stale and reclaiming.
+  _sd_stale=$((DNS_LOCK_STALE_SECS + DNS_SETTLE_SECS + CF_API_TIMEOUT_SECS))
   _sd_got=0
   if mkdir -m 0700 "$_sd_lock" 2>/dev/null; then
     _sd_got=1
@@ -1471,19 +1481,19 @@ schedule_dns_refresh() {
       case "$_sd_pid" in ""|*[!0-9]*) _sd_pid="" ;; esac
       case "$_sd_owner" in ""|*[!0-9]*) _sd_owner="" ;; esac
       _sd_live=0
+      _sd_tok=$(cat "$_sd_lock/token" 2>/dev/null || true)
+      _sd_ts="${_sd_tok##*.}"
+      case "$_sd_ts" in ""|*[!0-9]*) _sd_ts="" ;; esac
       if [ -n "$_sd_pid" ]; then
         if kill -0 "$_sd_pid" 2>/dev/null; then
-          _sd_live=1
+          if [ -z "$_sd_ts" ] || [ $(( $(now_epoch) - _sd_ts )) -lt "$_sd_stale" ]; then
+            _sd_live=1
+          fi
         fi
       elif [ -n "$_sd_owner" ] && kill -0 "$_sd_owner" 2>/dev/null; then
         # The owner is the daemon, not the worker. Only treat it as a live
         # owner during the short window before the worker records its pid;
         # a dead worker must not leave the lock wedged for the daemon lifetime.
-        _sd_tok=$(cat "$_sd_lock/token" 2>/dev/null || true)
-        _sd_ts="${_sd_tok##*.}"
-        case "$_sd_ts" in ""|*[!0-9]*) _sd_ts="" ;; esac
-        _sd_stale="$DNS_LOCK_STALE_SECS"
-        case "$_sd_stale" in ""|*[!0-9]*) _sd_stale=30 ;; esac
         if [ -z "$_sd_ts" ] || [ $(( $(now_epoch) - _sd_ts )) -lt "$_sd_stale" ]; then
           _sd_live=1
         fi
@@ -1501,7 +1511,6 @@ schedule_dns_refresh() {
       sleep 0.2 2>/dev/null || sleep 1
       _sd_wait=$((_sd_wait + 1))
     done
-    _sd_stale="$DNS_LOCK_STALE_SECS"
     if [ -z "$_sd_pid" ] && [ -z "$_sd_owner" ]; then
       # The lock directory is created before its owner/token files are written.
       # Do not reclaim an ownerless directory until its mtime is older than the
@@ -1519,12 +1528,40 @@ schedule_dns_refresh() {
       warn "DNS refresh lock on $NODE has no live or recorded owner after stale threshold; reclaiming stale lock"
     fi
     _sd_reclaim="$KEEL_HA_STATE_DIR/dns.lock.reclaim"
-    if ! mkdir -m 0700 "$_sd_reclaim" 2>/dev/null; then
+    _sd_reclaim_ok=0
+    if mkdir -m 0700 "$_sd_reclaim" 2>/dev/null; then
+      _sd_reclaim_ok=1
+    else
+      _sd_reclaim_owner=$(cat "$_sd_reclaim/owner" 2>/dev/null || true)
+      case "$_sd_reclaim_owner" in ""|*[!0-9]*) _sd_reclaim_owner="" ;; esac
+      _sd_reclaim_mtime=$(stat -c '%Y' "$_sd_reclaim" 2>/dev/null || stat -f '%m' "$_sd_reclaim" 2>/dev/null || true)
+      case "$_sd_reclaim_mtime" in ""|*[!0-9]*) _sd_reclaim_mtime=0 ;; esac
+      _sd_reclaim_stale="$DNS_LOCK_STALE_SECS"
+      case "$_sd_reclaim_stale" in ""|*[!0-9]*) _sd_reclaim_stale=30 ;; esac
+      _sd_reclaim_dead=0
+      if [ -n "$_sd_reclaim_owner" ] && ! kill -0 "$_sd_reclaim_owner" 2>/dev/null; then
+        _sd_reclaim_dead=1
+      fi
+      if [ "$_sd_reclaim_dead" = "1" ] || { [ "$_sd_reclaim_mtime" -gt 0 ] && [ $(( $(now_epoch) - _sd_reclaim_mtime )) -ge "$_sd_reclaim_stale" ]; }; then
+        warn "DNS refresh reclaim mutex on $NODE is stale; reclaiming"
+        rm -f "$_sd_reclaim/owner" 2>/dev/null || true
+        rmdir "$_sd_reclaim" 2>/dev/null || true
+        if mkdir -m 0700 "$_sd_reclaim" 2>/dev/null; then
+          _sd_reclaim_ok=1
+        fi
+      fi
+    fi
+    if [ "$_sd_reclaim_ok" != "1" ]; then
       if [ "$_sd_verify" = "1" ]; then
         warn "DNS refresh lock reclaim already in progress on $NODE; cannot verify initial update"
         return 1
       fi
       return 0
+    fi
+    if ! printf '%s\n' "$$" > "$_sd_reclaim/owner" 2>/dev/null; then
+      rm -f "$_sd_reclaim/owner" 2>/dev/null || true
+      rmdir "$_sd_reclaim" 2>/dev/null || true
+      return 1
     fi
     # Re-check under the reclaim mutex: another process may have replaced the
     # stale lock or published a new owner since the wait loop above.
@@ -1533,20 +1570,22 @@ schedule_dns_refresh() {
     case "$_sd_pid2" in ""|*[!0-9]*) _sd_pid2="" ;; esac
     case "$_sd_owner2" in ""|*[!0-9]*) _sd_owner2="" ;; esac
     _sd_live2=0
+    _sd_tok2=$(cat "$_sd_lock/token" 2>/dev/null || true)
+    _sd_ts2="${_sd_tok2##*.}"
+    case "$_sd_ts2" in ""|*[!0-9]*) _sd_ts2="" ;; esac
     if [ -n "$_sd_pid2" ]; then
       if kill -0 "$_sd_pid2" 2>/dev/null; then
-        _sd_live2=1
+        if [ -z "$_sd_ts2" ] || [ $(( $(now_epoch) - _sd_ts2 )) -lt "$_sd_stale" ]; then
+          _sd_live2=1
+        fi
       fi
     elif [ -n "$_sd_owner2" ] && kill -0 "$_sd_owner2" 2>/dev/null; then
-      _sd_tok2=$(cat "$_sd_lock/token" 2>/dev/null || true)
-      _sd_ts2="${_sd_tok2##*.}"
-      case "$_sd_ts2" in ""|*[!0-9]*) _sd_ts2="" ;; esac
-      _sd_stale2="$DNS_LOCK_STALE_SECS"
-      if [ -z "$_sd_ts2" ] || [ $(( $(now_epoch) - _sd_ts2 )) -lt "$_sd_stale2" ]; then
+      if [ -z "$_sd_ts2" ] || [ $(( $(now_epoch) - _sd_ts2 )) -lt "$_sd_stale" ]; then
         _sd_live2=1
       fi
     fi
     if [ "$_sd_live2" = "1" ]; then
+      rm -f "$_sd_reclaim/owner" 2>/dev/null || true
       rmdir "$_sd_reclaim" 2>/dev/null || true
       if [ "$_sd_verify" = "1" ]; then
         warn "DNS refresh worker already active on $NODE; cannot verify initial update"
@@ -1556,14 +1595,17 @@ schedule_dns_refresh() {
     fi
     rm -rf "$_sd_lock" 2>/dev/null || true
     if ! mkdir -m 0700 "$_sd_lock" 2>/dev/null; then
+      rm -f "$_sd_reclaim/owner" 2>/dev/null || true
       rmdir "$_sd_reclaim" 2>/dev/null || true
       return 1
     fi
     if ! printf '%s\n' "$_sd_token" > "$_sd_lock/token" 2>/dev/null || ! printf '%s\n' "$$" > "$_sd_lock/owner" 2>/dev/null; then
       rm -rf "$_sd_lock" 2>/dev/null || true
+      rm -f "$_sd_reclaim/owner" 2>/dev/null || true
       rmdir "$_sd_reclaim" 2>/dev/null || true
       return 1
     fi
+    rm -f "$_sd_reclaim/owner" 2>/dev/null || true
     rmdir "$_sd_reclaim" 2>/dev/null || true
     _sd_got=1
   fi
@@ -2881,6 +2923,7 @@ tick_leader() {
       unlock_state
     fi
     if [ "$_tl_not_leader" = "1" ]; then
+      HA_DNS_FAIL_SINCE=0
       fence_on_lease_expiry "leadership changed" || die "FATAL: unable to stop $SERVICE_NAME after leadership change"
       return 0
     fi
@@ -2899,6 +2942,21 @@ tick_leader() {
     if [ "$_tl_dns_due" = "1" ]; then
       if ! schedule_dns_refresh "$_tl_term"; then
         warn "DNS refresh could not be scheduled; will retry"
+      fi
+      if [ "$HA_LAST_DNS_CHECK" -eq 0 ] || [ $((_tl_now - HA_LAST_DNS_CHECK)) -ge $((DNS_CHECK_SECS * 3)) ]; then
+        [ "$HA_DNS_FAIL_SINCE" -eq 0 ] && HA_DNS_FAIL_SINCE="$_tl_now"
+      else
+        HA_DNS_FAIL_SINCE=0
+      fi
+      if [ "$HA_DNS_FAIL_SINCE" -gt 0 ] && [ $((_tl_now - HA_DNS_FAIL_SINCE)) -ge $((DNS_CHECK_SECS * 3)) ]; then
+        warn "DNS has not been verified for ${DNS_CHECK_SECS}x3 seconds; resigning instead of serving a stale record"
+        if fence_on_lease_expiry "stale DNS verification"; then
+          release_peers "$_tl_term" "$NODE"
+        else
+          die "FATAL: unable to fence after stale DNS verification"
+        fi
+        HA_DNS_FAIL_SINCE=0
+        return 0
       fi
     fi
     if [ "$_tl_sync_due" = "1" ]; then
@@ -3028,14 +3086,21 @@ tick() {
 }
 
 DAEMON_WATCHDOG_PID=""
+DAEMON_HEARTBEAT_FILE=""
+DAEMON_HEARTBEAT_SEQ=0
+HA_DNS_FAIL_SINCE=0
 
 daemon_cleanup() {
   _dc_rc=$?
-  trap - EXIT INT TERM HUP
+  trap - EXIT INT TERM HUP ABRT SEGV BUS QUIT
   if [ -n "${DAEMON_WATCHDOG_PID:-}" ]; then
     kill "$DAEMON_WATCHDOG_PID" 2>/dev/null || true
     wait "$DAEMON_WATCHDOG_PID" 2>/dev/null || true
     DAEMON_WATCHDOG_PID=""
+  fi
+  if [ -n "${DAEMON_HEARTBEAT_FILE:-}" ]; then
+    rm -f "$DAEMON_HEARTBEAT_FILE" 2>/dev/null || true
+    DAEMON_HEARTBEAT_FILE=""
   fi
   if [ -n "${_HA_WT_TMP:-}" ]; then
     rm -f "$_HA_WT_TMP" 2>/dev/null || true
@@ -3132,26 +3197,63 @@ cmd_preauth_create() {
 }
 
 notify_watchdog() {
-  _nw_hb="$KEEL_HA_STATE_DIR/watchdog.heartbeat"
-  date +%s > "$_nw_hb" 2>/dev/null || true
-  if [ -n "${NOTIFY_SOCKET:-}" ] && command -v systemd-notify >/dev/null 2>&1; then
-    systemd-notify WATCHDOG=1 2>/dev/null || true
+  DAEMON_HEARTBEAT_SEQ=$((DAEMON_HEARTBEAT_SEQ + 1))
+  if [ -n "${DAEMON_HEARTBEAT_FILE:-}" ]; then
+    printf '%s\n' "$DAEMON_HEARTBEAT_SEQ" > "$DAEMON_HEARTBEAT_FILE" 2>/dev/null || true
   fi
 }
 
+process_start_signature() {
+  _pss_pid="$1"
+  _pss_ps=$(ps -o lstart= -p "$_pss_pid" 2>/dev/null || true)
+  if [ -n "$_pss_ps" ]; then
+    printf '%s\n' "$_pss_ps"
+    return 0
+  fi
+  if [ -r "/proc/$_pss_pid/stat" ]; then
+    sed 's/^.*) //' "/proc/$_pss_pid/stat" 2>/dev/null | awk '{print $20}'
+    return 0
+  fi
+  return 1
+}
+
 start_daemon_watchdog() {
-  _dw_hb="$KEEL_HA_STATE_DIR/watchdog.heartbeat"
-  date +%s > "$_dw_hb" 2>/dev/null || die "cannot initialize HA daemon watchdog heartbeat"
+  _dw_tag="$$.$(now_epoch)"
+  DAEMON_HEARTBEAT_FILE="$KEEL_HA_STATE_DIR/watchdog.heartbeat.$_dw_tag"
+  DAEMON_HEARTBEAT_SEQ=0
+  printf '0\n' > "$DAEMON_HEARTBEAT_FILE" 2>/dev/null || die "cannot initialize HA daemon watchdog heartbeat"
+  _dw_hb="$DAEMON_HEARTBEAT_FILE"
   _dw_parent=$$
+  _dw_parent_start=$(process_start_signature "$_dw_parent" 2>/dev/null || true)
   (
     trap '' HUP
+    _dw_cleanup() { rm -f "$_dw_hb" 2>/dev/null || true; }
+    trap _dw_cleanup EXIT
+    _dw_last=$(cat "$_dw_hb" 2>/dev/null || true)
+    _dw_missed=0
     while :; do
       sleep 1 2>/dev/null || sleep "$TICK_SECS"
-      _dw_last=$(cat "$_dw_hb" 2>/dev/null || true)
-      case "$_dw_last" in ""|*[!0-9]*) _dw_last=0 ;; esac
-      _dw_now=$(date +%s 2>/dev/null || true)
-      case "$_dw_now" in ""|*[!0-9]*) _dw_now=0 ;; esac
-      if [ "$_dw_now" -gt 0 ] && [ $((_dw_now - _dw_last)) -ge "$WATCHDOG_SECS" ]; then
+      if ! kill -0 "$_dw_parent" 2>/dev/null; then
+        exit 0
+      fi
+      if [ -n "$_dw_parent_start" ]; then
+        _dw_now_start=$(process_start_signature "$_dw_parent" 2>/dev/null || true)
+        if [ -z "$_dw_now_start" ] || [ "$_dw_now_start" != "$_dw_parent_start" ]; then
+          exit 0
+        fi
+      fi
+      _dw_cur=$(cat "$_dw_hb" 2>/dev/null || true)
+      if [ -n "$_dw_cur" ] && [ "$_dw_cur" != "$_dw_last" ]; then
+        _dw_last="$_dw_cur"
+        _dw_missed=0
+      else
+        _dw_missed=$((_dw_missed + 1))
+      fi
+      if [ "$_dw_missed" -ge "$WATCHDOG_SECS" ]; then
+        _dw_now_start=$(process_start_signature "$_dw_parent" 2>/dev/null || true)
+        if [ -n "$_dw_parent_start" ] && { [ -z "$_dw_now_start" ] || [ "$_dw_now_start" != "$_dw_parent_start" ]; }; then
+          exit 0
+        fi
         printf '[%s] ERROR: HA daemon watchdog expired after %ss without heartbeat; forcing exit\n' "$NODE" "$WATCHDOG_SECS" >&2
         kill -TERM "$_dw_parent" 2>/dev/null || true
         sleep 2 2>/dev/null || true
@@ -3171,7 +3273,7 @@ cmd_daemon() {
     HA_ASYNC_SYNC=1
   fi
   trap '' HUP
-  trap 'daemon_cleanup' EXIT INT TERM
+  trap 'daemon_cleanup' EXIT INT TERM ABRT SEGV BUS QUIT
   if [ -n "${KEEL_HA_SSH_HOOK:-}" ]; then
     warn "KEEL_HA_SSH_HOOK is set; peer SSH source-IP verification is bypassed by the hook transport"
   elif [ "${KEEL_HA_ALLOW_SSH_SOURCE_MISMATCH:-0}" != "1" ]; then

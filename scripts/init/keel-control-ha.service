@@ -6,9 +6,9 @@ ConditionPathExists=/etc/keelscale/ha.env
 
 [Service]
 Type=simple
-# Keep WatchdogSec synchronized with KEEL_HA_WATCHDOG_SECS (default 120).
-WatchdogSec=120
-NotifyAccess=exec
+# The daemon runs its own file-based watchdog (KEEL_HA_WATCHDOG_SECS, default
+# 120s) so hung ticks fence the local service and exit cleanly without relying
+# on transient sd_notify children or systemd WatchdogSec SIGABRT attribution.
 Environment=KEEL_HA_ENV_FILE=/etc/keelscale/ha.env
 ExecStartPre=/usr/local/bin/keel-control-ha.sh fence-local
 ExecStart=/usr/local/bin/keel-control-ha.sh daemon

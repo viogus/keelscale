@@ -169,8 +169,9 @@ ok "vote rejects term jumps beyond next election term"
 
 # Unit files must keep the hung-daemon fence bounded: HA daemon watchdog
 # notifications are enabled and control service stop is bounded.
-grep -qx 'WatchdogSec=120' "$ROOT/scripts/init/keel-control-ha.service" || fail "HA unit missing WatchdogSec"
-grep -qx 'NotifyAccess=exec' "$ROOT/scripts/init/keel-control-ha.service" || fail "HA unit missing NotifyAccess"
+grep -qx 'Restart=always' "$ROOT/scripts/init/keel-control-ha.service" || fail "HA unit missing Restart=always"
+! grep -q '^WatchdogSec=' "$ROOT/scripts/init/keel-control-ha.service" || fail "systemd WatchdogSec conflicts with internal watchdog"
+! grep -q '^NotifyAccess=' "$ROOT/scripts/init/keel-control-ha.service" || fail "systemd NotifyAccess unused without WatchdogSec"
 grep -qx 'TimeoutStopSec=10' "$ROOT/scripts/init/keel-control.service" || fail "control unit missing TimeoutStopSec"
 ok "systemd units bound hung daemon fencing and stop time"
 
@@ -270,6 +271,10 @@ mkdir -p "$TMP/nodes/standby-cn/state/dns.lock"
 printf '999999\n' > "$TMP/nodes/standby-cn/state/dns.lock/pid"
 printf '%s\n' "$$" > "$TMP/nodes/standby-cn/state/dns.lock/owner"
 printf '1.999999.%s\n' "$(cat "$TMP/now")" > "$TMP/nodes/standby-cn/state/dns.lock/token"
+# A leaked reclaim mutex from a dead worker must not permanently block
+# promotion; it is reaped when its owner is gone.
+mkdir -p "$TMP/nodes/standby-cn/state/dns.lock.reclaim"
+printf '999999\n' > "$TMP/nodes/standby-cn/state/dns.lock.reclaim/owner"
 
 # A connected standby wins the next term, updates DNS, and starts serving.
 advance 1
@@ -510,16 +515,58 @@ if (
   fail "oversized election budget was not rejected by watchdog validation"
 fi
 ok "watchdog cross-validation rejects oversized election budget"
+if (
+  set -a
+  # shellcheck disable=SC1090
+  . "$TMP/nodes/primary/env"
+  set +a
+  KEEL_HA_DNS_LOCK_STALE_SECS=301
+  export KEEL_HA_DNS_LOCK_STALE_SECS
+  sh "$HA_SCRIPT" --node primary status >/dev/null 2>&1
+); then
+  fail "oversized DNS lock stale threshold was not rejected"
+fi
+ok "DNS lock stale threshold is bounded"
+if (
+  set -a
+  # shellcheck disable=SC1090
+  . "$TMP/nodes/primary/env"
+  set +a
+  KEEL_HA_WATCHDOG_SECS=80
+  KEEL_HA_SYNC_STATE=1
+  export KEEL_HA_WATCHDOG_SECS KEEL_HA_SYNC_STATE
+  sh "$HA_SCRIPT" --node primary status >/dev/null 2>&1
+); then
+  fail "synchronous state-sync budget was not included in watchdog validation"
+fi
+ok "watchdog validation accounts for synchronous state sync"
 
 # A hung leader must not leave the cluster with an unreachable active member:
 # supervise the daemon and maintain an internal watchdog heartbeat.
 grep -q 'start_daemon_watchdog' "$HA_SCRIPT" || fail "internal daemon watchdog missing"
-grep -q 'watchdog.heartbeat' "$HA_SCRIPT" || fail "watchdog heartbeat missing"
-grep -q 'supervisor="supervise-daemon"' scripts/init/keel-control-ha.openrc || fail "OpenRC supervisor missing"
-grep -q -- '-R 2' packaging/freebsd/keel_control_ha || fail "FreeBSD daemon restart missing"
-grep -q 'WatchdogSec=120' "$ROOT/scripts/init/keel-control-ha.service" || fail "systemd watchdog missing"
+grep -q 'watchdog.heartbeat.$' "$HA_SCRIPT" || fail "watchdog heartbeat is not per-instance"
+grep -q 'kill -0 "$_dw_parent"' "$HA_SCRIPT" || fail "watchdog orphan liveness guard missing"
+grep -q 'SEGV BUS QUIT' "$HA_SCRIPT" || fail "daemon crash-signal cleanup traps missing"
+grep -q 'process_start_signature' "$HA_SCRIPT" || fail "watchdog PID reuse signature guard missing"
+grep -q 'supervisor="supervise-daemon"' "$ROOT/scripts/init/keel-control-ha.openrc" || fail "OpenRC supervisor missing"
+grep -q '^respawn_max=5$' "$ROOT/scripts/init/keel-control-ha.openrc" || fail "OpenRC respawn cap missing"
+! grep -q 'command_args=.*-R' "$ROOT/packaging/freebsd/keel_control_ha" || fail "FreeBSD unlimited daemon restart still enabled"
+grep -q 'command_args=.*-P' "$ROOT/packaging/freebsd/keel_control_ha" || fail "FreeBSD rc stop must signal daemon(8) supervisor"
+grep -q '_sd_reclaim/owner' "$HA_SCRIPT" || fail "stale DNS reclaim mutex guard missing"
+grep -q '_sd_stale=$((DNS_LOCK_STALE_SECS + DNS_SETTLE_SECS + CF_API_TIMEOUT_SECS))' "$HA_SCRIPT" || fail "DNS worker liveness allows full timeout/settle budget"
+# Verify the portable certificate date converter against known epochs.
+_cert_date_fn=$(sed -n '/^cert_date_to_epoch()/,/^}/p' "$ROOT/scripts/control/derp-recv-cert")
+[ -n "$_cert_date_fn" ] || fail "certificate date parser missing"
+eval "$_cert_date_fn"
+[ "$(cert_date_to_epoch 'Jan  1 00:00:00 1970 GMT')" = "0" ] || fail "certificate date parser epoch failure"
+[ "$(cert_date_to_epoch 'Dec 31 23:59:59 2026 GMT')" = "1798761599" ] || fail "certificate date parser 2026 failure"
+if cert_date_to_epoch 'Invalid 1 00:00:00 2026 GMT' >/dev/null 2>&1; then fail "certificate date parser accepted invalid month"; fi
 grep -q 'headscale_active_on_host' "$ROOT/scripts/hs-failover.sh" || fail "failback active-host validation missing"
+grep -q 'pgrep -x headscale' "$ROOT/scripts/hs-failover.sh" || fail "failback active-headscale probe missing pgrep fallback"
+grep -q 'hs_uid' "$ROOT/scripts/hs-failover.sh" || fail "headscale probe must filter process owner"
 grep -q 'Failed to install failback bundle' "$ROOT/scripts/hs-failover.sh" || fail "failback restore failure guard missing"
 grep -q 'notBefore' "$ROOT/scripts/control/derp-recv-cert" || fail "certificate notBefore validation missing"
+grep -q 'date +%s) + 300' "$ROOT/scripts/control/derp-recv-cert" || fail "certificate notBefore clock-skew grace missing"
+grep -q 'HA_DNS_FAIL_SINCE' "$HA_SCRIPT" || fail "stale DNS leader escalation missing"
 ok "daemon supervision, watchdog, and failback/cert guards are installed"
 printf 'PASS: keel-control HA tests\n'
