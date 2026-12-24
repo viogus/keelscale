@@ -315,6 +315,30 @@ in_word_list() {
   return 1
 }
 
+control_ip_for() {
+  case "$1" in
+    "$PRIMARY_HOST") printf '%s\n' "$PRIMARY_IP" ;;
+    "$STANDBY_CN_HOST") printf '%s\n' "$STANDBY_CN_IP" ;;
+    "$STANDBY_INTL_HOST") printf '%s\n' "$STANDBY_INTL_IP" ;;
+    *) return 1 ;;
+  esac
+}
+
+caller_source_ok() {
+  _cso_caller="$1"
+  # Offline tests exercise peer commands through the explicit SSH hook.
+  [ -n "${KEEL_HA_SSH_HOOK:-}" ] && return 0
+  _cso_conn="${SSH_CONNECTION:-${KEEL_HA_SSH_CONNECTION:-}}"
+  [ -n "$_cso_conn" ] || return 1
+  _cso_expected=$(control_ip_for "$_cso_caller" 2>/dev/null || true)
+  [ -n "$_cso_expected" ] || return 1
+  _cso_src="${_cso_conn%% *}"
+  case "$_cso_src" in
+    "::ffff:$_cso_expected") _cso_src="$_cso_expected" ;;
+  esac
+  [ "$_cso_src" = "$_cso_expected" ]
+}
+
 probe_field() {
   printf '%s\n' "$1" | awk -v k="$2" '{ for (i = 1; i <= NF; i++) { split($i, a, "="); if (a[1] == k) { print a[2]; exit } } }'
 }
@@ -1031,19 +1055,30 @@ health_check() {
     [ "$_hc_budget" -gt 0 ] || return 1
     _hc_curl=3
     [ "$_hc_budget" -lt "$_hc_curl" ] && _hc_curl="$_hc_budget"
-    if [ -n "${KEEL_HA_HEALTH_URL:-}" ]; then
+    _hc_resolve=""
+    _hc_rest="${_hu#https://}"
+    _hc_hostport="${_hc_rest%%/*}"
+    _hc_hostport="${_hc_hostport%%\?*}"
+    _hc_host="${_hc_hostport%%:*}"
+    case "$_hc_hostport" in
+      *:*) _hc_port="${_hc_hostport##*:}" ;;
+      *) _hc_port=443 ;;
+    esac
+    case "$_hc_port" in ""|*[!0-9]*) warn "invalid KEEL_HA_HEALTH_URL port: $_hu"; return 1 ;; esac
+    if [ "$_hc_host" = "$DOMAIN" ]; then
+      _hc_resolve="${DOMAIN}:${_hc_port}:127.0.0.1"
+    fi
+    if [ -n "$_hc_resolve" ]; then
+      if [ -n "$_hc_ca" ]; then
+        curl -fsS --max-time "$_hc_curl" --cacert "$_hc_ca" --resolve "$_hc_resolve" --url "$_hu" 2>/dev/null | grep -q '"status"[[:space:]]*:[[:space:]]*"pass"' || return 1
+      else
+        curl -fsS --max-time "$_hc_curl" --resolve "$_hc_resolve" --url "$_hu" 2>/dev/null | grep -q '"status"[[:space:]]*:[[:space:]]*"pass"' || return 1
+      fi
+    else
       if [ -n "$_hc_ca" ]; then
         curl -fsS --max-time "$_hc_curl" --cacert "$_hc_ca" --url "$_hu" 2>/dev/null | grep -q '"status"[[:space:]]*:[[:space:]]*"pass"' || return 1
       else
         curl -fsS --max-time "$_hc_curl" --url "$_hu" 2>/dev/null | grep -q '"status"[[:space:]]*:[[:space:]]*"pass"' || return 1
-      fi
-    else
-      if [ -n "$_hc_ca" ]; then
-        curl -fsS --max-time "$_hc_curl" --cacert "$_hc_ca" --resolve "${DOMAIN}:${CONTROL_PORT}:127.0.0.1" --url "$_hu" 2>/dev/null \
-          | grep -q '"status"[[:space:]]*:[[:space:]]*"pass"' || return 1
-      else
-        curl -fsS --max-time "$_hc_curl" --resolve "${DOMAIN}:${CONTROL_PORT}:127.0.0.1" --url "$_hu" 2>/dev/null \
-          | grep -q '"status"[[:space:]]*:[[:space:]]*"pass"' || return 1
       fi
     fi
   fi
@@ -1511,7 +1546,9 @@ peer_call() {
     validate_transfer_arg "$_pc_a"
     _pc_args="$_pc_args $_pc_a"
   done
-  _pc_base="env KEEL_HA_NODE=$_pc_node KEEL_HA_CALLER=$NODE $REMOTE_SCRIPT --node $_pc_node peer$_pc_args"
+  _pc_conn="${SSH_CONNECTION:-${KEEL_HA_SSH_CONNECTION:-}}"
+  case "$_pc_conn" in *[!0-9A-Fa-f:.\ ]*) _pc_conn="" ;; esac
+  _pc_base="env KEEL_HA_NODE=$_pc_node KEEL_HA_CALLER=$NODE KEEL_HA_SSH_CONNECTION='$_pc_conn' $REMOTE_SCRIPT --node $_pc_node peer$_pc_args"
   if is_sudo_host "$_pc_node"; then
     _pc_base="sudo -n $_pc_base"
   fi
@@ -1526,7 +1563,9 @@ peer_call_io() {
     validate_transfer_arg "$_pc_a"
     _pc_args="$_pc_args $_pc_a"
   done
-  _pc_base="env KEEL_HA_NODE=$_pc_node KEEL_HA_CALLER=$NODE $REMOTE_SCRIPT --node $_pc_node peer$_pc_args"
+  _pc_conn="${SSH_CONNECTION:-${KEEL_HA_SSH_CONNECTION:-}}"
+  case "$_pc_conn" in *[!0-9A-Fa-f:.\ ]*) _pc_conn="" ;; esac
+  _pc_base="env KEEL_HA_NODE=$_pc_node KEEL_HA_CALLER=$NODE KEEL_HA_SSH_CONNECTION='$_pc_conn' $REMOTE_SCRIPT --node $_pc_node peer$_pc_args"
   if is_sudo_host "$_pc_node"; then
     _pc_base="sudo -n $_pc_base"
   fi
@@ -1577,6 +1616,7 @@ peer_heartbeat() {
   [ "$#" -eq 3 ] || die "peer heartbeat requires term leader lease_until"
   _ph_term="$1" _ph_leader="$2" _ph_lease="$3"
   [ "${KEEL_HA_CALLER:-}" = "$_ph_leader" ] || { printf 'REJECT caller\n'; return 1; }
+  caller_source_ok "$_ph_leader" || { printf 'REJECT source\n'; return 1; }
   [ "$_ph_leader" != "$NODE" ] || { printf 'REJECT self\n'; return 1; }
   case "$_ph_term" in ""|*[!0-9]*) die "invalid heartbeat term" ;; esac
   case "$_ph_lease" in ""|*[!0-9]*) die "invalid heartbeat lease" ;; esac
@@ -1650,6 +1690,7 @@ peer_vote() {
   [ "$#" -eq 3 ] || die "peer vote requires term candidate state_epoch"
   _pv_term="$1" _pv_cand="$2" _pv_epoch="$3"
   [ "${KEEL_HA_CALLER:-}" = "$_pv_cand" ] || { printf 'DENY caller\n'; return 1; }
+  caller_source_ok "$_pv_cand" || { printf 'DENY source\n'; return 1; }
   case "$_pv_term" in ""|*[!0-9]*) die "invalid vote term" ;; esac
   case "$_pv_epoch" in ""|*[!0-9]*) die "invalid vote state epoch" ;; esac
   [ "${#_pv_term}" -le 18 ] && [ "${#_pv_epoch}" -le 18 ] || die "oversized vote term or state epoch"
@@ -1767,6 +1808,7 @@ peer_release() {
     printf 'REJECT caller\n'
     return 1
   fi
+  caller_source_ok "$_pr_leader" || { printf 'REJECT source\n'; return 1; }
   lock_state || { printf 'REJECT busy\n'; return 1; }
   load_state
   _pr_now=$(now_epoch)
@@ -1798,6 +1840,7 @@ peer_sync_receive() {
   if [ -z "$_ps_caller" ] || ! in_word_list "$_ps_caller" "$CLUSTER_HOSTS"; then
     die "unauthorized sync caller: ${_ps_caller:-unset}"
   fi
+  caller_source_ok "$_ps_caller" || die "unauthorized sync source: ${SSH_CONNECTION:-unset}"
   # Authenticate caller/leader/term before reading or unpacking attacker data.
   lock_state || { warn "cannot lock state for sync-receive auth"; return 1; }
   load_state
@@ -2570,15 +2613,17 @@ tick_leader() {
 
   if [ -n "$_tl_higher" ]; then
     warn "higher term $_tl_higher observed; stepping down"
-    if ! fence_self "higher term $_tl_higher"; then
-      warn "failed to fence on higher term $_tl_higher; will retry"
-      return 0
-    fi
+    fence_on_lease_expiry "higher term $_tl_higher" || die "FATAL: unable to fence after higher term $_tl_higher"
     if lock_state; then
       load_state
       [ "$HA_TERM" -lt "$_tl_higher" ] && HA_TERM="$_tl_higher"
-      save_state
+      if ! save_state; then
+        unlock_state
+        die "FATAL: unable to persist higher term $_tl_higher"
+      fi
       unlock_state
+    else
+      die "FATAL: unable to lock state for higher term $_tl_higher"
     fi
     return 0
   fi

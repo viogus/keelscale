@@ -169,7 +169,7 @@ ok "vote rejects term jumps beyond next election term"
 
 # Unit files must keep the hung-daemon fence bounded: HA daemon watchdog
 # notifications are enabled and control service stop is bounded.
-grep -qx 'WatchdogSec=20' "$ROOT/scripts/init/keel-control-ha.service" || fail "HA unit missing WatchdogSec"
+grep -qx 'WatchdogSec=60' "$ROOT/scripts/init/keel-control-ha.service" || fail "HA unit missing WatchdogSec"
 grep -qx 'NotifyAccess=main' "$ROOT/scripts/init/keel-control-ha.service" || fail "HA unit missing NotifyAccess"
 grep -qx 'TimeoutStopSec=10' "$ROOT/scripts/init/keel-control.service" || fail "control unit missing TimeoutStopSec"
 ok "systemd units bound hung daemon fencing and stop time"
@@ -440,4 +440,31 @@ case "$(run_node primary status)" in
   *) fail "expired leader with failed fence did not demote state" ;;
 esac
 ok "lease-expiry fence failure exits hard and demotes persisted state"
+
+# Production SSH calls must not trust the client-asserted caller name alone:
+# the recorded SSH source address must match the claimed node's control IP.
+(
+  set -a
+  # shellcheck disable=SC1090
+  . "$TMP/nodes/standby-intl/env"
+  set +a
+  KEEL_HA_NODE=standby-intl
+  KEEL_HA_CALLER=primary
+  KEEL_HA_SSH_HOOK=
+  KEEL_HA_ALLOW_SSH_TOFU=1
+  KEEL_HA_SSH_CONNECTION="203.0.113.99 5555 192.0.2.12 22"
+  export KEEL_HA_NODE KEEL_HA_CALLER KEEL_HA_SSH_HOOK KEEL_HA_ALLOW_SSH_TOFU KEEL_HA_SSH_CONNECTION
+  out=$(sh "$HA_SCRIPT" --node standby-intl peer release 1 primary 2>/dev/null || true)
+  case "$out" in
+    *"REJECT source"*) ;;
+    *) fail "spoofed SSH source was not rejected: $out" ;;
+  esac
+  KEEL_HA_SSH_CONNECTION="192.0.2.10 5555 192.0.2.12 22"
+  export KEEL_HA_SSH_CONNECTION
+  out=$(sh "$HA_SCRIPT" --node standby-intl peer release 1 primary 2>/dev/null || true)
+  case "$out" in
+    *"REJECT source"*) fail "valid SSH source was rejected: $out" ;;
+  esac
+)
+ok "peer commands reject mismatched SSH source identity"
 printf 'PASS: keel-control HA tests\n'
