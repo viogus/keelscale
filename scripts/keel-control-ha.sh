@@ -2639,7 +2639,7 @@ tick_leader() {
       unlock_state
     fi
     if [ "$_tl_still_leader" != "1" ]; then
-      stop_service_and_fence || warn "failed to stop $SERVICE_NAME after leadership change"
+      fence_on_lease_expiry "leadership changed" || die "FATAL: unable to stop $SERVICE_NAME after leadership change"
       return 0
     fi
 
@@ -2672,7 +2672,7 @@ tick_leader() {
       unlock_state
     fi
     if [ "$_tl_still_leader" != "1" ]; then
-      stop_service_and_fence || warn "failed to stop $SERVICE_NAME after leadership change"
+      fence_on_lease_expiry "leadership changed" || die "FATAL: unable to stop $SERVICE_NAME after leadership change"
       return 0
     fi
     _tl_dns_due=0
@@ -2707,16 +2707,16 @@ tick_leader() {
       unlock_state
     fi
     if [ "$_tl_not_leader" = "1" ]; then
-      stop_service_and_fence || warn "failed to stop $SERVICE_NAME after leadership change"
+      fence_on_lease_expiry "leadership changed" || die "FATAL: unable to stop $SERVICE_NAME after leadership change"
       return 0
     fi
     if [ "$_tl_healthy" != "1" ]; then
       if [ "$_tl_unhealthy_since" -eq 0 ] || [ $((_tl_now - _tl_unhealthy_since)) -ge "$HEALTH_GRACE_SECS" ]; then
         warn "$SERVICE_NAME unhealthy for ${HEALTH_GRACE_SECS}s; resigning"
-        if fence_self "health check failed"; then
+        if fence_on_lease_expiry "health check failed"; then
           release_peers "$_tl_term" "$NODE"
         else
-          warn "not releasing peers because local fence failed"
+          die "FATAL: unable to fence after health check failure"
         fi
         return 0
       fi
@@ -2777,7 +2777,7 @@ tick_leader() {
   fi
   if [ $((_tl_now - _tl_lost_start)) -ge "$QUORUM_GRACE_SECS" ]; then
     log "lost quorum for ${QUORUM_GRACE_SECS}s; self-fencing"
-    fence_self "lost quorum"
+    fence_on_lease_expiry "lost quorum" || die "FATAL: unable to fence after losing quorum"
   else
     warn "lost quorum (${_tl_accepted}/${MAJORITY}); retaining leadership for grace period"
   fi
