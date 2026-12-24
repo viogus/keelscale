@@ -336,9 +336,10 @@ caller_source_ok() {
   _cso_expected=$(control_ip_for "$_cso_caller" 2>/dev/null || true)
   [ -n "$_cso_expected" ] || return 1
   _cso_src="${_cso_conn%% *}"
-  case "$_cso_src" in
-    "::ffff:$_cso_expected") _cso_src="$_cso_expected" ;;
-  esac
+  _cso_src="${_cso_src%%%*}"
+  _cso_expected="${_cso_expected%%%*}"
+  case "$_cso_src" in "::ffff:"*) _cso_src="${_cso_src#::ffff:}" ;; esac
+  case "$_cso_expected" in "::ffff:"*) _cso_expected="${_cso_expected#::ffff:}" ;; esac
   [ "$_cso_src" = "$_cso_expected" ]
 }
 
