@@ -193,3 +193,53 @@ sample_bench!(
     51394,
     true
 );
+
+fn wildcard_source_ruleset() -> pf::Ruleset {
+    pf::Ruleset::from_iter([pf::Rule {
+        dst: vec![pf::DstMatch {
+            ips: vec!["0.0.0.0/0".parse().unwrap()],
+            ports: 22..=22,
+        }],
+        src: pf::SrcMatch {
+            pfxs: vec!["100.64.0.0/16".parse().unwrap()],
+            caps: vec![],
+        },
+        protos: vec![pf::IpProto::TCP],
+    }])
+}
+
+#[divan::bench(types = [pf::BTreeFilter, pf::HashMapFilter, pf::bart::BartFilter])]
+fn can_access_wildcard_source<T>(bencher: divan::Bencher)
+where
+    T: FilterAndStorage + Send + Sync + Default,
+{
+    let mut filters = T::default();
+    filters.insert("wild", wildcard_source_ruleset());
+    let info = pf::PacketInfo {
+        src: IpAddr::from_str("100.64.1.77").unwrap(),
+        dst: IpAddr::from_str("1.2.3.4").unwrap(),
+        port: 22,
+        ip_proto: pf::IpProto::TCP,
+        l4: pf::L4Header::Unknown,
+    };
+    assert!(filters.can_access(&info, []));
+    bencher.bench(|| filters.can_access(&info, []));
+}
+
+#[divan::bench(types = [pf::BTreeFilter, pf::HashMapFilter, pf::bart::BartFilter])]
+fn can_access_wildcard_source_miss<T>(bencher: divan::Bencher)
+where
+    T: FilterAndStorage + Send + Sync + Default,
+{
+    let mut filters = T::default();
+    filters.insert("wild", wildcard_source_ruleset());
+    let info = pf::PacketInfo {
+        src: IpAddr::from_str("1.2.3.4").unwrap(),
+        dst: IpAddr::from_str("1.2.3.4").unwrap(),
+        port: 22,
+        ip_proto: pf::IpProto::TCP,
+        l4: pf::L4Header::Unknown,
+    };
+    assert!(!filters.can_access(&info, []));
+    bencher.bench(|| filters.can_access(&info, []));
+}

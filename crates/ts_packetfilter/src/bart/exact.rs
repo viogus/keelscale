@@ -1,10 +1,10 @@
 //! Hash-indexed fast path for rules with fully-specified source addresses.
 //!
 //! A rule whose source prefixes are all single addresses, holds no capabilities, and whose
-//! destination sections can be checked directly (singleton or all-ports ranges for port-ful
-//! protocols) can be matched from a per-source candidate list instead of walking the BART
-//! tries. The index is only used to return an early answer when the matching rule has a lower
-//! id than every non-exact rule, preserving the first-set rule ordering of the general lookup.
+//! destination sections can be checked directly (including arbitrary port ranges for
+//! port-carrying protocols) can be matched from a per-source candidate list instead of walking
+//! the BART tries. The index is only used to return an early answer when the matching rule has
+//! a lower id than every rule left for the general lookup, preserving first-match ordering.
 
 use core::net::IpAddr;
 use core::ops::RangeInclusive;
@@ -34,13 +34,13 @@ fn is_full_prefix(pfx: &ipnet::IpNet) -> bool {
     pfx.prefix_len() == full
 }
 
-/// Whether `rule` can be represented by the source-keyed fast index.
+/// Whether `rule` can be represented by a compiled destination matcher.
 ///
-/// Rules with capabilities, wildcard/CIDR source prefixes, or non-singleton/non-all-ports
-/// destination ranges for port-ful protocols stay in the general BART path. Destination
-/// prefixes may be arbitrary CIDRs (including `0.0.0.0/0` / `::/0`): checking them with
-/// `IpNet::contains` is still cheaper than a trie walk when the source is exact.
-pub fn is_exact_rule(rule: &Rule) -> bool {
+/// Rules with capabilities or empty sections stay in the general BART path. Source prefixes
+/// may be arbitrary CIDRs; callers route all-exact sources to the hash index and
+/// wildcard/CIDR sources to the bounded wildcard list. Destination prefixes and port ranges
+/// may also be arbitrary.
+pub(super) fn dst_matches_compilable(rule: &Rule) -> bool {
     if !rule.src.caps.is_empty()
         || rule.src.pfxs.is_empty()
         || rule.dst.is_empty()
@@ -48,33 +48,34 @@ pub fn is_exact_rule(rule: &Rule) -> bool {
     {
         return false;
     }
-    if !rule.src.pfxs.iter().all(is_full_prefix) {
-        return false;
-    }
-    let any_portful = rule.protos.iter().any(|proto| proto.is_port_ful());
+    let non_icmp_portless = rule
+        .protos
+        .iter()
+        .any(|proto| *proto != IpProto::ICMP && *proto != IpProto::ICMPV6 && !proto.is_port_ful());
     for dst in &rule.dst {
         if dst.ips.is_empty() {
             return false;
         }
-        let single_port = dst.ports.start() == dst.ports.end();
+        // Arbitrary port ranges are fine for port-ful protocols; ICMP ignores ports; any
+        // other portless protocol only matches an all-ports rule (Go's
+        // `matchProtoAndIPsOnlyIfAllPorts`).
         let all_ports = *dst.ports.start() == 0 && *dst.ports.end() == u16::MAX;
-        if any_portful {
-            if !single_port && !all_ports {
-                return false;
-            }
-        } else {
-            // Preserve Go's per-protocol port semantics: ICMP/ICMPv6 ignore the port,
-            // while other portless protocols only match an all-ports rule.
-            let non_icmp_portless = rule
-                .protos
-                .iter()
-                .any(|proto| *proto != IpProto::ICMP && *proto != IpProto::ICMPV6);
-            if non_icmp_portless && !all_ports {
-                return false;
-            }
+        if non_icmp_portless && !all_ports {
+            return false;
         }
     }
     true
+}
+
+/// Whether `rule` can be represented by the source-keyed exact-address fast index.
+pub fn is_exact_rule(rule: &Rule) -> bool {
+    dst_matches_compilable(rule) && rule.src.pfxs.iter().all(is_full_prefix)
+}
+
+/// Whether `rule` has at least one non-exact source prefix and can be compiled for the
+/// bounded wildcard-source fast path.
+pub(super) fn is_wildcard_rule(rule: &Rule) -> bool {
+    dst_matches_compilable(rule) && rule.src.pfxs.iter().any(|pfx| !is_full_prefix(pfx))
 }
 
 #[derive(Debug, Clone)]
@@ -98,13 +99,13 @@ impl CompiledDstMatch {
 }
 
 #[derive(Debug, Clone)]
-struct CompiledRule {
+pub(super) struct CompiledRule {
     protos: Vec<IpProto>,
     dst: Vec<CompiledDstMatch>,
 }
 
 impl CompiledRule {
-    fn from_rule(rule: &Rule) -> Self {
+    pub(super) fn from_rule(rule: &Rule) -> Self {
         Self {
             protos: rule.protos.clone(),
             dst: rule
@@ -119,12 +120,12 @@ impl CompiledRule {
     }
 
     #[inline]
-    fn matches(&self, info: &PacketInfo) -> bool {
+    pub(super) fn matches(&self, info: &PacketInfo) -> bool {
         self.protos.contains(&info.ip_proto)
             && self.dst.iter().any(|dst| dst.matches(info, info.ip_proto))
     }
 
-    fn structural_words(&self) -> usize {
+    pub(super) fn structural_words(&self) -> usize {
         RULE_STRUCTURAL_WORDS
             .saturating_add(self.protos.len().saturating_mul(PROTO_STRUCTURAL_WORDS))
             .saturating_add(
@@ -297,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_match_orders_against_inexact_rules_and_caps() {
+    fn fast_match_orders_against_inexact_rules_and_caps() {
         let mut bart = BartFilter::default();
         let target = info("100.64.1.77", "100.64.122.188", 51394);
 
@@ -307,7 +308,7 @@ mod tests {
             vec![rule_with_cap(false, "100.64.122.188/32", 51394)],
             usize::MAX
         ));
-        assert_eq!(bart.exact_match(&target), Some(0));
+        assert_eq!(bart.fast_match(&target), Some(0));
         assert_eq!(
             bart.match_for(&target, &mut core::iter::empty()),
             Some("exact")
@@ -332,7 +333,9 @@ mod tests {
             vec![rule_with_cap(false, "100.64.122.188/32", 51394)],
             usize::MAX
         ));
-        assert_eq!(bart.exact_match(&target), None);
+        // Wildcard-source rules now join the bounded fast path, so the fast lookup returns
+        // the lower-id wildcard rule directly.
+        assert_eq!(bart.fast_match(&target), Some(0));
         assert_eq!(
             bart.match_for(&target, &mut core::iter::empty()),
             Some("wild")
@@ -343,7 +346,7 @@ mod tests {
         let cap_rule = rule_with_cap(true, "100.64.122.188/32", 51394);
         assert!(!is_exact_rule(&cap_rule));
         assert!(bart.try_insert_ruleset("cap", vec![cap_rule], usize::MAX));
-        assert_eq!(bart.exact_match(&target), None);
+        assert_eq!(bart.fast_match(&target), None);
         // Src IPs and caps are alternative match sources; with no caps the IPs still match.
         assert!(bart.matches(&target, &mut core::iter::empty()));
     }
@@ -371,7 +374,7 @@ mod tests {
         };
         assert!(is_exact_rule(&icmp_rule));
         assert!(bart.try_insert_ruleset("icmp", vec![icmp_rule], usize::MAX));
-        assert_eq!(bart.exact_match(&icmp_info), Some(0));
+        assert_eq!(bart.fast_match(&icmp_info), Some(0));
         assert!(bart.matches(&icmp_info, &mut core::iter::empty()));
         assert!(bart.bitset_words() > 0);
 
@@ -414,7 +417,7 @@ mod tests {
         // Removing a ruleset clears both the exact index and its shared-key entries.
         bart.remove("wide");
         assert!(!bart.matches(&proto_info, &mut core::iter::empty()));
-        assert_eq!(bart.exact_match(&proto_info), None);
+        assert_eq!(bart.fast_match(&proto_info), None);
     }
 
     #[test]
@@ -433,17 +436,17 @@ mod tests {
             is_exact_rule(&rule0),
             "sample rule 0 has exact /32 prefixes and singleton ports"
         );
-        assert_eq!(bart.exact_match(&target), Some(0));
+        assert_eq!(bart.fast_match(&target), Some(0));
         assert!(bart.matches(&target, &mut core::iter::empty()));
         assert!(bart.matches(&target, &mut core::iter::empty()));
 
         // The other two sample rules have exact source addresses but wildcard ports or a
         // wildcard destination; they now share the same per-source fast path.
         let wildcard_port = info("100.64.30.8", "100.64.244.211", 5678);
-        assert_eq!(bart.exact_match(&wildcard_port), Some(1));
+        assert_eq!(bart.fast_match(&wildcard_port), Some(1));
         assert!(bart.matches(&wildcard_port, &mut core::iter::empty()));
         let wildcard_dst = info("100.64.33.42", "5.6.7.8", 40709);
-        assert_eq!(bart.exact_match(&wildcard_dst), Some(2));
+        assert_eq!(bart.fast_match(&wildcard_dst), Some(2));
         assert!(bart.matches(&wildcard_dst, &mut core::iter::empty()));
     }
 
@@ -467,10 +470,10 @@ mod tests {
         assert!(bart.try_insert_ruleset("r0", vec![rule0], usize::MAX));
         assert!(bart.try_insert_ruleset("r1", vec![rule1], usize::MAX));
         let target = info("100.64.1.77", "100.64.122.188", 51394);
-        assert_eq!(bart.exact_match(&target), Some(0));
+        assert_eq!(bart.fast_match(&target), Some(0));
 
         let other = info("100.64.1.77", "100.64.122.189", 51394);
-        assert_eq!(bart.exact_match(&other), Some(1));
+        assert_eq!(bart.fast_match(&other), Some(1));
         assert!(bart.matches(&other, &mut core::iter::empty()));
     }
 }
