@@ -520,7 +520,18 @@ fn inbound_filter_verdict(
     l4: ts_packetfilter::L4Header,
     frag: Option<Fragment>,
 ) -> bool {
-    inbound_filter_verdict_with_caps(filter, flows, None, PeerId(0), proto, src, dst, l4, frag)
+    inbound_filter_verdict_with_caps(
+        filter,
+        flows,
+        None,
+        PeerId(0),
+        proto,
+        src,
+        dst,
+        l4,
+        frag,
+        Instant::now(),
+    )
 }
 
 /// Map of `(PeerId, src_ip)` to the peer's advertised `Node::cap_map` capability names (`[M-11]`).
@@ -537,6 +548,7 @@ fn inbound_filter_verdict_with_caps(
     dst: std::net::SocketAddr,
     l4: ts_packetfilter::L4Header,
     frag: Option<Fragment>,
+    now: Instant,
 ) -> bool {
     if drop_before_rules(dst.ip()) {
         tracing::trace!(?dst, "dropping multicast/link-local dst (pre-rule)");
@@ -643,7 +655,7 @@ fn inbound_filter_verdict_with_caps(
     // This is the reply to a datagram `process_outbound` sent, so no ACL rule can be expected to
     // name it: our source port was ephemeral. A miss falls straight through to the rule match
     // below, which is exactly what Go does — the cache only ever admits, it never denies.
-    if flows.admits_inbound(proto, src, dst) {
+    if flows.admits_inbound_at(proto, src, dst, now) {
         tracing::trace!(
             ?src,
             ?dst,
@@ -969,6 +981,7 @@ fn filter_inbound_from_peer_with_counters(
         acl_drops,
         last_acl_drop_log_ms,
         acl_drop_log,
+        Instant::now(),
     );
 }
 
@@ -984,6 +997,7 @@ fn filter_inbound_from_peer_with_caps(
     acl_drops: Option<&AtomicU64>,
     last_acl_drop_log_ms: Option<&AtomicU64>,
     acl_drop_log: Option<&AclDropLog>,
+    now: Instant,
 ) {
     packets.retain(|packet| {
         let bytes = packet.as_ref();
@@ -1360,7 +1374,7 @@ fn filter_inbound_from_peer_with_caps(
         let dst = std::net::SocketAddr::new(dst, dst_port);
 
         let verdict = inbound_filter_verdict_with_caps(
-            filter, flows, peer_caps, peer_id, proto, src, dst, l4, frag,
+            filter, flows, peer_caps, peer_id, proto, src, dst, l4, frag, now,
         );
 
         // Go, on any non-`Accept` outcome: "Tell them, via TSMP, we're dropping them due to the
@@ -1944,6 +1958,7 @@ impl DataPlane {
         // packet in this engine comes from the netstack, so this is that call site. It runs after
         // the TSMP refusal above, matching Go's order in `filterPacketOutboundToWireGuard`, and
         // before `or_out.route` consumes the batch.
+        let flow_now = Instant::now();
         for p in &packets {
             if let Some((proto, src, dst)) = outbound_udp_or_sctp_flow(p.as_ref()) {
                 let is_self_origin = if !self.local_flow_self_addrs.is_empty() {
@@ -1954,7 +1969,7 @@ impl DataPlane {
                         .is_some_and(|adv| adv.self_addrs.contains(&src.ip()))
                 };
                 self.flows
-                    .record_outbound_classified(proto, src, dst, is_self_origin);
+                    .record_outbound_classified_at(proto, src, dst, is_self_origin, flow_now);
             }
         }
 
@@ -2101,11 +2116,14 @@ impl DataPlane {
         // decoded far enough to know it is TSMP.
         let mut harvest = InboundHarvest::default();
 
-        // Hoisted out of the filter closure below, which borrows `self.flows` mutably.
+        // Hoisted out of the filter closure below, which borrows `self.flows` mutably. One
+        // timestamp per received batch keeps the flow-cache idle-TTL check off the vDSO call
+        // path per packet.
         let reject_cfg = RejectConfig {
             disabled: self.disable_tsmp_rejected,
             peerapi_port: self.peerapi_port,
         };
+        let filter_now = Instant::now();
 
         let mut filter_peer_packets =
             |peer_id: ts_tunnel::PeerId, mut packets: Vec<PacketMut>| -> Vec<PacketMut> {
@@ -2158,6 +2176,7 @@ impl DataPlane {
                         Some(&self.acl_drops),
                         Some(&self.last_acl_drop_log_ms),
                         Some(&self.acl_drop_log),
+                        filter_now,
                     );
                 }
 

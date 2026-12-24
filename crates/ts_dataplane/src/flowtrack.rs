@@ -111,12 +111,24 @@ impl FlowCache {
         self.record_outbound_classified(proto, src, dst, true);
     }
 
+    #[cfg(test)]
     pub(crate) fn record_outbound_classified(
         &mut self,
         proto: IpProto,
         src: SocketAddr,
         dst: SocketAddr,
         is_self_origin: bool,
+    ) {
+        self.record_outbound_classified_at(proto, src, dst, is_self_origin, Instant::now());
+    }
+
+    pub(crate) fn record_outbound_classified_at(
+        &mut self,
+        proto: IpProto,
+        src: SocketAddr,
+        dst: SocketAddr,
+        is_self_origin: bool,
+        now: Instant,
     ) {
         if !is_tracked(proto) {
             return;
@@ -128,23 +140,34 @@ impl FlowCache {
         };
         if is_self_origin {
             self.self_pool
-                .add_bounded(tuple, SELF_LRU_MAX, Some(SELF_MAX_PER_REMOTE_IP));
+                .add_bounded_at(tuple, SELF_LRU_MAX, Some(SELF_MAX_PER_REMOTE_IP), now);
         } else {
-            self.transit_pool.add_bounded(tuple, LRU_MAX, None);
+            self.transit_pool.add_bounded_at(tuple, LRU_MAX, None, now);
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn admits_inbound(
         &mut self,
         proto: IpProto,
         src: SocketAddr,
         dst: SocketAddr,
     ) -> bool {
+        self.admits_inbound_at(proto, src, dst, Instant::now())
+    }
+
+    pub(crate) fn admits_inbound_at(
+        &mut self,
+        proto: IpProto,
+        src: SocketAddr,
+        dst: SocketAddr,
+        now: Instant,
+    ) -> bool {
         if !is_tracked(proto) {
             return false;
         }
         let tuple = Tuple { proto, src, dst };
-        self.self_pool.get(&tuple) || self.transit_pool.get(&tuple)
+        self.self_pool.get_at(&tuple, now) || self.transit_pool.get_at(&tuple, now)
     }
 
     /// Drop all cached reverse-flow entries (called whenever a new ACL packet filter is installed
@@ -265,11 +288,16 @@ impl LruPool {
 
     /// Go `lru.Cache.Add`: insert (or refresh) `tuple`, then evict from the back until the cache is
     /// within `max_entries` (and optional per-remote-IP ceiling).
-    fn add_bounded(&mut self, tuple: Tuple, max_entries: usize, max_per_remote_ip: Option<usize>) {
+    fn add_bounded_at(
+        &mut self,
+        tuple: Tuple,
+        max_entries: usize,
+        max_per_remote_ip: Option<usize>,
+        now: Instant,
+    ) {
         if max_per_remote_ip.is_some() {
             self.track_remote_counts = true;
         }
-        let now = Instant::now();
         if let Some(&idx) = self.by_tuple.get(&tuple) {
             if let Some(node) = self.nodes[idx].as_mut() {
                 node.last_seen = now;
@@ -312,11 +340,10 @@ impl LruPool {
 
     /// Go `lru.Cache.Get`: report whether `tuple` is present and within [`FLOW_IDLE_TTL`], moving
     /// it to the front if it is.
-    fn get(&mut self, tuple: &Tuple) -> bool {
+    fn get_at(&mut self, tuple: &Tuple, now: Instant) -> bool {
         let Some(&idx) = self.by_tuple.get(tuple) else {
             return false;
         };
-        let now = Instant::now();
         let Some(node) = self.nodes[idx] else {
             return false;
         };
