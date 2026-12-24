@@ -23,7 +23,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
 
@@ -77,6 +77,10 @@ struct LruPool {
     by_recency: BTreeMap<u64, Tuple>,
     /// The next recency stamp to hand out. Monotonic; one increment per insert or hit.
     next_stamp: u64,
+    /// Per-remote-IP entry counts, maintained only for pools with a per-IP cap. Avoids scanning
+    /// the whole tuple map on every outbound datagram.
+    remote_counts: HashMap<IpAddr, usize>,
+    track_remote_counts: bool,
 }
 
 /// Partitioned reverse-flow cache isolating host-originated outbound flows (`self_pool`) from
@@ -148,6 +152,36 @@ impl LruPool {
     fn clear(&mut self) {
         self.by_tuple.clear();
         self.by_recency.clear();
+        self.remote_counts.clear();
+    }
+
+    fn remote_inc(&mut self, ip: IpAddr) {
+        if self.track_remote_counts {
+            *self.remote_counts.entry(ip).or_insert(0) += 1;
+        }
+    }
+
+    fn remote_dec(&mut self, ip: IpAddr) {
+        if !self.track_remote_counts {
+            return;
+        }
+        let remove = match self.remote_counts.get_mut(&ip) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if remove {
+            self.remote_counts.remove(&ip);
+        }
+    }
+
+    fn remove_entry(&mut self, tuple: Tuple, stamp: u64) {
+        self.by_tuple.remove(&tuple);
+        self.by_recency.remove(&stamp);
+        self.remote_dec(tuple.src.ip());
     }
 
     /// The next recency stamp.
@@ -160,36 +194,30 @@ impl LruPool {
     /// Go `lru.Cache.Add`: insert (or refresh) `tuple`, then evict from the back until the cache is
     /// within `max_entries` (and optional per-remote-IP ceiling).
     fn add_bounded(&mut self, tuple: Tuple, max_entries: usize, max_per_remote_ip: Option<usize>) {
+        if max_per_remote_ip.is_some() {
+            self.track_remote_counts = true;
+        }
         let now = Instant::now();
         let stamp = self.bump();
         if let Some((previous, _)) = self.by_tuple.insert(tuple, (stamp, now)) {
             self.by_recency.remove(&previous);
+        } else {
+            self.remote_inc(tuple.src.ip());
         }
         self.by_recency.insert(stamp, tuple);
 
         if let Some(ip_cap) = max_per_remote_ip {
             let remote_ip = tuple.src.ip();
-            let mut count = self
-                .by_tuple
-                .keys()
-                .filter(|t| t.src.ip() == remote_ip)
-                .count();
-            if count > ip_cap {
-                let victims: Vec<(u64, Tuple)> = self
+            while self.remote_counts.get(&remote_ip).copied().unwrap_or(0) > ip_cap {
+                let victim = self
                     .by_recency
                     .iter()
-                    .filter(|(_, t)| t.src.ip() == remote_ip)
-                    .take(count - ip_cap)
-                    .map(|(&s, &t)| (s, t))
-                    .collect();
-                for (s, t) in victims {
-                    self.by_recency.remove(&s);
-                    self.by_tuple.remove(&t);
-                    count -= 1;
-                    if count <= ip_cap {
-                        break;
-                    }
-                }
+                    .find(|(_, t)| t.src.ip() == remote_ip)
+                    .map(|(&s, &t)| (s, t));
+                let Some((victim_stamp, victim_tuple)) = victim else {
+                    break;
+                };
+                self.remove_entry(victim_tuple, victim_stamp);
             }
         }
 
@@ -198,6 +226,7 @@ impl LruPool {
                 break;
             };
             self.by_tuple.remove(&evicted);
+            self.remote_dec(evicted.src.ip());
         }
     }
 
@@ -209,9 +238,16 @@ impl LruPool {
         };
         let now = Instant::now();
         if now.saturating_duration_since(last_seen) > FLOW_IDLE_TTL {
-            self.by_tuple.remove(tuple);
-            self.by_recency.remove(&previous);
+            self.remove_entry(*tuple, previous);
             return false;
+        }
+        // The most-recently-touched flow is already at the front of the recency order; only
+        // refresh its timestamp and avoid two tree operations on the common reply path.
+        if previous.checked_add(1) == Some(self.next_stamp) {
+            if let Some(entry) = self.by_tuple.get_mut(tuple) {
+                entry.1 = now;
+            }
+            return true;
         }
         let stamp = self.bump();
         self.by_tuple.insert(*tuple, (stamp, now));
@@ -363,6 +399,34 @@ mod tests {
         assert!(
             !flows.admits_inbound(IpProto::UDP, dst, me(port(1))),
             "the next-oldest flow was evicted instead"
+        );
+    }
+
+    /// The per-remote-IP ceiling on self-originated flows evicts only the oldest flow to that
+    /// remote address; flows to other remote addresses stay cached.
+    #[test]
+    fn self_pool_caps_flows_per_remote_ip_without_touching_other_remotes() {
+        let mut flows = FlowCache::default();
+        let local = |port: u16| SocketAddr::from((std::net::Ipv4Addr::new(100, 64, 0, 1), port));
+        let remote_a = sa("192.0.2.7:53");
+        let remote_b = sa("192.0.2.8:53");
+        for i in 0..SELF_MAX_PER_REMOTE_IP {
+            let port = u16::try_from(1024 + i).expect("port fits");
+            flows.record_outbound(IpProto::UDP, local(port), remote_a);
+        }
+        flows.record_outbound(IpProto::UDP, local(4000), remote_b);
+        assert_eq!(flows.len(), SELF_MAX_PER_REMOTE_IP + 1);
+
+        flows.record_outbound(IpProto::UDP, local(5000), remote_a);
+        assert_eq!(flows.len(), SELF_MAX_PER_REMOTE_IP + 1);
+        assert!(
+            !flows.admits_inbound(IpProto::UDP, remote_a, local(1024)),
+            "oldest flow to the capped remote address was evicted"
+        );
+        assert!(flows.admits_inbound(IpProto::UDP, remote_a, local(5000)));
+        assert!(
+            flows.admits_inbound(IpProto::UDP, remote_b, local(4000)),
+            "flow to another remote address was not evicted"
         );
     }
 }
