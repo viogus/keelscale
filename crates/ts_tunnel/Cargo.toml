@@ -18,7 +18,7 @@ name = "ts_tunnel"
 [dependencies]
 # Our crates.
 ts_keys.workspace = true
-ts_packet.workspace = true
+ts_packet = { workspace = true, features = ["std"] }
 
 # Unconditionally required dependencies.
 aead.workspace = true

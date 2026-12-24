@@ -2260,7 +2260,7 @@ impl DataPlane {
         }
 
         let to_local = if let Some(packets) = single_local {
-            self.or_in.route(packets)
+            self.or_in.route_vec(packets)
         } else if !multi_local.is_empty() {
             self.or_in.route(multi_local.into_iter().flatten())
         } else {

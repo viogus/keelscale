@@ -3,7 +3,10 @@
 use std::{collections::HashMap, net::IpAddr};
 
 use ts_bart::{RoutingTable, Table};
-use ts_packet::PacketMut;
+use ts_packet::{
+    PacketMut,
+    pool::{acquire_packet_vec, recycle_packet_vec},
+};
 use ts_transport::OverlayTransportId;
 
 /// An inbound routing action.
@@ -32,6 +35,18 @@ impl Router {
     pub fn route(&self, packets: impl IntoIterator<Item = PacketMut>) -> Result {
         let iter = packets.into_iter();
         let (lower, _) = iter.size_hint();
+        self.route_iter(iter, lower)
+    }
+
+    /// Route a packet vector, reusing both the input and output vector allocations.
+    pub fn route_vec(&self, mut packets: Vec<PacketMut>) -> Result {
+        let lower = packets.len();
+        let out = self.route_iter(packets.drain(..), lower);
+        recycle_packet_vec(packets);
+        out
+    }
+
+    fn route_iter(&self, iter: impl Iterator<Item = PacketMut>, lower: usize) -> Result {
         let mut out: Result = HashMap::new();
         let mut cached_addr: Option<IpAddr> = None;
         let mut cached_target: Option<OverlayTransportId> = None;
@@ -71,12 +86,14 @@ impl Router {
                     next_vec.push(packet);
                     let prev_key = std::mem::replace(cur_key, key);
                     let prev_vec = std::mem::replace(vec, next_vec);
-                    out.entry(prev_key).or_default().extend(prev_vec);
+                    out.entry(prev_key)
+                        .or_insert_with(|| acquire_packet_vec(0))
+                        .extend(prev_vec);
                 }
                 None => {
                     let mut next_vec = out
                         .remove(&key)
-                        .unwrap_or_else(|| Vec::with_capacity(lower));
+                        .unwrap_or_else(|| acquire_packet_vec(lower));
                     next_vec.push(packet);
                     active = Some((key, next_vec));
                 }

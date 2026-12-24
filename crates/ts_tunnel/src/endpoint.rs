@@ -762,6 +762,10 @@ impl Peer {
     ) {
         if let Some(session) = self.session.get_recv_at(session_id, now) {
             packets = session.decrypt(packets);
+            if packets.is_empty() {
+                ts_packet::pool::recycle_packet_vec(packets);
+                return;
+            }
             if !packets.is_empty() {
                 // Any authenticated packet (data OR keepalive — both decrypt non-empty here, a
                 // keepalive's empty *payload* still arrives as a verified, header-stripped packet)
@@ -787,7 +791,9 @@ impl Peer {
                 for p in &packets {
                     out.note_authenticated_peer(self.id, p.direct_udp_src());
                 }
-                out.queue_to_local(self.id).append(&mut packets);
+                out.queue_to_local_with_capacity(self.id, packets.len())
+                    .append(&mut packets);
+                ts_packet::pool::recycle_packet_vec(packets);
 
                 if data_received {
                     self.schedule_keepalive(&mut endpoint.scheduler);
@@ -821,7 +827,9 @@ impl Peer {
         for p in &packets {
             out.note_authenticated_peer(self.id, p.direct_udp_src());
         }
-        out.queue_to_local(self.id).append(&mut packets);
+        out.queue_to_local_with_capacity(self.id, packets.len())
+            .append(&mut packets);
+        ts_packet::pool::recycle_packet_vec(packets);
 
         // The peer initiated and we responded; this transport packet confirms the tentative
         // responder session: we are the RESPONDER of this keypair (must not receive-rekey it).
@@ -2305,8 +2313,14 @@ pub struct RecvResult {
 }
 
 impl RecvResult {
-    fn queue_to_local(&mut self, peer: PeerId) -> &mut Vec<PacketMut> {
-        self.to_local.entry(peer).or_default()
+    fn queue_to_local_with_capacity(
+        &mut self,
+        peer: PeerId,
+        capacity: usize,
+    ) -> &mut Vec<PacketMut> {
+        self.to_local
+            .entry(peer)
+            .or_insert_with(|| ts_packet::pool::acquire_packet_vec(capacity))
     }
 
     /// Record that `peer`'s keypair just became current for forward transmission.

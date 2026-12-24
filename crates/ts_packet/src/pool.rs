@@ -325,6 +325,52 @@ pub fn maybe_trim_idle() -> Option<Duration> {
     next
 }
 
+/// Maximum number of recycled `Vec<PacketMut>` batch containers kept for reuse.
+///
+/// The batch containers themselves are small (typically 64–128 `PacketMut` slots, ~7–14 KiB), but
+/// per-batch allocation/free of them churns musl `mallocng` groups on the steady-state dataplane
+/// path. Keeping a bounded LIFO of empty vectors removes that allocator churn without changing
+/// packet buffer ownership.
+pub const MAX_POOLED_PACKET_VECS: usize = 32;
+
+/// Maximum capacity eligible for `Vec<PacketMut>` recycling.
+const MAX_POOLED_PACKET_VEC_CAPACITY: usize = 512;
+
+static PACKET_VEC_POOL: Mutex<Vec<Vec<PacketMut>>> = Mutex::new(Vec::new());
+
+/// Acquire an empty `Vec<PacketMut>` with at least `capacity` slots, reusing a pooled allocation
+/// when available.
+pub fn acquire_packet_vec(capacity: usize) -> Vec<PacketMut> {
+    let capacity = capacity.min(MAX_POOLED_PACKET_VEC_CAPACITY);
+    let mut pool = PACKET_VEC_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(mut vec) = pool.pop() {
+        vec.clear();
+        if vec.capacity() < capacity {
+            vec.reserve(capacity);
+        }
+        return vec;
+    }
+    Vec::with_capacity(capacity)
+}
+
+/// Return a `Vec<PacketMut>` to the batch-container pool. Any packets still inside it are
+/// recycled individually first; oversized containers are simply dropped.
+pub fn recycle_packet_vec(mut vec: Vec<PacketMut>) {
+    if !vec.is_empty() {
+        for packet in vec.drain(..) {
+            recycle_packet(packet);
+        }
+    }
+    let capacity = vec.capacity();
+    if capacity == 0 || capacity > MAX_POOLED_PACKET_VEC_CAPACITY {
+        return;
+    }
+    let mut pool = PACKET_VEC_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < MAX_POOLED_PACKET_VECS {
+        pool.push(vec);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::vec;
@@ -474,5 +520,23 @@ mod tests {
         // Clean up test entry.
         POOL.lock().unwrap_or_else(|e| e.into_inner()).bufs.clear();
         POOL_NON_EMPTY.store(false, Ordering::Relaxed);
+    }
+    #[test]
+    fn packet_vec_pool_reuses_empty_vec_and_recycles_remaining_packets() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut pool = PACKET_VEC_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.clear();
+        }
+        let mut v = acquire_packet_vec(64);
+        v.push(PacketMut::new(32));
+        let ptr = v.as_ptr();
+        let cap = v.capacity();
+        recycle_packet_vec(v);
+        let again = acquire_packet_vec(1);
+        assert_eq!(again.capacity(), cap);
+        assert_eq!(again.as_ptr(), ptr);
+        assert!(again.is_empty());
+        recycle_packet_vec(again);
     }
 }

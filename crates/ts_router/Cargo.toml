@@ -16,7 +16,7 @@ name = "ts_router"
 
 [dependencies]
 ts_bart.workspace = true
-ts_packet.workspace = true
+ts_packet = { workspace = true, features = ["std"] }
 ts_transport.workspace = true
 
 tracing.workspace = true

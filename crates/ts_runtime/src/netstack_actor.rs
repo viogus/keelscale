@@ -135,8 +135,8 @@ pub(crate) async fn pump_ingress_with_batch_wake(
     let mut dropping = false;
     let mut processed = 0;
 
-    while let Some(bufs) = from_dataplane.recv().await {
-        for buf in bufs {
+    while let Some(mut bufs) = from_dataplane.recv().await {
+        for buf in bufs.drain(..) {
             if processed == 128 {
                 finish_batch();
                 if cooperative {
@@ -166,7 +166,11 @@ pub(crate) async fn pump_ingress_with_batch_wake(
                     );
                 }
             }
+            // `admit` copies the packet bytes into the netstack pipe; return the dataplane packet
+            // buffer to the recycle pool instead of dropping it and churning mallocng groups.
+            ts_packet::pool::recycle_packet(buf);
         }
+        ts_packet::pool::recycle_packet_vec(bufs);
         finish_batch();
     }
 
