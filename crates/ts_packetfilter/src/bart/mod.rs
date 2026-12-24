@@ -476,7 +476,11 @@ impl BartFilter {
         if self.wildcard.is_empty() {
             return exact;
         }
-        let wildcard = self.wildcard.match_first(info, min_inexact);
+        // A wildcard rule with an id at or above an already-matched exact rule cannot win, so
+        // stop the wildcard scan at the exact answer instead of checking the whole list.
+        let wildcard = self
+            .wildcard
+            .match_first(info, exact.unwrap_or(min_inexact));
         match (exact, wildcard) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),

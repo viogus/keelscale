@@ -12,11 +12,9 @@ use core::ops::RangeInclusive;
 use alloc::vec::Vec;
 use hashbrown::HashMap;
 use hashbrown::hash_map::Entry;
-use ts_bitset::{BitsetDyn, BitsetStatic};
+use smallvec::SmallVec;
 
 use crate::{DstMatch, IpProto, PacketInfo, Rule};
-
-use super::RuleBitset;
 
 /// Structural accounting for one source-map entry (key, bucket, bitset metadata).
 const SRC_ENTRY_STRUCTURAL_WORDS: usize = 8;
@@ -81,7 +79,7 @@ pub(super) fn is_wildcard_rule(rule: &Rule) -> bool {
 #[derive(Debug, Clone)]
 struct CompiledDstMatch {
     ports: RangeInclusive<u16>,
-    ips: Vec<ipnet::IpNet>,
+    ips: SmallVec<[ipnet::IpNet; 1]>,
 }
 
 impl CompiledDstMatch {
@@ -100,20 +98,20 @@ impl CompiledDstMatch {
 
 #[derive(Debug, Clone)]
 pub(super) struct CompiledRule {
-    protos: Vec<IpProto>,
-    dst: Vec<CompiledDstMatch>,
+    protos: SmallVec<[IpProto; 4]>,
+    dst: SmallVec<[CompiledDstMatch; 2]>,
 }
 
 impl CompiledRule {
     pub(super) fn from_rule(rule: &Rule) -> Self {
         Self {
-            protos: rule.protos.clone(),
+            protos: rule.protos.iter().copied().collect(),
             dst: rule
                 .dst
                 .iter()
                 .map(|dst: &DstMatch| CompiledDstMatch {
                     ports: dst.ports.clone(),
-                    ips: dst.ips.clone(),
+                    ips: dst.ips.iter().copied().collect(),
                 })
                 .collect(),
         }
@@ -143,18 +141,17 @@ impl CompiledRule {
 /// Per-source candidate map for rules with exact source addresses.
 #[derive(Debug, Clone, Default)]
 pub struct ExactRuleIndex {
-    /// Maps each exact source address to the rule ids that can match from it.
-    srcs: HashMap<IpAddr, RuleBitset>,
+    /// Maps each exact source address to the sorted rule ids that can match from it.
+    srcs: HashMap<IpAddr, SmallVec<[u32; 2]>>,
     /// Compiled matcher per rule id; `None` when the slot has no indexed rule.
     rules: Vec<Option<CompiledRule>>,
-    bitset_words: usize,
     structural_words: usize,
 }
 
 impl ExactRuleIndex {
     /// Cumulative allocated words (bitsets plus estimated map overhead) for budget checks.
     pub fn bitset_words(&self) -> usize {
-        self.bitset_words.saturating_add(self.structural_words)
+        self.structural_words
     }
 
     pub fn insert_rule(&mut self, rule_id: usize, rule: &Rule) {
@@ -167,6 +164,8 @@ impl ExactRuleIndex {
         }
         self.rules[rule_id] = Some(compiled);
 
+        // Rule ids are bounded by the filter's bitset budget, which is far below `u32::MAX`.
+        let rule_u32 = u32::try_from(rule_id).unwrap_or(u32::MAX);
         // A single exact ACL commonly carries thousands of /32 sources; grow the map once
         // rather than paying repeated rehash/reallocation costs during insertion.
         self.srcs.reserve(rule.src.pfxs.len());
@@ -175,20 +174,16 @@ impl ExactRuleIndex {
             match self.srcs.entry(addr) {
                 Entry::Occupied(mut occupied) => {
                     let entry = occupied.get_mut();
-                    let before = entry.allocated_words();
-                    entry.set(rule_id);
-                    self.bitset_words = self
-                        .bitset_words
-                        .saturating_add(entry.allocated_words())
-                        .saturating_sub(before);
+                    if let Err(pos) = entry.binary_search(&rule_u32) {
+                        entry.insert(pos, rule_u32);
+                    }
                 }
                 Entry::Vacant(vacant) => {
-                    let mut entry = RuleBitset::empty();
-                    entry.set(rule_id);
+                    let mut entry = SmallVec::new();
+                    entry.push(rule_u32);
                     self.structural_words = self
                         .structural_words
                         .saturating_add(SRC_ENTRY_STRUCTURAL_WORDS);
-                    self.bitset_words = self.bitset_words.saturating_add(entry.allocated_words());
                     vacant.insert(entry);
                 }
             }
@@ -196,15 +191,13 @@ impl ExactRuleIndex {
     }
 
     pub fn remove_rule(&mut self, rule_id: usize, rule: &Rule) {
+        let rule_u32 = u32::try_from(rule_id).unwrap_or(u32::MAX);
         for pfx in &rule.src.pfxs {
             let addr = pfx.addr();
             let empty = if let Some(entry) = self.srcs.get_mut(&addr) {
-                let before = entry.allocated_words();
-                entry.clear(rule_id);
-                self.bitset_words = self
-                    .bitset_words
-                    .saturating_add(entry.allocated_words())
-                    .saturating_sub(before);
+                if let Ok(pos) = entry.binary_search(&rule_u32) {
+                    entry.remove(pos);
+                }
                 entry.is_empty()
             } else {
                 false
@@ -236,7 +229,8 @@ impl ExactRuleIndex {
         // Walk candidates in rule-id order and return the first one whose compiled matcher
         // accepts the packet. Anything at or above the first inexact rule needs the general
         // lookup (which can account for caps and lower-id wildcard-source rules).
-        for rule_id in src_matches.bits() {
+        for &rule_id in src_matches {
+            let rule_id = rule_id as usize;
             if rule_id >= min_inexact_rule_id {
                 break;
             }
@@ -255,7 +249,6 @@ impl ExactRuleIndex {
     pub fn clear(&mut self) {
         self.srcs.clear();
         self.rules.clear();
-        self.bitset_words = 0;
         self.structural_words = 0;
     }
 }
@@ -475,5 +468,30 @@ mod tests {
         let other = info("100.64.1.77", "100.64.122.189", 51394);
         assert_eq!(bart.fast_match(&other), Some(1));
         assert!(bart.matches(&other, &mut core::iter::empty()));
+    }
+
+    #[test]
+    fn exact_rule_before_wildcard_stops_wildcard_scan() {
+        let mut bart = BartFilter::default();
+        let exact = rule_with_cap(false, "100.64.122.188/32", 51394);
+        let wildcard = Rule {
+            src: crate::SrcMatch {
+                pfxs: vec!["100.64.0.0/10".parse().unwrap()],
+                caps: vec![],
+            },
+            protos: vec![IpProto::TCP],
+            dst: vec![crate::DstMatch {
+                ips: vec!["100.64.0.0/10".parse().unwrap()],
+                ports: 0..=u16::MAX,
+            }],
+        };
+        assert!(bart.try_insert_ruleset("exact", vec![exact], usize::MAX));
+        assert!(bart.try_insert_ruleset("wild", vec![wildcard], usize::MAX));
+        let target = info("100.64.1.77", "100.64.122.188", 51394);
+        assert_eq!(bart.fast_match(&target), Some(0));
+        assert_eq!(
+            bart.match_for(&target, &mut core::iter::empty()),
+            Some("exact")
+        );
     }
 }
