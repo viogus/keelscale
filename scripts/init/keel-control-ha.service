@@ -7,6 +7,7 @@ ConditionPathExists=/etc/keelscale/ha.env
 [Service]
 Type=simple
 Environment=KEEL_HA_ENV_FILE=/etc/keelscale/ha.env
+ExecStartPre=/usr/local/bin/keel-control-ha.sh fence-local
 ExecStart=/usr/local/bin/keel-control-ha.sh daemon
 ExecStopPost=/usr/local/bin/keel-control-ha.sh fence-local
 Restart=always

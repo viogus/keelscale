@@ -683,19 +683,6 @@ impl MagicSock {
         if policy.always_wants_relay_standby() {
             return true;
         }
-        // A stalled/degraded slot that is no longer usable does not appear in
-        // `best_usable`, so without this gate it would re-qualify on every round
-        // (and every 5s allocation window) and churn DERP/session state. Keep
-        // the same reselection cooldown for that recovery path.
-        if !self.relay_server_health_for_target(peer, now).1.is_empty() {
-            let in_reselect_cooldown = lock(&self.relay_alloc)
-                .attempts_by_target
-                .get(peer)
-                .is_some_and(|w| {
-                    now.saturating_duration_since(w.window_start) < RELAY_RESELECT_COOLDOWN
-                });
-            return !in_reselect_cooldown;
-        }
         let (direct_q, has_cands, active_dur, remembered_q) = {
             let paths = lock(&self.paths);
             match paths.get(peer) {
@@ -708,7 +695,7 @@ impl MagicSock {
                 None => (None, false, None, None),
             }
         };
-        match direct_q {
+        let direct_wants_relay = match direct_q {
             Some(q) => policy == PathPolicy::Auto && q.is_degraded(),
             None => {
                 let remembered_degraded =
@@ -717,7 +704,25 @@ impl MagicSock {
                     && !remembered_degraded
                     && active_dur.is_some_and(|d| d < COLD_START_DIRECT_GRACE))
             }
+        };
+        if !direct_wants_relay {
+            return false;
         }
+        // A stalled/degraded slot that is no longer usable does not appear in
+        // `best_usable`, so without this gate it would re-qualify on every round
+        // (and every 5s allocation window) and churn DERP/session state. Keep
+        // the same reselection cooldown for that recovery path, but only after
+        // direct policy/cold-start checks have decided a relay is wanted.
+        if !self.relay_server_health_for_target(peer, now).1.is_empty() {
+            let in_reselect_cooldown = lock(&self.relay_alloc)
+                .attempts_by_target
+                .get(peer)
+                .is_some_and(|w| {
+                    now.saturating_duration_since(w.window_start) < RELAY_RESELECT_COOLDOWN
+                });
+            return !in_reselect_cooldown;
+        }
+        true
     }
 
     /// Classify relay servers currently holding a slot for `target_peer`:
@@ -731,6 +736,17 @@ impl MagicSock {
             return (Vec::new(), Vec::new());
         }
         lock(&self.relay_paths).server_health_for_peer(target_peer, now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn relay_alloc_window_start_for_test(
+        &self,
+        peer: &DiscoPublicKey,
+    ) -> Option<Instant> {
+        lock(&self.relay_alloc)
+            .attempts_by_target
+            .get(peer)
+            .map(|w| w.window_start)
     }
 
     /// Relay servers currently holding a live (`usable(now).is_some()`) slot for `target_peer`.

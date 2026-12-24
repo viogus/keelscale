@@ -576,6 +576,7 @@ pick_active_control_host() {
 # without HA markers use the direct CLI. HA markers with no installed script are
 # fail-closed rather than being mistaken for a legacy host.
 keel_mint_remote_cmd() {
+  [ -n "${CTRL_BIN:-}" ] || die "keel-control binary path was not resolved on the control host"
   _kmr_args="--user '$HS_USER' --manifest '$CTRL_MANIFEST'"
   if [ -n "$TAGS" ]; then _kmr_args="$_kmr_args --tags '$TAGS'"; fi
   _kmr_args="$_kmr_args --expiration '$EXPIRATION' --json"
@@ -594,7 +595,7 @@ keel_mint_remote_cmd() {
       if [ "$uid" != "0" ]; then sudo -n true 2>/dev/null && pfx="sudo -n " || exit 42; fi
       exec ${pfx}"$ha" preauth-create '"$_kmr_args"'
     fi
-    exec '"${CTRL_SUDO}"'keel-control preauthkeys create '"$_kmr_args"'
+    exec '"${CTRL_SUDO}${CTRL_BIN}"' preauthkeys create '"$_kmr_args"'
   '
 }
 
@@ -1399,6 +1400,7 @@ fi
 
 # Probe control host status (read-only) before any changes.
 CTRL_SUDO=""
+CTRL_BIN=""
 CTRL_HAS_SYNC=0
 if [ "$AUTH_KEY_ENV" = "0" ]; then
   # shellcheck disable=SC2016
@@ -1427,28 +1429,40 @@ if [ "$AUTH_KEY_ENV" = "0" ]; then
       fi
     fi
     mode=headscale
-    if [ -n "$kmanifest" ] && command -v keel-control >/dev/null 2>&1; then
+    kbin=""
+    for p in /usr/local/bin/keel-control /usr/local/sbin/keel-control /usr/bin/keel-control; do
+      if [ "$sudo_ok" = "1" ] && ${pfx}test -x "$p" 2>/dev/null; then
+        kbin="$p"; break
+      fi
+    done
+    if [ -n "$kmanifest" ]; then
       mode=keel
       has_sync=0
     fi
-    echo "$uid $paused $has_sync $sudo_ok $mode ${kmanifest:-none}"
+    echo "$uid $paused $has_sync $sudo_ok $mode ${kmanifest:-none} ${kbin:-none}"
   ') || die "SSH probe failed for control host '$CONTROL_HOST' ($CONTROL_SSH)"
   set -f
   # shellcheck disable=SC2086
   set -- $CTRL_PROBE
   set +f
-  [ "$#" -eq 6 ] || die "Unexpected probe from control host '$CONTROL_HOST': '$CTRL_PROBE'"
+  [ "$#" -eq 7 ] || die "Unexpected probe from control host '$CONTROL_HOST': '$CTRL_PROBE'"
   [ "$4" = "1" ] || die "Control host user uid=$1 lacks passwordless sudo -n"
   [ "$1" = "0" ] || CTRL_SUDO="sudo -n "
   CTRL_MODE="$5"
   CTRL_MANIFEST="$6"
+  CTRL_BIN="$7"
   [ "$CTRL_MANIFEST" = "none" ] && CTRL_MANIFEST=""
+  [ "$CTRL_BIN" = "none" ] && CTRL_BIN=""
   case "$CTRL_MODE" in
     keel|headscale) ;;
     *) die "Unrecognized control plane mode '$CTRL_MODE' on '$CONTROL_HOST'" ;;
   esac
   if [ "$CTRL_MODE" = "keel" ]; then
     [ -n "$CTRL_MANIFEST" ] || die "Keel control host '$CONTROL_HOST' has no tailnet.hujson manifest"
+    case "$CTRL_BIN" in
+      /*) case "$CTRL_BIN" in *[!A-Za-z0-9._/-]*) die "Unsafe keel-control binary path '$CTRL_BIN' on '$CONTROL_HOST'" ;; esac ;;
+      *) die "Keel control host '$CONTROL_HOST' has no trusted keel-control binary at /usr/local/bin, /usr/local/sbin, or /usr/bin" ;;
+    esac
     # A follower's manifest is overwritten by HA sync; minting there loses the key.
     # Detect HA via absolute paths/markers (not PATH lookup) and require a fresh
     # leader lease; legacy single-node keel-control hosts remain supported.

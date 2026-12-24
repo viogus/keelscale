@@ -11,7 +11,7 @@ error_log="/var/log/keel-control-ha.err"
 
 depend() {
     need net
-    after keel-control
+    before keel-control
 }
 
 start_pre() {

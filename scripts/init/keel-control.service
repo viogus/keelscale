@@ -6,6 +6,7 @@ PartOf=keel-control-ha.service
 
 [Service]
 Type=simple
+ExecStartPre=/bin/sh -ec 'if [ -e /etc/keelscale/ha.env ] || [ -L /etc/keelscale/ha.env ]; then /usr/local/bin/keel-control-ha.sh assert-leader-state; fi'
 ExecStartPre=/usr/local/bin/keel-control check --manifest /etc/keelscale/tailnet.hujson
 ExecStart=/usr/local/bin/keel-control serve \
   --manifest /etc/keelscale/tailnet.hujson \

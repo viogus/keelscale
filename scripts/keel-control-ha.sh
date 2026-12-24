@@ -49,8 +49,26 @@ with_timeout() {
     "$@" < /dev/null &
   else
     _wt_tmp=$(mktemp "${TMPDIR:-/tmp}/keel-ha-stdin.XXXXXX") || return 1
-    if ! cat > "$_wt_tmp"; then
+    _HA_WT_TMP="$_wt_tmp"
+    cat > "$_wt_tmp" &
+    _wt_cat_pid=$!
+    _wt_cat_elapsed=0
+    while kill -0 "$_wt_cat_pid" 2>/dev/null; do
+      if [ "$_wt_cat_elapsed" -ge "$_wt_secs" ]; then
+        kill -TERM "$_wt_cat_pid" 2>/dev/null || true
+        sleep 0.2 2>/dev/null || sleep 1
+        kill -KILL "$_wt_cat_pid" 2>/dev/null || true
+        wait "$_wt_cat_pid" 2>/dev/null || true
+        rm -f "$_wt_tmp" 2>/dev/null || true
+        _HA_WT_TMP=""
+        return 124
+      fi
+      sleep 1
+      _wt_cat_elapsed=$((_wt_cat_elapsed + 1))
+    done
+    if ! wait "$_wt_cat_pid"; then
       rm -f "$_wt_tmp" 2>/dev/null || true
+      _HA_WT_TMP=""
       return 1
     fi
     "$@" < "$_wt_tmp" &
@@ -64,6 +82,7 @@ with_timeout() {
       kill -KILL "$_wt_pid" 2>/dev/null || true
       wait "$_wt_pid" 2>/dev/null || true
       [ -n "$_wt_tmp" ] && rm -f "$_wt_tmp" 2>/dev/null || true
+      _HA_WT_TMP=""
       return 124
     fi
     sleep 1
@@ -72,6 +91,7 @@ with_timeout() {
   wait "$_wt_pid"
   _wt_rc=$?
   [ -n "$_wt_tmp" ] && rm -f "$_wt_tmp" 2>/dev/null || true
+  _HA_WT_TMP=""
   return "$_wt_rc"
 }
 
@@ -83,6 +103,7 @@ $0 [--node NODE] [--env FILE] tick
 $0 [--node NODE] [--env FILE] daemon
 $0 [--node NODE] [--env FILE] fence-local
 $0 [--node NODE] [--env FILE] assert-leader
+$0 [--node NODE] [--env FILE] assert-leader-state
 $0 [--node NODE] [--env FILE] preauth-create [ARGS...]
 EOF
   exit "${1:-2}"
@@ -805,7 +826,10 @@ service_kind() {
 service_active() {
   _sk=$(service_kind)
   case "$_sk" in
-    systemd) systemctl is-active --quiet "$SERVICE_NAME" >/dev/null 2>&1 ;;
+    systemd)
+      _sa_state=$(systemctl show -p ActiveState --value "$SERVICE_NAME" 2>/dev/null || true)
+      [ "$_sa_state" = "active" ]
+      ;;
     openrc)
       rc-service "$SERVICE_NAME" status >/dev/null 2>&1 \
         && pgrep -x "${KEEL_HA_PROCESS_NAME:-keel-control}" >/dev/null 2>&1
@@ -814,6 +838,33 @@ service_active() {
     fake) [ -f "$KEEL_HA_STATE_DIR/service.running" ] ;;
     *) return 1 ;;
   esac
+}
+
+service_possibly_active() {
+  _spa_kind=$(service_kind)
+  case "$_spa_kind" in
+    systemd)
+      _spa_state=$(systemctl show -p ActiveState --value "$SERVICE_NAME" 2>/dev/null || true)
+      case "$_spa_state" in
+        inactive|failed|dead|unknown) return 1 ;;
+        active|activating|deactivating|reloading|refreshing|maintenance) return 0 ;;
+        *) return 0 ;;
+      esac
+      ;;
+    openrc|freebsd) service_active ;;
+    fake) [ -f "$KEEL_HA_STATE_DIR/service.running" ] ;;
+    *) return 1 ;;
+  esac
+}
+
+kill_process_tree() {
+  _kpt_pid="$1"
+  _kpt_sig="${2:-TERM}"
+  _kpt_children=$(ps -eo pid=,ppid= 2>/dev/null | awk -v parent="$_kpt_pid" '$2 == parent {print $1}' || true)
+  for _kpt_child in $_kpt_children; do
+    kill_process_tree "$_kpt_child" "$_kpt_sig"
+  done
+  kill "-$_kpt_sig" "$_kpt_pid" 2>/dev/null || true
 }
 
 service_start_impl() {
@@ -837,25 +888,42 @@ service_start_impl() {
 }
 
 service_start() {
-  # Bound the supervisor call by the remaining lease budget: a blocking
-  # systemd/OpenRC/FreeBSD service script must never let the lease expire and a
-  # second leader start while this node is still promoting.
+  # Bound the supervisor call by the remaining lease budget, reserving time to
+  # kill descendants and explicitly cancel a pending service-manager start job.
   _ss_budget=$(health_remaining_secs)
   [ "$_ss_budget" -gt 0 ] || return 1
   if [ "$_ss_budget" -ge 999999 ]; then
     service_start_impl
     return $?
   fi
+  _ss_start_impl_budget="$_ss_budget"
+  if [ "$_ss_budget" -gt 2 ]; then
+    _ss_budget=$((_ss_budget - 2))
+  fi
+  [ "$_ss_budget" -lt 1 ] && _ss_budget=1
   service_start_impl &
   _ss_pid=$!
   _ss_elapsed=0
   while kill -0 "$_ss_pid" 2>/dev/null; do
     if [ "$_ss_elapsed" -ge "$_ss_budget" ]; then
-      kill -TERM "$_ss_pid" 2>/dev/null || true
-      sleep 1
-      kill -KILL "$_ss_pid" 2>/dev/null || true
+      kill_process_tree "$_ss_pid" TERM
+      sleep 0.2 2>/dev/null || true
+      kill_process_tree "$_ss_pid" KILL
       wait "$_ss_pid" 2>/dev/null || true
-      warn "service start on $NODE exceeded remaining lease budget (${_ss_budget}s)"
+      service_stop 2>/dev/null || true
+      service_force_stop 2>/dev/null || true
+      _ss_verify=0
+      while [ "$_ss_verify" -lt 5 ]; do
+        service_possibly_active || break
+        service_force_stop 2>/dev/null || true
+        sleep 0.2 2>/dev/null || true
+        _ss_verify=$((_ss_verify + 1))
+      done
+      if service_possibly_active; then
+        warn "service start on $NODE timed out and $SERVICE_NAME could not be confirmed stopped"
+        return 1
+      fi
+      warn "service start on $NODE exceeded lease-safe budget (${_ss_start_impl_budget}s)"
       return 124
     fi
     sleep 1
@@ -992,10 +1060,10 @@ health_check() {
 }
 
 ensure_service_stopped() {
-  if service_active; then
+  if service_possibly_active; then
     service_stop || warn "failed to stop $SERVICE_NAME"
-    if service_active; then
-      warn "$SERVICE_NAME is still active after stop"
+    if service_possibly_active; then
+      warn "$SERVICE_NAME is still active or activating after stop"
       return 1
     fi
     log "stopped $SERVICE_NAME on $NODE"
@@ -1009,7 +1077,7 @@ stop_service_and_fence() {
   service_force_stop || true
   _sf_i=0
   while [ "$_sf_i" -lt 5 ]; do
-    if ! service_active; then
+    if ! service_possibly_active; then
       log "force-stopped $SERVICE_NAME on $NODE"
       return 0
     fi
@@ -1276,31 +1344,49 @@ schedule_dns_refresh() {
   _sd_term="${1:-$HA_TERM}"
   _sd_verify="${2:-0}"
   _sd_lock="$KEEL_HA_STATE_DIR/dns.lock"
-  if ! mkdir -m 0700 "$_sd_lock" 2>/dev/null; then
-    _sd_pid=$(cat "$_sd_lock/pid" 2>/dev/null || true)
-    case "$_sd_pid" in
-      ""|*[!0-9]*) _sd_pid="" ;;
-    esac
-    if [ -z "$_sd_pid" ]; then
-      sleep 1
+  _sd_token="${_sd_term}.$$.$(now_epoch)"
+  _sd_got=0
+  if mkdir -m 0700 "$_sd_lock" 2>/dev/null; then
+    _sd_got=1
+  else
+    _sd_wait=0
+    _sd_pid=""
+    _sd_owner=""
+    while [ "$_sd_wait" -lt 10 ]; do
       _sd_pid=$(cat "$_sd_lock/pid" 2>/dev/null || true)
-      case "$_sd_pid" in
-        ""|*[!0-9]*) _sd_pid="" ;;
-      esac
-    fi
-    if [ -n "$_sd_pid" ] && kill -0 "$_sd_pid" 2>/dev/null; then
-      if [ "$_sd_verify" = "1" ]; then
-        warn "DNS refresh worker already active on $NODE; cannot verify initial update"
-        return 1
+      _sd_owner=$(cat "$_sd_lock/owner" 2>/dev/null || true)
+      case "$_sd_pid" in ""|*[!0-9]*) _sd_pid="" ;; esac
+      case "$_sd_owner" in ""|*[!0-9]*) _sd_owner="" ;; esac
+      if { [ -n "$_sd_pid" ] && kill -0 "$_sd_pid" 2>/dev/null; } || { [ -n "$_sd_owner" ] && kill -0 "$_sd_owner" 2>/dev/null; }; then
+        if [ "$_sd_verify" = "1" ]; then
+          warn "DNS refresh worker already active on $NODE; cannot verify initial update"
+          return 1
+        fi
+        return 0
       fi
-      return 0
+      if [ -n "$_sd_pid" ] || [ -n "$_sd_owner" ]; then
+        break
+      fi
+      sleep 0.2 2>/dev/null || sleep 1
+      _sd_wait=$((_sd_wait + 1))
+    done
+    if [ -z "$_sd_pid" ] && [ -z "$_sd_owner" ]; then
+      warn "DNS refresh lock on $NODE has no live or recorded owner; refusing to preempt"
+      return 1
     fi
     rm -rf "$_sd_lock" 2>/dev/null || true
     mkdir -m 0700 "$_sd_lock" 2>/dev/null || return 1
+    _sd_got=1
+  fi
+  [ "$_sd_got" = "1" ] || return 1
+  if ! printf '%s\n' "$_sd_token" > "$_sd_lock/token" 2>/dev/null || ! printf '%s\n' "$$" > "$_sd_lock/owner" 2>/dev/null; then
+    rm -rf "$_sd_lock" 2>/dev/null || true
+    return 1
   fi
   (
     _sd_wait=0
     while [ ! -s "$_sd_lock/pid" ] && [ "$_sd_wait" -lt 50 ]; do
+      [ -d "$_sd_lock" ] || exit 1
       sleep 0.1 2>/dev/null || sleep 1
       _sd_wait=$((_sd_wait + 1))
     done
@@ -1331,16 +1417,20 @@ schedule_dns_refresh() {
       fi
       unlock_state
     fi
-    rm -rf "$_sd_lock" 2>/dev/null || true
+    if [ "$(cat "$_sd_lock/token" 2>/dev/null || true)" = "$_sd_token" ]; then
+      rm -rf "$_sd_lock" 2>/dev/null || true
+    fi
     exit "$_sd_rc"
   ) &
   _sd_worker=$!
-  printf '%s\n' "$_sd_worker" > "$_sd_lock/pid" 2>/dev/null || {
+  if ! printf '%s\n' "$_sd_worker" > "$_sd_lock/pid" 2>/dev/null; then
     kill "$_sd_worker" 2>/dev/null || true
     wait "$_sd_worker" 2>/dev/null || true
-    rm -rf "$_sd_lock" 2>/dev/null || true
+    if [ "$(cat "$_sd_lock/token" 2>/dev/null || true)" = "$_sd_token" ]; then
+      rm -rf "$_sd_lock" 2>/dev/null || true
+    fi
     return 1
-  }
+  fi
   return 0
 }
 
@@ -1364,7 +1454,13 @@ ha_ssh_command() {
   # shellcheck disable=SC2086
   set -- $SSH_OPTS $_hc_target "$_hc_remote"
   set +f
-  with_timeout "$SSH_TIMEOUT_SECS" ssh -n "$@"
+  _hc_timeout="$SSH_TIMEOUT_SECS"
+  if [ -n "${HA_CALL_DEADLINE_EPOCH:-}" ] && [ "${HA_CALL_DEADLINE_EPOCH:-0}" -gt 0 ]; then
+    _hc_rem=$((HA_CALL_DEADLINE_EPOCH - $(now_epoch)))
+    [ "$_hc_rem" -lt 1 ] && _hc_rem=1
+    [ "$_hc_rem" -lt "$_hc_timeout" ] && _hc_timeout="$_hc_rem"
+  fi
+  with_timeout "$_hc_timeout" ssh -n "$@"
 }
 
 ha_ssh_command_io() {
@@ -1380,7 +1476,13 @@ ha_ssh_command_io() {
   # shellcheck disable=SC2086
   set -- $SSH_OPTS $_hc_target "$_hc_remote"
   set +f
-  with_timeout "$SSH_TIMEOUT_SECS" ssh "$@"
+  _hc_timeout="$SSH_TIMEOUT_SECS"
+  if [ -n "${HA_CALL_DEADLINE_EPOCH:-}" ] && [ "${HA_CALL_DEADLINE_EPOCH:-0}" -gt 0 ]; then
+    _hc_rem=$((HA_CALL_DEADLINE_EPOCH - $(now_epoch)))
+    [ "$_hc_rem" -lt 1 ] && _hc_rem=1
+    [ "$_hc_rem" -lt "$_hc_timeout" ] && _hc_timeout="$_hc_rem"
+  fi
+  with_timeout "$_hc_timeout" ssh "$@"
 }
 
 peer_call() {
@@ -1997,7 +2099,7 @@ version:$(local_sha256 "$_ss_stage/version")"
   _ss_ok=0
   for _ss_peer in $CLUSTER_HOSTS; do
     [ "$_ss_peer" = "$NODE" ] && continue
-    if ! is_leader_for_term "$_ss_term"; then
+    if ! is_leader_for_term "$_ss_term" require_lease; then
       warn "state sync aborted on $NODE: lost leadership before peer $_ss_peer"
       _ss_cleanup
       return 1
@@ -2113,8 +2215,12 @@ dns_and_service_after_win() {
     return 1
   fi
   load_state
+  _dsw_margin=$((SSH_TIMEOUT_SECS + 2))
+  _dsw_max_margin=$((LEASE_SECS - 1))
+  [ "$_dsw_max_margin" -lt 1 ] && _dsw_max_margin=1
+  [ "$_dsw_margin" -gt "$_dsw_max_margin" ] && _dsw_margin="$_dsw_max_margin"
   if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && [ "$HA_TERM" = "$_dsw_term" ] && [ "$HA_LEASE_UNTIL" -gt 1 ]; then
-    _dsw_deadline=$((HA_LEASE_UNTIL - 1))
+    _dsw_deadline=$((HA_LEASE_UNTIL - _dsw_margin))
   fi
   unlock_state
   if [ "$_dsw_deadline" -le 0 ] || [ "$(now_epoch)" -ge "$_dsw_deadline" ]; then
@@ -2144,10 +2250,30 @@ dns_and_service_after_win() {
   # leader to start while this node already owns the service. The async
   # worker records HA_LAST_DNS_CHECK only after a successful update.
   if ! schedule_dns_refresh "$_dsw_term" 1; then
-    warn "initial DNS update could not be scheduled; will retry"
+    _dsw_wait="${KEEL_HA_DNS_SCHEDULE_WAIT_SECS:-5}"
+    case "$_dsw_wait" in ""|*[!0-9]*) _dsw_wait=5 ;; esac
+    [ "$_dsw_wait" -le 30 ] || _dsw_wait=30
+    _dsw_i=0
+    while [ "$_dsw_i" -lt "$_dsw_wait" ]; do
+      sleep 0.2 2>/dev/null || sleep 1
+      if schedule_dns_refresh "$_dsw_term" 1; then break; fi
+      _dsw_i=$((_dsw_i + 1))
+    done
+    if [ "$_dsw_i" -ge "$_dsw_wait" ]; then
+      warn "initial DNS verification worker still busy on $NODE; failing promotion rather than serving with unverified DNS"
+      if lock_state; then
+        load_state
+        if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && [ "$HA_TERM" = "$_dsw_term" ]; then
+          HA_LAST_DNS_CHECK=0
+          save_state
+        fi
+        unlock_state
+      fi
+      return 1
+    fi
   fi
-  if ! is_leader_for_term "$_dsw_term"; then
-    warn "leadership changed during DNS promotion on $NODE; fencing"
+  if ! is_leader_for_term "$_dsw_term" require_lease; then
+    warn "leadership changed or lease expired during DNS promotion on $NODE; fencing"
     stop_service_and_fence || warn "failed to stop $SERVICE_NAME after leadership change"
     return 1
   fi
@@ -2294,8 +2420,8 @@ attempt_election() {
     fi
     return 1
   fi
-  if ! is_leader_for_term "$_ae_term"; then
-    warn "state changed during promotion after service start; fencing"
+  if ! is_leader_for_term "$_ae_term" require_lease; then
+    warn "state changed or lease expired during promotion after service start; fencing"
     if stop_service_and_fence; then
       release_peers "$_ae_term" "$NODE"
     else
@@ -2304,24 +2430,9 @@ attempt_election() {
     return 1
   fi
 
-  _ae_now3=$(now_epoch)
-  _ae_lease3=$((_ae_now3 + LEASE_SECS))
-  if lock_state; then
-    load_state
-    if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && [ "$HA_TERM" = "$_ae_term" ]; then
-      HA_LEASE_UNTIL="$_ae_lease3"
-      HA_LAST_HEARTBEAT="$_ae_now3"
-      # Cleared so the tick loop retries immediately if async DNS fails.
-      HA_LAST_DNS_CHECK=0
-      save_state
-      unlock_state
-    else
-      unlock_state
-      warn "state changed at end of promotion; fencing"
-      stop_service_and_fence || warn "failed to stop $SERVICE_NAME after leadership change"
-      return 1
-    fi
-  fi
+  # Do not extend HA_LEASE_UNTIL after promotion without a fresh majority
+  # heartbeat: the lease remains bounded by the confirming quorum grant, and
+  # the next tick must renew it before the old grant expires.
   log "became leader for term $_ae_term"
   _ae_sync_ok=0
   if [ "${HA_ASYNC_SYNC:-0}" = "1" ]; then
@@ -2344,18 +2455,33 @@ tick_leader() {
   fi
   load_state
   _tl_term="$HA_TERM"
+  _tl_old_lease="$HA_LEASE_UNTIL"
   if [ "$HA_ROLE" != "leader" ] || [ "$HA_LEADER" != "$NODE" ]; then
     unlock_state
     return 0
   fi
+  _tl_start_now=$(now_epoch)
+  if [ "$_tl_old_lease" -le "$_tl_start_now" ]; then
+    unlock_state
+    warn "leader lease expired before tick on $NODE; fencing self"
+    fence_self "lease expired before tick" || warn "failed to fence on lease expiry"
+    return 0
+  fi
   unlock_state
 
-  _tl_started=$(now_epoch)
+  _tl_started="$_tl_start_now"
+  HA_CALL_DEADLINE_EPOCH="$_tl_old_lease"
   _tl_accepted=1
   _tl_higher=""
   for _tl_peer in $CLUSTER_HOSTS; do
     [ "$_tl_peer" = "$NODE" ] && continue
     _tl_now=$(now_epoch)
+    if [ "$_tl_now" -ge "$_tl_old_lease" ]; then
+      HA_CALL_DEADLINE_EPOCH=0
+      warn "lease expired while renewing quorum on $NODE; fencing self"
+      fence_self "lease expired during tick" || warn "failed to fence on lease expiry"
+      return 0
+    fi
     _tl_lease=$((_tl_now + LEASE_SECS))
     _tl_out=""
     if _tl_out=$(peer_call "$_tl_peer" heartbeat "$_tl_term" "$NODE" "$_tl_lease" 2>/dev/null); then
@@ -2374,7 +2500,13 @@ tick_leader() {
         ;;
     esac
   done
+  HA_CALL_DEADLINE_EPOCH=0
   _tl_now=$(now_epoch)
+  if [ "$_tl_now" -ge "$_tl_old_lease" ]; then
+    warn "lease expired while waiting for quorum renewal on $NODE; fencing self"
+    fence_self "lease expired during tick" || warn "failed to fence on lease expiry"
+    return 0
+  fi
   _tl_lease=$((_tl_now + LEASE_SECS))
 
   if [ -n "$_tl_higher" ]; then
@@ -2407,8 +2539,9 @@ tick_leader() {
       return 0
     fi
 
-    _tl_safe_deadline=$((_tl_started + LEASE_SECS - 1))
-    [ "$_tl_safe_deadline" -le "$_tl_started" ] && _tl_safe_deadline="$_tl_started"
+    # Never let the health check extend past the old lease; peers may elect a
+    # new leader once that lease expires, so the deadline is the lease itself.
+    _tl_safe_deadline="$_tl_old_lease"
     if [ "$(now_epoch)" -ge "$_tl_safe_deadline" ]; then
       warn "lease deadline reached before health check on $NODE; fencing self"
       fence_self "lease deadline reached during tick" || warn "failed to fence on lease expiry"
@@ -2618,6 +2751,9 @@ tick() {
 
 daemon_cleanup() {
   trap - EXIT INT TERM HUP
+  if [ -n "${_HA_WT_TMP:-}" ]; then
+    rm -f "$_HA_WT_TMP" 2>/dev/null || true
+  fi
   fence_self "daemon stopping" || true
   exit 0
 }
@@ -2645,6 +2781,8 @@ cmd_status() {
 }
 
 cmd_assert_leader() {
+  _al_margin="${1:-0}"
+  case "$_al_margin" in ""|*[!0-9]*) _al_margin=0 ;; esac
   if ! lock_state; then
     die "cannot lock HA state for leader assertion"
   fi
@@ -2653,18 +2791,36 @@ cmd_assert_leader() {
   _al_lease="$HA_LEASE_UNTIL"
   _al_ok=0
   _al_now=$(now_epoch)
-  if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && [ "$HA_LEASE_UNTIL" -gt "$_al_now" ]; then
+  if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && [ "$HA_LEASE_UNTIL" -gt $((_al_now + _al_margin)) ]; then
     _al_ok=1
   fi
   unlock_state
-  [ "$_al_ok" = "1" ] || die "not active HA leader on $NODE (term=$_al_term lease_until=$_al_lease now=$_al_now)"
+  [ "$_al_ok" = "1" ] || die "not active HA leader on $NODE (term=$_al_term lease_until=$_al_lease now=$_al_now margin=$_al_margin)"
   service_active || die "$SERVICE_NAME is not active on $NODE"
   ha_daemon_active || die "HA daemon is not active on $NODE"
   printf 'node=%s role=leader term=%s lease_until=%s now=%s\n' "$NODE" "$_al_term" "$_al_lease" "$_al_now"
 }
 
+cmd_assert_leader_state() {
+  if ! lock_state; then
+    die "cannot lock HA state for leader-state assertion"
+  fi
+  load_state
+  _als_role="$HA_ROLE"
+  _als_leader="$HA_LEADER"
+  _als_term="$HA_TERM"
+  _als_lease="$HA_LEASE_UNTIL"
+  _als_now=$(now_epoch)
+  unlock_state
+  if [ "$_als_role" != "leader" ] || [ "$_als_leader" != "$NODE" ] || [ "$_als_lease" -le "$_als_now" ]; then
+    die "not active HA leader state on $NODE (role=$_als_role leader=${_als_leader:--} term=$_als_term lease_until=$_als_lease now=$_als_now)"
+  fi
+  ha_daemon_active || die "HA daemon is not active on $NODE"
+  printf 'node=%s role=leader term=%s lease_until=%s now=%s\n' "$NODE" "$_als_term" "$_als_lease" "$_als_now"
+}
+
 cmd_preauth_create() {
-  cmd_assert_leader >/dev/null || die "not active HA leader"
+  cmd_assert_leader 2 >/dev/null || die "not active HA leader"
   _pc_bin="${KEEL_HA_CONTROL_CLI:-}"
   if [ -n "$_pc_bin" ]; then
     validate_clean_abs_path "$_pc_bin"
@@ -2672,9 +2828,21 @@ cmd_preauth_create() {
     for _pc_candidate in /usr/local/bin/keel-control /usr/local/sbin/keel-control /usr/bin/keel-control; do
       if [ -x "$_pc_candidate" ]; then _pc_bin="$_pc_candidate"; break; fi
     done
-    [ -n "$_pc_bin" ] || _pc_bin="keel-control"
+    [ -n "$_pc_bin" ] || die "keel-control binary not found in trusted absolute paths"
   fi
-  exec "$_pc_bin" preauthkeys create "$@"
+  _pc_tmp=$(mktemp "$KEEL_HA_STATE_DIR/preauth.out.XXXXXX") || die "cannot create preauth output temp file"
+  if ! "$_pc_bin" preauthkeys create "$@" > "$_pc_tmp"; then
+    _pc_rc=$?
+    cat "$_pc_tmp" 2>/dev/null || true
+    rm -f "$_pc_tmp" 2>/dev/null || true
+    exit "$_pc_rc"
+  fi
+  if ! cmd_assert_leader 1 >/dev/null 2>&1; then
+    rm -f "$_pc_tmp" 2>/dev/null || true
+    die "leadership lost during preauth mint; refusing to return key"
+  fi
+  cat "$_pc_tmp"
+  rm -f "$_pc_tmp" 2>/dev/null || true
 }
 
 cmd_daemon() {
@@ -2702,6 +2870,7 @@ main() {
     daemon) cmd_daemon ;;
     fence-local) fence_self "fence-local" ;;
     assert-leader) cmd_assert_leader ;;
+    assert-leader-state) cmd_assert_leader_state ;;
     preauth-create) cmd_preauth_create "$@" ;;
     peer)
       [ "$#" -ge 1 ] || die "missing peer operation"

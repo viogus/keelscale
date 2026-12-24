@@ -548,6 +548,15 @@ run_root() {
   fi
 }
 
+resolve_ha_script() {
+  local h="$1" p
+  p=$(run_root "$h" "ha=\"\"; for cand in /usr/local/bin/keel-control-ha.sh /usr/local/sbin/keel-control-ha.sh; do if [ -x \"\$cand\" ]; then ha=\"\$cand\"; break; fi; done; printf '%s' \"\$ha\"" 2>/dev/null || true)
+  case "$p" in
+    /usr/local/bin/keel-control-ha.sh|/usr/local/sbin/keel-control-ha.sh) printf '%s' "$p" ;;
+    *) return 1 ;;
+  esac
+}
+
 cf_api_op() {
   # Execute Cloudflare DNS read/update inside remote python3 reading /root/.secrets/cf.ini.
   # Never emits API token. Outputs key=value lines on stdout.
@@ -684,6 +693,9 @@ cf_api_with_fallback() {
       return 0
     fi
     err_log="${err_log}${h}:$(printf '%s' "$out" | tr '\n' ' '); "
+    # A failed update may have applied partially or raced another leader; never
+    # replay the mutation against a second host/control plane.
+    if [ "$op" = "update" ]; then break; fi
   done
   [ -n "$err_log" ] && printf '%s\n' "$err_log" >&2
   return 1
@@ -704,7 +716,12 @@ probe_host() {
   local svc health health_ok nodes_cnt cn_health ha_status ha_role ha_leader
   svc=$(run_root "$h" "$svc_cmd" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//' || echo "err")
   health=$(run_root "$h" "curl -fsS -m 6 --resolve $DOMAIN:443:$ip https://$DOMAIN/health 2>/dev/null || echo fail" 2>/dev/null || echo "fail")
-  ha_status=$(run_root "$h" "keel-control-ha.sh status" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//' || echo "ha_status_unavailable")
+  _ha_script=$(resolve_ha_script "$h" || true)
+  if [ -n "$_ha_script" ]; then
+    ha_status=$(run_root "$h" "$_ha_script status" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//' || echo "ha_status_unavailable")
+  else
+    ha_status="ha_status_unavailable"
+  fi
   ha_role=$(printf '%s\n' "$ha_status" | tr ' ' '\n' | sed -n 's/^role=//p' | head -n1)
   ha_leader=$(printf '%s\n' "$ha_status" | tr ' ' '\n' | sed -n 's/^leader=//p' | head -n1)
   health_ok=$(run_root "$h" "keel-control health" 2>/dev/null | python3 -c '
@@ -803,7 +820,12 @@ cmd_status() {
   local _ha_h _ha_line
   for _ha_h in "$PRIMARY_HOST" "$STANDBY_CN_HOST" "$STANDBY_INTL_HOST"; do
     if ssh_run_n "$_ha_h" 'true' 2>/dev/null; then
-      _ha_line=$(run_root "$_ha_h" 'keel-control-ha.sh status' 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//' || echo "ha_status_unavailable")
+      _ha_script=$(resolve_ha_script "$_ha_h" || true)
+      if [ -n "$_ha_script" ]; then
+        _ha_line=$(run_root "$_ha_h" "$_ha_script status" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//' || echo "ha_status_unavailable")
+      else
+        _ha_line="ha_status_unavailable"
+      fi
       printf '  %-7s %s\n' "$_ha_h" "${_ha_line:-ha_status_unavailable}"
     else
       printf '  %-7s ssh=DOWN\n' "$_ha_h"

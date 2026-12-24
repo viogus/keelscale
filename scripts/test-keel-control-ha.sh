@@ -346,6 +346,46 @@ out=$(KEEL_HA_TEST_CALLER=primary run_node primary peer heartbeat 1 primary 9999
 case "$out" in REJECT*self*) ;; *) fail "node accepted self heartbeat: $out" ;; esac
 ok "heartbeat rejects self-leader claim"
 
+# Fencing must treat a systemd unit in `activating` as possibly running and
+# explicitly issue a stop; `is-active` alone would report inactive and leave a
+# delayed start job able to activate after leadership is lost.
+mkdir -p "$TMP/fake-systemd"
+cat > "$TMP/fake-systemd/systemctl" <<'SH'
+#!/bin/sh
+case "$1" in
+  show) cat "$KEEL_HA_TEST_SYSTEMD_STATE" ;;
+  is-active) [ "$(cat "$KEEL_HA_TEST_SYSTEMD_STATE")" = "active" ] ;;
+  stop)
+    printf 'stop\n' >> "$KEEL_HA_TEST_SYSTEMD_LOG"
+    printf 'inactive\n' > "$KEEL_HA_TEST_SYSTEMD_STATE"
+    ;;
+  kill) printf 'kill\n' >> "$KEEL_HA_TEST_SYSTEMD_LOG" ;;
+  start)
+    printf 'start\n' >> "$KEEL_HA_TEST_SYSTEMD_LOG"
+    printf 'active\n' > "$KEEL_HA_TEST_SYSTEMD_STATE"
+    ;;
+esac
+SH
+chmod 0755 "$TMP/fake-systemd/systemctl"
+printf 'activating\n' > "$TMP/systemd.state"
+: > "$TMP/systemd.log"
+if ! (
+  set -a
+  # shellcheck disable=SC1090,SC1091
+  . "$TMP/nodes/primary/env"
+  set +a
+  export PATH="$TMP/fake-systemd:$PATH"
+  export KEEL_HA_SERVICE_MANAGER=systemd
+  export KEEL_HA_TEST_SYSTEMD_STATE="$TMP/systemd.state"
+  export KEEL_HA_TEST_SYSTEMD_LOG="$TMP/systemd.log"
+  sh "$HA_SCRIPT" --node primary fence-local
+) >/dev/null 2>&1; then
+  fail "fence-local failed with a systemd activating unit"
+fi
+[ "$(cat "$TMP/systemd.state")" = "inactive" ] || fail "fence-local did not stop activating systemd unit"
+grep -qx 'stop' "$TMP/systemd.log" || fail "fence-local did not issue systemctl stop for activating unit"
+ok "fencing treats systemd activating units as active and stops them"
+
 # Last: service stop is idempotent and status remains readable.
 run_node standby-cn status >/dev/null
 run_node primary tick

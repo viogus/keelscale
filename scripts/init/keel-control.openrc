@@ -73,6 +73,16 @@ keel_control_valid_extra_args() {
 }
 
 start_pre() {
+    if [ -e /etc/keelscale/ha.env ] || [ -L /etc/keelscale/ha.env ]; then
+        _ha_script=""
+        for _ha_cand in /usr/local/bin/keel-control-ha.sh /usr/local/sbin/keel-control-ha.sh; do
+            if [ -x "${_ha_cand}" ]; then _ha_script="${_ha_cand}"; break; fi
+        done
+        if [ -z "${_ha_script}" ] || ! "${_ha_script}" assert-leader-state >/dev/null 2>&1; then
+            eerror "HA is configured; ${name} may only be started by the active keel-control-ha leader"
+            return 1
+        fi
+    fi
     _manifest_clean=$(keel_control_clean_abs_path "${keel_control_manifest}") || {
         eerror "Refusing unsafe keel_control_manifest '${keel_control_manifest}'"
         return 1

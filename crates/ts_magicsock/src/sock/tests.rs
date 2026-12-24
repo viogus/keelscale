@@ -8010,12 +8010,15 @@ async fn smart_path_cold_start_grace_remembered_score_idle_stop_and_degraded_rel
             .unwrap()
             .is_some()
     );
+    let relay_ws = a
+        .relay_alloc_window_start_for_test(&peer)
+        .expect("relay allocation attempt recorded");
     assert!(
-        !a.wants_relay_standby(&peer, Instant::now() + Duration::from_secs(6)),
+        !a.wants_relay_standby(&peer, relay_ws + Duration::from_secs(6)),
         "RELAY_RESELECT_COOLDOWN (15s) must suppress rapid re-allocation churn at +6s"
     );
     assert!(
-        a.wants_relay_standby(&peer, Instant::now() + Duration::from_secs(16)),
+        a.wants_relay_standby(&peer, relay_ws + Duration::from_secs(16)),
         "past 15s cooldown, still-degraded PeerRelay may try the next relay candidate"
     );
 }
@@ -8052,14 +8055,65 @@ async fn stalled_degraded_relay_slot_respects_reselect_cooldown() {
             .unwrap()
             .is_some()
     );
+    let relay_ws = a
+        .relay_alloc_window_start_for_test(&peer)
+        .expect("relay allocation attempt recorded");
     assert!(
-        !a.wants_relay_standby(&peer, Instant::now() + Duration::from_secs(6)),
+        !a.wants_relay_standby(&peer, relay_ws + Duration::from_secs(6)),
         "stalled degraded recovery must respect RELAY_RESELECT_COOLDOWN at +6s"
     );
     assert!(
-        a.wants_relay_standby(&peer, Instant::now() + Duration::from_secs(16)),
+        a.wants_relay_standby(&peer, relay_ws + Duration::from_secs(16)),
         "stalled degraded recovery may retry after the 15s cooldown"
     );
+}
+
+#[tokio::test]
+async fn stalled_degraded_relay_slot_does_not_bypass_direct_policy_or_cold_start_grace() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(92_001);
+    let peer = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+    while sends.try_recv().is_ok() {}
+
+    let t_after_trust = Instant::now() + crate::TRUST_DURATION + Duration::from_secs(1);
+    let t_stalled = Instant::now() + crate::SESSION_ACTIVE_TIMEOUT + Duration::from_secs(5);
+    {
+        let mut relay = lock(&a.relay_paths);
+        let rp = relay.get_mut(&peer).expect("confirmed relay path");
+        let addr = rp.usable(Instant::now()).unwrap().0;
+        assert!(rp.note_ping_sent([210; 12], addr, t_after_trust));
+        assert!(rp.note_ping_sent([211; 12], addr, t_stalled));
+    }
+
+    let direct_ep: SocketAddr = "198.51.100.48:41641".parse().unwrap();
+    a.set_netmap_endpoints(peer, [direct_ep]);
+    a.note_peer_activity(&peer, t_stalled);
+    // No direct confirmation yet: cold-start grace must still suppress relay allocation even
+    // though an old relay slot is classified as stalled.
+    assert!(
+        !a.wants_relay_standby(&peer, t_stalled + Duration::from_millis(100)),
+        "stalled slot must not bypass cold-start direct grace"
+    );
+    let after_grace =
+        t_stalled + super::relay_alloc::COLD_START_DIRECT_GRACE + Duration::from_millis(50);
+    assert!(
+        a.wants_relay_standby(&peer, after_grace),
+        "past cold-start grace, stalled recovery is allowed"
+    );
+
+    // With a healthy trusted direct path, Auto and DirectFirst must suppress stalled recovery.
+    a.inject_direct_sample_for_test(peer, direct_ep, Duration::from_millis(45), 0);
+    let t_healthy = Instant::now();
+    a.note_peer_activity(&peer, t_healthy);
+    for policy in [crate::PathPolicy::Auto, crate::PathPolicy::DirectFirst] {
+        a.set_path_policy(policy);
+        assert!(
+            !a.wants_relay_standby(&peer, t_healthy + Duration::from_millis(50)),
+            "healthy direct path must win under {policy:?} despite stalled relay slot"
+        );
+    }
 }
 
 #[tokio::test]
@@ -8107,12 +8161,15 @@ async fn smart_path_upgrade_race_when_direct_degraded_and_existing_relay_healthy
             .unwrap()
             .is_some()
     );
+    let relay_ws = a
+        .relay_alloc_window_start_for_test(&peer)
+        .expect("relay allocation attempt recorded");
     assert!(
-        !a.wants_relay_standby(&peer, Instant::now() + Duration::from_secs(6)),
+        !a.wants_relay_standby(&peer, relay_ws + Duration::from_secs(6)),
         "upgrade races must respect RELAY_RESELECT_COOLDOWN"
     );
     assert!(
-        a.wants_relay_standby(&peer, Instant::now() + Duration::from_secs(16)),
+        a.wants_relay_standby(&peer, relay_ws + Duration::from_secs(16)),
         "past cooldown, a still-degraded Direct leg may race a better relay candidate"
     );
 
@@ -8120,7 +8177,7 @@ async fn smart_path_upgrade_race_when_direct_degraded_and_existing_relay_healthy
     // periodic race for a better-ranked transit candidate.
     lock(&a.active_udp_legs).insert(peer, crate::quality::ActiveUdpLeg::PeerRelay);
     assert!(
-        a.wants_relay_standby(&peer, Instant::now() + Duration::from_secs(16)),
+        a.wants_relay_standby(&peer, relay_ws + Duration::from_secs(16)),
         "selected non-degraded relay must still permit periodic better-candidate upgrades"
     );
 }

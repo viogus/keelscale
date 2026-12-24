@@ -1452,10 +1452,27 @@ async fn global_session_table_evicts_oldest_session_instead_of_rejecting_new_pai
     srv.inner
         .handle_control_disco(&mut bind_frame, from_a, None, first_vni, Instant::now())
         .await;
+    let mut bind_frame_b = disco::seal_relay_bind(
+        &first_b,
+        &srv_key.public_key(),
+        RelayHandshakeCommon {
+            vni: first_vni,
+            generation: 1,
+            remote_key: first_a.public_key(),
+            challenge: [0u8; BIND_UDP_RELAY_CHALLENGE_LEN],
+        },
+    )
+    .unwrap();
+    let from_b: SocketAddr = "127.0.0.1:54322".parse().unwrap();
+    srv.inner
+        .handle_control_disco(&mut bind_frame_b, from_b, None, first_vni, Instant::now())
+        .await;
     {
         let st = lock_state(&srv.inner.state);
         assert!(st.disco_boxes.contains_key(&first_a.public_key()));
+        assert!(st.disco_boxes.contains_key(&first_b.public_key()));
         assert!(st.client_ctrl_buckets.contains_key(&first_a.public_key()));
+        assert!(st.client_ctrl_buckets.contains_key(&first_b.public_key()));
     }
     let a = DiscoPrivateKey::random().public_key();
     let b = DiscoPrivateKey::random().public_key();
@@ -1472,14 +1489,16 @@ async fn global_session_table_evicts_oldest_session_instead_of_rejecting_new_pai
             !st.sessions_by_vni.contains_key(&first_vni),
             "oldest session must be the eviction victim"
         );
-        assert!(
-            !st.disco_boxes.contains_key(&first_a.public_key()),
-            "global eviction must prune disco_boxes for removed session keys"
-        );
-        assert!(
-            !st.client_ctrl_buckets.contains_key(&first_a.public_key()),
-            "global eviction must prune client_ctrl_buckets for removed session keys"
-        );
+        for key in [first_a.public_key(), first_b.public_key()] {
+            assert!(
+                !st.disco_boxes.contains_key(&key),
+                "global eviction must prune disco_boxes for both removed session keys"
+            );
+            assert!(
+                !st.client_ctrl_buckets.contains_key(&key),
+                "global eviction must prune client_ctrl_buckets for both removed session keys"
+            );
+        }
         assert!(st.sessions_by_vni.contains_key(&new_ep.vni));
     }
     srv.shutdown().await;
