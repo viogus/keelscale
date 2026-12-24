@@ -65,10 +65,12 @@ where
     let mut exhausted_path = true;
 
     for &octet in util::ip_octets(&addr) {
-        stack
-            .push((node, octet))
-            .ok()
-            .expect("stack fits MAX_DEPTH");
+        if !node.prefix_bitset().is_empty() {
+            stack
+                .push((node, octet))
+                .ok()
+                .expect("stack fits MAX_DEPTH");
+        }
 
         let Some(child) = node.get_child(octet) else {
             exhausted_path = false;
@@ -122,10 +124,12 @@ where
     let mut exhausted_path = true;
 
     for &octet in util::ip_octets(&addr) {
-        iter.stack
-            .push((node, octet))
-            .ok()
-            .expect("stack fits MAX_DEPTH");
+        if !node.prefix_bitset().is_empty() {
+            iter.stack
+                .push((node, octet))
+                .ok()
+                .expect("stack fits MAX_DEPTH");
+        }
 
         let Some(child) = node.get_child(octet) else {
             exhausted_path = false;

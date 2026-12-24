@@ -11,10 +11,12 @@ use ts_bitset::{BitsetDyn, BitsetStatic, dynbitset::DynBitset};
 
 mod cap_lookup;
 mod dst_port;
+mod exact;
 mod port_trie;
 
 use cap_lookup::CapLookup;
 use dst_port::DstMatchLookup;
+use exact::{ExactRuleIndex, is_exact_rule};
 #[doc(inline)]
 pub use port_trie::PortTrie;
 
@@ -48,6 +50,12 @@ pub struct BartFilter {
 
     /// Lookup for ruleset info by name.
     rulesets: BTreeMap<String, RulesetEntry>,
+
+    /// Hash-indexed fast path for fully-specified rules.
+    exact: ExactRuleIndex,
+
+    /// Rule ids that cannot be served by `exact`; the first set bit bounds the fast path.
+    inexact_rules: RuleBitset,
 
     /// Cumulative allocated `u64` words across `srcs` and `ip_protos` bitsets.
     bitset_words: usize,
@@ -156,6 +164,8 @@ impl BartFilter {
             .saturating_add(self.rule_freelist.allocated_words())
             .saturating_add(self.caps.bitset_words())
             .saturating_add(self.dsts.bitset_words())
+            .saturating_add(self.exact.bitset_words())
+            .saturating_add(self.inexact_rules.allocated_words())
     }
 
     /// Insert a ruleset under the given name. If it already exists, its state
@@ -193,6 +203,8 @@ impl BartFilter {
                 .saturating_add(this.rule_freelist.allocated_words())
                 .saturating_add(this.caps.bitset_words())
                 .saturating_add(this.dsts.bitset_words())
+                .saturating_add(this.exact.bitset_words())
+                .saturating_add(this.inexact_rules.allocated_words())
         };
         for rule in &ent.ruleset {
             let rule_id = if let Some(idx) = pop_freelist(&mut self.rule_freelist) {
@@ -205,6 +217,12 @@ impl BartFilter {
 
             ent.rule_ids.set(rule_id);
             self.rules_to_rulesets[rule_id] = shared_name.clone();
+            if is_exact_rule(rule) {
+                self.inexact_rules.clear(rule_id);
+                self.exact.insert_rule(rule_id, rule);
+            } else {
+                self.inexact_rules.set(rule_id);
+            }
 
             for proto in &rule.protos {
                 let entry = self.ip_protos.entry(*proto).or_default();
@@ -299,6 +317,10 @@ impl BartFilter {
 
         let mut word_delta: isize = 0;
         for (rule_id, rule) in entry.rules_and_ids() {
+            self.inexact_rules.clear(rule_id);
+            if is_exact_rule(rule) {
+                self.exact.remove_rule(rule_id, rule);
+            }
             for proto in &rule.protos {
                 let remove = if let Some(rules) = self.ip_protos.get_mut(proto) {
                     let before = rules.allocated_words() as isize;
@@ -423,6 +445,8 @@ impl FilterStorage for BartFilter {
         self.srcs.clear();
         self.dsts.clear();
         self.ip_protos.clear();
+        self.exact.clear();
+        self.inexact_rules.clear_all();
         self.rule_freelist.clear_all();
         self.rules_to_rulesets.clear();
         self.rulesets.clear();
@@ -432,8 +456,18 @@ impl FilterStorage for BartFilter {
     }
 }
 
+impl BartFilter {
+    fn exact_match(&self, info: &PacketInfo) -> Option<RuleId> {
+        let min_inexact = self.inexact_rules.first_set().unwrap_or(usize::MAX);
+        self.exact.match_first(info, min_inexact)
+    }
+}
+
 impl Filter for BartFilter {
     fn match_for(&self, info: &PacketInfo, caps: CapIter) -> Option<&str> {
+        if let Some(rule_id) = self.exact_match(info) {
+            return self.rules_to_rulesets.get(rule_id)?.as_deref();
+        }
         let all_matches = self.lookup(info, caps);
 
         // Grab the first match
@@ -443,6 +477,9 @@ impl Filter for BartFilter {
     }
 
     fn matches(&self, info: &PacketInfo, caps: CapIter) -> bool {
+        if self.exact_match(info).is_some() {
+            return true;
+        }
         let all_matches = self.lookup(info, caps);
 
         !all_matches.is_empty()
