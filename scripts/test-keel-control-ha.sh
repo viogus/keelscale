@@ -465,6 +465,12 @@ ok "lease-expiry fence failure exits hard and demotes persisted state"
   case "$out" in
     *"REJECT source"*) fail "valid SSH source was rejected: $out" ;;
   esac
+  KEEL_HA_SSH_CONNECTION="::FFFF:192.0.2.10 5555 192.0.2.12 22"
+  export KEEL_HA_SSH_CONNECTION
+  out=$(sh "$HA_SCRIPT" --node standby-intl peer release 1 primary 2>/dev/null || true)
+  case "$out" in
+    *"REJECT source"*) fail "normalized uppercase IPv4-mapped SSH source was rejected: $out" ;;
+  esac
   KEEL_HA_SSH_CONNECTION="203.0.113.99 5555 192.0.2.12 22"
   KEEL_HA_ALLOW_SSH_SOURCE_MISMATCH=1
   export KEEL_HA_SSH_CONNECTION KEEL_HA_ALLOW_SSH_SOURCE_MISMATCH

@@ -335,7 +335,8 @@ caller_source_ok() {
   [ -n "$_cso_conn" ] || return 1
   _cso_expected=$(control_ip_for "$_cso_caller" 2>/dev/null || true)
   [ -n "$_cso_expected" ] || return 1
-  _cso_src="${_cso_conn%% *}"
+  _cso_src=$(printf '%s' "${_cso_conn%% *}" | tr 'ABCDEF' 'abcdef')
+  _cso_expected=$(printf '%s' "$_cso_expected" | tr 'ABCDEF' 'abcdef')
   _cso_src="${_cso_src%%%*}"
   _cso_expected="${_cso_expected%%%*}"
   case "$_cso_src" in "::ffff:"*) _cso_src="${_cso_src#::ffff:}" ;; esac
@@ -588,6 +589,7 @@ setup_runtime_paths() {
   [ "$LEASE_SECS" -gt 0 ] || die "KEEL_HA_LEASE_SECS must be >= 1"
   [ "$ELECTION_TIMEOUT_SECS" -gt 0 ] || die "KEEL_HA_ELECTION_TIMEOUT_SECS must be >= 1"
   [ "$ELECTION_BUDGET_SECS" -gt 0 ] || die "KEEL_HA_ELECTION_BUDGET_SECS must be >= 1"
+  [ "$ELECTION_BUDGET_SECS" -ge "$ELECTION_TIMEOUT_SECS" ] || die "KEEL_HA_ELECTION_BUDGET_SECS must be >= KEEL_HA_ELECTION_TIMEOUT_SECS"
   [ "$QUORUM_GRACE_SECS" -gt 0 ] || die "KEEL_HA_QUORUM_GRACE_SECS must be >= 1"
   [ "$SYNC_SECS" -gt 0 ] || die "KEEL_HA_SYNC_SECS must be >= 1"
   [ "$HEALTH_GRACE_SECS" -gt 0 ] || die "KEEL_HA_HEALTH_GRACE_SECS must be >= 1"
@@ -598,8 +600,9 @@ setup_runtime_paths() {
   [ "$QUORUM_GRACE_SECS" -lt "$ELECTION_TIMEOUT_SECS" ] || die "KEEL_HA_QUORUM_GRACE_SECS must be < KEEL_HA_ELECTION_TIMEOUT_SECS"
   _node_hash=$(printf '%s' "$NODE" | cksum | awk '{print $1}')
   ELECTION_TIMEOUT_EFFECTIVE=$((ELECTION_TIMEOUT_SECS + (_node_hash % (ELECTION_JITTER_SECS + 1))))
+  [ "$ELECTION_BUDGET_SECS" -ge "$ELECTION_TIMEOUT_EFFECTIVE" ] || die "KEEL_HA_ELECTION_BUDGET_SECS must be >= effective ELECTION_TIMEOUT (${ELECTION_TIMEOUT_EFFECTIVE}s)"
   if [ $((TICK_SECS + SSH_TIMEOUT_SECS + 3)) -ge "$LEASE_SECS" ] || [ $((TICK_SECS + SSH_TIMEOUT_SECS + 3)) -ge "$ELECTION_TIMEOUT_EFFECTIVE" ]; then
-    warn "HA timing risk: TICK(${TICK_SECS}s)+SSH_TIMEOUT(${SSH_TIMEOUT_SECS}s)+health margin >= LEASE(${LEASE_SECS}s) or ELECTION(${ELECTION_TIMEOUT_EFFECTIVE}s)"
+    warn "HA timing risk: TICK(${TICK_SECS}s)+SSH_TIMEOUT(${SSH_TIMEOUT_SECS}s)+health margin >= LEASE(${LEASE_SECS}s) or ELECTION(${ELECTION_TIMEOUT_EFFECTIVE}s), budget=${ELECTION_BUDGET_SECS}s"
   fi
   REMOTE_SCRIPT="${KEEL_HA_REMOTE_SCRIPT:-/usr/local/bin/keel-control-ha.sh}"
   validate_clean_abs_path "$REMOTE_SCRIPT"
@@ -1065,13 +1068,35 @@ health_check() {
     _hc_rest="${_hu#https://}"
     _hc_hostport="${_hc_rest%%/*}"
     _hc_hostport="${_hc_hostport%%\?*}"
-    _hc_host="${_hc_hostport%%:*}"
+    _hc_hostport="${_hc_hostport%%#*}"
     case "$_hc_hostport" in
-      *:*) _hc_port="${_hc_hostport##*:}" ;;
-      *) _hc_port=443 ;;
+      \[*\]:*)
+        _hc_host="${_hc_hostport#\[}"
+        _hc_host="${_hc_host%%\]*}"
+        _hc_port="${_hc_hostport##*\]:}"
+        ;;
+      \[*\])
+        _hc_host="${_hc_hostport#\[}"
+        _hc_host="${_hc_host%%\]*}"
+        _hc_port=443
+        ;;
+      *:*)
+        _hc_host="${_hc_hostport%:*}"
+        _hc_port="${_hc_hostport##*:}"
+        ;;
+      *)
+        _hc_host="$_hc_hostport"
+        _hc_port=443
+        ;;
     esac
     case "$_hc_port" in ""|*[!0-9]*) warn "invalid KEEL_HA_HEALTH_URL port: $_hu"; return 1 ;; esac
-    if [ "$_hc_host" = "$DOMAIN" ]; then
+    [ "$_hc_port" -ge 1 ] && [ "$_hc_port" -le 65535 ] || { warn "invalid KEEL_HA_HEALTH_URL port: $_hu"; return 1; }
+    [ -n "$_hc_host" ] || { warn "invalid KEEL_HA_HEALTH_URL host: $_hu"; return 1; }
+    _hc_host=$(printf '%s' "$_hc_host" | tr 'ABCDEF' 'abcdef')
+    _hc_host="${_hc_host%.}"
+    _hc_domain=$(printf '%s' "$DOMAIN" | tr 'ABCDEF' 'abcdef')
+    _hc_domain="${_hc_domain%.}"
+    if [ "$_hc_host" = "$_hc_domain" ]; then
       _hc_resolve="${DOMAIN}:${_hc_port}:127.0.0.1"
     fi
     if [ -n "$_hc_resolve" ]; then
@@ -1844,7 +1869,7 @@ peer_sync_receive() {
   if [ -z "$_ps_caller" ] || ! in_word_list "$_ps_caller" "$CLUSTER_HOSTS"; then
     die "unauthorized sync caller: ${_ps_caller:-unset}"
   fi
-  caller_source_ok "$_ps_caller" || die "unauthorized sync source: ${SSH_CONNECTION:-unset}"
+  caller_source_ok "$_ps_caller" || die "unauthorized sync source: ${KEEL_HA_SSH_CONNECTION:-${SSH_CONNECTION:-unset}}"
   # Authenticate caller/leader/term before reading or unpacking attacker data.
   lock_state || { warn "cannot lock state for sync-receive auth"; return 1; }
   load_state
@@ -2816,7 +2841,7 @@ tick_leader() {
     unlock_state
   fi
   if [ "$_tl_still_leader" != "1" ]; then
-    stop_service_and_fence || warn "failed to stop $SERVICE_NAME after leadership change"
+    fence_on_lease_expiry "leadership changed" || die "FATAL: unable to stop $SERVICE_NAME after leadership change"
     return 0
   fi
   if [ $((_tl_now - _tl_lost_start)) -ge "$QUORUM_GRACE_SECS" ]; then
@@ -3009,6 +3034,11 @@ cmd_daemon() {
   fi
   trap '' HUP
   trap 'daemon_cleanup' EXIT INT TERM
+  if [ -n "${KEEL_HA_SSH_HOOK:-}" ]; then
+    warn "KEEL_HA_SSH_HOOK is set; peer SSH source-IP verification is bypassed by the hook transport"
+  elif [ "${KEEL_HA_ALLOW_SSH_SOURCE_MISMATCH:-0}" != "1" ]; then
+    warn "strict SSH source-IP verification is active: peer SSH TCP source must equal each node's configured control IP; set KEEL_HA_ALLOW_SSH_SOURCE_MISMATCH=1 for NAT/bastion/multi-homed/override links"
+  fi
   log "starting HA daemon on $NODE (cluster: $CLUSTER_HOSTS)"
   notify_watchdog
   while :; do
