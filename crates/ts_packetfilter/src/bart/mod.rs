@@ -465,6 +465,9 @@ impl BartFilter {
 
 impl Filter for BartFilter {
     fn match_for(&self, info: &PacketInfo, caps: CapIter) -> Option<&str> {
+        if self.rules_to_rulesets.is_empty() {
+            return None;
+        }
         if let Some(rule_id) = self.exact_match(info) {
             return self.rules_to_rulesets.get(rule_id)?.as_deref();
         }
@@ -477,6 +480,9 @@ impl Filter for BartFilter {
     }
 
     fn matches(&self, info: &PacketInfo, caps: CapIter) -> bool {
+        if self.rules_to_rulesets.is_empty() {
+            return false;
+        }
         if self.exact_match(info).is_some() {
             return true;
         }

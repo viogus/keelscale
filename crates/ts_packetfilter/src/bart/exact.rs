@@ -1,53 +1,45 @@
-//! Hash-indexed fast path for fully-specified rules.
+//! Hash-indexed fast path for rules with fully-specified source addresses.
 //!
-//! A rule whose source prefixes and destination IPs are all single addresses, with
-//! singleton port ranges and port-ful protocols, can be matched with a pair of hash
-//! lookups instead of walking the BART tries. The index is only used to return an early
-//! answer when the matching rule has a lower id than every non-exact rule, preserving
-//! the first-set rule ordering of the general lookup.
+//! A rule whose source prefixes are all single addresses, holds no capabilities, and whose
+//! destination sections can be checked directly (singleton or all-ports ranges for port-ful
+//! protocols) can be matched from a per-source candidate list instead of walking the BART
+//! tries. The index is only used to return an early answer when the matching rule has a lower
+//! id than every non-exact rule, preserving the first-set rule ordering of the general lookup.
 
 use core::net::IpAddr;
+use core::ops::RangeInclusive;
 
+use alloc::vec::Vec;
 use hashbrown::HashMap;
 use hashbrown::hash_map::Entry;
 use ts_bitset::{BitsetDyn, BitsetStatic};
 
-use crate::{IpProto, Rule};
+use crate::{DstMatch, IpProto, PacketInfo, Rule};
 
 use super::RuleBitset;
 
-/// Hash key for an exact destination ip/protocol/port.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct ExactDstKey {
-    proto: IpProto,
-    dst: IpAddr,
-    port: u16,
-}
-
-/// Hash key for an exact destination ip/protocol when the protocol carries no port.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct ExactAnyDstKey {
-    proto: IpProto,
-    dst: IpAddr,
-}
-
-/// Structural accounting for one exact source-map entry (key, bucket, bitset metadata).
+/// Structural accounting for one source-map entry (key, bucket, bitset metadata).
 const SRC_ENTRY_STRUCTURAL_WORDS: usize = 8;
-/// Structural accounting for one exact destination-map entry.
-const DST_ENTRY_STRUCTURAL_WORDS: usize = 12;
+/// Structural accounting for one compiled rule slot.
+const RULE_STRUCTURAL_WORDS: usize = 10;
+/// Structural accounting per protocol in a compiled rule.
+const PROTO_STRUCTURAL_WORDS: usize = 1;
+/// Structural accounting for one destination section in a compiled rule.
+const DST_STRUCTURAL_WORDS: usize = 4;
+/// Structural accounting per destination prefix in a compiled rule.
+const PREFIX_STRUCTURAL_WORDS: usize = 5;
 
 fn is_full_prefix(pfx: &ipnet::IpNet) -> bool {
     let full = if pfx.addr().is_ipv4() { 32 } else { 128 };
     pfx.prefix_len() == full
 }
 
-/// Whether `rule` can be represented by the exact-match hash index.
+/// Whether `rule` can be represented by the source-keyed fast index.
 ///
-/// Rules with capabilities, wildcard/CIDR prefixes, or non-singleton port ranges stay in
-/// the general BART path. Portless protocols are indexed when they can match an exact
-/// destination (ICMP/ICMPv6 ignore ports; other portless protocols need all-ports).
-/// Treating any such rule as inexact is always safe because the fast path falls back
-/// whenever a lower-id inexact rule could match.
+/// Rules with capabilities, wildcard/CIDR source prefixes, or non-singleton/non-all-ports
+/// destination ranges for port-ful protocols stay in the general BART path. Destination
+/// prefixes may be arbitrary CIDRs (including `0.0.0.0/0` / `::/0`): checking them with
+/// `IpNet::contains` is still cheaper than a trie walk when the source is exact.
 pub fn is_exact_rule(rule: &Rule) -> bool {
     if !rule.src.caps.is_empty()
         || rule.src.pfxs.is_empty()
@@ -61,17 +53,18 @@ pub fn is_exact_rule(rule: &Rule) -> bool {
     }
     let any_portful = rule.protos.iter().any(|proto| proto.is_port_ful());
     for dst in &rule.dst {
-        if dst.ips.is_empty() || !dst.ips.iter().all(is_full_prefix) {
+        if dst.ips.is_empty() {
             return false;
         }
+        let single_port = dst.ports.start() == dst.ports.end();
+        let all_ports = *dst.ports.start() == 0 && *dst.ports.end() == u16::MAX;
         if any_portful {
-            if dst.ports.start() != dst.ports.end() {
+            if !single_port && !all_ports {
                 return false;
             }
         } else {
             // Preserve Go's per-protocol port semantics: ICMP/ICMPv6 ignore the port,
             // while other portless protocols only match an all-ports rule.
-            let all_ports = *dst.ports.start() == 0 && *dst.ports.end() == u16::MAX;
             let non_icmp_portless = rule
                 .protos
                 .iter()
@@ -84,21 +77,75 @@ pub fn is_exact_rule(rule: &Rule) -> bool {
     true
 }
 
-/// Whether a portless protocol can match this destination entry. ICMP/ICMPv6 ignore
-/// ports entirely; other portless protocols only match an all-ports rule.
-fn should_index_proto(proto: IpProto, dst: &crate::DstMatch) -> bool {
-    proto.is_port_ful()
-        || proto == IpProto::ICMP
-        || proto == IpProto::ICMPV6
-        || (*dst.ports.start() == 0 && *dst.ports.end() == u16::MAX)
+#[derive(Debug, Clone)]
+struct CompiledDstMatch {
+    ports: RangeInclusive<u16>,
+    ips: Vec<ipnet::IpNet>,
 }
 
-/// Two hash maps from exact source and exact destination keys to matching rule ids.
+impl CompiledDstMatch {
+    #[inline]
+    fn matches(&self, info: &PacketInfo, proto: IpProto) -> bool {
+        let port_ok = if proto.is_port_ful() {
+            self.ports.contains(&info.port)
+        } else if proto == IpProto::ICMP || proto == IpProto::ICMPV6 {
+            true
+        } else {
+            *self.ports.start() == 0 && *self.ports.end() == u16::MAX
+        };
+        port_ok && self.ips.iter().any(|pfx| pfx.contains(&info.dst))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompiledRule {
+    protos: Vec<IpProto>,
+    dst: Vec<CompiledDstMatch>,
+}
+
+impl CompiledRule {
+    fn from_rule(rule: &Rule) -> Self {
+        Self {
+            protos: rule.protos.clone(),
+            dst: rule
+                .dst
+                .iter()
+                .map(|dst: &DstMatch| CompiledDstMatch {
+                    ports: dst.ports.clone(),
+                    ips: dst.ips.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    #[inline]
+    fn matches(&self, info: &PacketInfo) -> bool {
+        self.protos.contains(&info.ip_proto)
+            && self.dst.iter().any(|dst| dst.matches(info, info.ip_proto))
+    }
+
+    fn structural_words(&self) -> usize {
+        RULE_STRUCTURAL_WORDS
+            .saturating_add(self.protos.len().saturating_mul(PROTO_STRUCTURAL_WORDS))
+            .saturating_add(
+                self.dst
+                    .iter()
+                    .map(|dst| {
+                        DST_STRUCTURAL_WORDS
+                            .saturating_add(dst.ips.len().saturating_mul(PREFIX_STRUCTURAL_WORDS))
+                    })
+                    .fold(0usize, usize::saturating_add),
+            )
+    }
+}
+
+/// Per-source candidate map for rules with exact source addresses.
 #[derive(Debug, Clone, Default)]
 pub struct ExactRuleIndex {
+    /// Maps each exact source address to the rule ids that can match from it.
     srcs: HashMap<IpAddr, RuleBitset>,
-    dsts: HashMap<ExactDstKey, RuleBitset>,
-    dsts_any: HashMap<ExactAnyDstKey, RuleBitset>,
+    /// Compiled matcher per rule id; `None` when the slot has no indexed rule.
+    rules: Vec<Option<CompiledRule>>,
     bitset_words: usize,
     structural_words: usize,
 }
@@ -110,24 +157,18 @@ impl ExactRuleIndex {
     }
 
     pub fn insert_rule(&mut self, rule_id: usize, rule: &Rule) {
-        // A single exact ACL commonly carries thousands of /32 sources; grow each map
-        // once rather than paying repeated rehash/reallocation costs during insertion.
-        self.srcs.reserve(rule.src.pfxs.len());
-        let mut portful_dsts = 0;
-        let mut portless_dsts = 0;
-        for dst in &rule.dst {
-            for proto in &rule.protos {
-                if should_index_proto(*proto, dst) {
-                    if proto.is_port_ful() {
-                        portful_dsts += dst.ips.len();
-                    } else {
-                        portless_dsts += dst.ips.len();
-                    }
-                }
-            }
+        let compiled = CompiledRule::from_rule(rule);
+        self.structural_words = self
+            .structural_words
+            .saturating_add(compiled.structural_words());
+        if self.rules.len() <= rule_id {
+            self.rules.resize_with(rule_id + 1, || None);
         }
-        self.dsts.reserve(portful_dsts);
-        self.dsts_any.reserve(portless_dsts);
+        self.rules[rule_id] = Some(compiled);
+
+        // A single exact ACL commonly carries thousands of /32 sources; grow the map once
+        // rather than paying repeated rehash/reallocation costs during insertion.
+        self.srcs.reserve(rule.src.pfxs.len());
         for pfx in &rule.src.pfxs {
             let addr = pfx.addr();
             match self.srcs.entry(addr) {
@@ -148,18 +189,6 @@ impl ExactRuleIndex {
                         .saturating_add(SRC_ENTRY_STRUCTURAL_WORDS);
                     self.bitset_words = self.bitset_words.saturating_add(entry.allocated_words());
                     vacant.insert(entry);
-                }
-            }
-        }
-
-        for dst in &rule.dst {
-            let port = *dst.ports.start();
-            for pfx in &dst.ips {
-                let dst_addr = pfx.addr();
-                for proto in &rule.protos {
-                    if should_index_proto(*proto, dst) {
-                        self.insert_dst(rule_id, *proto, dst_addr, port);
-                    }
                 }
             }
         }
@@ -187,149 +216,44 @@ impl ExactRuleIndex {
             }
         }
 
-        for dst in &rule.dst {
-            let port = *dst.ports.start();
-            for pfx in &dst.ips {
-                let dst_addr = pfx.addr();
-                for proto in &rule.protos {
-                    if should_index_proto(*proto, dst) {
-                        self.remove_dst(rule_id, *proto, dst_addr, port);
-                    }
-                }
-            }
+        if let Some(slot) = self.rules.get_mut(rule_id)
+            && let Some(compiled) = slot.take()
+        {
+            self.structural_words = self
+                .structural_words
+                .saturating_sub(compiled.structural_words());
         }
     }
 
-    fn insert_dst(&mut self, rule_id: usize, proto: IpProto, dst: IpAddr, port: u16) {
-        if proto.is_port_ful() {
-            let key = ExactDstKey { proto, dst, port };
-            match self.dsts.entry(key) {
-                Entry::Occupied(mut occupied) => {
-                    let entry = occupied.get_mut();
-                    let before = entry.allocated_words();
-                    entry.set(rule_id);
-                    self.bitset_words = self
-                        .bitset_words
-                        .saturating_add(entry.allocated_words())
-                        .saturating_sub(before);
-                }
-                Entry::Vacant(vacant) => {
-                    let mut entry = RuleBitset::empty();
-                    entry.set(rule_id);
-                    self.structural_words = self
-                        .structural_words
-                        .saturating_add(DST_ENTRY_STRUCTURAL_WORDS);
-                    self.bitset_words = self.bitset_words.saturating_add(entry.allocated_words());
-                    vacant.insert(entry);
-                }
-            }
-        } else {
-            let key = ExactAnyDstKey { proto, dst };
-            match self.dsts_any.entry(key) {
-                Entry::Occupied(mut occupied) => {
-                    let entry = occupied.get_mut();
-                    let before = entry.allocated_words();
-                    entry.set(rule_id);
-                    self.bitset_words = self
-                        .bitset_words
-                        .saturating_add(entry.allocated_words())
-                        .saturating_sub(before);
-                }
-                Entry::Vacant(vacant) => {
-                    let mut entry = RuleBitset::empty();
-                    entry.set(rule_id);
-                    self.structural_words = self
-                        .structural_words
-                        .saturating_add(DST_ENTRY_STRUCTURAL_WORDS);
-                    self.bitset_words = self.bitset_words.saturating_add(entry.allocated_words());
-                    vacant.insert(entry);
-                }
-            }
-        }
-    }
-
-    fn remove_dst(&mut self, rule_id: usize, proto: IpProto, dst: IpAddr, port: u16) {
-        if proto.is_port_ful() {
-            let key = ExactDstKey { proto, dst, port };
-            let empty = if let Some(entry) = self.dsts.get_mut(&key) {
-                let before = entry.allocated_words();
-                entry.clear(rule_id);
-                self.bitset_words = self
-                    .bitset_words
-                    .saturating_add(entry.allocated_words())
-                    .saturating_sub(before);
-                entry.is_empty()
-            } else {
-                false
-            };
-            if empty {
-                self.dsts.remove(&key);
-                self.structural_words = self
-                    .structural_words
-                    .saturating_sub(DST_ENTRY_STRUCTURAL_WORDS);
-            }
-        } else {
-            let key = ExactAnyDstKey { proto, dst };
-            let empty = if let Some(entry) = self.dsts_any.get_mut(&key) {
-                let before = entry.allocated_words();
-                entry.clear(rule_id);
-                self.bitset_words = self
-                    .bitset_words
-                    .saturating_add(entry.allocated_words())
-                    .saturating_sub(before);
-                entry.is_empty()
-            } else {
-                false
-            };
-            if empty {
-                self.dsts_any.remove(&key);
-                self.structural_words = self
-                    .structural_words
-                    .saturating_sub(DST_ENTRY_STRUCTURAL_WORDS);
-            }
-        }
-    }
-
-    /// Return the first exact-matched rule id if it precedes every inexact rule.
-    pub fn match_first(
-        &self,
-        info: &crate::PacketInfo,
-        min_inexact_rule_id: usize,
-    ) -> Option<usize> {
+    /// Return the first fast-matched rule id if it precedes every inexact rule.
+    pub fn match_first(&self, info: &PacketInfo, min_inexact_rule_id: usize) -> Option<usize> {
         if self.srcs.is_empty() {
             return None;
         }
         let src_matches = self.srcs.get(&info.src)?;
-        let dst_matches = if info.ip_proto.is_port_ful() {
-            self.dsts.get(&ExactDstKey {
-                proto: info.ip_proto,
-                dst: info.dst,
-                port: info.port,
-            })?
-        } else {
-            self.dsts_any.get(&ExactAnyDstKey {
-                proto: info.ip_proto,
-                dst: info.dst,
-            })?
-        };
 
-        // Walk the source candidates in rule-id order and stop at the first one the
-        // destination set also contains. Anything at or above the first inexact rule
-        // needs the general lookup (which can account for caps and lower-id rules).
-        let mut rule_id = src_matches.first_set()?;
-        while rule_id < min_inexact_rule_id {
-            if dst_matches.test(rule_id) {
+        // Walk candidates in rule-id order and return the first one whose compiled matcher
+        // accepts the packet. Anything at or above the first inexact rule needs the general
+        // lookup (which can account for caps and lower-id wildcard-source rules).
+        for rule_id in src_matches.bits() {
+            if rule_id >= min_inexact_rule_id {
+                break;
+            }
+            if self
+                .rules
+                .get(rule_id)
+                .and_then(Option::as_ref)
+                .is_some_and(|rule| rule.matches(info))
+            {
                 return Some(rule_id);
             }
-            rule_id = src_matches.next_set(rule_id + 1)?;
         }
         None
     }
 
     pub fn clear(&mut self) {
         self.srcs.clear();
-        self.dsts.clear();
-        self.dsts_any.clear();
+        self.rules.clear();
         self.bitset_words = 0;
         self.structural_words = 0;
     }
@@ -512,5 +436,41 @@ mod tests {
         assert_eq!(bart.exact_match(&target), Some(0));
         assert!(bart.matches(&target, &mut core::iter::empty()));
         assert!(bart.matches(&target, &mut core::iter::empty()));
+
+        // The other two sample rules have exact source addresses but wildcard ports or a
+        // wildcard destination; they now share the same per-source fast path.
+        let wildcard_port = info("100.64.30.8", "100.64.244.211", 5678);
+        assert_eq!(bart.exact_match(&wildcard_port), Some(1));
+        assert!(bart.matches(&wildcard_port, &mut core::iter::empty()));
+        let wildcard_dst = info("100.64.33.42", "5.6.7.8", 40709);
+        assert_eq!(bart.exact_match(&wildcard_dst), Some(2));
+        assert!(bart.matches(&wildcard_dst, &mut core::iter::empty()));
+    }
+
+    #[test]
+    fn fast_path_walks_candidates_in_rule_order_and_handles_cidr_dst() {
+        let mut bart = BartFilter::default();
+        // Rule 0 has the same exact source but a different destination; rule 1 has a CIDR
+        // destination that matches the probe. The fast path must skip rule 0 and return rule 1.
+        let rule0 = rule_with_cap(false, "100.64.122.188/32", 51394);
+        let rule1 = Rule {
+            src: crate::SrcMatch {
+                pfxs: vec!["100.64.1.77/32".parse().unwrap()],
+                caps: vec![],
+            },
+            protos: vec![IpProto::TCP],
+            dst: vec![crate::DstMatch {
+                ips: vec!["100.64.0.0/10".parse().unwrap()],
+                ports: 51394..=51394,
+            }],
+        };
+        assert!(bart.try_insert_ruleset("r0", vec![rule0], usize::MAX));
+        assert!(bart.try_insert_ruleset("r1", vec![rule1], usize::MAX));
+        let target = info("100.64.1.77", "100.64.122.188", 51394);
+        assert_eq!(bart.exact_match(&target), Some(0));
+
+        let other = info("100.64.1.77", "100.64.122.189", 51394);
+        assert_eq!(bart.exact_match(&other), Some(1));
+        assert!(bart.matches(&other, &mut core::iter::empty()));
     }
 }
