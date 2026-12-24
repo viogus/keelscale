@@ -290,6 +290,27 @@ if (
 fi
 ok "SSH host-key verification fails closed"
 
+mkdir -p "$TMP/badkh"
+chmod 0777 "$TMP/badkh"
+: > "$TMP/badkh/known_hosts"
+chmod 0600 "$TMP/badkh/known_hosts"
+if (
+  set -a
+  # shellcheck disable=SC1090,SC1091
+  . "$TMP/nodes/primary/env"
+  set +a
+  export KEEL_HA_SSH_HOOK=""
+  export FLEET_SSH_KNOWN_HOSTS="$TMP/badkh/known_hosts"
+  sh "$HA_SCRIPT" --node primary status
+) >/dev/null 2>&1; then
+  fail "HA script accepted known_hosts in a group/world-writable directory"
+fi
+ok "SSH known_hosts parent directory must be private"
+
+out=$(KEEL_HA_TEST_CALLER=primary run_node primary peer heartbeat 1 primary 999999999999999999 2>/dev/null || true)
+case "$out" in REJECT*self*) ;; *) fail "node accepted self heartbeat: $out" ;; esac
+ok "heartbeat rejects self-leader claim"
+
 # Last: service stop is idempotent and status remains readable.
 run_node standby-cn status >/dev/null
 run_node primary tick

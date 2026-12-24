@@ -97,6 +97,11 @@ load_fleet_env() {
       *[!A-Za-z0-9./_-]*) die "Invalid characters in FLEET_SSH_KNOWN_HOSTS: $FLEET_SSH_KNOWN_HOSTS" ;;
     esac
     [ -f "$FLEET_SSH_KNOWN_HOSTS" ] && [ ! -L "$FLEET_SSH_KNOWN_HOSTS" ] && [ -r "$FLEET_SSH_KNOWN_HOSTS" ] || die "Unreadable FLEET_SSH_KNOWN_HOSTS file: $FLEET_SSH_KNOWN_HOSTS"
+    [ "$(stat -c %u "$FLEET_SSH_KNOWN_HOSTS" 2>/dev/null || stat -f %u "$FLEET_SSH_KNOWN_HOSTS" 2>/dev/null || true)" = "$(id -u)" ] || die "FLEET_SSH_KNOWN_HOSTS must be owned by uid $(id -u): $FLEET_SSH_KNOWN_HOSTS"
+    _kh_dir=$(dirname "$FLEET_SSH_KNOWN_HOSTS")
+    [ -d "$_kh_dir" ] && [ ! -L "$_kh_dir" ] || die "FLEET_SSH_KNOWN_HOSTS parent must be a real directory: $_kh_dir"
+    [ "$(stat -c %u "$_kh_dir" 2>/dev/null || stat -f %u "$_kh_dir" 2>/dev/null || true)" = "$(id -u)" ] || die "FLEET_SSH_KNOWN_HOSTS parent must be owned by uid $(id -u): $_kh_dir"
+    case "$(ls -ld "$_kh_dir" 2>/dev/null | awk '{print $1}' || true)" in ?????w*|????????w*) die "FLEET_SSH_KNOWN_HOSTS parent must not be group/world writable: $_kh_dir" ;; esac
     SSH_OPTS="-o ConnectTimeout=8 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${FLEET_SSH_KNOWN_HOSTS}"
   elif [ "${KEEL_ALLOW_SSH_TOFU:-0}" = "1" ]; then
     warn "KEEL_ALLOW_SSH_TOFU=1: SSH host-key checking is using TOFU (accept-new)"
@@ -169,9 +174,10 @@ validate_ssh_target() {
       continue
     fi
     case "$_vs_tok" in
-      -p) _vs_want="port" ;;
-      -l) _vs_want="user" ;;
-      -4|-6) ;;
+      -p|-l|-4|-6)
+        [ "$_vs_host_seen" = "0" ] || { [ "$_vs_glob" = "1" ] || set +f; die "SSH options must precede the hostname in '$_vs_raw'"; }
+        case "$_vs_tok" in -p) _vs_want="port" ;; -l) _vs_want="user" ;; esac
+        ;;
       -*) [ "$_vs_glob" = "1" ] || set +f; die "Disallowed SSH option '$_vs_tok' in '$_vs_raw'" ;;
       *)
         [ "$_vs_host_seen" = "0" ] || { [ "$_vs_glob" = "1" ] || set +f; die "Unexpected extra SSH target token '$_vs_tok'"; }
@@ -281,7 +287,29 @@ acquire_failover_lock() {
     if [ -f "$FAILOVER_LOCK_DIR/pid" ] && [ ! -L "$FAILOVER_LOCK_DIR/pid" ]; then
       pid=$(cat "$FAILOVER_LOCK_DIR/pid" 2>/dev/null || true)
       case "$pid" in
-        ''|*[!0-9]*) ;;
+        ''|*[!0-9]*)
+          # A writer may have truncated/created the file and not yet written its PID.
+          sleep 0.5
+          pid=$(cat "$FAILOVER_LOCK_DIR/pid" 2>/dev/null || true)
+          case "$pid" in
+            ''|*[!0-9]*) die "Failover lock has an empty or invalid pid file; refusing to preempt: $FAILOVER_LOCK_DIR" ;;
+          esac
+          ;;
+      esac
+      if kill -0 "$pid" 2>/dev/null; then
+        die "Another hs-failover operation is running (pid $pid, lock $FAILOVER_LOCK_DIR)"
+      fi
+      rm -f "$FAILOVER_LOCK_DIR/pid" 2>/dev/null || true
+      rmdir "$FAILOVER_LOCK_DIR" 2>/dev/null || true
+      attempts=$((attempts + 1))
+      continue
+    fi
+    # Empty directory may be a winner between mkdir and pid write; wait and re-read once.
+    sleep 0.5
+    if [ -f "$FAILOVER_LOCK_DIR/pid" ] && [ ! -L "$FAILOVER_LOCK_DIR/pid" ]; then
+      pid=$(cat "$FAILOVER_LOCK_DIR/pid" 2>/dev/null || true)
+      case "$pid" in
+        ''|*[!0-9]*) die "Failover lock has an empty or invalid pid file; refusing to preempt: $FAILOVER_LOCK_DIR" ;;
         *)
           if kill -0 "$pid" 2>/dev/null; then
             die "Another hs-failover operation is running (pid $pid, lock $FAILOVER_LOCK_DIR)"
@@ -293,22 +321,7 @@ acquire_failover_lock() {
       attempts=$((attempts + 1))
       continue
     fi
-    # Empty directory may be a winner between mkdir and pid write; give it one short grace period.
-    sleep 0.5
-    if [ -f "$FAILOVER_LOCK_DIR/pid" ] && [ ! -L "$FAILOVER_LOCK_DIR/pid" ]; then
-      pid=$(cat "$FAILOVER_LOCK_DIR/pid" 2>/dev/null || true)
-      case "$pid" in
-        ''|*[!0-9]*) ;;
-        *)
-          if kill -0 "$pid" 2>/dev/null; then
-            die "Another hs-failover operation is running (pid $pid, lock $FAILOVER_LOCK_DIR)"
-          fi
-          ;;
-      esac
-    fi
-    rm -f "$FAILOVER_LOCK_DIR/pid" 2>/dev/null || true
-    rmdir "$FAILOVER_LOCK_DIR" 2>/dev/null || true
-    attempts=$((attempts + 1))
+    die "Failover lock directory has no pid file; refusing to preempt: $FAILOVER_LOCK_DIR"
   done
   die "Another hs-failover operation holds the lock: $FAILOVER_LOCK_DIR"
 }
@@ -341,14 +354,29 @@ stop_headscale_verified() {
 restore_primary_pre_failback_db() {
   local host="$1"
   run_root "$host" '
+    restored=absent
     if [ -f /var/lib/headscale/db.sqlite.pre-failback ] && [ ! -L /var/lib/headscale/db.sqlite.pre-failback ]; then
       rm -f /var/lib/headscale/db.sqlite-wal /var/lib/headscale/db.sqlite-shm
       mv -f /var/lib/headscale/db.sqlite.pre-failback /var/lib/headscale/db.sqlite
       chmod 600 /var/lib/headscale/db.sqlite
-      echo restored
-    else
-      echo absent
+      restored=restored
     fi
+    if [ -f /var/lib/headscale/noise_private.key.pre-failback ] && [ ! -L /var/lib/headscale/noise_private.key.pre-failback ]; then
+      mv -f /var/lib/headscale/noise_private.key.pre-failback /var/lib/headscale/noise_private.key
+      chmod 600 /var/lib/headscale/noise_private.key
+      restored=restored
+    fi
+    if [ -d /var/lib/headscale/pre-failback-config ] && [ ! -L /var/lib/headscale/pre-failback-config ]; then
+      rm -rf /etc/headscale/config.yaml /etc/headscale/acl.hujson /etc/headscale/derp.yaml /etc/headscale/policies
+      for item in config.yaml acl.hujson derp.yaml policies; do
+        if [ -e "/var/lib/headscale/pre-failback-config/$item" ]; then
+          cp -Rp "/var/lib/headscale/pre-failback-config/$item" /etc/headscale/
+        fi
+      done
+      rm -rf /var/lib/headscale/pre-failback-config
+      restored=restored
+    fi
+    echo "$restored"
   ' 2>/dev/null
 }
 
@@ -745,6 +773,7 @@ cmd_status() {
   fi
   dig_ip=$(dig +short "$DOMAIN" @1.1.1.1 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//' || true)
   printf '  dig @1.1.1.1: %s\n' "${dig_ip:-timeout/empty}"
+  [ -n "$dig_ip" ] || status_rc=1
 
   log "Control Hosts:"
   probe_host "$PRIMARY_HOST" || status_rc=1
@@ -1192,7 +1221,7 @@ EOF
             rm -rf \"\$existing\"
           fi
         done
-      elif grep -q '^policies/\?$' /var/run/hs-failback-stage/cfg.list 2>/dev/null; then
+      elif grep -Eq \"^policies(/)?\\$\" /var/run/hs-failback-stage/cfg.list 2>/dev/null; then
         rm -rf /etc/headscale/policies
       fi
     fi
@@ -1262,10 +1291,22 @@ EOF
       fi
       sleep 1
     done
+    rm -rf /var/lib/headscale/pre-failback-config /var/lib/headscale/db.sqlite.pre-failback /var/lib/headscale/noise_private.key.pre-failback
+    mkdir -m 0700 /var/lib/headscale/pre-failback-config
+    for item in config.yaml acl.hujson derp.yaml policies; do
+      if [ -e "/etc/headscale/\$item" ] && [ ! -L "/etc/headscale/\$item" ]; then
+        cp -Rp "/etc/headscale/\$item" /var/lib/headscale/pre-failback-config/
+      fi
+    done
     if [ -f /var/lib/headscale/db.sqlite ] && [ ! -L /var/lib/headscale/db.sqlite ]; then
       sqlite3 /var/lib/headscale/db.sqlite \".backup /var/lib/headscale/db.sqlite.pre-failback\"
       chown -h \"\$HS_DB_OWNER\" /var/lib/headscale/db.sqlite.pre-failback
       chmod 600 /var/lib/headscale/db.sqlite.pre-failback
+    fi
+    if [ -f /var/lib/headscale/noise_private.key ] && [ ! -L /var/lib/headscale/noise_private.key ]; then
+      cp -fp /var/lib/headscale/noise_private.key /var/lib/headscale/noise_private.key.pre-failback
+      chown -h \"\$HS_DB_OWNER\" /var/lib/headscale/noise_private.key.pre-failback
+      chmod 600 /var/lib/headscale/noise_private.key.pre-failback
     fi
     [ ! -L /var/lib/headscale/db.sqlite ] && [ ! -d /var/lib/headscale/db.sqlite ]
     TMP_DB=\$(mktemp /var/lib/headscale/.db.sqlite.tmp.XXXXXX)
@@ -1371,6 +1412,7 @@ EOF
       sed -i "s/^# PAUSED_BY_FAILOVER # //" /etc/crontabs/root || { echo "WARN: failed to unpause sync cron" >&2; rc=1; }
     fi
     rm -f /etc/headscale/SYNC_PAUSED || { echo "WARN: failed to clear SYNC_PAUSED" >&2; rc=1; }
+    rm -rf /var/lib/headscale/pre-failback-config /var/lib/headscale/db.sqlite.pre-failback /var/lib/headscale/noise_private.key.pre-failback
     # External standby/DERP sync helper on the control host (optional if sync-derp-keys is invoked directly).
     HS_SYNC_ASSUME_PRIMARY=1 /usr/local/bin/headscale-sync-standby || { echo "WARN: immediate standby sync failed; cron will retry" >&2; rc=1; }
     exit $rc

@@ -39,7 +39,23 @@ with_timeout() {
     gtimeout "$_wt_secs" "$@"
     return $?
   fi
-  "$@"
+  "$@" &
+  _wt_pid=$!
+  _wt_elapsed=0
+  while kill -0 "$_wt_pid" 2>/dev/null; do
+    if [ "$_wt_elapsed" -ge "$_wt_secs" ]; then
+      kill -TERM "$_wt_pid" 2>/dev/null || true
+      sleep 1
+      kill -KILL "$_wt_pid" 2>/dev/null || true
+      wait "$_wt_pid" 2>/dev/null || true
+      return 124
+    fi
+    sleep 1
+    _wt_elapsed=$((_wt_elapsed + 1))
+  done
+  wait "$_wt_pid"
+  _wt_rc=$?
+  return "$_wt_rc"
 }
 
 usage() {
@@ -126,6 +142,7 @@ file_is_trusted_known_hosts() {
   [ "$(file_uid "$_kh")" = "$(id -u)" ] || return 1
   _kd=$(dirname "$_kh")
   [ -d "$_kd" ] && [ ! -L "$_kd" ] || return 1
+  [ "$(file_uid "$_kd")" = "$(id -u)" ] || return 1
   dir_is_not_group_world_writable "$_kd" || return 1
   _km=$(ls -ldL "$_kh" 2>/dev/null | awk '{print $1}' || true)
   case "$_km" in
@@ -260,6 +277,20 @@ in_word_list() {
 
 probe_field() {
   printf '%s\n' "$1" | awk -v k="$2" '{ for (i = 1; i <= NF; i++) { split($i, a, "="); if (a[1] == k) { print a[2]; exit } } }'
+}
+
+parse_reply_term() {
+  case "$1" in
+    *"term="*)
+      _prt="${1##*term=}"
+      _prt="${_prt%% *}"
+      case "$_prt" in ""|*[!0-9]*) return 1 ;; esac
+      [ "${#_prt}" -le 18 ] || return 1
+      printf '%s\n' "$_prt"
+      return 0
+      ;;
+  esac
+  return 1
 }
 
 ssh_target_for() {
@@ -1152,7 +1183,7 @@ schedule_dns_refresh() {
       ""|*[!0-9]*) _sd_pid="" ;;
     esac
     if [ -z "$_sd_pid" ]; then
-      sleep 0.2 2>/dev/null || sleep 1
+      sleep 1
       _sd_pid=$(cat "$_sd_lock/pid" 2>/dev/null || true)
       case "$_sd_pid" in
         ""|*[!0-9]*) _sd_pid="" ;;
@@ -1161,14 +1192,15 @@ schedule_dns_refresh() {
     if [ -n "$_sd_pid" ] && kill -0 "$_sd_pid" 2>/dev/null; then
       return 0
     fi
-    if [ -n "$_sd_pid" ] || ! find "$_sd_lock" -prune -mmin +5 2>/dev/null | grep -q .; then
-      return 0
-    fi
     rm -rf "$_sd_lock" 2>/dev/null || true
-    mkdir -m 0700 "$_sd_lock" 2>/dev/null || return 0
+    mkdir -m 0700 "$_sd_lock" 2>/dev/null || return 1
   fi
   (
-    printf '%s\n' "$$" > "$_sd_lock/pid" 2>/dev/null || true
+    _sd_wait=0
+    while [ ! -s "$_sd_lock/pid" ] && [ "$_sd_wait" -lt 50 ]; do
+      sleep 0.1 2>/dev/null || sleep 1
+      _sd_wait=$((_sd_wait + 1))
+    done
     _sd_rc=0
     ensure_dns_points_to_self "$_sd_term" || _sd_rc=$?
     if [ "$_sd_rc" -ne 0 ] && lock_state; then
@@ -1182,6 +1214,13 @@ schedule_dns_refresh() {
     rm -rf "$_sd_lock" 2>/dev/null || true
     exit "$_sd_rc"
   ) &
+  _sd_worker=$!
+  printf '%s\n' "$_sd_worker" > "$_sd_lock/pid" 2>/dev/null || {
+    kill "$_sd_worker" 2>/dev/null || true
+    wait "$_sd_worker" 2>/dev/null || true
+    rm -rf "$_sd_lock" 2>/dev/null || true
+    return 1
+  }
   return 0
 }
 
@@ -1261,21 +1300,20 @@ peer_probe() {
 }
 
 # A leader heartbeat is accepted for a new/different leader only when it proves
-# a majority of the cluster voted for that leader in the claimed term. The
-# sender's own vote counts once; every other peer is probed over SSH and its
-# persisted term/vote state is checked. A single node therefore cannot fence a
-# legitimate leader or claim quorum without winning an election.
+# a majority of the current cluster persisted a vote/leadership for that leader
+# in the claimed term. Never assume the sender's own vote and probe every peer,
+# including the claimed leader: a node must present real persisted state (its
+# own vote record or itself as leader in that term) to count.
 heartbeat_has_quorum_proof() {
   _hq_term="$1"
   _hq_leader="$2"
   _hq_local_vote="${3:-0}"
-  _hq_votes=1
+  _hq_votes=0
   if [ "$_hq_local_vote" = "1" ]; then
-    _hq_votes=$((_hq_votes + 1))
+    _hq_votes=1
   fi
   for _hq_peer in $CLUSTER_HOSTS; do
     [ "$_hq_peer" = "$NODE" ] && continue
-    [ "$_hq_peer" = "$_hq_leader" ] && continue
     _hq_out=""
     _hq_out=$(peer_call "$_hq_peer" probe 2>/dev/null) || continue
     _hq_rt=$(probe_field "$_hq_out" term)
@@ -1283,10 +1321,10 @@ heartbeat_has_quorum_proof() {
     _hq_vt=$(probe_field "$_hq_out" voted_term)
     _hq_vf=$(probe_field "$_hq_out" voted_for)
     case "$_hq_rt" in ""|*[!0-9]*) continue ;; esac
-    if [ "$_hq_rt" -ge "$_hq_term" ]; then
-      if [ "$_hq_rl" = "$_hq_leader" ] || { [ "$_hq_vt" = "$_hq_term" ] && [ "$_hq_vf" = "$_hq_leader" ]; }; then
-        _hq_votes=$((_hq_votes + 1))
-      fi
+    if [ "$_hq_vt" = "$_hq_term" ] && [ "$_hq_vf" = "$_hq_leader" ]; then
+      _hq_votes=$((_hq_votes + 1))
+    elif [ "$_hq_peer" = "$_hq_leader" ] && [ "$_hq_rt" -ge "$_hq_term" ] && [ "$_hq_rl" = "$_hq_leader" ]; then
+      _hq_votes=$((_hq_votes + 1))
     fi
     if [ "$_hq_votes" -ge "$MAJORITY" ]; then
       return 0
@@ -1299,8 +1337,10 @@ peer_heartbeat() {
   [ "$#" -eq 3 ] || die "peer heartbeat requires term leader lease_until"
   _ph_term="$1" _ph_leader="$2" _ph_lease="$3"
   [ "${KEEL_HA_CALLER:-}" = "$_ph_leader" ] || { printf 'REJECT caller\n'; return 1; }
+  [ "$_ph_leader" != "$NODE" ] || { printf 'REJECT self\n'; return 1; }
   case "$_ph_term" in ""|*[!0-9]*) die "invalid heartbeat term" ;; esac
   case "$_ph_lease" in ""|*[!0-9]*) die "invalid heartbeat lease" ;; esac
+  [ "${#_ph_term}" -le 18 ] && [ "${#_ph_lease}" -le 18 ] || die "oversized heartbeat term or lease"
   in_word_list "$_ph_leader" "$CLUSTER_HOSTS" || die "unknown heartbeat leader: $_ph_leader"
   lock_state || { printf 'REJECT busy\n'; return 1; }
   load_state
@@ -1342,27 +1382,17 @@ peer_heartbeat() {
     fi
   fi
   _ph_fence=0
+  if ! stop_service_and_fence; then
+    unlock_state
+    printf 'REJECT fence_failed\n'
+    return 1
+  fi
+  HA_ROLE="follower"
   if [ "$_ph_term" -gt "$HA_TERM" ]; then
-    if [ "$HA_ROLE" = "leader" ] && [ "$_ph_leader" != "$NODE" ]; then
-      if ! stop_service_and_fence; then
-        unlock_state
-        printf 'REJECT fence_failed\n'
-        return 1
-      fi
-      _ph_fence=1
-    fi
     HA_TERM="$_ph_term"
     HA_VOTED_TERM="$_ph_term"
     HA_VOTED_FOR="$_ph_leader"
   else
-    if [ "$HA_ROLE" = "leader" ] && [ "$_ph_leader" != "$NODE" ]; then
-      if ! stop_service_and_fence; then
-        unlock_state
-        printf 'REJECT fence_failed\n'
-        return 1
-      fi
-      _ph_fence=1
-    fi
     HA_VOTED_TERM="$_ph_term"
     HA_VOTED_FOR="$_ph_leader"
   fi
@@ -1370,10 +1400,7 @@ peer_heartbeat() {
   HA_LEASE_UNTIL=$((_ph_now + LEASE_SECS))
   HA_LAST_HEARTBEAT="$_ph_now"
   HA_QUORUM_LOST_SINCE=0
-  if [ "$_ph_fence" = "1" ]; then
-    HA_ROLE="follower"
-    warn "stepped down to follower after heartbeat from $_ph_leader"
-  fi
+  warn "fenced local service and accepted heartbeat from $_ph_leader"
   save_state
   unlock_state
   printf 'OK term=%s leader=%s lease_until=%s\n' "$HA_TERM" "$HA_LEADER" "$HA_LEASE_UNTIL"
@@ -1403,6 +1430,12 @@ peer_vote() {
   fi
   if [ "$_pv_term" -eq "$HA_TERM" ]; then
     if [ "$HA_VOTED_TERM" -eq "$_pv_term" ] && [ "$HA_VOTED_FOR" = "$_pv_cand" ]; then
+      if ! stop_service_and_fence; then
+        unlock_state
+        printf 'DENY fence_failed\n'
+        return 1
+      fi
+      HA_ROLE="follower"
       HA_LAST_HEARTBEAT="$_pv_now"
       save_state
       _pv_out="GRANT term=$_pv_term candidate=$_pv_cand"
@@ -1425,6 +1458,12 @@ peer_vote() {
       printf 'DENY leader=%s\n' "$HA_LEADER"
       return 1
     fi
+    if ! stop_service_and_fence; then
+      unlock_state
+      printf 'DENY fence_failed\n'
+      return 1
+    fi
+    HA_ROLE="follower"
     HA_VOTED_TERM="$_pv_term"
     HA_VOTED_FOR="$_pv_cand"
     HA_LAST_HEARTBEAT="$_pv_now"
@@ -1453,6 +1492,11 @@ peer_vote() {
       printf 'DENY fence_failed\n'
       return 1
     fi
+  fi
+  if ! stop_service_and_fence; then
+    unlock_state
+    printf 'DENY fence_failed\n'
+    return 1
   fi
   HA_TERM="$_pv_term"
   HA_VOTED_TERM="$_pv_term"
@@ -1505,12 +1549,43 @@ peer_sync_receive() {
   case "$_ps_term" in ""|*[!0-9]*) die "invalid sync term" ;; esac
   [ "${#_ps_epoch_arg}" -le 18 ] && [ "${#_ps_term}" -le 18 ] || die "oversized sync epoch or term"
   _ps_caller="${KEEL_HA_CALLER:-}"
-  [ -n "$_ps_caller" ] && in_word_list "$_ps_caller" "$CLUSTER_HOSTS"     || die "unauthorized sync caller: ${_ps_caller:-unset}"
+  if [ -z "$_ps_caller" ] || ! in_word_list "$_ps_caller" "$CLUSTER_HOSTS"; then
+    die "unauthorized sync caller: ${_ps_caller:-unset}"
+  fi
+  # Authenticate caller/leader/term before reading or unpacking attacker data.
+  lock_state || { warn "cannot lock state for sync-receive auth"; return 1; }
+  load_state
+  if [ "$HA_LEADER" != "$_ps_caller" ] || [ "$HA_TERM" -ne "$_ps_term" ]; then
+    warn "refusing sync from non-leader $_ps_caller term=$_ps_term (local leader=${HA_LEADER:--} term=$HA_TERM)"
+    unlock_state
+    return 1
+  fi
+  if [ "$_ps_epoch_arg" -lt "$HA_STATE_EPOCH" ]; then
+    warn "refusing stale state sync epoch=$_ps_epoch_arg local_epoch=$HA_STATE_EPOCH"
+    unlock_state
+    return 1
+  fi
+  unlock_state
   mkdir -p "$KEEL_HA_STATE_DIR"
   _ps_stage=$(mktemp -d "$KEEL_HA_STATE_DIR/sync.XXXXXX")
   _ps_archive=$(mktemp "$KEEL_HA_STATE_DIR/sync-archive.XXXXXX")
   _ps_list="$_ps_stage/.members"
   _ps_cleanup() { rm -rf "$_ps_stage" "$_ps_archive" 2>/dev/null || true; }
+  _ps_restore_bak() {
+    for _ps_pair in "manifest:$KEEL_HA_MANIFEST" "noise-key:$KEEL_HA_NOISE_KEY" "state:$KEEL_HA_CONTROL_STATE_FILE"; do
+      _ps_name="${_ps_pair%%:*}"
+      _ps_dst="${_ps_pair#*:}"
+      if [ -f "$_ps_bak/existing.$_ps_name" ]; then
+        cp -p "$_ps_bak/$_ps_name" "$_ps_dst" 2>/dev/null || warn "failed to restore prior $_ps_name"
+      elif [ -f "$_ps_bak/installed.$_ps_name" ]; then
+        rm -f "$_ps_dst" 2>/dev/null || true
+      fi
+      fsync_path "$_ps_dst" file >/dev/null 2>&1 || true
+    done
+    fsync_path "$(dirname "$KEEL_HA_MANIFEST")" dir >/dev/null 2>&1 || true
+    fsync_path "$(dirname "$KEEL_HA_NOISE_KEY")" dir >/dev/null 2>&1 || true
+    fsync_path "$(dirname "$KEEL_HA_CONTROL_STATE_FILE")" dir >/dev/null 2>&1 || true
+  }
   trap _ps_cleanup EXIT HUP INT TERM
   if ! dd of="$_ps_archive" bs=65536 count=256 2>/dev/null; then
     warn "failed to read sync archive"
@@ -1569,11 +1644,13 @@ peer_sync_receive() {
   _ps_version_norm=$(tr -d '\r\n' < "$_ps_stage/version")
   [ "$_ps_version_norm" = "$_ps_epoch_arg" ] || { warn "sync version/file epoch mismatch"; return 1; }
   if [ -f "$_ps_stage/state" ]; then
-    if command -v python3 >/dev/null 2>&1; then
-      if ! python3 -c 'import json,sys; json.load(open(sys.argv[1], "r", encoding="utf-8"))' "$_ps_stage/state" >/dev/null 2>&1; then
-        warn "invalid control state JSON in sync archive"
-        return 1
-      fi
+    if ! command -v python3 >/dev/null 2>&1; then
+      warn "cannot validate control state JSON: python3 unavailable"
+      return 1
+    fi
+    if ! python3 -c 'import json,sys; json.load(open(sys.argv[1], "r", encoding="utf-8"))' "$_ps_stage/state" >/dev/null 2>&1; then
+      warn "invalid control state JSON in sync archive"
+      return 1
     fi
   fi
   _ps_actual=""
@@ -1677,24 +1754,27 @@ $_ps_name:$(local_sha256 "$_ps_file")"
   done
   if [ "$_ps_ok" != "1" ]; then
     warn "failed to install sync archive; restoring prior files"
-    for _ps_pair in "manifest:$KEEL_HA_MANIFEST" "noise-key:$KEEL_HA_NOISE_KEY" "state:$KEEL_HA_CONTROL_STATE_FILE"; do
-      _ps_name="${_ps_pair%%:*}"
-      _ps_dst="${_ps_pair#*:}"
-      if [ -f "$_ps_bak/existing.$_ps_name" ]; then
-        cp -p "$_ps_bak/$_ps_name" "$_ps_dst" 2>/dev/null || true
-      elif [ -f "$_ps_bak/installed.$_ps_name" ]; then
-        rm -f "$_ps_dst" 2>/dev/null || true
-      fi
-    done
+    _ps_restore_bak
     rm -rf "$_ps_bak" 2>/dev/null || true
     unlock_state
     return 1
   fi
   fsync_path "$(dirname "$KEEL_HA_MANIFEST")" dir >/dev/null 2>&1 || true
   fsync_path "$(dirname "$KEEL_HA_NOISE_KEY")" dir >/dev/null 2>&1 || true
+  fsync_path "$(dirname "$KEEL_HA_CONTROL_STATE_FILE")" dir >/dev/null 2>&1 || true
+  _ps_old_epoch="$HA_STATE_EPOCH"
+  _ps_old_digest="$HA_STATE_DIGEST"
   HA_STATE_EPOCH="$_ps_epoch_arg"
   HA_STATE_DIGEST="$_ps_content_hash"
-  save_state
+  if ! save_state; then
+    warn "failed to persist HA state after sync; restoring prior files"
+    HA_STATE_EPOCH="$_ps_old_epoch"
+    HA_STATE_DIGEST="$_ps_old_digest"
+    _ps_restore_bak
+    rm -rf "$_ps_bak" 2>/dev/null || true
+    unlock_state
+    return 1
+  fi
   unlock_state
   rm -rf "$_ps_bak" 2>/dev/null || true
   printf 'SYNCED %s\n' "$_ps_actual_hash"
@@ -1741,7 +1821,12 @@ sync_state() {
       ;;
     *) warn "invalid local noise key format"; _ss_cleanup; return 1 ;;
   esac
-  if [ -f "$_ss_stage/state" ] && command -v python3 >/dev/null 2>&1; then
+  if [ -f "$_ss_stage/state" ]; then
+    if ! command -v python3 >/dev/null 2>&1; then
+      warn "refusing control state snapshot: python3 unavailable"
+      _ss_cleanup
+      return 1
+    fi
     if ! python3 -c 'import json,sys; json.load(open(sys.argv[1], "r", encoding="utf-8"))' "$_ss_stage/state" >/dev/null 2>&1; then
       warn "refusing invalid control state snapshot"
       _ss_cleanup
@@ -1830,7 +1915,7 @@ schedule_sync_refresh() {
       ""|*[!0-9]*) _sy_pid="" ;;
     esac
     if [ -z "$_sy_pid" ]; then
-      sleep 0.2 2>/dev/null || sleep 1
+      sleep 1
       _sy_pid=$(cat "$_sy_lock/pid" 2>/dev/null || true)
       case "$_sy_pid" in
         ""|*[!0-9]*) _sy_pid="" ;;
@@ -1839,14 +1924,15 @@ schedule_sync_refresh() {
     if [ -n "$_sy_pid" ] && kill -0 "$_sy_pid" 2>/dev/null; then
       return 0
     fi
-    if [ -n "$_sy_pid" ] || ! find "$_sy_lock" -prune -mmin +5 2>/dev/null | grep -q .; then
-      return 0
-    fi
     rm -rf "$_sy_lock" 2>/dev/null || true
     mkdir -m 0700 "$_sy_lock" 2>/dev/null || return 1
   fi
   (
-    printf '%s\n' "$$" > "$_sy_lock/pid" 2>/dev/null || true
+    _sy_wait=0
+    while [ ! -s "$_sy_lock/pid" ] && [ "$_sy_wait" -lt 50 ]; do
+      sleep 0.1 2>/dev/null || sleep 1
+      _sy_wait=$((_sy_wait + 1))
+    done
     _sy_rc=0
     sync_state "$_sy_term" || _sy_rc=$?
     if [ "$_sy_rc" -ne 0 ] && lock_state; then
@@ -1860,6 +1946,13 @@ schedule_sync_refresh() {
     rm -rf "$_sy_lock" 2>/dev/null || true
     exit "$_sy_rc"
   ) &
+  _sy_worker=$!
+  printf '%s\n' "$_sy_worker" > "$_sy_lock/pid" 2>/dev/null || {
+    kill "$_sy_worker" 2>/dev/null || true
+    wait "$_sy_worker" 2>/dev/null || true
+    rm -rf "$_sy_lock" 2>/dev/null || true
+    return 1
+  }
   return 0
 }
 
@@ -1941,18 +2034,39 @@ attempt_election() {
   unlock_state
 
   _ae_votes=1
+  _ae_higher=""
   for _ae_peer in $CLUSTER_HOSTS; do
     [ "$_ae_peer" = "$NODE" ] && continue
     _ae_out=""
-    if _ae_out=$(peer_call "$_ae_peer" vote "$_ae_term" "$NODE" "$_ae_epoch" 2>/dev/null); then
+    _ae_rc=0
+    _ae_out=$(peer_call "$_ae_peer" vote "$_ae_term" "$NODE" "$_ae_epoch" 2>/dev/null) || _ae_rc=$?
+    if [ "$_ae_rc" -eq 0 ]; then
       case "$_ae_out" in
         GRANT*) _ae_votes=$((_ae_votes + 1)) ;;
         *) warn "vote denied by $_ae_peer: $_ae_out" ;;
       esac
     else
-      warn "vote request to $_ae_peer failed"
+      warn "vote request to $_ae_peer failed: ${_ae_out:-no response}"
+    fi
+    if _ae_rt=$(parse_reply_term "$_ae_out" 2>/dev/null); then
+      [ "$_ae_rt" -gt "$_ae_term" ] && _ae_higher="$_ae_rt"
     fi
   done
+  if [ -n "$_ae_higher" ]; then
+    warn "election term $_ae_term aborted by higher term $_ae_higher"
+    if lock_state; then
+      load_state
+      if [ "$HA_ROLE" = "candidate" ] && [ "$HA_TERM" = "$_ae_term" ]; then
+        HA_ROLE="follower"
+        HA_LEADER=""
+        HA_LEASE_UNTIL=0
+        [ "$HA_TERM" -lt "$_ae_higher" ] && HA_TERM="$_ae_higher"
+        save_state
+      fi
+      unlock_state
+    fi
+    return 1
+  fi
   if [ "$_ae_votes" -lt "$MAJORITY" ]; then
     log "election term $_ae_term failed (votes=$_ae_votes)"
     if lock_state; then
@@ -1982,22 +2096,12 @@ attempt_election() {
   for _ae_peer in $CLUSTER_HOSTS; do
     [ "$_ae_peer" = "$NODE" ] && continue
     _ae_out=""
-    if _ae_out=$(peer_call "$_ae_peer" heartbeat "$_ae_term" "$NODE" "$_ae_lease2" 2>/dev/null); then
-      case "$_ae_out" in
-        OK*) _ae_accepted=$((_ae_accepted + 1)) ;;
-        *)
-          case "$_ae_out" in
-            *"term="*)
-              _ae_rt="${_ae_out##*term=}"
-              _ae_rt="${_ae_rt%% *}"
-              case "$_ae_rt" in
-                ""|*[!0-9]*) ;;
-                *) [ "$_ae_rt" -gt "$_ae_term" ] && _ae_higher="$_ae_rt" ;;
-              esac
-              ;;
-          esac
-          ;;
-      esac
+    _ae_out=$(peer_call "$_ae_peer" heartbeat "$_ae_term" "$NODE" "$_ae_lease2" 2>/dev/null) || true
+    case "$_ae_out" in
+      OK*) _ae_accepted=$((_ae_accepted + 1)) ;;
+    esac
+    if _ae_rt=$(parse_reply_term "$_ae_out" 2>/dev/null); then
+      [ "$_ae_rt" -gt "$_ae_term" ] && _ae_higher="$_ae_rt"
     fi
   done
   if [ -n "$_ae_higher" ] || [ "$_ae_accepted" -lt "$MAJORITY" ]; then
@@ -2038,14 +2142,20 @@ attempt_election() {
 
   if ! dns_and_service_after_win "$_ae_term"; then
     warn "promotion of $NODE failed health check; fencing"
-    fence_self "promotion health check failed"
-    release_peers "$_ae_term" "$NODE"
+    if fence_self "promotion health check failed"; then
+      release_peers "$_ae_term" "$NODE"
+    else
+      warn "not releasing peers because local fence failed"
+    fi
     return 1
   fi
   if ! is_leader_for_term "$_ae_term"; then
     warn "state changed during promotion after service start; fencing"
-    stop_service_and_fence || warn "failed to stop $SERVICE_NAME after leadership change"
-    release_peers "$_ae_term" "$NODE"
+    if stop_service_and_fence; then
+      release_peers "$_ae_term" "$NODE"
+    else
+      warn "failed to stop $SERVICE_NAME after leadership change; not releasing peers"
+    fi
     return 1
   fi
 
@@ -2206,8 +2316,11 @@ tick_leader() {
     if [ "$_tl_healthy" != "1" ]; then
       if [ "$_tl_unhealthy_since" -eq 0 ] || [ $((_tl_now - _tl_unhealthy_since)) -ge "$HEALTH_GRACE_SECS" ]; then
         warn "$SERVICE_NAME unhealthy for ${HEALTH_GRACE_SECS}s; resigning"
-        release_peers "$_tl_term" "$NODE"
-        fence_self "health check failed"
+        if fence_self "health check failed"; then
+          release_peers "$_tl_term" "$NODE"
+        else
+          warn "not releasing peers because local fence failed"
+        fi
         return 0
       fi
       return 0
@@ -2305,7 +2418,10 @@ tick() {
   fi
 
   if [ -n "$HA_LEADER" ] && [ "$_tk_now" -lt "$HA_LEASE_UNTIL" ]; then
-    stop_service_and_fence || warn "standby could not stop $SERVICE_NAME"
+    if ! stop_service_and_fence; then
+      warn "standby could not stop $SERVICE_NAME; refusing to serve/election"
+      return 0
+    fi
     if [ "$HA_ROLE" != "follower" ]; then
       if lock_state; then
         load_state
@@ -2317,7 +2433,10 @@ tick() {
   fi
 
   # No live leader lease: a standby must never keep keel-control running.
-  stop_service_and_fence || warn "standby could not stop $SERVICE_NAME"
+  if ! stop_service_and_fence; then
+    warn "standby could not stop $SERVICE_NAME; refusing election"
+    return 0
+  fi
   if [ "$HA_LAST_HEARTBEAT" -eq 0 ]; then
     if lock_state; then
       load_state
@@ -2338,7 +2457,8 @@ tick() {
 }
 
 daemon_cleanup() {
-  fence_self "daemon stopping"
+  trap - EXIT INT TERM HUP
+  fence_self "daemon stopping" || true
   exit 0
 }
 
@@ -2362,7 +2482,7 @@ cmd_daemon() {
     HA_ASYNC_SYNC=1
   fi
   trap '' HUP
-  trap 'daemon_cleanup' INT TERM
+  trap 'daemon_cleanup' EXIT INT TERM
   log "starting HA daemon on $NODE (cluster: $CLUSTER_HOSTS)"
   while :; do
     tick || warn "tick failed"

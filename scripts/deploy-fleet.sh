@@ -196,6 +196,11 @@ if [ -n "${FLEET_SSH_KNOWN_HOSTS:-}" ]; then
   esac
   [ -f "$FLEET_SSH_KNOWN_HOSTS" ] && [ -r "$FLEET_SSH_KNOWN_HOSTS" ] || die "Unreadable FLEET_SSH_KNOWN_HOSTS file: $FLEET_SSH_KNOWN_HOSTS"
   [ ! -L "$FLEET_SSH_KNOWN_HOSTS" ] || die "FLEET_SSH_KNOWN_HOSTS must not be a symlink: $FLEET_SSH_KNOWN_HOSTS"
+  [ "$(stat -c %u "$FLEET_SSH_KNOWN_HOSTS" 2>/dev/null || stat -f %u "$FLEET_SSH_KNOWN_HOSTS" 2>/dev/null || true)" = "$(id -u)" ] || die "FLEET_SSH_KNOWN_HOSTS must be owned by uid $(id -u): $FLEET_SSH_KNOWN_HOSTS"
+  _kh_dir=$(dirname "$FLEET_SSH_KNOWN_HOSTS")
+  [ -d "$_kh_dir" ] && [ ! -L "$_kh_dir" ] || die "FLEET_SSH_KNOWN_HOSTS parent must be a real directory: $_kh_dir"
+  [ "$(stat -c %u "$_kh_dir" 2>/dev/null || stat -f %u "$_kh_dir" 2>/dev/null || true)" = "$(id -u)" ] || die "FLEET_SSH_KNOWN_HOSTS parent must be owned by uid $(id -u): $_kh_dir"
+  case "$(ls -ld "$_kh_dir" 2>/dev/null | awk '{print $1}' || true)" in ?????w*|????????w*) die "FLEET_SSH_KNOWN_HOSTS parent must not be group/world writable: $_kh_dir" ;; esac
   SSH_OPTS="-o ConnectTimeout=10 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${FLEET_SSH_KNOWN_HOSTS}"
 elif [ "${KEEL_ALLOW_SSH_TOFU:-0}" = "1" ]; then
   warn "KEEL_ALLOW_SSH_TOFU=1: SSH host-key checking is using TOFU (accept-new)"
@@ -383,9 +388,10 @@ validate_ssh_target() {
       continue
     fi
     case "$_vs_tok" in
-      -p) _vs_want="port" ;;
-      -l) _vs_want="user" ;;
-      -4|-6) ;;
+      -p|-l|-4|-6)
+        [ "$_vs_host_seen" = "0" ] || { [ "$_vs_glob" = "1" ] || set +f; die "SSH options must precede the hostname in '$_vs_raw'"; }
+        case "$_vs_tok" in -p) _vs_want="port" ;; -l) _vs_want="user" ;; esac
+        ;;
       -*) [ "$_vs_glob" = "1" ] || set +f; die "Disallowed SSH option '$_vs_tok' in '$_vs_raw'" ;;
       *)
         [ "$_vs_host_seen" = "0" ] || { [ "$_vs_glob" = "1" ] || set +f; die "Unexpected extra SSH target token '$_vs_tok'"; }
@@ -1255,7 +1261,7 @@ deploy_one() {
         fi
         exit 75
       fi
-      printf '%s\\n' \"$rb_token\" > \"\$RB/owner\" || exit 1
+      printf \"%s\\n\" \"$rb_token\" > \"\$RB/owner\" || exit 1
       if [ -f /usr/local/bin/keelscaled ] && [ ! -L /usr/local/bin/keelscaled ]; then cp -fp /usr/local/bin/keelscaled \"\$RB/keelscaled\" || exit 1; else : > \"\$RB/keelscaled.absent\" || exit 1; fi
       if [ -f /etc/init.d/keelscaled ] && [ ! -L /etc/init.d/keelscaled ]; then cp -fp /etc/init.d/keelscaled \"\$RB/init\" || exit 1; else : > \"\$RB/init.absent\" || exit 1; fi
       if [ -f /usr/local/sbin/keelscale-switch.sh ] && [ ! -L /usr/local/sbin/keelscale-switch.sh ]; then cp -fp /usr/local/sbin/keelscale-switch.sh \"\$RB/switch\" || exit 1; else : > \"\$RB/switch.absent\" || exit 1; fi
@@ -1621,7 +1627,7 @@ deploy_one() {
       fi
       exit 75
     fi
-    printf '%s\\n' \"$rb_token\" > \"\$RB/owner\" || exit 1
+    printf \"%s\\n\" \"$rb_token\" > \"\$RB/owner\" || exit 1
     if [ -f \"$init_dst\" ] && [ ! -L \"$init_dst\" ]; then cp -fp \"$init_dst\" \"\$RB/init\"; else : > \"\$RB/init.absent\"; fi
     if [ -f /usr/local/sbin/keelscale-switch.sh ] && [ ! -L /usr/local/sbin/keelscale-switch.sh ]; then cp -fp /usr/local/sbin/keelscale-switch.sh \"\$RB/switch\"; else : > \"\$RB/switch.absent\"; fi
     if [ -f /usr/local/bin/keelscaled ] && [ ! -L /usr/local/bin/keelscaled ]; then
@@ -2125,7 +2131,7 @@ deploy_derp_one() {
       fi
       exit 75
     fi
-    printf '%s\\n' \"$rb_token\" > \"\$RB/owner\" || exit 1
+    printf \"%s\\n\" \"$rb_token\" > \"\$RB/owner\" || exit 1
     if [ -f /usr/local/bin/keel-derper ] && [ ! -L /usr/local/bin/keel-derper ]; then
       ln -f /usr/local/bin/keel-derper /usr/local/bin/keel-derper.prev 2>/dev/null || cp -fp /usr/local/bin/keel-derper /usr/local/bin/keel-derper.prev
       [ -f /usr/local/bin/keel-derper.prev ] || { echo "DERP_BACKUP_FAILED" >&2; exit 1; }

@@ -323,6 +323,11 @@ if [ -n "${FLEET_SSH_KNOWN_HOSTS:-}" ]; then
     *[!A-Za-z0-9./_-]*) die "Invalid characters in FLEET_SSH_KNOWN_HOSTS: $FLEET_SSH_KNOWN_HOSTS" ;;
   esac
   [ -f "$FLEET_SSH_KNOWN_HOSTS" ] && [ ! -L "$FLEET_SSH_KNOWN_HOSTS" ] && [ -r "$FLEET_SSH_KNOWN_HOSTS" ] || die "Unreadable FLEET_SSH_KNOWN_HOSTS file: $FLEET_SSH_KNOWN_HOSTS"
+  [ "$(stat -c %u "$FLEET_SSH_KNOWN_HOSTS" 2>/dev/null || stat -f %u "$FLEET_SSH_KNOWN_HOSTS" 2>/dev/null || true)" = "$(id -u)" ] || die "FLEET_SSH_KNOWN_HOSTS must be owned by uid $(id -u): $FLEET_SSH_KNOWN_HOSTS"
+  _kh_dir=$(dirname "$FLEET_SSH_KNOWN_HOSTS")
+  [ -d "$_kh_dir" ] && [ ! -L "$_kh_dir" ] || die "FLEET_SSH_KNOWN_HOSTS parent must be a real directory: $_kh_dir"
+  [ "$(stat -c %u "$_kh_dir" 2>/dev/null || stat -f %u "$_kh_dir" 2>/dev/null || true)" = "$(id -u)" ] || die "FLEET_SSH_KNOWN_HOSTS parent must be owned by uid $(id -u): $_kh_dir"
+  case "$(ls -ld "$_kh_dir" 2>/dev/null | awk '{print $1}' || true)" in ?????w*|????????w*) die "FLEET_SSH_KNOWN_HOSTS parent must not be group/world writable: $_kh_dir" ;; esac
   SSH_OPTS="-o ConnectTimeout=10 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${FLEET_SSH_KNOWN_HOSTS}"
 elif [ "${KEEL_ALLOW_SSH_TOFU:-0}" = "1" ]; then
   printf '[onboard] WARN: KEEL_ALLOW_SSH_TOFU=1: SSH host-key checking is using TOFU (accept-new)\n' >&2
@@ -497,9 +502,10 @@ validate_ssh_target() {
       continue
     fi
     case "$_vs_tok" in
-      -p) _vs_want="port" ;;
-      -l) _vs_want="user" ;;
-      -4|-6) ;;
+      -p|-l|-4|-6)
+        [ "$_vs_host_seen" = "0" ] || { [ "$_vs_glob" = "1" ] || set +f; die "SSH options must precede the hostname in '$_vs_raw'"; }
+        case "$_vs_tok" in -p) _vs_want="port" ;; -l) _vs_want="user" ;; esac
+        ;;
       -*) [ "$_vs_glob" = "1" ] || set +f; die "Disallowed SSH option '$_vs_tok' in '$_vs_raw'" ;;
       *)
         [ "$_vs_host_seen" = "0" ] || { [ "$_vs_glob" = "1" ] || set +f; die "Unexpected extra SSH target token '$_vs_tok'"; }
@@ -547,7 +553,7 @@ pick_active_control_host() {
     validate_ssh_target "$_pch_ssh"
     _pch_leader=$(ssh_resolved_n "$_pch_ssh" 'if command -v keel-control-ha.sh >/dev/null 2>&1; then
       uid=$(id -u); pfx=""; if [ "$uid" != "0" ]; then sudo -n true 2>/dev/null && pfx="sudo -n " || exit 2; fi
-      ${pfx}keel-control-ha.sh status 2>/dev/null | awk -F= "\$1==\"role\" && \$2==\"leader\" {print \"leader\"}"
+      ${pfx}keel-control-ha.sh status 2>/dev/null | grep -Eq "(^| )role=leader( |$)" && echo leader
     fi' 2>/dev/null || true)
     case "$_pch_leader" in
       *leader*) printf '%s\n' "$_pch"; return 0 ;;
@@ -745,6 +751,15 @@ PY
   elif command -v file >/dev/null 2>&1; then
     _ve_finfo=$(file -b "$_ve_p")
     printf '%s' "$_ve_finfo" | grep -qE 'ELF (32|64)-bit' || die "Not ELF executable: $_ve_p"
+    case "$_ve_arch" in
+      x86_64|amd64) _ve_arch_re='x86-64' ;;
+      aarch64|arm64) _ve_arch_re='aarch64|ARM aarch64' ;;
+      riscv64) _ve_arch_re='RISC-V' ;;
+      armv7l|armv7*) _ve_arch_re='ARM' ;;
+      i686|i386) _ve_arch_re='Intel 80386' ;;
+      *) _ve_arch_re='' ;;
+    esac
+    [ -n "$_ve_arch_re" ] && printf '%s' "$_ve_finfo" | grep -Eq "$_ve_arch_re" || die "ELF architecture mismatch for $_ve_arch: $_ve_finfo"
     if [ "$_ve_init" = "freebsd-rc" ]; then
       printf '%s' "$_ve_finfo" | grep -q 'FreeBSD' || die "Not FreeBSD ELF binary: $_ve_p"
     else
@@ -1453,7 +1468,7 @@ else
 fi
 
 log "Preflight activation state check on '$TARGET_SSH_RAW'..."
-_pre_state=$(ssh_resolved_n "$TARGET_SSH" "${T_SUDO}sh -c 'if /usr/local/bin/keel status --json 2>/dev/null | grep -Eq \"backend_state\"[[:space:]]*:[[:space:]]*\"Running\"; then echo RUNNING; else echo NOT_RUNNING; fi'" 2>/dev/null) \
+_pre_state=$(ssh_resolved_n "$TARGET_SSH" "${T_SUDO}sh -c 'if /usr/local/bin/keel status --json 2>/dev/null | grep -Eq backend_state[^A-Za-z0-9_]*:[^A-Za-z0-9_]*Running; then echo RUNNING; else echo NOT_RUNNING; fi'" 2>/dev/null) \
   || die "Failed to read keelscaled status on '$TARGET_SSH_RAW'"
 [ "$_pre_state" = "NOT_RUNNING" ] \
   || die "Target '$TARGET_SSH_RAW' reports keelscaled Running (or unrecognized state); refusing overwrite/activation"
@@ -1520,7 +1535,7 @@ if [ "$ARTIFACT_KIND" = "apk" ]; then
     trap \"exit 129\" HUP
     trap \"exit 130\" INT
     trap \"exit 143\" TERM
-    if /usr/local/bin/keel status --json 2>/dev/null | grep -q '\"backend_state\"[[:space:]]*:[[:space:]]*\"Running\"'; then
+    if /usr/local/bin/keel status --json 2>/dev/null | grep -Eq backend_state[^A-Za-z0-9_]*:[^A-Za-z0-9_]*Running; then
       SKIP_ROLLBACK=1
       echo \"keelscaled already Running; refusing APK activation\" >&2
       exit 42
@@ -1542,8 +1557,8 @@ if [ "$ARTIFACT_KIND" = "apk" ]; then
     OLD_KEEL_RUNNING=0
     for _kl in /etc/rc.d/S*keelscaled; do [ -e \"\$_kl\" ] && OLD_KEEL_ENABLED=1; done
     if [ -x /etc/init.d/keelscaled ] && /etc/init.d/keelscaled running 2>/dev/null; then OLD_KEEL_RUNNING=1; fi
-    printf '%s\\n' \"\$OLD_KEEL_ENABLED\" > \"\$BK/svc.enabled\" || exit 1
-    printf '%s\\n' \"\$OLD_KEEL_RUNNING\" > \"\$BK/svc.running\" || exit 1
+    printf \"%s\\n\" \"\$OLD_KEEL_ENABLED\" > \"\$BK/svc.enabled\" || exit 1
+    printf \"%s\\n\" \"\$OLD_KEEL_RUNNING\" > \"\$BK/svc.running\" || exit 1
     TMP_RB=\$(mktemp /var/run/.keelscale-onboard-rb.XXXXXX) || exit 1
     printf \"BRANCH=apk\\nINIT_KIND=procd\\nTS_WAS_RUNNING=%s\\nTS_WAS_ENABLED=%s\\n\" \"\$TS_WAS_RUNNING\" \"\$TS_WAS_ENABLED\" > \"\$TMP_RB\" || exit 1
     chmod 0600 \"\$TMP_RB\" || exit 1
@@ -1759,7 +1774,7 @@ else
       echo \"missing onboard rollback marker\" >&2
       exit 1
     fi
-    if /usr/local/bin/keel status --json 2>/dev/null | grep -q '\"backend_state\"[[:space:]]*:[[:space:]]*\"Running\"'; then
+    if /usr/local/bin/keel status --json 2>/dev/null | grep -Eq backend_state[^A-Za-z0-9_]*:[^A-Za-z0-9_]*Running; then
       SKIP_ROLLBACK=1
       echo \"keelscaled already Running; refusing activation/restart\" >&2
       exit 42

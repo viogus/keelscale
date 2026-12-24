@@ -162,6 +162,22 @@ if [ -n "${FLEET_SSH_KNOWN_HOSTS:-}" ]; then
     echo "ERROR: Unreadable FLEET_SSH_KNOWN_HOSTS file: $FLEET_SSH_KNOWN_HOSTS" >&2
     exit 2
   }
+  [ "$(stat -c %u "$FLEET_SSH_KNOWN_HOSTS" 2>/dev/null || stat -f %u "$FLEET_SSH_KNOWN_HOSTS" 2>/dev/null || true)" = "$(id -u)" ] || {
+    echo "ERROR: FLEET_SSH_KNOWN_HOSTS must be owned by uid $(id -u): $FLEET_SSH_KNOWN_HOSTS" >&2
+    exit 2
+  }
+  _kh_dir=$(dirname "$FLEET_SSH_KNOWN_HOSTS")
+  [ -d "$_kh_dir" ] && [ ! -L "$_kh_dir" ] || {
+    echo "ERROR: FLEET_SSH_KNOWN_HOSTS parent must be a real directory: $_kh_dir" >&2
+    exit 2
+  }
+  [ "$(stat -c %u "$_kh_dir" 2>/dev/null || stat -f %u "$_kh_dir" 2>/dev/null || true)" = "$(id -u)" ] || {
+    echo "ERROR: FLEET_SSH_KNOWN_HOSTS parent must be owned by uid $(id -u): $_kh_dir" >&2
+    exit 2
+  }
+  case "$(ls -ld "$_kh_dir" 2>/dev/null | awk '{print $1}' || true)" in
+    ?????w*|????????w*) echo "ERROR: FLEET_SSH_KNOWN_HOSTS parent must not be group/world writable: $_kh_dir" >&2; exit 2 ;;
+  esac
   SSH_BASE="-o ConnectTimeout=8 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${FLEET_SSH_KNOWN_HOSTS}"
 elif [ "${KEEL_ALLOW_SSH_TOFU:-0}" = "1" ]; then
   echo "WARN: KEEL_ALLOW_SSH_TOFU=1: SSH host-key checking is using TOFU (accept-new)" >&2
@@ -360,6 +376,7 @@ ALL_KNOWN="${FLEET_SMOKE_NODES:-} ${FLEET_CANARY_NODES:-} ${FLEET_VPS_NODES:-} $
 
 EXCLUDE_NODES=""
 EXCLUDE_COUNT=0
+NODE_INVENTORY="${FLEET_SMOKE_NODES:-} ${FLEET_CANARY_NODES:-} ${FLEET_VPS_NODES:-} ${FLEET_ROUTER_NODES:-}"
 if [ -n "$EXCLUDE_CSV" ]; then
   case "$EXCLUDE_CSV" in
     ,*|*,|*,,*)
@@ -382,7 +399,9 @@ if [ -n "$EXCLUDE_CSV" ]; then
     fi
     in_word_list "$_ex_n" "$EXCLUDE_NODES" && continue
     EXCLUDE_NODES="${EXCLUDE_NODES:+$EXCLUDE_NODES }$_ex_n"
-    EXCLUDE_COUNT=$((EXCLUDE_COUNT + 1))
+    if in_word_list "$_ex_n" "$NODE_INVENTORY"; then
+      EXCLUDE_COUNT=$((EXCLUDE_COUNT + 1))
+    fi
   done
 fi
 
@@ -460,9 +479,10 @@ validate_ssh_target() {
       continue
     fi
     case "$_vs_tok" in
-      -p) _vs_want="port" ;;
-      -l) _vs_want="user" ;;
-      -4|-6) ;;
+      -p|-l|-4|-6)
+        [ "$_vs_host_seen" = "0" ] || { [ "$_vs_glob" = "1" ] || set +f; echo "ERROR: SSH options must precede the hostname in '$_vs_raw'" >&2; exit 2; }
+        case "$_vs_tok" in -p) _vs_want="port" ;; -l) _vs_want="user" ;; esac
+        ;;
       -*) [ "$_vs_glob" = "1" ] || set +f; echo "ERROR: Disallowed SSH option '$_vs_tok' in '$_vs_raw'" >&2; exit 2 ;;
       *)
         [ "$_vs_host_seen" = "0" ] || { [ "$_vs_glob" = "1" ] || set +f; echo "ERROR: Unexpected extra SSH target token '$_vs_tok'" >&2; exit 2; }
@@ -576,28 +596,45 @@ check_code "keel-control /health"   "https://${HS_DOMAIN}/health" 200
 check_code "keel-control /key"      "https://${HS_DOMAIN}/key" 200
 
 ha_raw=""
+ha_seen=0
 for _ha_h in "$HS_PRIMARY_HOST" "$HS_STANDBY_CN_HOST" "$HS_STANDBY_INTL_HOST"; do
   [ -n "$_ha_h" ] || continue
-  in_word_list "$_ha_h" "$EXCLUDE_NODES" && continue
+  if in_word_list "$_ha_h" "$EXCLUDE_NODES"; then
+    continue
+  fi
+  ha_seen=$((ha_seen + 1))
   _ha_pfx=$(control_root_prefix "$_ha_h")
-  _ha_line=$(ssh_n "$_ha_h" "${_ha_pfx}keel-control-ha.sh status 2>/dev/null" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//' || true)
+  if ! _ha_out=$(ssh_n "$_ha_h" "${_ha_pfx}keel-control-ha.sh status 2>/dev/null" 2>/dev/null); then
+    _ha_line="__ssh_fail__"
+  else
+    _ha_line=$(printf '%s' "$_ha_out" | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+  fi
   ha_raw="${ha_raw}${_ha_h}|${_ha_line}
 "
 done
+if [ "$ha_seen" -ne 3 ]; then
+  ha_verdict="FAIL excluded_control_host (all 3 control hosts required for quorum check)"
+else
 ha_verdict=$(printf '%s' "$ha_raw" | python3 -c '
 import sys
 lines = [line.rstrip("\n") for line in sys.stdin if line.strip()]
 want = set(sys.argv[1].split())
 nodes = {}
+ssh_failed = set()
 for line in lines:
     host, _, rest = line.partition("|")
     kv = {}
-    for tok in rest.split():
-        if "=" in tok:
-            k, v = tok.split("=", 1)
-            kv[k] = v
+    if rest.strip() == "__ssh_fail__":
+        ssh_failed.add(host)
+    else:
+        for tok in rest.split():
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                kv[k] = v
     nodes[host] = kv
 errs = []
+if ssh_failed:
+    errs.append("ssh_fail:" + ",".join(sorted(ssh_failed)))
 if set(nodes) != want:
     errs.append("ssh_fail:" + ",".join(sorted(want - set(nodes))))
 leaders = [h for h, kv in nodes.items() if kv.get("role") == "leader"]
@@ -642,6 +679,7 @@ else:
     term = next(iter(terms))
     print("OK leader=%s term=%s lease=%ss" % (leader, term, min_lease))
 ' "$(printf '%s' "$ha_raw" | awk -F'|' 'NF && $1 != "" {printf "%s%s", sep, $1; sep=" "}')" 2>/dev/null || echo "FAIL parse")
+fi
 kc_leader=""
 case "$ha_verdict" in
   OK\ *)
@@ -1009,7 +1047,7 @@ print(sum(1 for p in peers if p.get("online") is True) + self_ok)
 fi
 EFFECTIVE_MIN_ONLINE=$((FLEET_MIN_NODES_ONLINE - EXCLUDE_COUNT))
 [ "$EFFECTIVE_MIN_ONLINE" -ge 1 ] || EFFECTIVE_MIN_ONLINE=1
-[ "$total" -ge 1 ] && [ "$online" -ge "$EFFECTIVE_MIN_ONLINE" ] && ok "nodes online" "${online}/${total}" || bad "nodes online" "${online}/${total}"
+[ "$total" -ge 1 ] && [ "$total" -ge "$EFFECTIVE_MIN_ONLINE" ] && [ "$online" -ge "$EFFECTIVE_MIN_ONLINE" ] && ok "nodes online" "${online}/${total}" || bad "nodes online" "${online}/${total}"
 
 _ping_target="$SMOKE_PING_TARGET"
 _ping_label="$SMOKE_PING_LABEL"
