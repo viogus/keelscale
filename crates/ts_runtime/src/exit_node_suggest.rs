@@ -17,14 +17,14 @@
 //!
 //! The final pick among equally-good ties is *uniform random* and varies run-to-run (Go's own doc
 //! says "the result is not stable"). So that the algorithm stays unit-testable, the region pick and
-//! the node pick are taken as **injected closures** ([`SelectRegion`](crate::exit_node_suggest::SelectRegion)
-//! / [`SelectNode`](crate::exit_node_suggest::SelectNode)); production passes the uniform-random
+//! the node pick are taken as **injected closures** ([`SelectRegion`]
+//! / [`SelectNode`]); production passes the uniform-random
 //! `random_region` / `random_node`, and tests pass deterministic stubs. This is a direct port of
 //! Go's `selectRegionFunc` / `selectNodeFunc` parameters.
 //!
 //! ## Ranking input: recent per-region latency, not one report
 //!
-//! The ranking reads a [`RegionLatencies`](crate::exit_node_suggest::RegionLatencies) map — the
+//! The ranking reads a [`RegionLatencies`] map — the
 //! *lowest latency seen per region over the retained measurement history* (Go
 //! `netcheck.Client.RecentRegionLatency()`, here
 //! [`ControlRunner::recent_region_latency`](crate::control_runner::ControlRunner)) — not the newest
@@ -313,7 +313,7 @@ fn min_latency_derp_region(
     }
 }
 
-/// A uniformly-random region from `regions` — the production [`SelectRegion`](crate::exit_node_suggest::SelectRegion).
+/// A uniformly-random region from `regions` — the production [`SelectRegion`].
 /// Port of Go `randomRegion`. `regions` must be non-empty (it always is when the algorithm invokes
 /// the selector).
 pub(crate) fn random_region(regions: &[RegionId]) -> RegionId {
@@ -322,7 +322,7 @@ pub(crate) fn random_region(regions: &[RegionId]) -> RegionId {
 
 /// A node from `nodes`, preferring `prefer` (the previous suggestion) when it is still present —
 /// otherwise a uniformly-random node. The production
-/// [`SelectNode`](crate::exit_node_suggest::SelectNode) and a verbatim port of Go `randomNode`: this
+/// [`SelectNode`] and a verbatim port of Go `randomNode`: this
 /// is where `prev_suggestion` **stickiness** lives. `nodes` must be non-empty.
 pub(crate) fn random_node(
     nodes: &[ExitNodeCandidate],

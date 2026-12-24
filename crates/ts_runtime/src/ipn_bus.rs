@@ -57,8 +57,8 @@
 //! # Lossy by design
 //!
 //! Like Go's bus (a bounded 128-deep channel drained with a non-blocking `select { case ch<-n:
-//! default: drop }`), delivery is best-effort: the per-watcher [`mpsc`](tokio::sync::mpsc) channel
-//! is bounded at [`NOTIFY_BUFFER`](crate::ipn_bus::NOTIFY_BUFFER) and a notification for a watcher
+//! default: drop }`), delivery is best-effort: the per-watcher [`mpsc`] channel
+//! is bounded at [`NOTIFY_BUFFER`] and a notification for a watcher
 //! whose buffer is full is **dropped**, never
 //! blocking the producer. The underlying `watch` cells are themselves coalescing, so a slow consumer
 //! observes the latest state, not every intermediate — the right semantics for state/netmap

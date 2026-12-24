@@ -9,7 +9,7 @@
 //! tsnet's `Status`/`WhoIs` also carry per-node *online* state, the owning *user* (login/profile),
 //! and a *capability map*. Status of each in this fork:
 //! - **Capabilities** — surfaced: [`WhoIs::capabilities`] is populated from the domain
-//!   [`Node`](ts_control::Node)'s `cap_map` (the control-pushed `CapMap`), which the domain model
+//!   [`Node`]'s `cap_map` (the control-pushed `CapMap`), which the domain model
 //!   retains.
 //! - **User (login/profile)** — surfaced when the netmap provided it: [`WhoIs::user_profile`] is
 //!   the owning user's whole profile (login name, display name, group membership), resolved by
@@ -18,7 +18,7 @@
 //!   control sent no profile for that user. [`WhoIs::user`] flattens it to one display label and
 //!   [`WhoIs::user_groups`] reaches the groups an embedder authorises on.
 //! - **Online state** — surfaced: [`StatusNode::online`] / [`StatusNode::last_seen`] reflect the
-//!   domain [`Node`](ts_control::Node)'s retained `online`/`last_seen`, populated from the netmap
+//!   domain [`Node`]'s retained `online`/`last_seen`, populated from the netmap
 //!   node and its online deltas (`PeerChange`, `MapResponse.online_change`/`peer_seen_change`).
 //!   `online` stays tri-state (`None` = unknown), never fabricated to `false`.
 
