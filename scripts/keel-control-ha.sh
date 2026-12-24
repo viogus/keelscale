@@ -40,13 +40,22 @@ with_timeout() {
     gtimeout "$_wt_secs" "$@"
     return $?
   fi
-  # Background jobs in a non-interactive POSIX shell get stdin from /dev/null. Preserve
-  # the caller's stdin explicitly for pipelines such as cf_api_script | with_timeout python3
-  # and peer state tar | with_timeout ssh.
-  exec 3<&0
-  "$@" <&3 3<&- &
+  # Background jobs in a non-interactive POSIX shell get stdin from /dev/null.
+  # Preserve caller stdin through a private temporary file instead of a fixed
+  # descriptor: fixed descriptors can collide with a caller's fd and closing
+  # stdin before a background read makes pipelines fail in fallback mode.
+  _wt_tmp=""
+  if [ -t 0 ]; then
+    "$@" < /dev/null &
+  else
+    _wt_tmp=$(mktemp "${TMPDIR:-/tmp}/keel-ha-stdin.XXXXXX") || return 1
+    if ! cat > "$_wt_tmp"; then
+      rm -f "$_wt_tmp" 2>/dev/null || true
+      return 1
+    fi
+    "$@" < "$_wt_tmp" &
+  fi
   _wt_pid=$!
-  exec 3<&-
   _wt_elapsed=0
   while kill -0 "$_wt_pid" 2>/dev/null; do
     if [ "$_wt_elapsed" -ge "$_wt_secs" ]; then
@@ -54,6 +63,7 @@ with_timeout() {
       sleep 1
       kill -KILL "$_wt_pid" 2>/dev/null || true
       wait "$_wt_pid" 2>/dev/null || true
+      [ -n "$_wt_tmp" ] && rm -f "$_wt_tmp" 2>/dev/null || true
       return 124
     fi
     sleep 1
@@ -61,16 +71,19 @@ with_timeout() {
   done
   wait "$_wt_pid"
   _wt_rc=$?
+  [ -n "$_wt_tmp" ] && rm -f "$_wt_tmp" 2>/dev/null || true
   return "$_wt_rc"
 }
 
 usage() {
-  cat <<EOF
+cat <<EOF
 Usage:
-  $0 [--node NODE] [--env FILE] status
-  $0 [--node NODE] [--env FILE] tick
-  $0 [--node NODE] [--env FILE] daemon
-  $0 [--node NODE] [--env FILE] fence-local
+$0 [--node NODE] [--env FILE] status
+$0 [--node NODE] [--env FILE] tick
+$0 [--node NODE] [--env FILE] daemon
+$0 [--node NODE] [--env FILE] fence-local
+$0 [--node NODE] [--env FILE] assert-leader
+$0 [--node NODE] [--env FILE] preauth-create [ARGS...]
 EOF
   exit "${1:-2}"
 }
@@ -721,12 +734,18 @@ load_state() {
 
 is_leader_for_term() {
   _ilf_term="${1:-}"
+  _ilf_require_lease="${2:-}"
   case "$_ilf_term" in ""|*[!0-9]*) return 1 ;; esac
   lock_state || return 1
   load_state
   if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && [ "$HA_TERM" = "$_ilf_term" ]; then
+    _ilf_ok=1
+    if [ "$_ilf_require_lease" = "require_lease" ] && [ "$HA_LEASE_UNTIL" -le "$(now_epoch)" ]; then
+      _ilf_ok=0
+    fi
     unlock_state
-    return 0
+    [ "$_ilf_ok" = "1" ] && return 0
+    return 1
   fi
   unlock_state
   return 1
@@ -797,7 +816,7 @@ service_active() {
   esac
 }
 
-service_start() {
+service_start_impl() {
   _sk=$(service_kind)
   case "$_sk" in
     systemd) systemctl start "$SERVICE_NAME" >/dev/null 2>&1 ;;
@@ -815,6 +834,35 @@ service_start() {
       ;;
     *) warn "No supported service manager found for $SERVICE_NAME"; return 1 ;;
   esac
+}
+
+service_start() {
+  # Bound the supervisor call by the remaining lease budget: a blocking
+  # systemd/OpenRC/FreeBSD service script must never let the lease expire and a
+  # second leader start while this node is still promoting.
+  _ss_budget=$(health_remaining_secs)
+  [ "$_ss_budget" -gt 0 ] || return 1
+  if [ "$_ss_budget" -ge 999999 ]; then
+    service_start_impl
+    return $?
+  fi
+  service_start_impl &
+  _ss_pid=$!
+  _ss_elapsed=0
+  while kill -0 "$_ss_pid" 2>/dev/null; do
+    if [ "$_ss_elapsed" -ge "$_ss_budget" ]; then
+      kill -TERM "$_ss_pid" 2>/dev/null || true
+      sleep 1
+      kill -KILL "$_ss_pid" 2>/dev/null || true
+      wait "$_ss_pid" 2>/dev/null || true
+      warn "service start on $NODE exceeded remaining lease budget (${_ss_budget}s)"
+      return 124
+    fi
+    sleep 1
+    _ss_elapsed=$((_ss_elapsed + 1))
+  done
+  wait "$_ss_pid"
+  return $?
 }
 
 service_stop() {
@@ -1150,6 +1198,10 @@ cf_api_with_fallback() {
       return 0
     fi
     _cw_err="${_cw_err}${_cw_h}:$(printf '%s' "$_cw_out" | tr '\n' ' '); "
+    # A failed/timed-out update may still have reached Cloudflare on the first
+    # reachable host. Retrying a PUT through another host can land a second,
+    # stale write after a newer leader's update; fail closed instead.
+    if [ "$_cw_op" = "update" ]; then break; fi
   done
   [ -n "$_cw_err" ] && printf '%s\n' "$_cw_err" >&2
   return 1
@@ -1194,7 +1246,7 @@ ensure_dns_points_to_self() {
   if [ "${KEEL_HA_DNS_DISABLE:-0}" = "1" ]; then
     return 0
   fi
-  if ! is_leader_for_term "$_ed_term"; then
+  if ! is_leader_for_term "$_ed_term" require_lease; then
     warn "DNS refresh skipped on $NODE: term $_ed_term is not the active leader"
     return 1
   fi
@@ -1204,7 +1256,7 @@ ensure_dns_points_to_self() {
   if [ "$_cur" = "$SELF_IP" ]; then
     return 0
   fi
-  if ! is_leader_for_term "$_ed_term"; then
+  if ! is_leader_for_term "$_ed_term" require_lease; then
     warn "DNS refresh aborted on $NODE before update: leadership changed"
     return 1
   fi
@@ -1213,7 +1265,7 @@ ensure_dns_points_to_self() {
     warn "DNS update failed on $NODE; will retry"
     return 1
   fi
-  if ! is_leader_for_term "$_ed_term"; then
+  if ! is_leader_for_term "$_ed_term" require_lease; then
     warn "DNS update on $NODE raced with a leadership change; new leader will reconcile"
     return 1
   fi
@@ -1237,6 +1289,10 @@ schedule_dns_refresh() {
       esac
     fi
     if [ -n "$_sd_pid" ] && kill -0 "$_sd_pid" 2>/dev/null; then
+      if [ "$_sd_verify" = "1" ]; then
+        warn "DNS refresh worker already active on $NODE; cannot verify initial update"
+        return 1
+      fi
       return 0
     fi
     rm -rf "$_sd_lock" 2>/dev/null || true
@@ -1250,15 +1306,22 @@ schedule_dns_refresh() {
     done
     _sd_rc=0
     ensure_dns_points_to_self "$_sd_term" || _sd_rc=$?
-    if [ "$_sd_rc" -eq 0 ] && [ "$_sd_verify" = "1" ] && [ -z "${KEEL_HA_DNS_READ_CMD:-}" ]; then
-      # A stale worker from a deposed leader can land its PUT after the new
-      # leader's initial update. Reconcile once after a short settle window.
-      sleep 5
+    if [ "$_sd_rc" -eq 0 ] && [ "$_sd_verify" = "1" ]; then
+      # A stale worker from a deposed leader can land its PUT asynchronously
+      # after the new leader's initial update. Wait out the oldest request
+      # timeout, then always re-read/reconcile (including custom read commands).
+      _sd_settle="${KEEL_HA_DNS_SETTLE_SECS:-20}"
+      case "$_sd_settle" in ""|*[!0-9]*) _sd_settle=20 ;; esac
+      [ "$_sd_settle" -le 300 ] || _sd_settle=300
+      [ "$_sd_settle" -gt 0 ] && sleep "$_sd_settle"
       ensure_dns_points_to_self "$_sd_term" || _sd_rc=$?
     fi
-    if lock_state; then
+    if ! lock_state; then
+      warn "cannot lock state to record DNS result on $NODE"
+      [ "$_sd_rc" -eq 0 ] && _sd_rc=1
+    else
       load_state
-      if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && [ "$HA_TERM" = "$_sd_term" ]; then
+      if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && [ "$HA_TERM" = "$_sd_term" ] && [ "$HA_LEASE_UNTIL" -gt "$(now_epoch)" ]; then
         if [ "$_sd_rc" -eq 0 ]; then
           HA_LAST_DNS_CHECK=$(now_epoch)
         else
@@ -2043,35 +2106,35 @@ release_peers() {
 
 dns_and_service_after_win() {
   _dsw_term="${1:-$HA_TERM}"
-  is_leader_for_term "$_dsw_term" || return 1
   _dsw_deadline=0
-  if lock_state; then
-    load_state
-    if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && [ "$HA_TERM" = "$_dsw_term" ] && [ "$HA_LEASE_UNTIL" -gt 1 ]; then
-      _dsw_deadline=$((HA_LEASE_UNTIL - 1))
-    fi
-    unlock_state
+  if ! lock_state; then
+    warn "cannot lock HA state before starting $SERVICE_NAME on $NODE; fencing"
+    stop_service_and_fence || warn "failed to stop $SERVICE_NAME after state lock failure"
+    return 1
   fi
-  if [ "$_dsw_deadline" -gt 0 ]; then
-    if [ "$(now_epoch)" -ge "$_dsw_deadline" ]; then
-      warn "lease deadline reached before starting $SERVICE_NAME on $NODE; fencing"
-      stop_service_and_fence || warn "failed to stop $SERVICE_NAME after lease expiry"
-      return 1
-    fi
-    HEALTH_DEADLINE_EPOCH="$_dsw_deadline"
+  load_state
+  if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && [ "$HA_TERM" = "$_dsw_term" ] && [ "$HA_LEASE_UNTIL" -gt 1 ]; then
+    _dsw_deadline=$((HA_LEASE_UNTIL - 1))
   fi
+  unlock_state
+  if [ "$_dsw_deadline" -le 0 ] || [ "$(now_epoch)" -ge "$_dsw_deadline" ]; then
+    warn "missing or expired lease before starting $SERVICE_NAME on $NODE; fencing"
+    stop_service_and_fence || warn "failed to stop $SERVICE_NAME after lease validation failure"
+    return 1
+  fi
+  HEALTH_DEADLINE_EPOCH="$_dsw_deadline"
   if ! ensure_service_started_healthy; then
     HEALTH_DEADLINE_EPOCH=0
     stop_service_and_fence || warn "failed to stop $SERVICE_NAME after failed promotion"
     return 1
   fi
   HEALTH_DEADLINE_EPOCH=0
-  if [ "$_dsw_deadline" -gt 0 ] && [ "$(now_epoch)" -ge "$_dsw_deadline" ]; then
+  if [ "$(now_epoch)" -ge "$_dsw_deadline" ]; then
     warn "lease expired while starting $SERVICE_NAME on $NODE; fencing"
     stop_service_and_fence || warn "failed to stop $SERVICE_NAME after lease expiry"
     return 1
   fi
-  if ! is_leader_for_term "$_dsw_term"; then
+  if ! is_leader_for_term "$_dsw_term" require_lease; then
     warn "leadership changed while starting $SERVICE_NAME on $NODE; fencing"
     stop_service_and_fence || warn "failed to stop $SERVICE_NAME after leadership change"
     return 1
@@ -2581,6 +2644,39 @@ cmd_status() {
     "$NODE" "$HA_ROLE" "$HA_TERM" "${HA_LEADER:--}" "$HA_LEASE_UNTIL" "$_now" "$LEASE_SECS" "$HA_QUORUM_LOST_SINCE" "$HA_UNHEALTHY_SINCE" "$_active" "$HA_LAST_HEARTBEAT" "$_daemon"
 }
 
+cmd_assert_leader() {
+  if ! lock_state; then
+    die "cannot lock HA state for leader assertion"
+  fi
+  load_state
+  _al_term="$HA_TERM"
+  _al_lease="$HA_LEASE_UNTIL"
+  _al_ok=0
+  _al_now=$(now_epoch)
+  if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && [ "$HA_LEASE_UNTIL" -gt "$_al_now" ]; then
+    _al_ok=1
+  fi
+  unlock_state
+  [ "$_al_ok" = "1" ] || die "not active HA leader on $NODE (term=$_al_term lease_until=$_al_lease now=$_al_now)"
+  service_active || die "$SERVICE_NAME is not active on $NODE"
+  ha_daemon_active || die "HA daemon is not active on $NODE"
+  printf 'node=%s role=leader term=%s lease_until=%s now=%s\n' "$NODE" "$_al_term" "$_al_lease" "$_al_now"
+}
+
+cmd_preauth_create() {
+  cmd_assert_leader >/dev/null || die "not active HA leader"
+  _pc_bin="${KEEL_HA_CONTROL_CLI:-}"
+  if [ -n "$_pc_bin" ]; then
+    validate_clean_abs_path "$_pc_bin"
+  else
+    for _pc_candidate in /usr/local/bin/keel-control /usr/local/sbin/keel-control /usr/bin/keel-control; do
+      if [ -x "$_pc_candidate" ]; then _pc_bin="$_pc_candidate"; break; fi
+    done
+    [ -n "$_pc_bin" ] || _pc_bin="keel-control"
+  fi
+  exec "$_pc_bin" preauthkeys create "$@"
+}
+
 cmd_daemon() {
   # On agent startup always clear any stale leadership claim and stop the
   # local control service; only a fresh quorum election may start it again.
@@ -2605,6 +2701,8 @@ main() {
     tick) tick ;;
     daemon) cmd_daemon ;;
     fence-local) fence_self "fence-local" ;;
+    assert-leader) cmd_assert_leader ;;
+    preauth-create) cmd_preauth_create "$@" ;;
     peer)
       [ "$#" -ge 1 ] || die "missing peer operation"
       _pop="$1"

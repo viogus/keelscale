@@ -8021,6 +8021,48 @@ async fn smart_path_cold_start_grace_remembered_score_idle_stop_and_degraded_rel
 }
 
 #[tokio::test]
+async fn stalled_degraded_relay_slot_respects_reselect_cooldown() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(92);
+    let peer = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+    while sends.try_recv().is_ok() {}
+
+    let t_after_trust = Instant::now() + crate::TRUST_DURATION + Duration::from_secs(1);
+    let t_stalled = t_after_trust + Duration::from_secs(6);
+    {
+        let mut relay = lock(&a.relay_paths);
+        let rp = relay.get_mut(&peer).expect("confirmed relay path");
+        let addr = rp.usable(Instant::now()).unwrap().0;
+        assert!(rp.note_ping_sent([200; 12], addr, t_after_trust));
+        // Advancing past RELAY_PING_TIMEOUT prunes the unanswered probe and
+        // marks the slot stalled (usable_quality is None after trust expiry).
+        assert!(rp.note_ping_sent([201; 12], addr, t_stalled));
+    }
+    a.note_peer_activity(&peer, t_stalled);
+    assert!(
+        a.wants_relay_standby(&peer, t_stalled),
+        "stalled slot without a usable relay must permit an initial recovery attempt"
+    );
+    let srv_disco = DiscoPrivateKey::random().public_key();
+    let peer_node = ts_keys::NodePrivateKey::random().public_key();
+    assert!(
+        a.prepare_relay_alloc_request(srv_disco, peer, peer_node, Some(1))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        !a.wants_relay_standby(&peer, Instant::now() + Duration::from_secs(6)),
+        "stalled degraded recovery must respect RELAY_RESELECT_COOLDOWN at +6s"
+    );
+    assert!(
+        a.wants_relay_standby(&peer, Instant::now() + Duration::from_secs(16)),
+        "stalled degraded recovery may retry after the 15s cooldown"
+    );
+}
+
+#[tokio::test]
 async fn smart_path_upgrade_race_when_direct_degraded_and_existing_relay_healthy() {
     let our_disco = DiscoPrivateKey::random();
     let fx = RelayFixture::new(91_001);

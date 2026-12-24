@@ -1406,9 +1406,10 @@ async fn post_35f8b10_relay_exact_bound_port_and_aggregate_soft_unbound_reserve(
 
 #[tokio::test]
 async fn global_session_table_evicts_oldest_session_instead_of_rejecting_new_pair() {
+    let srv_key = DiscoPrivateKey::random();
     let srv = UdpRelayServer::bind_on(
         "127.0.0.1:0".parse().unwrap(),
-        DiscoPrivateKey::random(),
+        srv_key.clone(),
         Vec::new(),
         Arc::new(|| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
     )
@@ -1416,15 +1417,45 @@ async fn global_session_table_evicts_oldest_session_instead_of_rejecting_new_pai
     .unwrap();
     let t0 = Instant::now();
     let mut first_vni = None;
+    let mut first_key = None;
     for i in 0..MAX_RELAY_SESSIONS {
-        let a = DiscoPrivateKey::random().public_key();
-        let b = DiscoPrivateKey::random().public_key();
+        let a_key = DiscoPrivateKey::random();
+        let b_key = DiscoPrivateKey::random();
         let ep = srv
-            .allocate_endpoint_at([a, b], t0 + Duration::from_millis(i as u64))
+            .allocate_endpoint_at(
+                [a_key.public_key(), b_key.public_key()],
+                t0 + Duration::from_millis(i as u64),
+            )
             .expect("allocation below global cap must succeed");
         if i == 0 {
             first_vni = Some(ep.vni);
+            first_key = Some((a_key, b_key));
         }
+    }
+    let (first_a, first_b) = first_key.unwrap();
+    let first_vni = first_vni.unwrap();
+    // Populate auxiliary per-client tables for the session that global eviction
+    // is about to remove; eviction must prune them rather than retaining an
+    // unbounded map for keys with no live VNI.
+    let mut bind_frame = disco::seal_relay_bind(
+        &first_a,
+        &srv_key.public_key(),
+        RelayHandshakeCommon {
+            vni: first_vni,
+            generation: 1,
+            remote_key: first_b.public_key(),
+            challenge: [0u8; BIND_UDP_RELAY_CHALLENGE_LEN],
+        },
+    )
+    .unwrap();
+    let from_a: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+    srv.inner
+        .handle_control_disco(&mut bind_frame, from_a, None, first_vni, Instant::now())
+        .await;
+    {
+        let st = lock_state(&srv.inner.state);
+        assert!(st.disco_boxes.contains_key(&first_a.public_key()));
+        assert!(st.client_ctrl_buckets.contains_key(&first_a.public_key()));
     }
     let a = DiscoPrivateKey::random().public_key();
     let b = DiscoPrivateKey::random().public_key();
@@ -1438,10 +1469,65 @@ async fn global_session_table_evicts_oldest_session_instead_of_rejecting_new_pai
         let st = lock_state(&srv.inner.state);
         assert_eq!(st.sessions_by_vni.len(), MAX_RELAY_SESSIONS);
         assert!(
-            !st.sessions_by_vni.contains_key(&first_vni.unwrap()),
+            !st.sessions_by_vni.contains_key(&first_vni),
             "oldest session must be the eviction victim"
         );
+        assert!(
+            !st.disco_boxes.contains_key(&first_a.public_key()),
+            "global eviction must prune disco_boxes for removed session keys"
+        );
+        assert!(
+            !st.client_ctrl_buckets.contains_key(&first_a.public_key()),
+            "global eviction must prune client_ctrl_buckets for removed session keys"
+        );
         assert!(st.sessions_by_vni.contains_key(&new_ep.vni));
+    }
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn same_pair_replacement_is_allowed_at_client_cap() {
+    let srv = UdpRelayServer::bind_on(
+        "127.0.0.1:0".parse().unwrap(),
+        DiscoPrivateKey::random(),
+        Vec::new(),
+        Arc::new(|| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+    )
+    .await
+    .unwrap();
+    let t0 = Instant::now();
+    let a = DiscoPrivateKey::random().public_key();
+    let b = DiscoPrivateKey::random().public_key();
+    let mut pair_vnis = Vec::new();
+    for i in 0..(MAX_RELAY_SESSIONS_PER_CLIENT - MAX_RELAY_SESSIONS_PER_PAIR) {
+        srv.allocate_endpoint_at(
+            [a, DiscoPrivateKey::random().public_key()],
+            t0 + Duration::from_millis(i as u64),
+        )
+        .expect("distinct-pair allocation must succeed below client cap");
+    }
+    for i in 0..MAX_RELAY_SESSIONS_PER_PAIR {
+        let ep = srv
+            .allocate_endpoint_at([a, b], t0 + Duration::from_millis((30 + i) as u64))
+            .expect("same-pair allocations up to pair cap must succeed");
+        pair_vnis.push(ep.vni);
+    }
+    let ep = srv
+        .allocate_endpoint_at([a, b], t0 + Duration::from_millis(40))
+        .expect("same-pair replacement must be allowed even when the client is at its cap");
+    {
+        let st = lock_state(&srv.inner.state);
+        assert_eq!(
+            st.sessions_by_vni
+                .values()
+                .filter(|s| s.involves(&a))
+                .count(),
+            MAX_RELAY_SESSIONS_PER_CLIENT,
+            "replacement must keep the client at its existing session count"
+        );
+        assert!(!st.sessions_by_vni.contains_key(&pair_vnis[0]));
+        assert!(st.sessions_by_vni.contains_key(&pair_vnis[1]));
+        assert!(st.sessions_by_vni.contains_key(&ep.vni));
     }
     srv.shutdown().await;
 }

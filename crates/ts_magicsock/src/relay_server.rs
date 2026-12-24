@@ -710,8 +710,35 @@ impl UdpRelayServerInner {
             return None;
         }
 
-        // Enforce per-client quota before any eviction: a requester already at its cap must be
-        // refused without dropping another client's live session or its own existing pair.
+        // Enforce per-pair quota (`MAX_RELAY_SESSIONS_PER_PAIR`) BEFORE client/global eviction so
+        // one malicious peer repeatedly requesting allocations for `{attacker, victim}` evicts its
+        // own older `{attacker, victim}` session rather than exhausting victim's 32-session budget.
+        loop {
+            let pair_count = st
+                .sessions_by_vni
+                .values()
+                .filter(|s| s.matches_pair(&a, &b))
+                .count();
+            if pair_count < MAX_RELAY_SESSIONS_PER_PAIR {
+                break;
+            }
+            let evict_vni = st
+                .sessions_by_vni
+                .iter()
+                .filter(|(_, s)| s.matches_pair(&a, &b))
+                .min_by_key(|(_, s)| (s.both_bound(), s.created_lamport))
+                .map(|(&v, _)| v);
+            if let Some(ev) = evict_vni {
+                st.sessions_by_vni.remove(&ev);
+                st.prune_aux_tables();
+            } else {
+                break;
+            }
+        }
+
+        // Enforce per-client quota after same-pair replacement (which frees one of the client's
+        // own slots) but before global eviction: an over-quota request for a new pair must not
+        // evict an unrelated client's live session.
         let count_a = st
             .sessions_by_vni
             .values()
@@ -730,31 +757,6 @@ impl UdpRelayServerInner {
             return None;
         }
 
-        // Enforce per-pair quota (`MAX_RELAY_SESSIONS_PER_PAIR`) BEFORE global eviction so one
-        // malicious peer repeatedly requesting allocations for `{attacker, victim}` evicts its own
-        // older `{attacker, victim}` session rather than exhausting victim's 32-session budget.
-        loop {
-            let pair_count = st
-                .sessions_by_vni
-                .values()
-                .filter(|s| s.matches_pair(&a, &b))
-                .count();
-            if pair_count < MAX_RELAY_SESSIONS_PER_PAIR {
-                break;
-            }
-            let evict_vni = st
-                .sessions_by_vni
-                .iter()
-                .filter(|(_, s)| s.matches_pair(&a, &b))
-                .min_by_key(|(_, s)| (s.both_bound(), s.created_lamport))
-                .map(|(&v, _)| v);
-            if let Some(ev) = evict_vni {
-                st.sessions_by_vni.remove(&ev);
-            } else {
-                break;
-            }
-        }
-
         if st.sessions_by_vni.len() >= MAX_RELAY_SESSIONS {
             // Fairness under table pressure: evict the least valuable session (unbound before
             // bound, then oldest) instead of permanently locking out every new client once the
@@ -766,6 +768,7 @@ impl UdpRelayServerInner {
                 .map(|(&vni, _)| vni);
             let ev = evict_vni?;
             st.sessions_by_vni.remove(&ev);
+            st.prune_aux_tables();
             tracing::debug!(
                 max = MAX_RELAY_SESSIONS,
                 vni = ev,

@@ -551,16 +551,51 @@ pick_active_control_host() {
     [ -n "$_pch" ] || continue
     _pch_ssh=$(ssh_target_for "$_pch")
     validate_ssh_target "$_pch_ssh"
-    _pch_leader=$(ssh_resolved_n "$_pch_ssh" 'if command -v keel-control-ha.sh >/dev/null 2>&1; then
-      uid=$(id -u); pfx=""; if [ "$uid" != "0" ]; then sudo -n true 2>/dev/null && pfx="sudo -n " || exit 2; fi
-      ${pfx}keel-control-ha.sh status 2>/dev/null | grep -Eq "(^| )role=leader( |$)" && echo leader
-    fi' 2>/dev/null || true)
+    _pch_leader=$(ssh_resolved_n "$_pch_ssh" '
+      ha=""
+      for p in /usr/local/bin/keel-control-ha.sh /usr/local/sbin/keel-control-ha.sh; do
+        if [ -x "$p" ]; then ha="$p"; break; fi
+      done
+      [ -n "$ha" ] || exit 0
+      uid=$(id -u); pfx=""
+      if [ "$uid" != "0" ]; then
+        if sudo -n true 2>/dev/null; then pfx="sudo -n "; else exit 2; fi
+      fi
+      ${pfx}"$ha" assert-leader >/dev/null 2>&1 && echo leader
+    ' 2>/dev/null || true)
     case "$_pch_leader" in
       *leader*) printf '%s\n' "$_pch"; return 0 ;;
     esac
   done
   if [ -n "${HS_PRIMARY_HOST:-}" ]; then printf '%s\n' "$HS_PRIMARY_HOST"; return 0; fi
   return 1
+}
+
+# Mint a pre-auth key in one remote session. The HA wrapper re-checks fresh
+# leadership immediately before minting; legacy single-node keel-control hosts
+# without HA markers use the direct CLI. HA markers with no installed script are
+# fail-closed rather than being mistaken for a legacy host.
+keel_mint_remote_cmd() {
+  _kmr_args="--user '$HS_USER' --manifest '$CTRL_MANIFEST'"
+  if [ -n "$TAGS" ]; then _kmr_args="$_kmr_args --tags '$TAGS'"; fi
+  _kmr_args="$_kmr_args --expiration '$EXPIRATION' --json"
+  printf '%s' '
+    ha=""
+    for p in /usr/local/bin/keel-control-ha.sh /usr/local/sbin/keel-control-ha.sh; do
+      if [ -x "$p" ]; then ha="$p"; break; fi
+    done
+    markers=0
+    for f in /etc/keelscale/ha.env /usr/local/etc/keelscale/ha.env /var/lib/keelscale/ha/agent.state /var/db/keelscale/ha/agent.state; do
+      if [ -e "$f" ] || [ -L "$f" ]; then markers=1; fi
+    done
+    if [ -n "$ha" ] || [ "$markers" = "1" ]; then
+      if [ -z "$ha" ]; then echo "HA markers present without keel-control-ha.sh" >&2; exit 42; fi
+      uid=$(id -u); pfx=""
+      if [ "$uid" != "0" ]; then sudo -n true 2>/dev/null && pfx="sudo -n " || exit 42; fi
+      exec ${pfx}"$ha" preauth-create '"$_kmr_args"'
+    fi
+    exec '"${CTRL_SUDO}"'keel-control preauthkeys create '"$_kmr_args"'
+  '
 }
 
 sha256_local() {
@@ -1415,10 +1450,31 @@ if [ "$AUTH_KEY_ENV" = "0" ]; then
   if [ "$CTRL_MODE" = "keel" ]; then
     [ -n "$CTRL_MANIFEST" ] || die "Keel control host '$CONTROL_HOST' has no tailnet.hujson manifest"
     # A follower's manifest is overwritten by HA sync; minting there loses the key.
-    # Legacy single-node keel-control hosts without the HA script remain supported.
-    CTRL_HA_ROLE=$(ssh_resolved_n "$CONTROL_SSH" "${CTRL_SUDO}sh -c 'if command -v keel-control-ha.sh >/dev/null 2>&1; then keel-control-ha.sh status 2>/dev/null | grep -Eq \"(^| )role=leader( |$)\" && echo leader || echo notleader; else echo legacy; fi'" 2>/dev/null || true)
+    # Detect HA via absolute paths/markers (not PATH lookup) and require a fresh
+    # leader lease; legacy single-node keel-control hosts remain supported.
+    CTRL_HA_ROLE=$(ssh_resolved_n "$CONTROL_SSH" '
+      ha=""
+      for p in /usr/local/bin/keel-control-ha.sh /usr/local/sbin/keel-control-ha.sh; do
+        if [ -x "$p" ]; then ha="$p"; break; fi
+      done
+      markers=0
+      for f in /etc/keelscale/ha.env /usr/local/etc/keelscale/ha.env /var/lib/keelscale/ha/agent.state /var/db/keelscale/ha/agent.state; do
+        if [ -e "$f" ] || [ -L "$f" ]; then markers=1; fi
+      done
+      if [ -n "$ha" ] || [ "$markers" = "1" ]; then
+        if [ -z "$ha" ]; then echo broken; exit 0; fi
+        uid=$(id -u); pfx=""
+        if [ "$uid" != "0" ]; then
+          if sudo -n true 2>/dev/null; then pfx="sudo -n "; else echo broken; exit 0; fi
+        fi
+        if ${pfx}"$ha" assert-leader >/dev/null 2>&1; then echo leader; else echo notleader; fi
+      else
+        echo legacy
+      fi
+    ' 2>/dev/null || true)
     case "$CTRL_HA_ROLE" in
       leader|legacy) ;;
+      broken) die "Control host '$CONTROL_HOST' has HA markers but no usable keel-control-ha.sh; refusing to mint pre-auth key" ;;
       *) die "Control host '$CONTROL_HOST' is not the active keel-control HA leader; refusing to mint pre-auth key (pass --control-host with the leader or fix leader discovery)" ;;
     esac
   else
@@ -1453,7 +1509,7 @@ else
   if [ -n "$TAGS" ]; then
     log "Minting single-use pre-auth key on '$CONTROL_HOST' (mode=$CTRL_MODE user=$HS_USER tags=$TAGS exp=$EXPIRATION)..."
     if [ "$CTRL_MODE" = "keel" ]; then
-      KEY_JSON=$(ssh_resolved_n "$CONTROL_SSH" "${CTRL_SUDO}keel-control preauthkeys create --user '$HS_USER' --manifest '$CTRL_MANIFEST' --tags '$TAGS' --expiration '$EXPIRATION' --json") \
+      KEY_JSON=$(ssh_resolved_n "$CONTROL_SSH" "$(keel_mint_remote_cmd)") \
         || die "Failed to create pre-auth key on '$CONTROL_HOST'"
     else
       KEY_JSON=$(ssh_resolved_n "$CONTROL_SSH" "${CTRL_SUDO}headscale preauthkeys create -u '$HS_USER' --tags '$TAGS' --expiration '$EXPIRATION' -o json") \
@@ -1462,7 +1518,7 @@ else
   else
     log "Minting single-use pre-auth key on '$CONTROL_HOST' (mode=$CTRL_MODE user=$HS_USER tags=none exp=$EXPIRATION)..."
     if [ "$CTRL_MODE" = "keel" ]; then
-      KEY_JSON=$(ssh_resolved_n "$CONTROL_SSH" "${CTRL_SUDO}keel-control preauthkeys create --user '$HS_USER' --manifest '$CTRL_MANIFEST' --expiration '$EXPIRATION' --json") \
+      KEY_JSON=$(ssh_resolved_n "$CONTROL_SSH" "$(keel_mint_remote_cmd)") \
         || die "Failed to create pre-auth key on '$CONTROL_HOST'"
     else
       KEY_JSON=$(ssh_resolved_n "$CONTROL_SSH" "${CTRL_SUDO}headscale preauthkeys create -u '$HS_USER' --expiration '$EXPIRATION' -o json") \

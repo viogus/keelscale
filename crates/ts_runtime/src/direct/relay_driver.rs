@@ -1212,6 +1212,34 @@ mod tests {
             &[],
             &[degraded_disco],
         ));
+        assert!(!relay_candidate_eligible_for_target(
+            &srv,
+            &target_node,
+            &target_disco,
+            &[],
+            &[degraded_disco],
+            &[degraded_disco],
+        ));
+        let mut self_srv = srv.clone();
+        self_srv.node_key = target_node;
+        assert!(!relay_candidate_eligible_for_target(
+            &self_srv,
+            &target_node,
+            &target_disco,
+            &[],
+            &[],
+            &[degraded_disco],
+        ));
+        let mut target_key_srv = srv.clone();
+        target_key_srv.disco = target_disco;
+        assert!(!relay_candidate_eligible_for_target(
+            &target_key_srv,
+            &target_node,
+            &target_disco,
+            &[],
+            &[],
+            &[degraded_disco],
+        ));
     }
 
     #[test]

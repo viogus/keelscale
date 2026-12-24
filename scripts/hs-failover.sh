@@ -404,26 +404,16 @@ cleanup_failover() {
     rm -rf "$derp_tmpd"
   fi
   if [ -n "$started" ]; then
-    # Failback aborted after replacing/starting the primary DB. If DNS may already
-    # point at the primary, never restart the source automatically: doing so would
-    # create two active control planes. Only roll back when DNS is confirmed to
-    # still point at the source (or the DNS update was never attempted).
-    local fb_rollback_ok=1 fb_dns_ip="" fb_dns_out="" fb_dns_line=""
+    # Failback aborted after replacing/starting the primary DB. If a DNS update
+    # was attempted, a timed-out or transport-dropped request may still land
+    # asynchronously after any single immediate read. Never preserve or restart
+    # both sides automatically on that ambiguity: leave the primary running and
+    # source stopped for manual reconciliation instead of risking split-brain.
+    local fb_rollback_ok=1
     if [ "$fb_dns_attempted" = "1" ]; then
-      if fb_dns_out=$(cf_api_with_fallback "$PRIMARY_HOST" read "" 2>/dev/null); then
-        while IFS= read -r fb_dns_line; do
-          case "$fb_dns_line" in
-            content=*) fb_dns_ip="${fb_dns_line#content=}" ;;
-          esac
-        done <<EOF
-$fb_dns_out
-EOF
-      fi
-      if [ -z "$fb_dns_ip" ] || [ "$fb_dns_ip" != "$(host_ip "$stopped" 2>/dev/null || true)" ]; then
-        warn "CRITICAL: failback interrupted after DNS update attempt (authoritative A='${fb_dns_ip:-unknown}'); leaving primary $started running and source $stopped stopped to avoid split-brain; manual intervention required"
-        fb_rollback_ok=0
-        abort_unsafe=1
-      fi
+      warn "CRITICAL: failback interrupted after DNS update attempt; leaving primary $started running and source $stopped stopped; an in-flight DNS PUT may still land after a single read, so manual intervention is required"
+      fb_rollback_ok=0
+      abort_unsafe=1
     fi
     if [ "$fb_rollback_ok" = "1" ]; then
       warn "failback aborted before DNS switch; stopping headscale on $started..."
@@ -460,20 +450,12 @@ EOF
   fi
   local fo_rollback_ok=1
   if [ "$fo_dns_attempted" = "1" ] && { [ -n "$fo_restart" ] || [ -n "$fo_paused" ] || [ -n "$fo_target" ]; }; then
-    local fo_dns_ip="" fo_dns_out="" fo_dns_line=""
-    if fo_dns_out=$(cf_api_with_fallback "$fo_target" read "" 2>/dev/null); then
-      while IFS= read -r fo_dns_line; do
-        case "$fo_dns_line" in
-          content=*) fo_dns_ip="${fo_dns_line#content=}" ;;
-        esac
-      done <<EOF
-$fo_dns_out
-EOF
-    fi
-    if [ "$fo_dns_ip" != "$PRIMARY_IP" ]; then
-      warn "CRITICAL: failover interrupted during/after DNS update attempt (authoritative A='${fo_dns_ip:-unknown}'); leaving $PRIMARY_HOST fenced and promotion markers intact to avoid split-brain; manual intervention required"
-      fo_rollback_ok=0
-    fi
+    # A failed update call may still have an in-flight remote PUT (urllib timeout
+    # is 15s). A single authoritative read, or even several, cannot prove no
+    # delayed write is pending, so never unfence/unpause automatically after a
+    # DNS update was attempted; keep the primary fenced for manual intervention.
+    warn "CRITICAL: failover interrupted during/after DNS update attempt; leaving $PRIMARY_HOST fenced and promotion markers intact to avoid split-brain; an in-flight DNS PUT may still land, so manual intervention is required"
+    fo_rollback_ok=0
   fi
   if [ "$fo_rollback_ok" = "1" ] && { [ -n "$fo_target" ] || [ -n "$fo_other" ]; }; then
     warn "failover aborted before DNS cutover; clearing promotion markers..."
@@ -984,8 +966,8 @@ EOF
       warn "Cloudflare re-read shows $DOMAIN -> $target_ip; treating DNS update as applied"
       cf_upd="content=$cf_recheck_ip"
     elif [ "$cf_recheck_ip" = "$PRIMARY_IP" ]; then
-      warn "Cloudflare re-read confirms $DOMAIN still -> $PRIMARY_IP; rolling back failover"
-      die "Cloudflare DNS update failed; failover rolled back to $PRIMARY_HOST"
+      warn "Cloudflare re-read shows $DOMAIN -> $PRIMARY_IP, but the failed update may still be in flight; leaving $PRIMARY_HOST fenced for manual reconciliation"
+      die "Cloudflare DNS update transport failed ambiguously; failover left fenced for manual intervention"
     else
       FAILOVER_PAUSED_PRIMARY=""
       FAILOVER_PROMOTED_TARGET=""
@@ -1414,8 +1396,8 @@ EOF
       warn "Cloudflare re-read shows $DOMAIN -> $PRIMARY_IP; treating failback DNS update as applied"
       cf_upd="content=$cf_recheck_ip"
     elif [ "$cf_recheck_ip" = "$src_ip" ]; then
-      warn "Cloudflare re-read confirms $DOMAIN still -> $src_ip; rolling back failback"
-      die "Cloudflare DNS failback update failed; failback rolled back to $src"
+      warn "Cloudflare re-read shows $DOMAIN -> $src_ip, but the failed update may still be in flight; leaving $PRIMARY_HOST running and $src stopped for manual reconciliation"
+      die "Cloudflare DNS failback update transport failed ambiguously; failback left for manual intervention"
     else
       die "Cloudflare DNS failback update failed and authoritative A record is ambiguous ('${cf_recheck_ip:-unknown}'); $PRIMARY_HOST left running, $src stopped; manual intervention required"
     fi

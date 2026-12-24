@@ -94,6 +94,7 @@ KEEL_HA_FAKE_SERVICE_LOG=$TMP/service.log
 KEEL_HA_HEALTH_CHECK_CMD=$TMP/health.sh
 KEEL_HA_DNS_READ_CMD=$TMP/dns-read.sh
 KEEL_HA_DNS_UPDATE_CMD=$TMP/dns-write.sh
+KEEL_HA_DNS_SETTLE_SECS=1
 KEEL_HA_FAKE_NOW_FILE=$TMP/now
 KEEL_HA_SSH_HOOK=$TMP/ssh-hook
 KEEL_HA_REMOTE_SCRIPT=$HA_SCRIPT
@@ -133,7 +134,13 @@ advance() { set_now $(( $(cat "$TMP/now") + $1 )); }
 wait_dns_ip() {
   _wanted=$1
   _waited=0
-  while [ "$(cat "$TMP/dns.ip" 2>/dev/null || true)" != "$_wanted" ] && [ "$_waited" -lt 50 ]; do
+  _dns_busy=1
+  while { [ "$(cat "$TMP/dns.ip" 2>/dev/null || true)" != "$_wanted" ] || [ "$_dns_busy" = "1" ]; } && [ "$_waited" -lt 100 ]; do
+    _dns_busy=0
+    for _dl in "$TMP"/nodes/*/state/dns.lock; do
+      [ -e "$_dl" ] && _dns_busy=1
+    done
+    [ "$(cat "$TMP/dns.ip" 2>/dev/null || true)" = "$_wanted" ] && [ "$_dns_busy" = "0" ] && break
     sleep 0.1 2>/dev/null || sleep 1
     _waited=$((_waited + 1))
   done
@@ -164,6 +171,24 @@ expect_inactive standby-intl
 wait_dns_ip 192.0.2.10
 case "$(run_node primary status)" in *"role=leader"*) ;; *) fail "primary is not leader" ;; esac
 case "$(run_node standby-cn status)" in *"role=follower"*) ;; *) fail "standby-cn is not follower" ;; esac
+case "$(run_node primary assert-leader)" in *"node=primary role=leader"*) ;; *) fail "assert-leader failed for active leader" ;; esac
+if run_node standby-cn assert-leader >/dev/null 2>&1; then
+  fail "assert-leader accepted a follower"
+fi
+_saved_now=$(cat "$TMP/now")
+printf '%s\n' $((_saved_now + 10)) > "$TMP/now"
+if run_node primary assert-leader >/dev/null 2>&1; then
+  fail "assert-leader accepted an expired lease"
+fi
+printf '%s\n' "$_saved_now" > "$TMP/now"
+if KEEL_HA_CONTROL_CLI=/bin/echo run_node standby-cn preauth-create denied >/dev/null 2>&1; then
+  fail "preauth-create ran on a follower"
+fi
+case "$(KEEL_HA_CONTROL_CLI=/bin/echo run_node primary preauth-create allowed)" in
+  *allowed*) ;;
+  *) fail "preauth-create did not delegate on the active leader" ;;
+esac
+ok "leader-only preauth and assert-leader reject followers and stale leases"
 if ! grep -q 'manifest primary' "$TMP/nodes/standby-cn/etc/tailnet.hujson"; then
   fail "primary did not sync manifest to standby-cn"
 fi

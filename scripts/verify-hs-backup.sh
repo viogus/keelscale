@@ -132,36 +132,38 @@ if [ -n "$MIN_NODES_ARG" ]; then
   esac
 fi
 
-if [ "$FLEET_ENV_DUAL_WARN" = "1" ]; then
-  echo "[verify-hs-backup] WARN: both private/fleet.env and scripts/fleet.env exist; using private/fleet.env" >&2
-fi
-case "$FLEET_ENV" in
-  */*) _fe_path="$FLEET_ENV" ;;
-  *)   _fe_path="./$FLEET_ENV" ;;
-esac
-if [ "$FLEET_ENV_EXPLICIT" = "1" ] || [ -e "$_fe_path" ] || [ -L "$_fe_path" ]; then
-  if [ -L "$_fe_path" ]; then
-    echo "ERROR: Fleet inventory must not be a symlink: ${FLEET_ENV}" >&2
-    exit 2
+if [ -z "$LOCAL_DIR" ]; then
+  if [ "$FLEET_ENV_DUAL_WARN" = "1" ]; then
+    echo "[verify-hs-backup] WARN: both private/fleet.env and scripts/fleet.env exist; using private/fleet.env" >&2
   fi
-  if [ ! -f "$_fe_path" ]; then
-    echo "ERROR: Fleet inventory is not a regular file: ${FLEET_ENV}" >&2
-    exit 2
-  fi
-  if [ ! -r "$_fe_path" ]; then
-    echo "ERROR: Fleet inventory exists but is not readable: ${FLEET_ENV}" >&2
-    exit 2
-  fi
-  _fe_mode=$(ls -ldL "$_fe_path" 2>/dev/null | awk '{print $1}' || true)
-  case "$_fe_mode" in
-    ""|????------*) ;;
-    *)
-      echo "ERROR: Fleet inventory '${FLEET_ENV}' has permissive mode (${_fe_mode}); run: chmod 0600 '${FLEET_ENV}'" >&2
-      exit 2
-      ;;
+  case "$FLEET_ENV" in
+    */*) _fe_path="$FLEET_ENV" ;;
+    *)   _fe_path="./$FLEET_ENV" ;;
   esac
-  # shellcheck disable=SC1090
-  . "$_fe_path"
+  if [ "$FLEET_ENV_EXPLICIT" = "1" ] || [ -e "$_fe_path" ] || [ -L "$_fe_path" ]; then
+    if [ -L "$_fe_path" ]; then
+      echo "ERROR: Fleet inventory must not be a symlink: ${FLEET_ENV}" >&2
+      exit 2
+    fi
+    if [ ! -f "$_fe_path" ]; then
+      echo "ERROR: Fleet inventory is not a regular file: ${FLEET_ENV}" >&2
+      exit 2
+    fi
+    if [ ! -r "$_fe_path" ]; then
+      echo "ERROR: Fleet inventory exists but is not readable: ${FLEET_ENV}" >&2
+      exit 2
+    fi
+    _fe_mode=$(ls -ldL "$_fe_path" 2>/dev/null | awk '{print $1}' || true)
+    case "$_fe_mode" in
+      ""|????------*) ;;
+      *)
+        echo "ERROR: Fleet inventory '${FLEET_ENV}' has permissive mode (${_fe_mode}); run: chmod 0600 '${FLEET_ENV}'" >&2
+        exit 2
+        ;;
+    esac
+    # shellcheck disable=SC1090
+    . "$_fe_path"
+  fi
 fi
 
 HS_IMAGE="${HS_IMAGE_ARG:-${HS_IMAGE:-ghcr.io/juanfont/headscale:v0.29.6}}"

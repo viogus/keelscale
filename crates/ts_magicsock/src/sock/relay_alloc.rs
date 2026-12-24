@@ -683,6 +683,19 @@ impl MagicSock {
         if policy.always_wants_relay_standby() {
             return true;
         }
+        // A stalled/degraded slot that is no longer usable does not appear in
+        // `best_usable`, so without this gate it would re-qualify on every round
+        // (and every 5s allocation window) and churn DERP/session state. Keep
+        // the same reselection cooldown for that recovery path.
+        if !self.relay_server_health_for_target(peer, now).1.is_empty() {
+            let in_reselect_cooldown = lock(&self.relay_alloc)
+                .attempts_by_target
+                .get(peer)
+                .is_some_and(|w| {
+                    now.saturating_duration_since(w.window_start) < RELAY_RESELECT_COOLDOWN
+                });
+            return !in_reselect_cooldown;
+        }
         let (direct_q, has_cands, active_dur, remembered_q) = {
             let paths = lock(&self.paths);
             match paths.get(peer) {
