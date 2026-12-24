@@ -410,4 +410,34 @@ run_node standby-cn status >/dev/null
 run_node primary tick
 expect_inactive primary
 ok "idempotent standby tick/status"
+
+# A leader whose lease expires while its service cannot be stopped must fail
+# hard and demote persisted state, never keep serving with a leader claim.
+: > "$TMP/nodes/primary/state/service.running"
+: > "$TMP/nodes/primary/state/service.stop_fail"
+: > "$TMP/nodes/primary/state/service.force_fail"
+cat > "$TMP/nodes/primary/state/agent.state" <<'STATE'
+HA_TERM=9
+HA_VOTED_TERM=9
+HA_VOTED_FOR=primary
+HA_LEADER=primary
+HA_LEASE_UNTIL=1
+HA_LAST_HEARTBEAT=1
+HA_ROLE=leader
+HA_QUORUM_LOST_SINCE=0
+HA_UNHEALTHY_SINCE=0
+HA_LAST_SYNC=0
+HA_LAST_DNS_CHECK=0
+HA_STATE_EPOCH=0
+HA_STATE_DIGEST=
+STATE
+chmod 0600 "$TMP/nodes/primary/state/agent.state"
+if run_node primary tick >/dev/null 2>&1; then
+  fail "expired leader with failed fence returned success"
+fi
+case "$(run_node primary status)" in
+  *"role=follower"*) ;;
+  *) fail "expired leader with failed fence did not demote state" ;;
+esac
+ok "lease-expiry fence failure exits hard and demotes persisted state"
 printf 'PASS: keel-control HA tests\n'

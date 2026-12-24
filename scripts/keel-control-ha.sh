@@ -1390,8 +1390,7 @@ schedule_dns_refresh() {
       _sd_wait=$((_sd_wait + 1))
     done
     if [ -z "$_sd_pid" ] && [ -z "$_sd_owner" ]; then
-      warn "DNS refresh lock on $NODE has no live or recorded owner; refusing to preempt"
-      return 1
+      warn "DNS refresh lock on $NODE has no live or recorded owner after grace; reclaiming stale lock"
     fi
     rm -rf "$_sd_lock" 2>/dev/null || true
     mkdir -m 0700 "$_sd_lock" 2>/dev/null || return 1
@@ -2217,9 +2216,36 @@ fence_self() {
     HA_LEASE_UNTIL=0
     HA_QUORUM_LOST_SINCE=0
     HA_UNHEALTHY_SINCE=0
-    save_state
+    if ! save_state; then
+      warn "self-fence stopped $SERVICE_NAME but failed to demote local state on $NODE"
+      unlock_state
+      return 1
+    fi
+    unlock_state
+  else
+    warn "self-fence stopped $SERVICE_NAME but could not lock state to demote $NODE"
+    return 1
+  fi
+}
+
+fence_on_lease_expiry() {
+  _fle_reason="${1:-lease expired}"
+  if fence_self "$_fle_reason"; then
+    return 0
+  fi
+  warn "FATAL: lease-expiry fence failed on $NODE ($_fle_reason); forcing process kill and demoting state"
+  force_kill_control_processes || true
+  if lock_state; then
+    load_state
+    HA_ROLE="follower"
+    HA_LEADER=""
+    HA_LEASE_UNTIL=0
+    HA_QUORUM_LOST_SINCE=0
+    HA_UNHEALTHY_SINCE=0
+    save_state || true
     unlock_state
   fi
+  return 1
 }
 
 release_peers() {
@@ -2281,6 +2307,10 @@ dns_and_service_after_win() {
     _dsw_ticks=$((_dsw_wait * 5))
     _dsw_i=0
     while [ "$_dsw_i" -lt "$_dsw_ticks" ]; do
+      if [ "$(now_epoch)" -ge "$_dsw_deadline" ]; then
+        _dsw_i=$_dsw_ticks
+        break
+      fi
       sleep 0.2 2>/dev/null || sleep 1
       if schedule_dns_refresh "$_dsw_term" 1; then break; fi
       _dsw_i=$((_dsw_i + 1))
@@ -2493,7 +2523,7 @@ tick_leader() {
   if [ "$_tl_old_lease" -le "$_tl_start_now" ]; then
     unlock_state
     warn "leader lease expired before tick on $NODE; fencing self"
-    fence_self "lease expired before tick" || warn "failed to fence on lease expiry"
+    fence_on_lease_expiry "lease expired before tick" || die "FATAL: unable to fence after lease expiry"
     return 0
   fi
   unlock_state
@@ -2508,7 +2538,7 @@ tick_leader() {
     if [ "$_tl_now" -ge "$_tl_old_lease" ]; then
       HA_CALL_DEADLINE_EPOCH=0
       warn "lease expired while renewing quorum on $NODE; fencing self"
-      fence_self "lease expired during tick" || warn "failed to fence on lease expiry"
+      fence_on_lease_expiry "lease expired during tick" || die "FATAL: unable to fence after lease expiry"
       return 0
     fi
     _tl_lease=$((_tl_now + LEASE_SECS))
@@ -2533,7 +2563,7 @@ tick_leader() {
   _tl_now=$(now_epoch)
   if [ "$_tl_now" -ge "$_tl_old_lease" ]; then
     warn "lease expired while waiting for quorum renewal on $NODE; fencing self"
-    fence_self "lease expired during tick" || warn "failed to fence on lease expiry"
+    fence_on_lease_expiry "lease expired during tick" || die "FATAL: unable to fence after lease expiry"
     return 0
   fi
   _tl_lease=$((_tl_now + LEASE_SECS))
@@ -2573,7 +2603,7 @@ tick_leader() {
     _tl_safe_deadline="$_tl_old_lease"
     if [ "$(now_epoch)" -ge "$_tl_safe_deadline" ]; then
       warn "lease deadline reached before health check on $NODE; fencing self"
-      fence_self "lease deadline reached during tick" || warn "failed to fence on lease expiry"
+      fence_on_lease_expiry "lease deadline reached during tick" || die "FATAL: unable to fence after lease expiry"
       return 0
     fi
     HEALTH_DEADLINE_EPOCH="$_tl_safe_deadline"
@@ -2584,7 +2614,7 @@ tick_leader() {
     HEALTH_DEADLINE_EPOCH=0
     if [ "$(now_epoch)" -ge "$_tl_safe_deadline" ]; then
       warn "lease expired while checking $SERVICE_NAME health on $NODE; fencing self"
-      fence_self "lease expired during tick" || warn "failed to fence on lease expiry"
+      fence_on_lease_expiry "lease expired during tick" || die "FATAL: unable to fence after lease expiry"
       return 0
     fi
     _tl_now=$(now_epoch)
