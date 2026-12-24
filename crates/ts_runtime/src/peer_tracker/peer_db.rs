@@ -91,6 +91,11 @@ struct IndexState {
     nk_idx: Index<NodePublicKey>,
     /// Index on the canonical contributory X25519 cofactor ID of `node_key`.
     nk_cofactor_idx: HashMap<[u8; 32], PeerId>,
+    /// Cached cofactor ID for every `node_key` that owns an `nk_idx` / `nk_cofactor_idx` entry.
+    ///
+    /// The dataplane checks [`PeerDb::is_tunnel_peer_owner`] on the per-packet/batch hot path;
+    /// deriving the cofactor with X25519 there costs a scalar multiplication every time.
+    nk_cofactor_by_key: HashMap<NodePublicKey, [u8; 32]>,
     /// Index on the [`DiscoPublicKey`], assuming it's known.
     ///
     /// This carries the peer's **effective** (active) key only — the one we would send disco to.
@@ -196,8 +201,11 @@ impl PeerDb {
         let kb = node.node_key.to_bytes();
         ts_keys::is_canonical_x25519_public(&kb)
             && self.index_state.nk_idx.get(&node.node_key) == Some(&id)
-            && ts_keys::x25519_cofactor_id(&kb)
-                .is_some_and(|cid| self.index_state.nk_cofactor_idx.get(&cid) == Some(&id))
+            && self
+                .index_state
+                .nk_cofactor_by_key
+                .get(&node.node_key)
+                .is_some_and(|cid| self.index_state.nk_cofactor_idx.get(cid) == Some(&id))
     }
 
     /// Returns `true` iff `id` is eligible for WireGuard / MagicSock / route admission: signed,
@@ -211,8 +219,11 @@ impl PeerDb {
             && !node.unsigned_peer_api_only
             && ts_keys::is_canonical_x25519_public(&kb)
             && self.index_state.nk_idx.get(&node.node_key) == Some(&id)
-            && ts_keys::x25519_cofactor_id(&kb)
-                .is_some_and(|cid| self.index_state.nk_cofactor_idx.get(&cid) == Some(&id))
+            && self
+                .index_state
+                .nk_cofactor_by_key
+                .get(&node.node_key)
+                .is_some_and(|cid| self.index_state.nk_cofactor_idx.get(cid) == Some(&id))
     }
 
     /// Return the owning `PeerId` for a canonical contributory X25519 node-key cofactor ID.
@@ -310,6 +321,7 @@ impl PeerDb {
         self.index_state.control_idx.clear();
         self.index_state.nk_idx.clear();
         self.index_state.nk_cofactor_idx.clear();
+        self.index_state.nk_cofactor_by_key.clear();
         self.index_state.disco_idx.clear();
         self.index_state.name_idx.clear();
         self.index_state.ip_idx = ts_bart::Table::default();
@@ -360,6 +372,9 @@ impl PeerDb {
             }
             self.index_state.nk_idx.insert(node.node_key, id);
             self.index_state.nk_cofactor_idx.insert(cid, id);
+            self.index_state
+                .nk_cofactor_by_key
+                .insert(node.node_key, cid);
             if !node.expired {
                 for &route in &node.accepted_routes {
                     self.index_state.route_idx.modify(route, |val| {
@@ -538,6 +553,11 @@ impl PeerDb {
             && (new.unsigned_peer_api_only || old_node.node_key != new.node_key)
         {
             delete_if_owned(&mut self.index_state.nk_idx, &old_node.node_key, id);
+            if !self.index_state.nk_idx.contains_key(&old_node.node_key) {
+                self.index_state
+                    .nk_cofactor_by_key
+                    .remove(&old_node.node_key);
+            }
             if let Some(old_cid) = Self::node_cofactor(old_node) {
                 delete_if_owned(&mut self.index_state.nk_cofactor_idx, &old_cid, id);
             }
@@ -573,6 +593,9 @@ impl PeerDb {
                 }
                 self.index_state.nk_idx.insert(new.node_key, id);
                 self.index_state.nk_cofactor_idx.insert(new_cid, id);
+                self.index_state
+                    .nk_cofactor_by_key
+                    .insert(new.node_key, new_cid);
             }
         }
         let won_nk = !new.unsigned_peer_api_only
@@ -618,6 +641,9 @@ impl PeerDb {
         for loser in displaced_nk_owners {
             if let Some(ln) = self.peers.get(&loser) {
                 delete_if_owned(&mut self.index_state.nk_idx, &ln.node_key, loser);
+                if !self.index_state.nk_idx.contains_key(&ln.node_key) {
+                    self.index_state.nk_cofactor_by_key.remove(&ln.node_key);
+                }
                 if let Some(lcid) = Self::node_cofactor(ln) {
                     delete_if_owned(&mut self.index_state.nk_cofactor_idx, &lcid, loser);
                 }
@@ -1359,6 +1385,9 @@ impl IndexState {
     /// (whois, peerapi source checks) or by disco key until the next full netmap.
     fn remove(&mut self, id: PeerId, node: &Node) {
         delete_if_owned(&mut self.nk_idx, &node.node_key, id);
+        if !self.nk_idx.contains_key(&node.node_key) {
+            self.nk_cofactor_by_key.remove(&node.node_key);
+        }
         if let Some(cid) = PeerDb::node_cofactor(node) {
             delete_if_owned(&mut self.nk_cofactor_idx, &cid, id);
         }
@@ -1414,6 +1443,8 @@ impl IndexState {
     #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.nk_idx.is_empty()
+            && self.nk_cofactor_idx.is_empty()
+            && self.nk_cofactor_by_key.is_empty()
             && self.stableid_idx.is_empty()
             && self.control_idx.is_empty()
             && self.ip_idx.size() == 0

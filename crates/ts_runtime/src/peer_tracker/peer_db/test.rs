@@ -1123,6 +1123,11 @@ fn post_644bda6_peer_db_rehome_keeps_nk_cofactor_pairing_on_collision() {
         db.index_state.nk_cofactor_idx.get(&cofactor),
         Some(&twin_id)
     );
+    assert_eq!(
+        db.index_state.nk_cofactor_by_key.get(&twin.node_key),
+        Some(&cofactor)
+    );
+    assert_eq!(db.index_state.nk_cofactor_by_key.get(&owner.node_key), None);
     assert_eq!(db.has(&owner.node_key), None);
 
     // A lower-ranked shadow record of the owner's key must not claim either slot.
@@ -1152,6 +1157,11 @@ fn post_644bda6_peer_db_rehome_keeps_nk_cofactor_pairing_on_collision() {
         db.index_state.nk_cofactor_idx.get(&cofactor),
         Some(&twin_id)
     );
+    assert_eq!(
+        db.index_state.nk_cofactor_by_key.get(&twin.node_key),
+        Some(&cofactor)
+    );
+    assert_eq!(db.index_state.nk_cofactor_by_key.get(&owner.node_key), None);
     assert_eq!(db.has(&twin.node_key), Some(twin_id));
 }
 
