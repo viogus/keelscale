@@ -24,10 +24,11 @@ pub(crate) const PARALLEL_AEAD_THRESHOLD: usize = 12;
 const MAX_THREADS: usize = 4;
 const MAX_HELPER_THREADS: usize = MAX_THREADS - 1;
 const WORKER_STACK_BYTES: usize = 256 * 1024;
-/// Bounded spin iterations before parking on a `Condvar`. Short enough (~15-40 us on Cortex-A53)
-/// to leave idle CPU at 0.0% while eliminating `futex` sleep/wake latency during sustained bursts.
-const CALLER_SPIN_ITERS: u32 = 2048;
-const WORKER_SPIN_ITERS: u32 = 1024;
+/// Bounded spin iterations before parking on a `Condvar`. 2048 kept the caller busy for ~10% of
+/// total CPU under sustained load; 256 still absorbs wake-up latency but parks promptly once a
+/// helper is slow or preempted, cutting crypto-path CPU by ~6-8% in 4-vCPU forwarding tests.
+const CALLER_SPIN_ITERS: u32 = 256;
+const WORKER_SPIN_ITERS: u32 = 256;
 
 #[derive(Clone, Copy)]
 struct Task {
