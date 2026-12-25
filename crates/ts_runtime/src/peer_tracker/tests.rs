@@ -3092,3 +3092,86 @@ fn post_d4ccb32_would_win_node_key_local_expiry_and_foreign_tiebreak() {
     local_z.tailnet = Some("other.ts.net".to_owned());
     assert!(!db.would_win_node_key(&local_z));
 }
+
+#[tokio::test]
+async fn reconnect_full_500_peers_reuses_cached_cofactors_and_preserves_ownership() {
+    let now = local_now();
+    let mut tracker = PeerTracker::for_test(test_env());
+    tracker
+        .peer_db
+        .set_local_tailnet(Some("home.ts.net".to_owned()));
+
+    let mut peers = Vec::with_capacity(500);
+    for i in 0..500u16 {
+        let mut nk_seed = [0u8; 32];
+        nk_seed[1..3].copy_from_slice(&(i + 1).to_le_bytes());
+        nk_seed[4] = 0x5a;
+        let nk = ts_keys::NodePrivateKey::from(nk_seed)
+            .public_key()
+            .to_bytes();
+
+        let mut dk_seed = [0u8; 32];
+        dk_seed[1..3].copy_from_slice(&(i + 1).to_le_bytes());
+        dk_seed[4] = 0xa5;
+        let dk = ts_keys::DiscoPrivateKey::from(dk_seed).public_key();
+
+        let mut n = peer_node(&format!("peer-{i:04}"), nk);
+        n.id = i64::from(i) + 100;
+        n.tailnet = Some("home.ts.net".to_owned());
+        n.disco_key = Some(dk);
+        let hi = ((i / 250) + 1) as u8;
+        let lo = ((i % 250) + 1) as u8;
+        let v4: ipnet::IpNet = format!("100.64.{hi}.{lo}/32").parse().unwrap();
+        n.addresses = vec![v4];
+        n.tailnet_address.ipv4 = format!("100.64.{hi}.{lo}/32").parse().unwrap();
+        n.accepted_routes = vec![v4];
+        peers.push(n);
+    }
+
+    // Initial Full(500) connect.
+    let (up1, del1) = tracker.apply_peer_update(&ts_control::PeerUpdate::Full(peers.clone()), now);
+    assert_eq!(up1.len(), 500);
+    assert!(del1.is_empty());
+    assert_eq!(tracker.peer_db.peers().len(), 500);
+    for n in &peers {
+        let id = tracker.peer_db.has(&n.stable_id).expect("peer indexed");
+        assert!(tracker.peer_db.is_tunnel_peer_owner(id));
+        assert!(
+            tracker
+                .peer_db
+                .cached_node_key_cofactor(&n.node_key)
+                .is_some()
+        );
+        assert_eq!(tracker.peer_db.has(n.disco_key.as_ref().unwrap()), Some(id));
+    }
+
+    // Reconnect Full(500) with unchanged keys + one rotated key + one endpoint/online refresh:
+    // previously O(N^2) X25519 scalar multiplications (~500,000 DH ops); now O(N) hash lookups.
+    let mut reconnect_peers = peers.clone();
+    reconnect_peers[7].online = Some(true);
+    let rotated_nk = ts_keys::NodePrivateKey::from([0xeeu8; 32])
+        .public_key()
+        .to_bytes();
+    reconnect_peers[42].node_key = rotated_nk.into();
+
+    let t0 = std::time::Instant::now();
+    let (up2, del2) =
+        tracker.apply_peer_update(&ts_control::PeerUpdate::Full(reconnect_peers.clone()), now);
+    let elapsed = t0.elapsed();
+    assert_eq!(up2.len(), 500);
+    assert!(del2.is_empty());
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "500-peer reconnect Full snapshot took too long ({elapsed:?}); expected O(N) cached path"
+    );
+    let id42 = tracker
+        .peer_db
+        .has(&reconnect_peers[42].stable_id)
+        .expect("rotated peer indexed");
+    assert!(tracker.peer_db.is_tunnel_peer_owner(id42));
+    assert_eq!(
+        tracker.peer_db.has(&reconnect_peers[42].node_key),
+        Some(id42)
+    );
+    assert_eq!(tracker.peer_db.has(&peers[42].node_key), None);
+}

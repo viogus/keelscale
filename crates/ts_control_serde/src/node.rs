@@ -80,6 +80,7 @@ pub struct Node<'a> {
     /// If populated, the public key of the Tailscale node's [`NodeKeyPair`][ts_keys::NodeKeyPair].
     pub key: NodePublicKey,
     /// The date and time that the Tailscale node's [`NodeKeyPair`][ts_keys::NodeKeyPair] will expire.
+    #[serde(default, deserialize_with = "crate::util::fast_opt_rfc3339_utc")]
     pub key_expiry: Option<DateTime<Utc>>,
     /// If populated, a signature of the Tailnet Key Authority (TKA) key authorizing the Tailscale
     /// node to join the Tailnet.
@@ -160,6 +161,7 @@ pub struct Node<'a> {
     )]
     pub host_info: HostInfo<'a>,
     /// The date/time this Tailscale node was created (added to the Tailnet for the first time).
+    #[serde(default, deserialize_with = "crate::util::fast_rfc3339_utc")]
     pub created: DateTime<Utc>,
     /// The node's [`CapabilityVersion`]; old servers may not send this value across the wire.
     pub cap: CapabilityVersion,
@@ -182,6 +184,7 @@ pub struct Node<'a> {
     /// When the node was last online. Only updated when [`Node::online`] is `false`. It is
     /// `None` if the current node doesn't have permission to know, or the node has never been
     /// online.
+    #[serde(default, deserialize_with = "crate::util::fast_opt_rfc3339_utc")]
     pub last_seen: Option<DateTime<Utc>>,
 
     /// Whether the node is currently connected to the control plane. A value of `None` means:

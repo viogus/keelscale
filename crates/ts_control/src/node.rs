@@ -1330,20 +1330,209 @@ fn sanitize_tailnet_domain(raw: &str) -> Option<String> {
     valid.then(|| trimmed.to_owned())
 }
 
+#[inline]
+fn split_node_fqdn(name: &str) -> (String, Option<String>) {
+    // Fast path: printable ASCII (`0x20..=0x7E`) never contains Unicode control chars, so split
+    // directly on the borrowed `&str` without allocating an intermediate `clean_name: String`.
+    let parse_clean = |clean: &str| -> (String, Option<String>) {
+        let fqdn = clean.strip_suffix('.').unwrap_or(clean);
+        match fqdn.split_once('.') {
+            Some((hostname, raw_tailnet)) => match sanitize_tailnet_domain(raw_tailnet) {
+                Some(clean_tn) => (hostname.to_owned(), Some(clean_tn)),
+                None if !raw_tailnet.trim().is_empty() => (fqdn.to_owned(), None),
+                None => (hostname.to_owned(), None),
+            },
+            None => (fqdn.to_owned(), None),
+        }
+    };
+    if name.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        parse_clean(name)
+    } else {
+        let clean_name: String = name.chars().filter(|c| !c.is_control()).collect();
+        parse_clean(&clean_name)
+    }
+}
+
+#[inline]
+fn dedup_accepted_routes(
+    addresses: &[ipnet::IpNet],
+    mut raw_routes: Vec<ipnet::IpNet>,
+) -> Vec<ipnet::IpNet> {
+    // 99.99% of peers advertise <= 4 routes (2 host addresses + 0..2 subnet routes): normalize and
+    // deduplicate in-place on `raw_routes` with zero `HashSet` or `RandomState` allocations.
+    if raw_routes.len() <= 16 {
+        let mut write = 0usize;
+        for read in 0..raw_routes.len() {
+            let r = raw_routes[read];
+            let norm = if addresses.contains(&r) { r } else { r.trunc() };
+            if !raw_routes[..write].contains(&norm) {
+                raw_routes[write] = norm;
+                write += 1;
+            }
+        }
+        raw_routes.truncate(write);
+        return raw_routes;
+    }
+
+    let address_set: std::collections::HashSet<ipnet::IpNet> = addresses.iter().copied().collect();
+    let mut seen = std::collections::HashSet::with_capacity(raw_routes.len());
+    let mut write = 0usize;
+    for read in 0..raw_routes.len() {
+        let r = raw_routes[read];
+        let norm = if address_set.contains(&r) {
+            r
+        } else {
+            r.trunc()
+        };
+        if seen.insert(norm) {
+            raw_routes[write] = norm;
+            write += 1;
+        }
+    }
+    raw_routes.truncate(write);
+    raw_routes
+}
+
+impl From<ts_control_serde::Node<'_>> for Node {
+    fn from(value: ts_control_serde::Node<'_>) -> Self {
+        let (hostname, tailnet) = split_node_fqdn(&value.name);
+        let (peerapi_port, peerapi_dns_proxy) =
+            peerapi_from_services(value.host_info.services.as_deref());
+
+        let (cap_map, service_vips, unsigned_wire_caps) = if value.unsigned_peer_api_only {
+            let raw_caps: Vec<String> = value
+                .cap_map
+                .keys()
+                .take(256)
+                .map(|k| (*k).to_owned())
+                .collect();
+            (NodeCapMap::new(), BTreeMap::new(), raw_caps)
+        } else {
+            let cm = cap_map_from_serde(&value.cap_map);
+            let sv = service_vips_from_cap_map(&cm);
+            (cm, sv, Vec::new())
+        };
+
+        const UNSPEC_V4: ipnet::Ipv4Net =
+            ipnet::Ipv4Net::new_assert(core::net::Ipv4Addr::UNSPECIFIED, 32);
+        const UNSPEC_V6: ipnet::Ipv6Net =
+            ipnet::Ipv6Net::new_assert(core::net::Ipv6Addr::UNSPECIFIED, 128);
+
+        let safe_v4 = value
+            .addresses
+            .iter()
+            .find_map(|p| match p {
+                ipnet::IpNet::V4(n) if is_valid_self_v4_prefix(*n) => Some(*n),
+                _ => None,
+            })
+            .unwrap_or(UNSPEC_V4);
+        let safe_v6 = value
+            .addresses
+            .iter()
+            .find_map(|p| match p {
+                ipnet::IpNet::V6(n) if is_valid_self_v6_prefix(*n) => Some(*n),
+                _ => None,
+            })
+            .unwrap_or(UNSPEC_V6);
+
+        let (ipv4, ipv6, unsigned_clamped_addrs) = if value.unsigned_peer_api_only {
+            let mut clamped = Vec::with_capacity(2);
+            if safe_v4 != UNSPEC_V4 {
+                clamped.push(ipnet::IpNet::V4(safe_v4));
+            }
+            if safe_v6 != UNSPEC_V6 {
+                clamped.push(ipnet::IpNet::V6(safe_v6));
+            }
+            (safe_v4, safe_v6, Some(clamped))
+        } else {
+            (safe_v4, safe_v6, None)
+        };
+
+        let wire_addresses = value.addresses;
+        let wire_allowed_ips = value.allowed_ips;
+        let (addresses, accepted_routes) = if let Some(clamped) = unsigned_clamped_addrs {
+            (clamped.clone(), clamped)
+        } else {
+            let raw_routes = wire_allowed_ips.unwrap_or_else(|| wire_addresses.clone());
+            let deduped = dedup_accepted_routes(&wire_addresses, raw_routes);
+            (wire_addresses, deduped)
+        };
+
+        #[allow(deprecated)]
+        let derp_region = value
+            .home_derp
+            .or(value.legacy_derp_string)
+            .or_else(|| value.host_info.net_info.as_ref()?.preferred_derp)
+            .map(|x| ts_derp::RegionId(x.into()));
+
+        Self {
+            id: value.id,
+            stable_id: StableId(value.stable_id.0.to_owned()),
+            hostname,
+            user_id: value.user,
+            tailnet,
+            tags: if value.unsigned_peer_api_only {
+                Vec::new()
+            } else {
+                value
+                    .tags
+                    .map(|x| x.into_iter().map(str::to_owned).collect())
+                    .unwrap_or_default()
+            },
+            addresses,
+            tailnet_address: TailnetAddress { ipv4, ipv6 },
+            node_key: value.key,
+            node_key_expiry: value.key_expiry,
+            expired: value.expired,
+            online: value.online,
+            last_seen: value.last_seen,
+            machine_key: value.machine,
+            disco_key: value.disco_key,
+            unsigned_peer_api_only: value.unsigned_peer_api_only,
+            unsigned_wire_caps,
+            accepted_routes,
+            underlay_addresses: value.endpoints,
+            derp_region,
+            cap: value.cap,
+            cap_map,
+            peerapi_port,
+            peerapi_dns_proxy: if value.unsigned_peer_api_only {
+                false
+            } else {
+                peerapi_dns_proxy
+            },
+            is_wireguard_only: value.is_wireguard_only,
+            exit_node_dns_resolvers: if value.unsigned_peer_api_only {
+                Vec::new()
+            } else {
+                value
+                    .exit_node_dns_resolvers
+                    .iter()
+                    .filter_map(Resolver::from_serde)
+                    .collect()
+            },
+            peer_relay: if value.unsigned_peer_api_only {
+                false
+            } else {
+                value.host_info.peer_relay
+            },
+            ssh_host_keys: if value.unsigned_peer_api_only {
+                Vec::new()
+            } else {
+                value
+                    .host_info
+                    .ssh_host_keys
+                    .map(|keys| keys.into_iter().map(str::to_owned).collect())
+                    .unwrap_or_default()
+            },
+            service_vips,
+        }
+    }
+}
+
 impl From<&ts_control_serde::Node<'_>> for Node {
     fn from(value: &ts_control_serde::Node) -> Self {
-        let clean_name: String = value.name.chars().filter(|c| !c.is_control()).collect();
-        let fqdn_without_trailing_dot = clean_name.strip_suffix('.').unwrap_or(&clean_name);
-
-        let (raw_hostname, tailnet) = match fqdn_without_trailing_dot.split_once('.') {
-            Some((hostname, raw_tailnet)) => match sanitize_tailnet_domain(raw_tailnet) {
-                Some(clean) => (hostname, Some(clean)),
-                None if !raw_tailnet.trim().is_empty() => (fqdn_without_trailing_dot, None),
-                None => (hostname, None),
-            },
-            None => (fqdn_without_trailing_dot, None),
-        };
-        let hostname = raw_hostname.to_owned();
+        let (hostname, tailnet) = split_node_fqdn(&value.name);
 
         let (peerapi_port, peerapi_dns_proxy) =
             peerapi_from_services(value.host_info.services.as_deref());
@@ -1420,24 +1609,11 @@ impl From<&ts_control_serde::Node<'_>> for Node {
             // granting exit/subnet routes.
             (clamped.clone(), clamped)
         } else {
-            let address_set: std::collections::HashSet<ipnet::IpNet> =
-                value.addresses.iter().copied().collect();
             let raw_routes = value
                 .allowed_ips
                 .clone()
                 .unwrap_or_else(|| value.addresses.clone());
-            let mut seen = std::collections::HashSet::with_capacity(raw_routes.len());
-            let mut deduped = Vec::with_capacity(raw_routes.len());
-            for r in raw_routes {
-                let norm = if address_set.contains(&r) {
-                    r
-                } else {
-                    r.trunc()
-                };
-                if seen.insert(norm) {
-                    deduped.push(norm);
-                }
-            }
+            let deduped = dedup_accepted_routes(&value.addresses, raw_routes);
             (value.addresses.clone(), deduped)
         };
 
@@ -1565,6 +1741,23 @@ pub struct PeerChange {
     pub last_seen: Option<DateTime<Utc>>,
 }
 
+impl From<ts_control_serde::PeerChange<'_>> for PeerChange {
+    fn from(value: ts_control_serde::PeerChange<'_>) -> Self {
+        Self {
+            id: value.node_id,
+            derp_region: value.derp_region.map(|x| ts_derp::RegionId(x.into())),
+            cap: value.cap,
+            cap_map: value.cap_map.as_ref().map(cap_map_from_serde),
+            underlay_addresses: value.endpoints,
+            node_key: value.key,
+            disco_key: value.disco_key,
+            node_key_expiry: value.key_expiry,
+            online: value.online,
+            last_seen: value.last_seen,
+        }
+    }
+}
+
 impl From<&ts_control_serde::PeerChange<'_>> for PeerChange {
     fn from(value: &ts_control_serde::PeerChange) -> Self {
         Self {
@@ -1609,6 +1802,21 @@ pub struct UserProfile {
     /// node nothing", not "this user is in no group": treat it as no grant, never as a denial you
     /// can act on.
     pub groups: Vec<String>,
+}
+
+impl From<ts_control_serde::UserProfile<'_>> for UserProfile {
+    fn from(value: ts_control_serde::UserProfile<'_>) -> Self {
+        Self {
+            id: value.id,
+            login_name: value.login_name.into_owned(),
+            display_name: value.display_name.map(alloc::borrow::Cow::into_owned),
+            groups: value
+                .groups
+                .into_iter()
+                .map(alloc::borrow::Cow::into_owned)
+                .collect(),
+        }
+    }
 }
 
 impl From<&ts_control_serde::UserProfile<'_>> for UserProfile {

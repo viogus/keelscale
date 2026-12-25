@@ -166,6 +166,19 @@ impl PeerDb {
         !node.hostname.contains('.') && node.in_local_tailnet(local_tailnet)
     }
 
+    /// Return the canonical contributory X25519 cofactor ID for `key`, hitting the `O(1)`
+    /// `nk_cofactor_by_key` cache whenever `key` already owns an index slot and falling back to
+    /// scalar multiplication otherwise.
+    pub fn cached_node_key_cofactor(&self, key: &NodePublicKey) -> Option<[u8; 32]> {
+        if let Some(&cid) = self.index_state.nk_cofactor_by_key.get(key) {
+            return Some(cid);
+        }
+        let kb = key.to_bytes();
+        ts_keys::is_canonical_x25519_public(&kb)
+            .then(|| ts_keys::x25519_cofactor_id(&kb))
+            .flatten()
+    }
+
     fn node_cofactor(node: &Node) -> Option<[u8; 32]> {
         let kb = node.node_key.to_bytes();
         ts_keys::is_canonical_x25519_public(&kb)
@@ -237,11 +250,7 @@ impl PeerDb {
         if incoming.unsigned_peer_api_only {
             return false;
         }
-        let kb = incoming.node_key.to_bytes();
-        if !ts_keys::is_canonical_x25519_public(&kb) {
-            return false;
-        }
-        let Some(cid) = ts_keys::x25519_cofactor_id(&kb) else {
+        let Some(cid) = self.cached_node_key_cofactor(&incoming.node_key) else {
             return false;
         };
         let incoming_id = self
@@ -269,12 +278,24 @@ impl PeerDb {
                     incoming.in_local_tailnet(local_tn),
                     core::cmp::Reverse(incoming.stable_id.0.as_str()),
                 );
+                if self.is_node_owner(owner)
+                    && let Some(cur) = self.peers.get(&owner)
+                    && cur.node_key == incoming.node_key
+                {
+                    let cur_rank = (
+                        peer_tier(cur),
+                        cur.in_local_tailnet(local_tn),
+                        core::cmp::Reverse(cur.stable_id.0.as_str()),
+                    );
+                    if in_rank >= cur_rank {
+                        return true;
+                    }
+                }
                 let displaced = self.peers.iter().any(|(&sid, sn)| {
                     Some(sid) != incoming_id
                         && !sn.unsigned_peer_api_only
-                        && ts_keys::is_canonical_x25519_public(&sn.node_key.to_bytes())
                         && (sn.node_key == incoming.node_key
-                            || Self::node_cofactor(sn) == Some(cid))
+                            || self.cached_node_key_cofactor(&sn.node_key) == Some(cid))
                         && (
                             peer_tier(sn),
                             sn.in_local_tailnet(local_tn),
@@ -321,7 +342,7 @@ impl PeerDb {
         self.index_state.control_idx.clear();
         self.index_state.nk_idx.clear();
         self.index_state.nk_cofactor_idx.clear();
-        self.index_state.nk_cofactor_by_key.clear();
+        let prev_cofactors = core::mem::take(&mut self.index_state.nk_cofactor_by_key);
         self.index_state.disco_idx.clear();
         self.index_state.name_idx.clear();
         self.index_state.ip_idx = ts_bart::Table::default();
@@ -358,11 +379,14 @@ impl PeerDb {
                 continue;
             }
             let kb = node.node_key.to_bytes();
-            let raw_cof = ts_keys::x25519_cofactor_id(&kb);
             if !ts_keys::is_canonical_x25519_public(&kb) {
                 continue;
             }
-            let Some(cid) = raw_cof else {
+            let Some(cid) = prev_cofactors
+                .get(&node.node_key)
+                .copied()
+                .or_else(|| ts_keys::x25519_cofactor_id(&kb))
+            else {
                 continue;
             };
             if self.index_state.nk_idx.contains_key(&node.node_key)
@@ -544,10 +568,10 @@ impl PeerDb {
         // `name_idx`, `ip_idx`, and `route_idx`; `expired` peers never overwrite live signed peers
         // in shared indices (`[H-09]`). Enforce symmetric `won_nk` ownership with
         // `rebuild_unique_indices` and retract displaced losers.
+        let old_cid = old.and_then(|o| self.cached_node_key_cofactor(&o.node_key));
         let old_owned_nk = old.is_some_and(|o| {
             self.index_state.nk_idx.get(&o.node_key) == Some(&id)
-                && Self::node_cofactor(o)
-                    .is_some_and(|c| self.index_state.nk_cofactor_idx.get(&c) == Some(&id))
+                && old_cid.is_some_and(|c| self.index_state.nk_cofactor_idx.get(&c) == Some(&id))
         });
         if let Some(old_node) = old
             && (new.unsigned_peer_api_only || old_node.node_key != new.node_key)
@@ -558,18 +582,14 @@ impl PeerDb {
                     .nk_cofactor_by_key
                     .remove(&old_node.node_key);
             }
-            if let Some(old_cid) = Self::node_cofactor(old_node) {
+            if let Some(old_cid) = old_cid {
                 delete_if_owned(&mut self.index_state.nk_cofactor_idx, &old_cid, id);
             }
         }
         let mut displaced_nk_owners: Vec<PeerId> = Vec::new();
-        let new_kb = new.node_key.to_bytes();
-        let new_canonical = ts_keys::is_canonical_x25519_public(&new_kb);
-        let new_cof = if new_canonical {
-            ts_keys::x25519_cofactor_id(&new_kb)
-        } else {
-            None
-        };
+        let new_cof = self.cached_node_key_cofactor(&new.node_key);
+        let new_canonical =
+            new_cof.is_some() || ts_keys::is_canonical_x25519_public(&new.node_key.to_bytes());
         if !new.unsigned_peer_api_only
             && let Some(new_cid) = new_cof
         {
@@ -640,11 +660,12 @@ impl PeerDb {
                     })));
         for loser in displaced_nk_owners {
             if let Some(ln) = self.peers.get(&loser) {
+                let lcid = self.cached_node_key_cofactor(&ln.node_key);
                 delete_if_owned(&mut self.index_state.nk_idx, &ln.node_key, loser);
                 if !self.index_state.nk_idx.contains_key(&ln.node_key) {
                     self.index_state.nk_cofactor_by_key.remove(&ln.node_key);
                 }
-                if let Some(lcid) = Self::node_cofactor(ln) {
+                if let Some(lcid) = lcid {
                     delete_if_owned(&mut self.index_state.nk_cofactor_idx, &lcid, loser);
                 }
                 if let Some(dk) = &ln.disco_key {
@@ -781,8 +802,10 @@ impl PeerDb {
                             || !won_nk
                             || o.node_key != new.node_key
                             || o.disco_key != new.disco_key
-                            || canon_name(&o.hostname) != canon_name(&new.hostname)
-                            || o.fqdn_opt(false) != new.fqdn_opt(false)
+                            || (o.hostname != new.hostname
+                                && canon_name(&o.hostname) != canon_name(&new.hostname))
+                            || ((o.hostname != new.hostname || o.tailnet != new.tailnet)
+                                && o.fqdn_opt(false) != new.fqdn_opt(false))
                             || o.tailnet_address != new.tailnet_address
                             || o.addresses != new.addresses))
             })
@@ -853,7 +876,12 @@ impl PeerDb {
                 self.index_state.remove_route(route, id);
             }
         }
-        if won_nk && !new.expired {
+        if won_nk
+            && !new.expired
+            && old.is_none_or(|o| {
+                !old_owned_nk || o.expired || o.accepted_routes != new.accepted_routes
+            })
+        {
             for &route in &new.accepted_routes {
                 self.index_state.route_idx.modify(route, |val| {
                     if let Some(val) = val {
@@ -885,19 +913,17 @@ impl PeerDb {
     pub fn remove(&mut self, field: &dyn IndexedField) -> Option<(PeerId, Node)> {
         let id = field.lookup(self)?;
         let node = self.peers.remove(&id)?;
+        let dep_cid = self.cached_node_key_cofactor(&node.node_key);
         let vacated_nk = self.index_state.nk_idx.get(&node.node_key) == Some(&id)
-            || Self::node_cofactor(&node)
-                .is_some_and(|cid| self.index_state.nk_cofactor_idx.get(&cid) == Some(&id));
+            || dep_cid.is_some_and(|cid| self.index_state.nk_cofactor_idx.get(&cid) == Some(&id));
         self.index_state.remove(id, &node);
-        let has_sibling = vacated_nk && {
-            let dep_cid = Self::node_cofactor(&node);
-            self.peers.values().any(|cand| {
+        let has_sibling = vacated_nk
+            && self.peers.values().any(|cand| {
                 !cand.unsigned_peer_api_only
-                    && ts_keys::is_canonical_x25519_public(&cand.node_key.to_bytes())
                     && (cand.node_key == node.node_key
-                        || (dep_cid.is_some() && Self::node_cofactor(cand) == dep_cid))
-            })
-        };
+                        || (dep_cid.is_some()
+                            && self.cached_node_key_cofactor(&cand.node_key) == dep_cid))
+            });
         self.vip_owners_cache.take();
         if has_sibling {
             self.rebuild_unique_indices();
@@ -1066,16 +1092,21 @@ impl PeerDb {
 
     /// Remove the nodes in the db that don't satisfy the predicate function.
     pub fn retain(&mut self, mut predicate: impl FnMut(PeerId, &Node) -> bool) {
-        let mut removed: Vec<(bool, Node)> = Vec::new();
+        let mut removed: Vec<(bool, Option<[u8; 32]>, Node)> = Vec::new();
+        let idx = &mut self.index_state;
         self.peers.retain(|&id, node| {
             let retain = predicate(id, node);
 
             if !retain {
-                let vacated_nk = self.index_state.nk_idx.get(&node.node_key) == Some(&id)
-                    || Self::node_cofactor(node)
-                        .is_some_and(|c| self.index_state.nk_cofactor_idx.get(&c) == Some(&id));
-                self.index_state.remove(id, node);
-                removed.push((vacated_nk, node.clone()));
+                let dep_cid = idx
+                    .nk_cofactor_by_key
+                    .get(&node.node_key)
+                    .copied()
+                    .or_else(|| Self::node_cofactor(node));
+                let vacated_nk = idx.nk_idx.get(&node.node_key) == Some(&id)
+                    || dep_cid.is_some_and(|c| idx.nk_cofactor_idx.get(&c) == Some(&id));
+                idx.remove(id, node);
+                removed.push((vacated_nk, dep_cid, node.clone()));
             }
 
             retain
@@ -1084,22 +1115,21 @@ impl PeerDb {
             return;
         }
         self.vip_owners_cache.take();
-        let needs_rebuild = removed.iter().any(|(vacated_nk, dep)| {
+        let needs_rebuild = removed.iter().any(|(vacated_nk, dep_cid, dep)| {
             if !*vacated_nk {
                 return false;
             }
-            let dep_cid = Self::node_cofactor(dep);
             self.peers.values().any(|cand| {
                 !cand.unsigned_peer_api_only
-                    && ts_keys::is_canonical_x25519_public(&cand.node_key.to_bytes())
                     && (cand.node_key == dep.node_key
-                        || (dep_cid.is_some() && Self::node_cofactor(cand) == dep_cid))
+                        || (dep_cid.is_some()
+                            && self.cached_node_key_cofactor(&cand.node_key) == *dep_cid))
             })
         });
         if needs_rebuild {
             self.rebuild_unique_indices();
         } else {
-            for (_, node) in removed {
+            for (_, _, node) in removed {
                 self.rehome_unique_indices(&node);
             }
         }
@@ -1123,17 +1153,21 @@ impl PeerDb {
         let is_nk_owner = |id: PeerId,
                            n: &Node,
                            nk_idx: &HashMap<NodePublicKey, PeerId>,
-                           nk_cof: &HashMap<[u8; 32], PeerId>|
+                           nk_cof: &HashMap<[u8; 32], PeerId>,
+                           nk_cof_by_key: &HashMap<NodePublicKey, [u8; 32]>|
          -> bool {
-            let kb = n.node_key.to_bytes();
             !n.unsigned_peer_api_only
-                && ts_keys::is_canonical_x25519_public(&kb)
                 && nk_idx.get(&n.node_key) == Some(&id)
-                && ts_keys::x25519_cofactor_id(&kb).is_some_and(|cid| nk_cof.get(&cid) == Some(&id))
+                && nk_cof_by_key
+                    .get(&n.node_key)
+                    .copied()
+                    .or_else(|| Self::node_cofactor(n))
+                    .is_some_and(|cid| nk_cof.get(&cid) == Some(&id))
         };
         let pick_candidate = |peers: &HashMap<PeerId, Node>,
                               nk_idx: &HashMap<NodePublicKey, PeerId>,
                               nk_cof: &HashMap<[u8; 32], PeerId>,
+                              nk_cof_by_key: &HashMap<NodePublicKey, [u8; 32]>,
                               require_live: bool,
                               require_owner: bool,
                               matches: &dyn Fn(&Node) -> bool|
@@ -1143,7 +1177,7 @@ impl PeerDb {
                 .filter(|(id, n)| {
                     !n.unsigned_peer_api_only
                         && (!require_live || is_live(n))
-                        && (!require_owner || is_nk_owner(**id, n, nk_idx, nk_cof))
+                        && (!require_owner || is_nk_owner(**id, n, nk_idx, nk_cof, nk_cof_by_key))
                 })
                 .filter(|(_, n)| matches(n))
                 .min_by_key(|(_, n)| {
@@ -1175,7 +1209,7 @@ impl PeerDb {
             &self.peers,
             self.index_state.nk_idx.get(&departed.node_key).copied(),
         );
-        let dep_cid = Self::node_cofactor(departed);
+        let dep_cid = self.cached_node_key_cofactor(&departed.node_key);
         let (need_cof, cof_live_only) = match dep_cid {
             Some(cid) => needs_rehome(
                 &self.peers,
@@ -1188,6 +1222,7 @@ impl PeerDb {
                 &self.peers,
                 &self.index_state.nk_idx,
                 &self.index_state.nk_cofactor_idx,
+                &self.index_state.nk_cofactor_by_key,
                 nk_live_only || cof_live_only,
                 false,
                 &|n| {
@@ -1198,6 +1233,9 @@ impl PeerDb {
                 self.index_state.nk_idx.insert(departed.node_key, cand);
                 if let Some(cid) = dep_cid {
                     self.index_state.nk_cofactor_idx.insert(cid, cand);
+                    self.index_state
+                        .nk_cofactor_by_key
+                        .insert(departed.node_key, cid);
                 }
             }
         } else if need_nk {
@@ -1211,6 +1249,9 @@ impl PeerDb {
                     .is_some_and(|n| n.node_key == departed.node_key)
             {
                 self.index_state.nk_idx.insert(departed.node_key, owner);
+                self.index_state
+                    .nk_cofactor_by_key
+                    .insert(departed.node_key, cid);
             }
         } else if need_cof && let Some(cid) = dep_cid {
             // The nk slot is held by a live owner whose key is the departed key: repair the
@@ -1219,9 +1260,12 @@ impl PeerDb {
                 && self
                     .peers
                     .get(&owner)
-                    .is_some_and(|n| Self::node_cofactor(n) == Some(cid))
+                    .is_some_and(|n| self.cached_node_key_cofactor(&n.node_key) == Some(cid))
             {
                 self.index_state.nk_cofactor_idx.insert(cid, owner);
+                self.index_state
+                    .nk_cofactor_by_key
+                    .insert(departed.node_key, cid);
             }
         }
 
@@ -1236,6 +1280,7 @@ impl PeerDb {
                         n,
                         &self.index_state.nk_idx,
                         &self.index_state.nk_cofactor_idx,
+                        &self.index_state.nk_cofactor_by_key,
                     ),
                     peer_tier(n),
                     n.in_local_tailnet(local_tn),
@@ -1260,6 +1305,7 @@ impl PeerDb {
                     &self.peers,
                     &self.index_state.nk_idx,
                     &self.index_state.nk_cofactor_idx,
+                    &self.index_state.nk_cofactor_by_key,
                     live_only,
                     true,
                     &|n| n.disco_key == Some(dk),
@@ -1287,6 +1333,7 @@ impl PeerDb {
                     &self.peers,
                     &self.index_state.nk_idx,
                     &self.index_state.nk_cofactor_idx,
+                    &self.index_state.nk_cofactor_by_key,
                     live_only,
                     true,
                     &|n| {
@@ -1312,6 +1359,7 @@ impl PeerDb {
                     &self.peers,
                     &self.index_state.nk_idx,
                     &self.index_state.nk_cofactor_idx,
+                    &self.index_state.nk_cofactor_by_key,
                     live_only,
                     true,
                     &|n| {
@@ -1334,6 +1382,7 @@ impl PeerDb {
                     &self.peers,
                     &self.index_state.nk_idx,
                     &self.index_state.nk_cofactor_idx,
+                    &self.index_state.nk_cofactor_by_key,
                     live_only,
                     true,
                     &|n| {
@@ -1358,6 +1407,7 @@ impl PeerDb {
                     &self.peers,
                     &self.index_state.nk_idx,
                     &self.index_state.nk_cofactor_idx,
+                    &self.index_state.nk_cofactor_by_key,
                     live_only,
                     true,
                     &|n| {
@@ -1384,11 +1434,16 @@ impl IndexState {
     /// live owner's entry, leaving a peer that is present and handshaking unresolvable by IP
     /// (whois, peerapi source checks) or by disco key until the next full netmap.
     fn remove(&mut self, id: PeerId, node: &Node) {
+        let cid = self
+            .nk_cofactor_by_key
+            .get(&node.node_key)
+            .copied()
+            .or_else(|| PeerDb::node_cofactor(node));
         delete_if_owned(&mut self.nk_idx, &node.node_key, id);
         if !self.nk_idx.contains_key(&node.node_key) {
             self.nk_cofactor_by_key.remove(&node.node_key);
         }
-        if let Some(cid) = PeerDb::node_cofactor(node) {
+        if let Some(cid) = cid {
             delete_if_owned(&mut self.nk_cofactor_idx, &cid, id);
         }
         delete_if_owned(&mut self.stableid_idx, &node.stable_id, id);

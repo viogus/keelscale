@@ -467,6 +467,7 @@ pub struct MapResponse<'a> {
 
     // --------------------------------------------------------------------------------------------
     /// The current timestamp according to the control server; otherwise, `None`.
+    #[serde(default, deserialize_with = "crate::util::fast_opt_rfc3339_utc")]
     pub control_time: Option<DateTime<Utc>>,
 
     /// If populated, the per-tailnet log ID to be used when writing data plane audit logs.
@@ -622,9 +623,11 @@ pub struct PeerChange<'a> {
     /// If present, the node's online status changed.
     pub online: Option<bool>,
     /// If present, the node's last seen time changed.
+    #[serde(default, deserialize_with = "crate::util::fast_opt_rfc3339_utc")]
     pub last_seen: Option<DateTime<Utc>>,
 
     /// If present, the node's key expiry has changed to the new value.
+    #[serde(default, deserialize_with = "crate::util::fast_opt_rfc3339_utc")]
     pub key_expiry: Option<DateTime<Utc>>,
 }
 
@@ -1267,5 +1270,84 @@ mod test {
                 .contains("map response budget exceeded for derp_latency"),
             "expected DERPLatency budget failure, got: {err}"
         );
+    }
+
+    #[test]
+    fn fast_rfc3339_utc_deserializes_fractional_z_offsets_null_and_rejects_invalid() {
+        use chrono::{DateTime, TimeZone, Utc};
+
+        // Fast Z path: bare seconds, 1-digit, 9-digit, >9-digit fractional nanoseconds, and null.
+        let json = r#"{
+            "Seq": 1,
+            "ControlTime": "2026-02-28T23:59:59.123456789999Z",
+            "Node": {
+                "ID": 1,
+                "StableID": "n1",
+                "Name": "h1.tail.ts.net.",
+                "Key": "nodekey:0101010101010101010101010101010101010101010101010101010101010101",
+                "Created": "2024-02-29T00:00:00Z",
+                "KeyExpiry": "2027-07-04T12:34:56.5Z",
+                "LastSeen": null
+            },
+            "PeersChangedPatch": [
+                {
+                    "NodeID": 1,
+                    "KeyExpiry": "2027-07-04T20:34:56+08:00",
+                    "LastSeen": "1970-01-01T00:00:00.000000001Z"
+                }
+            ]
+        }"#;
+        let resp: MapResponse = serde_json::from_str(json).expect("valid RFC3339 timestamps");
+        assert_eq!(
+            resp.control_time,
+            Some(
+                Utc.with_ymd_and_hms(2026, 2, 28, 23, 59, 59)
+                    .single()
+                    .unwrap()
+                    + chrono::Duration::nanoseconds(123_456_789)
+            )
+        );
+        let node = resp.node.expect("node present");
+        assert_eq!(
+            node.created,
+            Utc.with_ymd_and_hms(2024, 2, 29, 0, 0, 0).single().unwrap()
+        );
+        assert_eq!(
+            node.key_expiry,
+            Some(
+                Utc.with_ymd_and_hms(2027, 7, 4, 12, 34, 56)
+                    .single()
+                    .unwrap()
+                    + chrono::Duration::nanoseconds(500_000_000)
+            )
+        );
+        assert_eq!(node.last_seen, None);
+        let patch = resp.peers_changed_patch[0].as_ref().expect("patch present");
+        assert_eq!(
+            patch.key_expiry,
+            Some(
+                "2027-07-04T20:34:56+08:00"
+                    .parse::<DateTime<Utc>>()
+                    .unwrap()
+            )
+        );
+        assert_eq!(
+            patch.last_seen,
+            Some(DateTime::from_timestamp(0, 1).unwrap())
+        );
+
+        // Invalid calendar dates and malformed fractional dot must fail deserialization.
+        for bad in [
+            "2025-02-29T00:00:00Z",
+            "2025-13-01T00:00:00Z",
+            "2025-01-01T00:00:00.Z",
+            "not-a-timestamp",
+        ] {
+            let bad_json = format!(r#"{{"Seq":1,"ControlTime":"{bad}"}}"#);
+            assert!(
+                serde_json::from_str::<MapResponse>(&bad_json).is_err(),
+                "expected {bad} to be rejected"
+            );
+        }
     }
 }

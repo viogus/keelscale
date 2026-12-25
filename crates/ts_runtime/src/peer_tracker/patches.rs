@@ -279,7 +279,7 @@ impl PeerTracker {
                 self.endpoint_disco_owners.remove(&owner.node_key);
                 self.track_disco_cofactors(owner.node_key, Some(prev), EndpointDisco::default());
             }
-            if let Some(dk) = disco_key_from_control(owner.disco_key, self.effective_self_disco()) {
+            if let Some((dk, _)) = self.disco_key_from_control_cached(owner.disco_key) {
                 let mut ep = EndpointDisco::default();
                 ep.update_from_control(Some(dk));
                 self.endpoint_disco.insert(owner.node_key, ep);

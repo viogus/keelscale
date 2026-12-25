@@ -268,50 +268,62 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 /// Returns `None` on a malformed or oversized zstd frame, or one declaring a window above
 /// [`MAX_ZSTD_WINDOW`], which the caller turns into "end the stream
 /// and reconnect" — the same recovery as every other frame-read failure in [`map_stream_with_watchdog`].
-fn decompress_frame(
+fn decompress_frame_into(
     zstd: &mut zrip_decode::context::DecompressContext,
     frame: &[u8],
-) -> Option<alloc::vec::Vec<u8>> {
+    decoded: &mut alloc::vec::Vec<u8>,
+) -> bool {
+    decoded.clear();
     // Not zstd-framed: a control plane that replied uncompressed. Return the bytes as-is.
     if frame.len() < ZSTD_MAGIC.len() || frame[..ZSTD_MAGIC.len()] != ZSTD_MAGIC {
-        return Some(frame.to_vec());
+        decoded.extend_from_slice(frame);
+        return true;
     }
 
-    let header = zrip_core::frame::header::parse_frame_header(frame)
+    let Ok(header) = zrip_core::frame::header::parse_frame_header(frame)
         .inspect_err(|e| tracing::error!(error = %e, "initializing zstd decoder for netmap frame"))
-        .ok()?;
+    else {
+        return false;
+    };
     if header.window_size > MAX_ZSTD_WINDOW {
         tracing::error!(
             window = header.window_size,
             max = MAX_ZSTD_WINDOW,
             "zstd netmap frame window exceeds bound; ending stream"
         );
-        return None;
+        return false;
     }
 
     // zrip stops at `MAX_DECODED_NETMAP` (zip-bomb guard) instead of letting the frame drive an
     // unbounded allocation. The output `Vec` is NOT pre-reserved to the cap: that would force a
     // 64 MiB allocation on every keep-alive and small netmap. zrip reserves a declared content size
     // once (refusing one above the cap), and otherwise grows the `Vec` as blocks decode.
-    let mut decoded = alloc::vec::Vec::new();
     match zstd.decompress_after_magic_into(
         &frame[ZSTD_MAGIC.len()..],
-        &mut decoded,
+        decoded,
         MAX_DECODED_NETMAP as usize,
     ) {
-        Ok(_) => Some(decoded),
+        Ok(_) => true,
         Err(zrip_core::DecompressError::OutputTooSmall) => {
             tracing::error!(
                 max = MAX_DECODED_NETMAP,
                 "decompressed netmap frame exceeds bound; ending stream"
             );
-            None
+            false
         }
         Err(e) => {
             tracing::error!(error = %e, "decompressing netmap frame");
-            None
+            false
         }
     }
+}
+
+fn decompress_frame(
+    zstd: &mut zrip_decode::context::DecompressContext,
+    frame: &[u8],
+) -> Option<alloc::vec::Vec<u8>> {
+    let mut decoded = alloc::vec::Vec::new();
+    decompress_frame_into(zstd, frame, &mut decoded).then_some(decoded)
 }
 
 /// Runs the live map poll's per-frame work on one raw frame at a time.
@@ -323,6 +335,7 @@ fn decompress_frame(
 #[derive(Default)]
 pub struct NetmapFrameDecoder {
     zstd: zrip_decode::context::DecompressContext,
+    scratch: alloc::vec::Vec<u8>,
 }
 
 impl NetmapFrameDecoder {
@@ -333,7 +346,17 @@ impl NetmapFrameDecoder {
 
     /// Decompresses one raw map-poll frame and decodes it into a [`StateUpdate`].
     pub fn state_update(&mut self, frame: &[u8]) -> Option<StateUpdate> {
-        state_update_from_frame(&self.decompress(frame)?)
+        const MAX_RETAINED_SCRATCH: usize = 4 * 1024 * 1024;
+        if !decompress_frame_into(&mut self.zstd, frame, &mut self.scratch) {
+            self.scratch.clear();
+            return None;
+        }
+        let out = state_update_from_frame(&self.scratch);
+        self.scratch.clear();
+        if self.scratch.capacity() > MAX_RETAINED_SCRATCH {
+            self.scratch.shrink_to(MAX_RETAINED_SCRATCH);
+        }
+        out
     }
 }
 
@@ -571,7 +594,7 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
     // `peer_update` slot and a co-occurring full/delta took precedence, silently dropping them.)
     let peer_patches: Vec<crate::PeerChange> = map_response
         .peers_changed_patch
-        .iter()
+        .into_iter()
         .flatten()
         .map(crate::PeerChange::from)
         .collect();
@@ -587,15 +610,17 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
     // becomes a no-op delta instead. (`tailcfg.go`: "Peers, if non-empty, is the complete list".)
     let peer_update = if nonempty(&map_response.peers) {
         let full_map = map_response.peers.unwrap_or_default();
-        Some(PeerUpdate::Full(full_map.iter().map(Into::into).collect()))
+        Some(PeerUpdate::Full(
+            full_map.into_iter().map(crate::Node::from).collect(),
+        ))
     } else if nonempty(&map_response.peers_removed) || nonempty(&map_response.peers_changed) {
         Some(PeerUpdate::Delta {
             remove: map_response.peers_removed.unwrap_or_default(),
             upsert: map_response
                 .peers_changed
                 .unwrap_or_default()
-                .iter()
-                .map(Into::into)
+                .into_iter()
+                .map(crate::Node::from)
                 .collect(),
         })
     } else {
@@ -660,10 +685,10 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
         peer_patches,
         user_profiles: map_response
             .user_profiles
-            .iter()
+            .into_iter()
             .map(crate::UserProfile::from)
             .collect(),
-        node: map_response.node.as_ref().map(Into::into),
+        node: map_response.node.map(crate::Node::from),
         derp: map_response
             .derp_map
             .as_ref()
@@ -692,12 +717,12 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
             .as_ref()
             .map(crate::DnsConfig::from_serde),
         // Online/last-seen delta maps (channels C/D). `NodeId` is the control node id
-        // (`Id`), so these copy across directly. The peer tracker applies them on every
+        // (`Id`), so these move across directly. The peer tracker applies them on every
         // update — including responses that carry NO peer_update — so a standalone online
         // flip (the common case) isn't lost. (Control sends these on their own, never
         // alongside a `peers*` set for the same node, so apply-order vs the peer set is moot.)
-        online_change: map_response.online_change.clone(),
-        peer_seen_change: map_response.peer_seen_change.clone(),
+        online_change: map_response.online_change,
+        peer_seen_change: map_response.peer_seen_change,
         // Control's clock, when this response carried it. The consumer keeps the delta against the
         // local clock and makes every expiry comparison against the adjusted time.
         control_time: map_response.control_time,
@@ -1740,5 +1765,27 @@ mod tests {
         assert!(update.packetfilter_overflow);
         assert!(update.cap_grants_overflow);
         assert!(!update.from_cache);
+    }
+
+    #[test]
+    fn netmap_frame_decoder_reuses_and_caps_scratch_across_frames() {
+        let mut decoder = NetmapFrameDecoder::default();
+        let keepalive = br#"{"KeepAlive":true}"#;
+        let u1 = decoder
+            .state_update(keepalive)
+            .expect("keepalive decodes cleanly");
+        assert!(u1.keep_alive);
+
+        // Corrupt zstd magic frame fails cleanly without poisoning subsequent decodes.
+        let bad_zstd = [0x28, 0xb5, 0x2f, 0xfd, 0xff, 0x00];
+        assert!(decoder.state_update(&bad_zstd).is_none());
+
+        let online_delta = br#"{"Seq":42,"OnlineChange":{"7":true},"PeerSeenChange":{"7":false}}"#;
+        let u2 = decoder
+            .state_update(online_delta)
+            .expect("subsequent delta decodes after failed frame");
+        assert_eq!(u2.seq, 42);
+        assert_eq!(u2.online_change.get(&7), Some(&true));
+        assert_eq!(u2.peer_seen_change.get(&7), Some(&false));
     }
 }

@@ -48,53 +48,14 @@ macro_rules! _create_x25519_base_key_type {
         impl ::core::str::FromStr for $key_name {
             type Err = $crate::ParseError;
 
+            #[inline]
             fn from_str(s: &str) -> Result<Self, Self::Err> {
-                if s.len() != $key_name::KEY_LEN_FULL_STR {
-                    return Err($crate::ParseError::WrongLength);
-                }
-
-                let mut parts = s.split(':');
-                let Some(prefix) = parts.next() else {
-                    return Err($crate::ParseError::InvalidFormat);
-                };
-                if prefix != $key_name::KEY_PREFIX {
-                    return Err($crate::ParseError::BadPrefix);
-                }
-
-                let Some(hex_str) = parts.next() else {
-                    return Err($crate::ParseError::WrongLength);
-                };
-                if hex_str.len() != $key_name::KEY_LEN_HEX_STR {
-                    return Err($crate::ParseError::WrongLength);
-                }
-
-                // s.split(':') should only return 2 parts: the prefix and the hex string. If
-                // the string contained additional colons, it's malformed and not a valid key
-                // string.
-                if parts.next().is_some() {
-                    return Err($crate::ParseError::InvalidFormat)
-                }
-
-                let mut key = $key_name([0u8; $key_name::KEY_LEN_BYTES]);
-                for i in (0..$key_name::KEY_LEN_HEX_STR).step_by(2) {
-                    // The length check above guarantees the byte length, but a multi-byte UTF-8
-                    // char makes `get(i..i+2)` return `None` (split boundary), and a non-hex digit
-                    // makes `from_str_radix` error — both must surface as a parse error, never a
-                    // panic. A malformed key in an (authenticated but possibly buggy) control
-                    // response would otherwise unwind and kill the netmap decoder. Go's key parse
-                    // returns an error here.
-                    let slice = hex_str
-                        .get(i..i + 2)
-                        .ok_or($crate::ParseError::InvalidFormat)?;
-                    if !slice.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return Err($crate::ParseError::InvalidFormat);
-                    }
-                    let keyidx = i / 2;
-                    let x = u8::from_str_radix(slice, 16)
-                        .map_err(|_| $crate::ParseError::InvalidFormat)?;
-                    key.0[keyidx] = x;
-                }
-                Ok(key)
+                $crate::parse_prefixed_hex_32(
+                    s,
+                    $key_name::KEY_PREFIX,
+                    $key_name::KEY_LEN_FULL_STR,
+                )
+                .map($key_name)
             }
         }
 

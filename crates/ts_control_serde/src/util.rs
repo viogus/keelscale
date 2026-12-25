@@ -155,6 +155,9 @@ impl MapResponseBudget {
         bucket: MapBudgetBucket,
         n: usize,
     ) -> Result<(), &'static str> {
+        if n == 0 {
+            return Ok(());
+        }
         let (counter, max, kind) = match bucket {
             MapBudgetBucket::Peers => (
                 &self.peers,
@@ -791,13 +794,169 @@ where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    let out = bounded_opt_vec::<D, T, MAX_NETMAP_PEERS>(d)?;
-    if let (Some(budget), Some(peers)) = (ambient_map_response_budget(), &out) {
+    struct OptPeersVisitor<T>(core::marker::PhantomData<T>);
+
+    impl<'de, T> serde::de::Visitor<'de> for OptPeersVisitor<T>
+    where
+        T: Deserialize<'de>,
+    {
+        type Value = Option<Vec<T>>;
+
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("null or a bounded peer sequence")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, d2: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: Deserializer<'de>,
+        {
+            d2.deserialize_seq(self)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let Some(first) = seq.next_element::<T>()? else {
+                return Ok(Some(Vec::new()));
+            };
+            let hint = seq.size_hint().unwrap_or(16).clamp(16, 1024);
+            let mut out = Vec::with_capacity(hint);
+            out.push(first);
+            while let Some(elem) = seq.next_element::<T>()? {
+                if out.len() >= MAX_NETMAP_PEERS {
+                    return Err(serde::de::Error::custom(
+                        "sequence exceeds maximum permitted element count",
+                    ));
+                }
+                out.push(elem);
+            }
+            Ok(Some(out))
+        }
+    }
+
+    let out = d.deserialize_option(OptPeersVisitor::<T>(core::marker::PhantomData))?;
+    if let Some(peers) = &out
+        && !peers.is_empty()
+        && let Some(budget) = ambient_map_response_budget()
+    {
         budget
             .charge_bucket(MapBudgetBucket::Peers, peers.len())
             .map_err(serde::de::Error::custom)?;
     }
     Ok(out)
+}
+
+/// Fast ASCII parser for standard wire RFC 3339 UTC timestamps (`"YYYY-MM-DDTHH:MM:SS[.f...]Z"`),
+/// falling back to `chrono`'s full parser for non-`Z` offsets, leap seconds, or unusual syntax.
+#[inline]
+fn parse_rfc3339_utc_fast(s: &str) -> Result<chrono::DateTime<chrono::Utc>, &'static str> {
+    let b = s.as_bytes();
+    if b.len() >= 20
+        && b.len() <= 30
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+        && b[13] == b':'
+        && b[16] == b':'
+        && b[b.len() - 1] == b'Z'
+    {
+        #[inline]
+        fn d2(hi: u8, lo: u8) -> Option<u32> {
+            let h = hi.wrapping_sub(b'0');
+            let l = lo.wrapping_sub(b'0');
+            (h < 10 && l < 10).then(|| u32::from(h) * 10 + u32::from(l))
+        }
+        let year = d2(b[0], b[1]).zip(d2(b[2], b[3])).map(|(a, c)| a * 100 + c);
+        let month = d2(b[5], b[6]);
+        let day = d2(b[8], b[9]);
+        let hour = d2(b[11], b[12]);
+        let min = d2(b[14], b[15]);
+        let sec = d2(b[17], b[18]);
+        let nanos = if b.len() == 20 {
+            Some(0u32)
+        } else if b[19] == b'.' && b.len() >= 22 {
+            let frac = &b[20..b.len() - 1];
+            let mut acc = 0u32;
+            let mut scale = 100_000_000u32;
+            let mut ok = frac.len() <= 9;
+            for &ch in frac {
+                let d = ch.wrapping_sub(b'0');
+                if d >= 10 {
+                    ok = false;
+                    break;
+                }
+                acc += u32::from(d) * scale;
+                scale /= 10;
+            }
+            ok.then_some(acc)
+        } else {
+            None
+        };
+        if let (Some(y), Some(m), Some(d), Some(hh), Some(mm), Some(ss), Some(ns)) =
+            (year, month, day, hour, min, sec, nanos)
+            && ss <= 59
+            && let Some(date) = chrono::NaiveDate::from_ymd_opt(y as i32, m, d)
+            && let Some(dt) = date.and_hms_nano_opt(hh, mm, ss, ns)
+        {
+            return Ok(dt.and_utc());
+        }
+    }
+    s.parse::<chrono::DateTime<chrono::Utc>>()
+        .map_err(|_| "invalid RFC 3339 timestamp")
+}
+
+/// Fast `DateTime<Utc>` deserializer using `parse_rfc3339_utc_fast`.
+pub fn fast_rfc3339_utc<'de, D>(d: D) -> Result<chrono::DateTime<chrono::Utc>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct TsVisitor;
+    impl serde::de::Visitor<'_> for TsVisitor {
+        type Value = chrono::DateTime<chrono::Utc>;
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("an RFC 3339 timestamp string")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            parse_rfc3339_utc_fast(v).map_err(E::custom)
+        }
+    }
+    d.deserialize_str(TsVisitor)
+}
+
+/// Fast `Option<DateTime<Utc>>` deserializer using `parse_rfc3339_utc_fast`.
+pub fn fast_opt_rfc3339_utc<'de, D>(d: D) -> Result<Option<chrono::DateTime<chrono::Utc>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptTsVisitor;
+    impl<'de> serde::de::Visitor<'de> for OptTsVisitor {
+        type Value = Option<chrono::DateTime<chrono::Utc>>;
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("null or an RFC 3339 timestamp string")
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: Deserializer<'de>>(self, d2: D2) -> Result<Self::Value, D2::Error> {
+            fast_rfc3339_utc(d2).map(Some)
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            parse_rfc3339_utc_fast(v).map(Some).map_err(E::custom)
+        }
+    }
+    d.deserialize_option(OptTsVisitor)
 }
 
 /// Bounded deserializer for `MapResponse.PeersRemoved`.
@@ -990,7 +1149,9 @@ where
     T: Deserialize<'de>,
 {
     let out = bounded_vec_null_to_default::<D, T, MAX_NODE_SLICE_ITEMS>(d)?;
-    if let Some(budget) = ambient_map_response_budget() {
+    if !out.is_empty()
+        && let Some(budget) = ambient_map_response_budget()
+    {
         budget
             .charge_bucket(MapBudgetBucket::NodeCollections, out.len())
             .map_err(serde::de::Error::custom)?;
@@ -1005,7 +1166,10 @@ where
     T: Deserialize<'de>,
 {
     let out = bounded_opt_vec::<D, T, MAX_NODE_ALLOWED_IPS>(d)?;
-    if let (Some(budget), Some(items)) = (ambient_map_response_budget(), &out) {
+    if let Some(items) = &out
+        && !items.is_empty()
+        && let Some(budget) = ambient_map_response_budget()
+    {
         budget
             .charge_bucket(MapBudgetBucket::NodeCollections, items.len())
             .map_err(serde::de::Error::custom)?;
@@ -1020,7 +1184,10 @@ where
     T: Deserialize<'de>,
 {
     let out = bounded_opt_vec::<D, T, MAX_NODE_SLICE_ITEMS>(d)?;
-    if let (Some(budget), Some(items)) = (ambient_map_response_budget(), &out) {
+    if let Some(items) = &out
+        && !items.is_empty()
+        && let Some(budget) = ambient_map_response_budget()
+    {
         budget
             .charge_bucket(MapBudgetBucket::NodeCollections, items.len())
             .map_err(serde::de::Error::custom)?;
@@ -1035,7 +1202,10 @@ where
     T: Deserialize<'de>,
 {
     let out = bounded_opt_vec::<D, T, MAX_NODE_SMALL_ITEMS>(d)?;
-    if let (Some(budget), Some(items)) = (ambient_map_response_budget(), &out) {
+    if let Some(items) = &out
+        && !items.is_empty()
+        && let Some(budget) = ambient_map_response_budget()
+    {
         budget
             .charge_bucket(MapBudgetBucket::NodeCollections, items.len())
             .map_err(serde::de::Error::custom)?;
@@ -1057,7 +1227,9 @@ where
         ts_capability::node::Values<'de>,
         MAX_NODE_SMALL_ITEMS,
     >(d)?;
-    if let Some(budget) = ambient_map_response_budget() {
+    if !out.is_empty()
+        && let Some(budget) = ambient_map_response_budget()
+    {
         let values = out
             .values()
             .fold(0usize, |acc, v| acc.saturating_add(v.0.len()));

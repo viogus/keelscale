@@ -30,6 +30,59 @@ pub enum ParseError {
     BadPrefix,
 }
 
+const HEX_NIBBLE_LUT: [u8; 256] = {
+    let mut lut = [0xFFu8; 256];
+    let mut b = b'0';
+    while b <= b'9' {
+        lut[b as usize] = b - b'0';
+        b += 1;
+    }
+    let mut b = b'a';
+    while b <= b'f' {
+        lut[b as usize] = b - b'a' + 10;
+        b += 1;
+    }
+    let mut b = b'A';
+    while b <= b'F' {
+        lut[b as usize] = b - b'A' + 10;
+        b += 1;
+    }
+    lut
+};
+
+#[inline]
+pub(crate) fn parse_prefixed_hex_32(
+    s: &str,
+    expected_prefix: &str,
+    full_len: usize,
+) -> Result<[u8; 32], ParseError> {
+    if s.len() != full_len {
+        return Err(ParseError::WrongLength);
+    }
+    let Some((prefix, rest)) = s.split_once(':') else {
+        return Err(ParseError::BadPrefix);
+    };
+    if prefix != expected_prefix {
+        return Err(ParseError::BadPrefix);
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() != 64 || bytes.contains(&b':') {
+        return Err(ParseError::WrongLength);
+    }
+    let mut out = [0u8; 32];
+    let mut i = 0usize;
+    while i < 32 {
+        let hi = HEX_NIBBLE_LUT[bytes[i * 2] as usize];
+        let lo = HEX_NIBBLE_LUT[bytes[i * 2 + 1] as usize];
+        if (hi | lo) == 0xFF {
+            return Err(ParseError::InvalidFormat);
+        }
+        out[i] = (hi << 4) | lo;
+        i += 1;
+    }
+    Ok(out)
+}
+
 // The client never handles challenge private keys, so we only create a public key type rather than
 // public/private/keypair types.
 create_x25519_public_key_type!(
@@ -619,5 +672,67 @@ mod debug_redaction_tests {
             None
         );
         assert_eq!(crate::validate_x25519_peer_key(&sk.to_bytes(), &one), None);
+    }
+
+    #[test]
+    fn parse_prefixed_hex_32_roundtrip_and_error_classification() {
+        use core::str::FromStr;
+
+        let mixed = "nodekey:00112233445566778899aabbccddeeffFFEEDDCCBBAA99887766554433221100";
+        let parsed = crate::NodePublicKey::from_str(mixed).expect("valid mixed-case hex");
+        assert_eq!(
+            parsed.to_bytes(),
+            [
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+                0xee, 0xff, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44,
+                0x33, 0x22, 0x11, 0x00,
+            ]
+        );
+
+        // Wrong lengths (too short, too long, extra colon inside exact-length 72-byte string).
+        assert_eq!(
+            crate::NodePublicKey::from_str("nodekey:00"),
+            Err(crate::ParseError::WrongLength)
+        );
+        assert_eq!(
+            crate::NodePublicKey::from_str(
+                "nodekey:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00"
+            ),
+            Err(crate::ParseError::WrongLength)
+        );
+        assert_eq!(
+            crate::NodePublicKey::from_str(
+                "nodekey:0011:233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+            ),
+            Err(crate::ParseError::WrongLength)
+        );
+
+        // Bad prefix with exact total length 72 (missing colon or mismatched 7-byte prefix).
+        assert_eq!(
+            crate::NodePublicKey::from_str(
+                "nodekeyX00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+            ),
+            Err(crate::ParseError::BadPrefix)
+        );
+        assert_eq!(
+            crate::NodePublicKey::from_str(
+                "chalpub:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+            ),
+            Err(crate::ParseError::BadPrefix)
+        );
+
+        // Invalid hex nibble characters (including non-ASCII byte sequence of exact byte length 72).
+        assert_eq!(
+            crate::NodePublicKey::from_str(
+                "nodekey:00112233445566778899aabbccddeefg00112233445566778899aabbccddeeff"
+            ),
+            Err(crate::ParseError::InvalidFormat)
+        );
+        assert_eq!(
+            crate::NodePublicKey::from_str(
+                "nodekey:é112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+            ),
+            Err(crate::ParseError::InvalidFormat)
+        );
     }
 }

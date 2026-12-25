@@ -30,21 +30,6 @@ fn disco_key_is_zero(key: &DiscoPublicKey) -> bool {
     key.to_bytes() == [0u8; DiscoPublicKey::KEY_LEN_BYTES]
 }
 
-/// Normalize a disco key as it arrives from control: the all-zero or non-canonical/low-order
-/// key means "absent" (`[H-05]`).
-fn disco_key_from_control(
-    key: Option<DiscoPublicKey>,
-    self_disco: Option<DiscoPublicKey>,
-) -> Option<DiscoPublicKey> {
-    key.filter(|k| {
-        !disco_key_is_zero(k)
-            && ts_keys::is_contributory_x25519_public(&k.to_bytes())
-            && self_disco.is_none_or(|me| {
-                !ts_keys::x25519_keys_share_cofactor(&k.to_bytes(), &me.to_bytes())
-            })
-    })
-}
-
 /// The local wall clock as a UTC timestamp.
 ///
 /// chrono is built without its `clock` feature in this workspace, so derive it from `SystemTime`
@@ -246,6 +231,9 @@ pub struct PeerTracker {
     /// O(1) index of active non-expired, non-unsigned disco cofactor IDs to owning `NodePublicKey`
     /// (`Dual 3A #2`, `Red-Team 3 #1`).
     disco_cofactors: HashMap<[u8; 32], HashSet<NodePublicKey>>,
+    /// Bounded memoized canonical contributory X25519 cofactor IDs for disco keys so repeated
+    /// netmap/TSMP/delta passes avoid redundant Curve25519 scalar multiplications.
+    disco_cofactor_cache: HashMap<DiscoPublicKey, Option<[u8; 32]>>,
     /// Per-peer TSMP `DiscoKeyAdvertisement` / `DiscoKeyObserved` token bucket (`burst = 4`,
     /// `refill = 1 / 5s`) so alternating advertisements cannot churn `PeerDb` or host routes.
     tsmp_disco_rates: HashMap<PeerId, (u64, std::time::Instant)>,
@@ -353,11 +341,22 @@ impl PeerTracker {
     /// Reclaim stale user profiles when a full peer set replaces the netmap, retaining profiles
     /// still referenced by active peers, `self_node`, or the current frame's updates.
     fn prune_user_profiles(&mut self, frame_profiles: &[UserProfile]) {
-        self.user_profiles.retain(|uid, _| {
-            self.self_node.as_ref().is_some_and(|n| n.user_id == *uid)
-                || frame_profiles.iter().any(|p| p.id == *uid)
-                || self.peer_db.peers().values().any(|p| p.user_id == *uid)
-        });
+        if self.user_profiles.is_empty() {
+            return;
+        }
+        let mut active_uids =
+            HashSet::with_capacity(self.peer_db.peers().len() + frame_profiles.len() + 1);
+        if let Some(me) = self.self_node.as_ref() {
+            active_uids.insert(me.user_id);
+        }
+        for p in frame_profiles {
+            active_uids.insert(p.id);
+        }
+        for p in self.peer_db.peers().values() {
+            active_uids.insert(p.user_id);
+        }
+        self.user_profiles
+            .retain(|uid, _| active_uids.contains(uid));
     }
 
     /// Resolve a user id to its profile from the accumulated profile table.
@@ -393,6 +392,7 @@ impl Actor for PeerTracker {
             self_disco_pub,
             self_disco_cofactor,
             disco_cofactors: HashMap::new(),
+            disco_cofactor_cache: HashMap::new(),
             tsmp_disco_rates: HashMap::new(),
             expiry: ExpiryManager::new(),
             self_node: None,
@@ -1300,36 +1300,72 @@ impl PeerTracker {
         true
     }
 
-    fn effective_self_disco(&self) -> Option<DiscoPublicKey> {
-        self.self_node
-            .as_ref()
-            .and_then(|me| me.disco_key)
-            .filter(|k| {
-                !disco_key_is_zero(k) && ts_keys::is_contributory_x25519_public(&k.to_bytes())
-            })
-            .or_else(|| {
-                (!disco_key_is_zero(&self.self_disco_pub)
-                    && ts_keys::is_contributory_x25519_public(&self.self_disco_pub.to_bytes()))
-                .then_some(self.self_disco_pub)
-            })
+    fn cached_disco_cofactor(&mut self, dk: &DiscoPublicKey) -> Option<[u8; 32]> {
+        const MAX_DISCO_COFACTOR_CACHE: usize = 32_768;
+        if let Some(&cached) = self.disco_cofactor_cache.get(dk) {
+            return cached;
+        }
+        let bytes = dk.to_bytes();
+        let cid = if !disco_key_is_zero(dk) && ts_keys::is_canonical_x25519_public(&bytes) {
+            ts_keys::x25519_cofactor_id(&bytes)
+        } else {
+            None
+        };
+        if self.disco_cofactor_cache.len() >= MAX_DISCO_COFACTOR_CACHE {
+            self.disco_cofactor_cache.clear();
+        }
+        self.disco_cofactor_cache.insert(*dk, cid);
+        cid
+    }
+
+    fn effective_self_disco_with_cid(&mut self) -> Option<(DiscoPublicKey, [u8; 32])> {
+        if let Some(dk) = self.self_node.as_ref().and_then(|me| me.disco_key)
+            && let Some(cid) = self.cached_disco_cofactor(&dk)
+        {
+            return Some((dk, cid));
+        }
+        let pub_dk = self.self_disco_pub;
+        self.cached_disco_cofactor(&pub_dk).map(|cid| (pub_dk, cid))
+    }
+
+    /// Normalize a disco key arriving from control: all-zero, non-canonical, low-order, or
+    /// self-equivalent keys mean "absent" (`[H-05]`).
+    pub(super) fn disco_key_from_control_cached(
+        &mut self,
+        key: Option<DiscoPublicKey>,
+    ) -> Option<(DiscoPublicKey, [u8; 32])> {
+        let dk = key?;
+        let cid = self.cached_disco_cofactor(&dk)?;
+        let self_disco = self.effective_self_disco_with_cid();
+        if self.self_disco_cofactor == Some(cid)
+            || self_disco.is_some_and(|(_, self_cid)| self_cid == cid)
+        {
+            return None;
+        }
+        Some((dk, cid))
     }
 
     fn rebuild_disco_cofactors(&mut self) {
         self.disco_cofactors.clear();
-        for (&nk, ep) in &self.endpoint_disco {
-            if !self.peer_db.get(&nk).is_some_and(|(id, n)| {
-                self.peer_db.is_tunnel_peer_owner(id)
-                    && self.endpoint_disco_owners.get(&nk) == Some(&n.stable_id)
-            }) {
-                continue;
-            }
-            for dk in [ep.key_from_control(), ep.key_from_tsmp()]
-                .into_iter()
-                .flatten()
-            {
-                if let Some(cid) = ts_keys::x25519_cofactor_id(&dk.to_bytes()) {
-                    self.disco_cofactors.entry(cid).or_default().insert(nk);
-                }
+        let active_keys: Vec<(NodePublicKey, DiscoPublicKey)> = self
+            .endpoint_disco
+            .iter()
+            .filter(|&(nk, _)| {
+                self.peer_db.get(nk).is_some_and(|(id, n)| {
+                    self.peer_db.is_tunnel_peer_owner(id)
+                        && self.endpoint_disco_owners.get(nk) == Some(&n.stable_id)
+                })
+            })
+            .flat_map(|(&nk, ep)| {
+                [ep.key_from_control(), ep.key_from_tsmp()]
+                    .into_iter()
+                    .flatten()
+                    .map(move |dk| (nk, dk))
+            })
+            .collect();
+        for (nk, dk) in active_keys {
+            if let Some(cid) = self.cached_disco_cofactor(&dk) {
+                self.disco_cofactors.entry(cid).or_default().insert(nk);
             }
         }
     }
@@ -1346,12 +1382,15 @@ impl PeerTracker {
         prev: Option<EndpointDisco>,
         next: EndpointDisco,
     ) {
+        if prev == Some(next) {
+            return;
+        }
         if let Some(p) = prev {
             for dk in [p.key_from_control(), p.key_from_tsmp()]
                 .into_iter()
                 .flatten()
             {
-                if let Some(cid) = ts_keys::x25519_cofactor_id(&dk.to_bytes())
+                if let Some(cid) = self.cached_disco_cofactor(&dk)
                     && let Some(owners) = self.disco_cofactors.get_mut(&cid)
                 {
                     owners.remove(&nk);
@@ -1365,7 +1404,7 @@ impl PeerTracker {
             .into_iter()
             .flatten()
         {
-            if let Some(cid) = ts_keys::x25519_cofactor_id(&dk.to_bytes()) {
+            if let Some(cid) = self.cached_disco_cofactor(&dk) {
                 self.disco_cofactors.entry(cid).or_default().insert(nk);
             }
         }
@@ -1423,16 +1462,12 @@ impl PeerTracker {
             tracing::debug!(?peer, "rate-limiting rapid TSMP disco-key rotation");
             return false;
         }
-        let Some(key_cid) = ts_keys::x25519_cofactor_id(&key.to_bytes()) else {
+        let Some(key_cid) = self.cached_disco_cofactor(&key) else {
             return false;
         };
-        let self_dk = self.effective_self_disco();
+        let self_dk = self.effective_self_disco_with_cid();
         let matches_self = self.self_disco_cofactor == Some(key_cid)
-            || self_dk.is_some_and(|my_dk| {
-                my_dk == key
-                    || (self_dk != Some(self.self_disco_pub)
-                        && ts_keys::x25519_cofactor_id(&my_dk.to_bytes()) == Some(key_cid))
-            });
+            || self_dk.is_some_and(|(my_dk, my_cid)| my_dk == key || my_cid == key_cid);
         if matches_self {
             tracing::debug!(
                 ?peer,
@@ -1442,7 +1477,7 @@ impl PeerTracker {
         }
         if let Some(ctl_dk) = self.control_disco_key(&node_key, &node.stable_id)
             && ctl_dk != key
-            && ts_keys::x25519_cofactor_id(&ctl_dk.to_bytes()) == Some(key_cid)
+            && self.cached_disco_cofactor(&ctl_dk) == Some(key_cid)
         {
             tracing::debug!(
                 ?peer,
@@ -1731,114 +1766,99 @@ impl PeerTracker {
             self.endpoint_disco_owners.remove(&node_key);
             self.track_disco_cofactors(node_key, Some(prev), EndpointDisco::default());
         }
-        let self_disco = self.effective_self_disco();
-        let mut from_control = disco_key_from_control(node.disco_key, self_disco);
-        if let Some(dk) = from_control {
-            // Reject control keys sharing our own cofactor (including fallback self_disco_pub).
-            let dk_cid = ts_keys::x25519_cofactor_id(&dk.to_bytes());
-            let matches_self = dk_cid.is_some_and(|cid| {
-                self.self_disco_cofactor == Some(cid)
-                    || self_disco.and_then(|s| ts_keys::x25519_cofactor_id(&s.to_bytes()))
-                        == Some(cid)
-            });
-            if matches_self || dk_cid.is_none() {
-                from_control = None;
-            } else if let Some(cid) = dk_cid {
-                // Reject/clear same-peer TSMP key sharing cofactor with a different encoding (`LOW-3.1`).
-                if let Some(cur_ep) = self.endpoint_disco.get(&node_key).copied()
-                    && let Some(tk) = cur_ep.key_from_tsmp()
-                    && tk != dk
-                    && ts_keys::x25519_cofactor_id(&tk.to_bytes()) == Some(cid)
+        let control_disco = self.disco_key_from_control_cached(node.disco_key);
+        let mut from_control = control_disco.map(|(dk, _)| dk);
+        if let Some((dk, cid)) = control_disco {
+            // Reject/clear same-peer TSMP key sharing cofactor with a different encoding (`LOW-3.1`).
+            if let Some(cur_ep) = self.endpoint_disco.get(&node_key).copied()
+                && let Some(tk) = cur_ep.key_from_tsmp()
+                && tk != dk
+                && self.cached_disco_cofactor(&tk) == Some(cid)
+            {
+                let mut updated = cur_ep;
+                updated.update_from_tsmp(None);
+                self.endpoint_disco.insert(node_key, updated);
+                self.track_disco_cofactors(node_key, Some(cur_ep), updated);
+            }
+            // O(1) lookup via `disco_cofactors`: live local peers preempt foreign holders;
+            // otherwise live `control` or `verified_tsmp_key()` claims block `from_control`.
+            let incoming_local = node.in_local_tailnet(local_tn);
+            let other_owners: Vec<NodePublicKey> = self
+                .disco_cofactors
+                .get(&cid)
+                .map(|set| set.iter().copied().filter(|&nk| nk != node_key).collect())
+                .unwrap_or_default();
+            let mut blocked = false;
+            let mut clear_tsmp = Vec::new();
+            let mut preempt_foreign = Vec::new();
+            for other_nk in other_owners {
+                let Some(&ep) = self.endpoint_disco.get(&other_nk) else {
+                    continue;
+                };
+                let other_is_foreign = self.peer_db.get(&other_nk).and_then(|(oid, n)| {
+                    (self.peer_db.is_tunnel_peer_owner(oid) && n.stable_id != node.stable_id)
+                        .then(|| !n.in_local_tailnet(local_tn))
+                });
+                let ctl_match = ep
+                    .key_from_control()
+                    .and_then(|k| self.cached_disco_cofactor(&k))
+                    == Some(cid);
+                let ver_tsmp_match = ep
+                    .verified_tsmp_key()
+                    .and_then(|k| self.cached_disco_cofactor(&k))
+                    == Some(cid);
+                if let Some(other_foreign) = other_is_foreign
+                    && (ctl_match || ver_tsmp_match)
                 {
-                    let mut updated = cur_ep;
-                    updated.update_from_tsmp(None);
-                    self.endpoint_disco.insert(node_key, updated);
-                    self.track_disco_cofactors(node_key, Some(cur_ep), updated);
+                    if incoming_local && other_foreign {
+                        preempt_foreign.push(other_nk);
+                        continue;
+                    }
+                    blocked = true;
+                    break;
                 }
-                // O(1) lookup via `disco_cofactors`: live local peers preempt foreign holders;
-                // otherwise live `control` or `verified_tsmp_key()` claims block `from_control`.
-                let incoming_local = node.in_local_tailnet(local_tn);
-                let other_owners: Vec<NodePublicKey> = self
-                    .disco_cofactors
-                    .get(&cid)
-                    .map(|set| set.iter().copied().filter(|&nk| nk != node_key).collect())
-                    .unwrap_or_default();
-                let mut blocked = false;
-                let mut clear_tsmp = Vec::new();
-                let mut preempt_foreign = Vec::new();
-                for other_nk in other_owners {
-                    let Some(ep) = self.endpoint_disco.get(&other_nk) else {
+                let tsmp_match = ep
+                    .key_from_tsmp()
+                    .and_then(|k| self.cached_disco_cofactor(&k))
+                    == Some(cid);
+                if tsmp_match {
+                    clear_tsmp.push(other_nk);
+                }
+            }
+            if blocked {
+                tracing::warn!(
+                    stable_id = ?node.stable_id,
+                    %dk,
+                    "ignoring control disco key already held by another live peer"
+                );
+                from_control = None;
+            } else {
+                for other_nk in preempt_foreign {
+                    if let Some(prev) = self.endpoint_disco.remove(&other_nk) {
+                        self.endpoint_disco_owners.remove(&other_nk);
+                        self.track_disco_cofactors(other_nk, Some(prev), EndpointDisco::default());
+                    }
+                    let holder = self.peer_db.get(&other_nk).map(|(_, h)| h.clone());
+                    if let Some(holder) = holder {
+                        self.store_disco(&holder, EndpointDisco::default());
+                    }
+                }
+                for other_nk in clear_tsmp {
+                    let Some(prev) = self.endpoint_disco.get(&other_nk).copied() else {
                         continue;
                     };
-                    let other_entry = self.peer_db.get(&other_nk).and_then(|(oid, n)| {
-                        (self.peer_db.is_tunnel_peer_owner(oid) && n.stable_id != node.stable_id)
-                            .then_some(n)
-                    });
-                    let ctl_match = ep
-                        .key_from_control()
-                        .and_then(|k| ts_keys::x25519_cofactor_id(&k.to_bytes()))
-                        == Some(cid);
-                    let ver_tsmp_match = ep
-                        .verified_tsmp_key()
-                        .and_then(|k| ts_keys::x25519_cofactor_id(&k.to_bytes()))
-                        == Some(cid);
-                    if let Some(other_node) = other_entry
-                        && (ctl_match || ver_tsmp_match)
-                    {
-                        if incoming_local && !other_node.in_local_tailnet(local_tn) {
-                            preempt_foreign.push(other_nk);
-                            continue;
-                        }
-                        blocked = true;
-                        break;
+                    let mut updated = prev;
+                    updated.update_from_tsmp(None);
+                    if updated.is_empty() {
+                        self.endpoint_disco.remove(&other_nk);
+                        self.endpoint_disco_owners.remove(&other_nk);
+                    } else {
+                        self.endpoint_disco.insert(other_nk, updated);
                     }
-                    let tsmp_match = ep
-                        .key_from_tsmp()
-                        .and_then(|k| ts_keys::x25519_cofactor_id(&k.to_bytes()))
-                        == Some(cid);
-                    if tsmp_match {
-                        clear_tsmp.push(other_nk);
-                    }
-                }
-                if blocked {
-                    tracing::warn!(
-                        stable_id = ?node.stable_id,
-                        %dk,
-                        "ignoring control disco key already held by another live peer"
-                    );
-                    from_control = None;
-                } else {
-                    for other_nk in preempt_foreign {
-                        if let Some(prev) = self.endpoint_disco.remove(&other_nk) {
-                            self.endpoint_disco_owners.remove(&other_nk);
-                            self.track_disco_cofactors(
-                                other_nk,
-                                Some(prev),
-                                EndpointDisco::default(),
-                            );
-                        }
-                        let holder = self.peer_db.get(&other_nk).map(|(_, h)| h.clone());
-                        if let Some(holder) = holder {
-                            self.store_disco(&holder, EndpointDisco::default());
-                        }
-                    }
-                    for other_nk in clear_tsmp {
-                        let Some(prev) = self.endpoint_disco.get(&other_nk).copied() else {
-                            continue;
-                        };
-                        let mut updated = prev;
-                        updated.update_from_tsmp(None);
-                        if updated.is_empty() {
-                            self.endpoint_disco.remove(&other_nk);
-                            self.endpoint_disco_owners.remove(&other_nk);
-                        } else {
-                            self.endpoint_disco.insert(other_nk, updated);
-                        }
-                        self.track_disco_cofactors(other_nk, Some(prev), updated);
-                        let holder = self.peer_db.get(&other_nk).map(|(_, h)| h.clone());
-                        if let Some(holder) = holder {
-                            self.store_disco(&holder, updated);
-                        }
+                    self.track_disco_cofactors(other_nk, Some(prev), updated);
+                    let holder = self.peer_db.get(&other_nk).map(|(_, h)| h.clone());
+                    if let Some(holder) = holder {
+                        self.store_disco(&holder, updated);
                     }
                 }
             }
@@ -1894,14 +1914,17 @@ impl PeerTracker {
         }
 
         let owners = &self.endpoint_disco_owners;
+        let before_len = self.endpoint_disco.len();
         self.endpoint_disco.retain(|node_key, _| {
             peers.get(node_key).is_some_and(|(id, n)| {
                 peers.is_tunnel_peer_owner(id) && owners.get(node_key) == Some(&n.stable_id)
             })
         });
-        self.endpoint_disco_owners
-            .retain(|node_key, _| self.endpoint_disco.contains_key(node_key));
-        self.rebuild_disco_cofactors();
+        if self.endpoint_disco.len() != before_len {
+            self.endpoint_disco_owners
+                .retain(|node_key, _| self.endpoint_disco.contains_key(node_key));
+            self.rebuild_disco_cofactors();
+        }
     }
 
     fn displaced_foreign_nk_owner(&self, incoming: &Node) -> Option<PeerId> {
@@ -1911,7 +1934,8 @@ impl PeerTracker {
         self.peer_db
             .get(&incoming.node_key)
             .or_else(|| {
-                ts_keys::x25519_cofactor_id(&incoming.node_key.to_bytes())
+                self.peer_db
+                    .cached_node_key_cofactor(&incoming.node_key)
                     .and_then(|cid| self.peer_db.cofactor_owner(&cid))
                     .and_then(|oid| self.peer_db.get(&oid))
             })
@@ -1968,10 +1992,11 @@ impl PeerTracker {
                     ordered.truncate(MAX_TRACKED_PEERS);
                 }
 
-                let retained_ids = ordered
-                    .iter()
-                    .map(|node| &node.stable_id)
-                    .collect::<HashSet<_>>();
+                let mut retained_ids = HashSet::with_capacity(ordered.len());
+                for node in &ordered {
+                    retained_ids.insert(&node.stable_id);
+                }
+                upserts.reserve(ordered.len());
 
                 self.peer_db.retain(|id, peer| {
                     let retain = retained_ids.contains(&peer.stable_id);
@@ -2174,6 +2199,7 @@ impl PeerTracker {
             self_disco_pub,
             self_disco_cofactor,
             disco_cofactors: HashMap::new(),
+            disco_cofactor_cache: HashMap::new(),
             tsmp_disco_rates: HashMap::new(),
             expiry: ExpiryManager::new(),
             self_node: None,

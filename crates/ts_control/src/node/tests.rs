@@ -1585,3 +1585,84 @@ fn post_7f7a06a_control_chars_whitespace_dot_and_dotted_tailnetless_exit_selecto
         None
     );
 }
+
+#[test]
+fn owned_from_wire_node_matches_borrowed_and_dedups_small_and_large_route_lists() {
+    // 1) Small route list (<= 16 inline dedup fast path), including non-zero host bits in subnets
+    //    that truncate to the same network prefix and must deduplicate while preserving first-seen order.
+    let small_wire = ts_control_serde::Node {
+        id: 10,
+        stable_id: ts_control_serde::StableNodeId("small-routes"),
+        name: "router.home.ts.net.".into(),
+        addresses: vec![
+            "100.64.0.10/32".parse().unwrap(),
+            "fd7a:115c:a1e0::10/128".parse().unwrap(),
+        ],
+        allowed_ips: Some(vec![
+            "100.64.0.10/32".parse().unwrap(),
+            "198.51.100.5/24".parse().unwrap(),
+            "198.51.100.0/24".parse().unwrap(),
+            "fd7a:115c:a1e0::10/128".parse().unwrap(),
+            "203.0.113.1/24".parse().unwrap(),
+        ]),
+        ..Default::default()
+    };
+    let from_ref = Node::from(&small_wire);
+    let from_owned = Node::from(small_wire);
+    assert_eq!(from_owned, from_ref);
+    assert_eq!(
+        from_owned.accepted_routes,
+        vec![
+            "100.64.0.10/32".parse().unwrap(),
+            "198.51.100.0/24".parse().unwrap(),
+            "fd7a:115c:a1e0::10/128".parse().unwrap(),
+            "203.0.113.0/24".parse().unwrap(),
+        ]
+    );
+
+    // 2) Large route list (> 16 HashSet fallback path) with duplicates interspersed.
+    let mut allowed = Vec::new();
+    for i in 0..24u8 {
+        allowed.push(format!("10.20.{i}.7/24").parse().unwrap());
+        allowed.push(format!("10.20.{i}.0/24").parse().unwrap());
+    }
+    let large_wire = ts_control_serde::Node {
+        id: 11,
+        stable_id: ts_control_serde::StableNodeId("large-routes"),
+        name: "hub.home.ts.net.".into(),
+        addresses: vec!["100.64.0.11/32".parse().unwrap()],
+        allowed_ips: Some(allowed),
+        ..Default::default()
+    };
+    let large_ref = Node::from(&large_wire);
+    let large_owned = Node::from(large_wire);
+    assert_eq!(large_owned, large_ref);
+    assert_eq!(large_owned.accepted_routes.len(), 24);
+    assert_eq!(
+        large_owned.accepted_routes[0],
+        "10.20.0.0/24".parse::<ipnet::IpNet>().unwrap()
+    );
+    assert_eq!(
+        large_owned.accepted_routes[23],
+        "10.20.23.0/24".parse::<ipnet::IpNet>().unwrap()
+    );
+
+    // 3) Owned PeerChange and UserProfile conversions match reference conversions.
+    let patch_wire: ts_control_serde::PeerChange = serde_json::from_str(
+        r#"{"NodeID":11,"DERPRegion":901,"Endpoints":["203.0.113.1:41641"],"Online":true}"#,
+    )
+    .unwrap();
+    assert_eq!(PeerChange::from(&patch_wire), PeerChange::from(patch_wire));
+
+    let profile_wire = ts_control_serde::UserProfile {
+        id: 77,
+        login_name: "ops@example.com".into(),
+        display_name: Some("Ops".into()),
+        profile_pic_url: None,
+        groups: vec!["group:infra".into()],
+    };
+    assert_eq!(
+        UserProfile::from(&profile_wire),
+        UserProfile::from(profile_wire)
+    );
+}

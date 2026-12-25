@@ -289,6 +289,11 @@ pub struct ExpiryManager {
     /// forward NTP wall-clock jumps never double-count positive `clock_delta` while suspend still
     /// advances via boottime (`[H-03]`, `[M-07]`).
     last_accepted_sample: Option<ControlTimeSample>,
+
+    /// Bounded memoized `ts_keys::x25519_cofactor_id` lookup table so repeated full-netmap
+    /// reconnects and per-frame `reevaluate_expiry` passes avoid redundant Curve25519 scalar
+    /// multiplications on already-seen node keys.
+    key_cofactor_cache: HashMap<NodePublicKey, Option<[u8; 32]>>,
 }
 
 const MAX_PREVIOUSLY_EXPIRED_PEERS: usize = 32_768;
@@ -308,6 +313,26 @@ impl ExpiryManager {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn cached_cofactor_id(&mut self, key: NodePublicKey) -> Option<[u8; 32]> {
+        const MAX_KEY_COFACTOR_CACHE: usize = MAX_PREVIOUSLY_EXPIRED_PEERS;
+        if let Some(&cached) = self.key_cofactor_cache.get(&key) {
+            return cached;
+        }
+        let cid = ts_keys::x25519_cofactor_id(&key.to_bytes());
+        if self.key_cofactor_cache.len() >= MAX_KEY_COFACTOR_CACHE {
+            self.key_cofactor_cache.clear();
+        }
+        self.key_cofactor_cache.insert(key, cid);
+        cid
+    }
+
+    fn cached_cofactor_id_readonly(&self, key: NodePublicKey) -> Option<[u8; 32]> {
+        if let Some(&cached) = self.key_cofactor_cache.get(&key) {
+            return cached;
+        }
+        ts_keys::x25519_cofactor_id(&key.to_bytes())
     }
 
     fn inc_pin_fields(
@@ -1243,7 +1268,7 @@ impl ExpiryManager {
                 || !self.local_expired_keys.is_empty()
                 || has_pristine);
         let peer_cofactor_id = need_cofactor
-            .then(|| ts_keys::x25519_cofactor_id(&peer_bytes))
+            .then(|| self.cached_cofactor_id_readonly(peer.node_key))
             .flatten();
         if peer_cofactor_id.is_some_and(|cid| self.wire_expired_keys.contains(&cid)) {
             return true;
@@ -1552,7 +1577,7 @@ impl ExpiryManager {
         let peer_key_is_canonical = ts_keys::is_canonical_x25519_public(&peer_bytes);
         let peer_canon = canonical_bytes(peer.node_key);
         let peer_cofactor_id = (!is_already_broken)
-            .then(|| ts_keys::x25519_cofactor_id(&peer_bytes))
+            .then(|| self.cached_cofactor_id(peer.node_key))
             .flatten();
         let peer_canon_contributory = peer_cofactor_id.is_some();
         let stored_peer_key = if peer_canon_contributory {
