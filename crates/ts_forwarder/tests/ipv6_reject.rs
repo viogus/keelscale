@@ -124,11 +124,10 @@ async fn peer_observes_connection_refused_on_first_syn() {
     .await
     .expect("must reject first SYN, before a retransmission timer");
     assert!(result.is_err(), "must never complete the IPv6 handshake");
-    // The reset completes connect promptly. The existing channel API currently reports
-    // BadSocketHandle when its blocked connect observes the removed, reset socket.
+    // The reset completes connect promptly in the same ingress poll with `ConnectionReset`.
     let error = result.err().unwrap();
     assert!(
-        format!("{error:?}").contains("BadSocketHandle"),
+        format!("{error:?}").contains("ConnectionReset"),
         "error: {error:?}"
     );
     reject.abort();

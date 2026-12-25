@@ -84,11 +84,7 @@ where
 
         crate::netcore::try_response_as!(resp, udp::Response::Bound { local, handle });
 
-        Ok(UdpSocket {
-            sender: self.command_channel(),
-            local,
-            handle,
-        })
+        Ok(UdpSocket::new(self.command_channel(), local, handle))
     }
 
     async fn udp_bind(&self, endpoint: SocketAddr) -> Result<UdpSocket, crate::netcore::Error> {
@@ -96,11 +92,7 @@ where
 
         crate::netcore::try_response_as!(resp, udp::Response::Bound { local, handle });
 
-        Ok(UdpSocket {
-            sender: self.command_channel(),
-            local,
-            handle,
-        })
+        Ok(UdpSocket::new(self.command_channel(), local, handle))
     }
 
     fn tcp_listen_blocking(

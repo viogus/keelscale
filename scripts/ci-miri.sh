@@ -64,5 +64,7 @@ run keelscale_packet -p keelscale_packet --all-features --lib
 run keelscale_bart   -p keelscale_bart   --all-features --lib
 # CryptoPool data-race / lost-wakeup tests (default features: pure-Rust AEAD, not `ring`).
 run keelscale_tunnel_parallel -p keelscale_tunnel --lib parallel
+# Lock-free ReplyState / ReplyPool / InFlightRequest data-race & cancellation tests.
+run keelscale_netstack_request -p keelscale_netstack_smoltcp --lib netcore::command::request
 
 exit "$FAIL"

@@ -4,10 +4,9 @@ use core::{
 };
 
 use crate::netcore::{DisplayExt, HasChannel, Response, SocketId, tcp};
-use bytes::Bytes;
-
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
-type PinBoxFut<T> = core::pin::Pin<alloc::boxed::Box<dyn Future<Output = T> + Send + Sync>>;
+use crate::netcore::{InFlightRequest, ReusableReply};
+use bytes::Bytes;
 
 /// A TCP stream.
 pub struct TcpStream {
@@ -18,7 +17,9 @@ pub struct TcpStream {
     remote: SocketAddr,
 
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
-    read_fut: Option<PinBoxFut<Result<Bytes, crate::netcore::Error>>>,
+    read_op: Option<InFlightRequest>,
+    #[cfg(any(feature = "tokio", feature = "futures-io"))]
+    read_slot: Option<ReusableReply>,
     /// Bytes received from a completed `Recv` that did not fit the caller's buffer on the poll that
     /// produced them, carried to the next `poll_read`. A `Recv` is sized by the buffer length at
     /// future-creation, but the `AsyncRead` contract permits the caller to re-poll with a *smaller*
@@ -30,7 +31,9 @@ pub struct TcpStream {
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
     coalesced_reads: bool,
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
-    write_fut: Option<PinBoxFut<Result<usize, crate::netcore::Error>>>,
+    write_op: Option<InFlightRequest>,
+    #[cfg(any(feature = "tokio", feature = "futures-io"))]
+    write_slot: Option<ReusableReply>,
 }
 
 impl TcpStream {
@@ -47,7 +50,10 @@ impl TcpStream {
             local,
 
             #[cfg(any(feature = "tokio", feature = "futures-io"))]
-            read_fut: None,
+            read_op: None,
+
+            #[cfg(any(feature = "tokio", feature = "futures-io"))]
+            read_slot: None,
 
             #[cfg(any(feature = "tokio", feature = "futures-io"))]
             read_remainder: None,
@@ -56,7 +62,10 @@ impl TcpStream {
             coalesced_reads: false,
 
             #[cfg(any(feature = "tokio", feature = "futures-io"))]
-            write_fut: None,
+            write_op: None,
+
+            #[cfg(any(feature = "tokio", feature = "futures-io"))]
+            write_slot: None,
         }
     }
 }
@@ -210,8 +219,6 @@ impl TcpStream {
         cx: &mut core::task::Context,
         buf: &mut [u8],
     ) -> core::task::Poll<std::io::Result<usize>> {
-        use crate::netcore::HasChannel;
-
         // A zero-length read buffer must resolve immediately with `Ok(0)` without consuming
         // stashed bytes or issuing an endless 0-byte `Recv` to `Netstack`.
         if buf.is_empty() {
@@ -237,7 +244,7 @@ impl TcpStream {
             return core::task::Poll::Ready(Ok(n));
         }
 
-        if buf.is_empty() && self.write_fut.is_none() {
+        if buf.is_empty() && self.write_op.is_none() {
             return core::task::Poll::Ready(Ok(0));
         }
 
@@ -245,44 +252,55 @@ impl TcpStream {
         let cap = buf.len();
 
         loop {
-            match self.read_fut.as_mut() {
+            match self.read_op.as_mut() {
                 None => {
-                    let sender = self.sender.clone();
                     let command = if self.coalesced_reads {
                         tcp::stream::Command::RecvCoalesced { max_len: cap }
                     } else {
                         tcp::stream::Command::Recv { max_len: Some(cap) }
                     };
-
-                    let _ret = self.read_fut.insert(alloc::boxed::Box::pin(async move {
-                        let resp = sender.request(Some(handle), command).await?;
-
-                        // A reaped socket (tsr-9ue: the netstack autonomously closed + freed an
-                        // idle/dead accepted stream) answers a first-touch `Recv` with
-                        // `missing_socket`. Surface it as a clean end-of-stream — an empty `Bytes`,
-                        // exactly like `Finished` — so it reads as a normal `Ok(0)` EOF rather than
-                        // a confusing generic internal `io::Error`.
-                        if matches!(
-                            resp,
-                            crate::netcore::Response::Error(crate::netcore::Error::Internal(
-                                crate::netcore::InternalErrorKind::BadSocketHandle
-                            ))
-                        ) {
-                            return Ok(Bytes::new());
+                    let slot = self.read_slot.take().unwrap_or_default();
+                    match slot.start_in_flight(&self.sender, Some(handle), command) {
+                        Ok(op) => {
+                            self.read_op = Some(op);
                         }
-
-                        match resp.try_into()? {
-                            tcp::stream::Response::Recv { buf } => Ok(buf),
-                            tcp::stream::Response::Finished => Ok(Bytes::new()),
-                            _ => Err(crate::netcore::Error::wrong_type()),
+                        Err((slot, err)) => {
+                            self.read_slot = Some(slot);
+                            return core::task::Poll::Ready(Err(err.into()));
                         }
-                    }));
+                    }
                 }
 
-                Some(x) => {
-                    let poll_result = core::task::ready!(x.as_mut().poll(cx));
-                    self.read_fut.take();
-                    let ret = poll_result?;
+                Some(op) => {
+                    let poll_result = core::task::ready!(op.poll(cx));
+                    if let Some(finished_op) = self.read_op.take() {
+                        self.read_slot = finished_op.into_reusable();
+                    }
+                    let resp = poll_result?;
+
+                    // A reaped socket (tsr-9ue: the netstack autonomously closed + freed an
+                    // idle/dead accepted stream) answers a first-touch `Recv` with
+                    // `missing_socket`. Surface it as a clean end-of-stream — an empty `Bytes`,
+                    // exactly like `Finished` — so it reads as a normal `Ok(0)` EOF rather than
+                    // a confusing generic internal `io::Error`.
+                    let ret = if matches!(
+                        resp,
+                        crate::netcore::Response::Error(crate::netcore::Error::Internal(
+                            crate::netcore::InternalErrorKind::BadSocketHandle
+                        ))
+                    ) {
+                        Bytes::new()
+                    } else {
+                        match resp.try_into()? {
+                            tcp::stream::Response::Recv { buf } => buf,
+                            tcp::stream::Response::Finished => Bytes::new(),
+                            _ => {
+                                return core::task::Poll::Ready(Err(
+                                    crate::netcore::Error::wrong_type().into(),
+                                ));
+                            }
+                        }
+                    };
 
                     // Copy what fits into the CURRENT buffer (which the caller may have shrunk since
                     // the `Recv` was issued at `cap`); stash any tail. A whole-`ret` copy would panic
@@ -304,50 +322,60 @@ impl TcpStream {
         cx: &mut core::task::Context<'_>,
         buf: &[u8],
     ) -> core::task::Poll<std::io::Result<usize>> {
-        use crate::netcore::HasChannel;
-
-        if buf.is_empty() && self.write_fut.is_none() {
+        if buf.is_empty() && self.write_op.is_none() {
             return core::task::Poll::Ready(Ok(0));
         }
 
         let handle = self.handle;
 
         loop {
-            match &mut self.write_fut {
+            match self.write_op.as_mut() {
                 None => {
                     let b = Bytes::copy_from_slice(buf);
-                    let sender = self.sender.clone();
-
-                    let _ret = self.write_fut.insert(alloc::boxed::Box::pin(async move {
-                        let resp = sender
-                            .request(Some(handle), tcp::stream::Command::Send { buf: b })
-                            .await?;
-
-                        // A reaped socket (tsr-9ue) answers a first-touch `Send` with
-                        // `missing_socket`. Writing to a torn-down connection is POSIX
-                        // `ECONNRESET`, so remap to `ConnectionReset` — `From<Error> for
-                        // io::Error` then yields `ErrorKind::ConnectionReset` — instead of letting
-                        // it fall through `try_response_as!` as a generic internal error.
-                        if matches!(
-                            resp,
-                            crate::netcore::Response::Error(crate::netcore::Error::Internal(
-                                crate::netcore::InternalErrorKind::BadSocketHandle
-                            ))
-                        ) {
-                            return Err(crate::netcore::Error::ConnectionReset);
+                    let slot = self.write_slot.take().unwrap_or_default();
+                    match slot.start_in_flight(
+                        &self.sender,
+                        Some(handle),
+                        tcp::stream::Command::Send { buf: b },
+                    ) {
+                        Ok(op) => {
+                            self.write_op = Some(op);
                         }
-
-                        crate::netcore::try_response_as!(resp, tcp::stream::Response::Sent { n });
-                        Ok(n)
-                    }));
+                        Err((slot, err)) => {
+                            self.write_slot = Some(slot);
+                            return core::task::Poll::Ready(Err(err.into()));
+                        }
+                    }
                 }
 
-                Some(x) => {
-                    let poll_result = core::task::ready!(x.as_mut().poll(cx));
-                    self.write_fut.take();
-                    let ret = poll_result?;
+                Some(op) => {
+                    let poll_result = core::task::ready!(op.poll(cx));
+                    if let Some(finished_op) = self.write_op.take() {
+                        self.write_slot = finished_op.into_reusable();
+                    }
+                    let resp = poll_result?;
 
-                    break core::task::Poll::Ready(Ok(ret));
+                    // A reaped socket (tsr-9ue) answers a first-touch `Send` with
+                    // `missing_socket`. Writing to a torn-down connection is POSIX
+                    // `ECONNRESET`, so remap to `ConnectionReset` — `From<Error> for
+                    // io::Error` then yields `ErrorKind::ConnectionReset` — instead of letting
+                    // it fall through `try_response_as!` as a generic internal error.
+                    if matches!(
+                        resp,
+                        crate::netcore::Response::Error(crate::netcore::Error::Internal(
+                            crate::netcore::InternalErrorKind::BadSocketHandle
+                        ))
+                    ) {
+                        return core::task::Poll::Ready(Err(
+                            crate::netcore::Error::ConnectionReset.into(),
+                        ));
+                    }
+
+                    let res: Result<usize, crate::netcore::Error> = (|| {
+                        crate::netcore::try_response_as!(resp, tcp::stream::Response::Sent { n });
+                        Ok(n)
+                    })();
+                    break core::task::Poll::Ready(res.map_err(Into::into));
                 }
             }
         }

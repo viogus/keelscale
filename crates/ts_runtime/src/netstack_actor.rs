@@ -53,7 +53,7 @@ pub(crate) const EGRESS_BATCH: usize = 64;
 pub(crate) fn into_packet(buf: bytes::Bytes) -> PacketMut {
     match buf.try_into_mut() {
         Ok(owned) => owned.into(),
-        Err(shared) => PacketMut::from(&shared[..]),
+        Err(shared) => ts_packet::pool::acquire_with_headroom_from_slice(32, &shared, 32),
     }
 }
 

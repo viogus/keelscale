@@ -15,8 +15,8 @@ pub mod udp;
 pub use channel::{Channel, HasChannel};
 pub use error::{Error, InternalErrorKind};
 pub use request::{
-    ChannelClosedError, ReplyReceiver, ReplySlot, ReplyState, reply_pair, request,
-    request_blocking, request_nonblocking,
+    ChannelClosedError, InFlightRequest, ReplyPool, ReplyReceiver, ReplySlot, ReplyState,
+    ReusableReply, reply_pair, request, request_blocking, request_nonblocking,
 };
 
 /// Request to a netstack bearing a command to execute.

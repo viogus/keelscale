@@ -4,7 +4,7 @@ use core::{
     num::NonZeroUsize,
 };
 
-use crate::netcore::{DisplayExt, HasChannel, Response, SocketId, udp};
+use crate::netcore::{Command, DisplayExt, HasChannel, ReplyPool, Response, SocketId, udp};
 use bytes::Bytes;
 
 /// A UDP socket.
@@ -13,6 +13,7 @@ pub struct UdpSocket {
     pub(crate) handle: SocketId,
 
     pub(crate) local: SocketAddr,
+    reply_pool: ReplyPool,
 }
 
 impl Debug for UdpSocket {
@@ -25,6 +26,31 @@ impl Debug for UdpSocket {
 }
 
 impl UdpSocket {
+    pub(crate) const fn new(
+        sender: crate::netcore::Channel,
+        local: SocketAddr,
+        handle: SocketId,
+    ) -> Self {
+        Self {
+            sender,
+            handle,
+            local,
+            reply_pool: ReplyPool::new(),
+        }
+    }
+
+    async fn pooled_request(
+        &self,
+        command: impl Into<Command>,
+    ) -> Result<Response, crate::netcore::Error> {
+        let mut slot = self.reply_pool.acquire();
+        let res = slot.request(&self.sender, Some(self.handle), command).await;
+        if res.is_ok() {
+            self.reply_pool.release(slot);
+        }
+        res
+    }
+
     /// Send a packet to the given endpoint with the provided data.
     pub fn send_to_blocking(
         &self,
@@ -45,7 +71,7 @@ impl UdpSocket {
         endpoint: SocketAddr,
         data: &[u8],
     ) -> Result<(), crate::netcore::Error> {
-        self.request(udp::Command::Send {
+        self.pooled_request(udp::Command::Send {
             endpoint,
             local: None,
             buf: Bytes::copy_from_slice(data),
@@ -82,7 +108,7 @@ impl UdpSocket {
         local: core::net::IpAddr,
         data: &[u8],
     ) -> Result<(), crate::netcore::Error> {
-        self.request(udp::Command::Send {
+        self.pooled_request(udp::Command::Send {
             endpoint,
             local: Some(local),
             buf: Bytes::copy_from_slice(data),
@@ -117,7 +143,7 @@ impl UdpSocket {
         let len = NonZeroUsize::new(buf.len()).ok_or(crate::netcore::Error::zero_buffer())?;
 
         let resp = self
-            .request(udp::Command::Recv { max_len: Some(len) })
+            .pooled_request(udp::Command::Recv { max_len: Some(len) })
             .await?;
 
         self._udp_recv(resp, buf)
@@ -125,7 +151,9 @@ impl UdpSocket {
 
     /// Asynchronously receive a packet bytes buffer.
     pub async fn recv_from_bytes(&self) -> Result<(SocketAddr, Bytes), crate::netcore::Error> {
-        let resp = self.request(udp::Command::Recv { max_len: None }).await?;
+        let resp = self
+            .pooled_request(udp::Command::Recv { max_len: None })
+            .await?;
 
         self._udp_recv_bytes(resp)
     }
@@ -150,7 +178,9 @@ impl UdpSocket {
     pub async fn recv_from_with_dst_bytes(
         &self,
     ) -> Result<(SocketAddr, SocketAddr, Bytes), crate::netcore::Error> {
-        let resp = self.request(udp::Command::Recv { max_len: None }).await?;
+        let resp = self
+            .pooled_request(udp::Command::Recv { max_len: None })
+            .await?;
         self._udp_recv_with_dst_bytes(resp)
     }
 

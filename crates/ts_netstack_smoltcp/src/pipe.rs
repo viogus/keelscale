@@ -50,6 +50,8 @@ pub struct WakingPipeReceiver {
     /// The byte budget of this direction of the pipe, if it has one. Every packet taken out of
     /// `rx` gives its length back to it.
     budget: Option<Arc<ByteBudget>>,
+    /// Whether the remote sender side is bounded (and therefore can block in `poll_tx`).
+    remote_bounded: bool,
 }
 
 /// A [`flume::Sender`] that wakes a remote [`WakingPipeReceiver`] when a message is sent.
@@ -161,6 +163,31 @@ fn release(budget: &Option<Arc<ByteBudget>>, len: usize) {
     }
 }
 
+/// Align small and MTU-sized pipe allocations with `ts_packet::pool` bucket capacities (`320` /
+/// `1664`) so production `NetstackActor` / `ForwarderActor` packets reserve space for WireGuard
+/// tags without reallocation and recycle cleanly into the packet pool.
+#[inline]
+const fn pipe_alloc_cap(len: usize) -> usize {
+    if len <= 256 {
+        320
+    } else if len <= 1600 {
+        1664
+    } else {
+        len
+    }
+}
+
+#[inline]
+fn copy_into_pipe_bytes(buf: &[u8]) -> Bytes {
+    if buf.len() > 1600 {
+        Bytes::copy_from_slice(buf)
+    } else {
+        let mut b = BytesMut::with_capacity(pipe_alloc_cap(buf.len()));
+        b.extend_from_slice(buf);
+        b.freeze()
+    }
+}
+
 impl WakingPipe {
     /// Construct a new pipe with the given optional capacity `limit`.
     pub fn new(limit: Option<usize>) -> (Self, Self) {
@@ -232,6 +259,9 @@ impl WakingPipe {
         let pipe1_tx_waker = Arc::new(AtomicWaker::new());
         let pipe2_tx_waker = Arc::new(AtomicWaker::new());
 
+        let pipe1_tx_bounded = pipe1.tx.capacity().is_some();
+        let pipe2_tx_bounded = pipe2.tx.capacity().is_some();
+
         (
             Self {
                 rx: WakingPipeReceiver {
@@ -240,9 +270,10 @@ impl WakingPipe {
                     self_waker: pipe1_rx_waker.clone(),
                     remote_waker: pipe2_tx_waker.clone(),
                     budget: None,
+                    remote_bounded: pipe2_tx_bounded,
                 },
                 tx: WakingPipeSender {
-                    bounded: pipe1.tx.capacity().is_some(),
+                    bounded: pipe1_tx_bounded,
                     tx: pipe1.tx,
                     remote_waker: pipe2_rx_waker.clone(),
                     self_waker: pipe1_tx_waker.clone(),
@@ -256,9 +287,10 @@ impl WakingPipe {
                     self_waker: pipe2_rx_waker,
                     remote_waker: pipe1_tx_waker,
                     budget: None,
+                    remote_bounded: pipe1_tx_bounded,
                 },
                 tx: WakingPipeSender {
-                    bounded: pipe2.tx.capacity().is_some(),
+                    bounded: pipe2_tx_bounded,
                     tx: pipe2.tx,
                     remote_waker: pipe1_rx_waker,
                     self_waker: pipe2_tx_waker,
@@ -317,7 +349,9 @@ impl WakingPipeReceiver {
         if let Some(buf) = buf {
             release(&self.budget, buf.len());
         }
-        self.remote_waker.wake();
+        if self.remote_bounded {
+            self.remote_waker.wake();
+        }
     }
 }
 
@@ -325,7 +359,7 @@ impl WakingPipeSender {
     /// Send a packet, blocking until complete.
     pub fn send(&self, buf: &[u8]) {
         charge(&self.budget, buf.len());
-        if let Err(_e) = self.tx.send(Bytes::copy_from_slice(buf)) {
+        if let Err(_e) = self.tx.send(copy_into_pipe_bytes(buf)) {
             release(&self.budget, buf.len());
             tracing::warn!("send dropped: remote end of pipe is gone");
             return;
@@ -356,7 +390,7 @@ impl WakingPipeSender {
             len: buf.len(),
             armed: true,
         };
-        if let Err(_e) = self.tx.send_async(Bytes::copy_from_slice(buf)).await {
+        if let Err(_e) = self.tx.send_async(copy_into_pipe_bytes(buf)).await {
             tracing::warn!("send dropped: remote end of pipe is gone");
             return;
         }
@@ -392,7 +426,7 @@ impl WakingPipeSender {
             return false;
         }
 
-        match self.tx.try_send(Bytes::copy_from_slice(buf)) {
+        match self.tx.try_send(copy_into_pipe_bytes(buf)) {
             Ok(()) => {
                 if wake {
                     self.remote_waker.wake();
@@ -423,6 +457,10 @@ impl WakingPipeSender {
 impl crate::netcore::AsyncWakeDevice for WakingPipeDev {
     #[tracing::instrument(name = "WakingPipeDev::poll_tx", skip_all, level = "trace", ret)]
     fn poll_tx<'cx>(self: Pin<&mut Self>, cx: &mut Context<'cx>) -> Poll<()> {
+        if !self.pipe.tx.bounded {
+            return Poll::Ready(());
+        }
+
         self.pipe.tx.self_waker.register(cx.waker());
 
         if self.pipe.tx.tx_ready() {
@@ -459,7 +497,13 @@ impl smoltcp::phy::TxToken for &mut WakingPipeSender {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut b = BytesMut::zeroed(len);
+        let mut b = if len > 1600 {
+            BytesMut::zeroed(len)
+        } else {
+            let mut b = BytesMut::with_capacity(pipe_alloc_cap(len));
+            b.resize(len, 0);
+            b
+        };
 
         let ret = f(&mut b);
         if let Some(budget) = &self.budget
@@ -545,7 +589,9 @@ impl smoltcp::phy::Device for WakingPipeDev {
         } else {
             let buf = self.pipe.rx.rx.try_recv().ok()?;
             release(&self.pipe.rx.budget, buf.len());
-            self.pipe.rx.remote_waker.wake();
+            if self.pipe.rx.remote_bounded {
+                self.pipe.rx.remote_waker.wake();
+            }
             buf
         };
 

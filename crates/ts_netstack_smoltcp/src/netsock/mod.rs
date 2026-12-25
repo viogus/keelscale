@@ -15,6 +15,7 @@ macro_rules! socket_requestor_impl {
             $crate::netcore::HasChannel::request_blocking(&self.sender, Some(self.handle), command)
         }
 
+        #[allow(dead_code)]
         async fn request(
             &self,
             command: impl Into<$crate::netcore::Command>,

@@ -1,7 +1,6 @@
 use core::time::Duration;
 
 use crate::netcore::{self, smoltcp};
-use tracing::Instrument;
 
 /// Run the netstack in the current thread.
 ///
@@ -56,19 +55,44 @@ pub async fn run(
     mut clock: impl FnMut() -> smoltcp::time::Instant,
     sleep: impl AsyncFn(Duration) + Clone,
 ) {
+    use core::{future::Future, task::Poll};
     use futures_util::FutureExt;
+    use tracing::Instrument;
+
+    let mut armed_deadline: Option<smoltcp::time::Instant> = None;
+    let mut timer_fut = core::pin::pin!(None);
 
     loop {
         let now = clock();
         netstack.sync_now(now);
         netstack.reclaim_dropped_replies();
-        // Commands must get service even with a perpetually readable device.
-        if netstack.ingress_budget().is_some() {
+        // Commands must get service even with a perpetually readable device, but skip draining a
+        // second wave before `io` has flushed outbound data queued by a command wakeup.
+        if !netstack.egress_dirty() && netstack.ingress_budget().is_some() {
             netstack.process_cmds();
         }
 
-        let delay = netstack.poll_delay(now);
-        let span = tracing::trace_span!("loop", %now, ?delay);
+        match netstack.poll_at(now) {
+            None => {
+                timer_fut.set(None);
+                armed_deadline = None;
+            }
+            Some(dl) if dl <= now => {
+                timer_fut.set(None);
+                timer_fut.set(Some(sleep(Duration::ZERO)));
+                armed_deadline = Some(now);
+            }
+            Some(dl) => {
+                if armed_deadline.is_none_or(|prev| prev <= now || dl < prev) {
+                    let dur: Duration = (dl - now).into();
+                    timer_fut.set(None);
+                    timer_fut.set(Some(sleep(dur)));
+                    armed_deadline = Some(dl);
+                }
+            }
+        }
+
+        let span = tracing::trace_span!("loop", %now, deadline = ?armed_deadline);
         let cmd_fut = netstack.wait_for_cmd();
 
         tracing::trace!(parent: &span, "select");
@@ -76,6 +100,10 @@ pub async fn run(
         // IoPoller captures its timestamp. Recreate it on every future poll so a
         // device wake after Pending uses the current clock for RTTs and timers.
         let io = core::future::poll_fn(|cx| netstack.wait_io_async(clock(), dev).poll_unpin(cx));
+        let timeout = core::future::poll_fn(|cx| match timer_fut.as_mut().as_pin_mut() {
+            Some(fut) => fut.poll(cx),
+            None => Poll::Pending,
+        });
         futures_util::select_biased![
             _ = io
                 .instrument(span.clone())
@@ -83,8 +111,10 @@ pub async fn run(
             {
                 tracing::trace!(parent: &span, "device wakeup");
             },
-            _ = option_timeout(sleep.clone(), delay).instrument(span.clone()).fuse() => {
+            _ = timeout.instrument(span.clone()).fuse() => {
                 tracing::trace!(parent: &span, "timeout wakeup");
+                timer_fut.set(None);
+                armed_deadline = None;
             },
             cmd = cmd_fut.instrument(span.clone()).fuse() => {
                 let wake_now = clock();
@@ -95,8 +125,8 @@ pub async fn run(
                     if let Some(cmd) = cmd {
                         netstack.process_one_cmd(cmd);
                     } else {
-                        // this can't occur: netstack holds a sender for its own channel, so the receive
-                        // channel can't close until the netstack itself drops
+                        // this can't occur: netstack holds a sender for its own channel, so the
+                        // receive channel can't close until the netstack itself drops
                         unreachable!("internal command channel closed");
                     }
 
@@ -105,6 +135,7 @@ pub async fn run(
                 });
             }
         ];
+
         if netstack.should_yield() {
             #[cfg(feature = "tokio")]
             tokio::task::yield_now().await;
@@ -113,23 +144,16 @@ pub async fn run(
                 let mut yielded = false;
                 core::future::poll_fn(|cx| {
                     if yielded {
-                        core::task::Poll::Ready(())
+                        Poll::Ready(())
                     } else {
                         yielded = true;
                         cx.waker().wake_by_ref();
-                        core::task::Poll::Pending
+                        Poll::Pending
                     }
                 })
                 .await;
             }
         }
-    }
-}
-
-async fn option_timeout(sleep: impl AsyncFn(Duration), dur: Option<Duration>) {
-    match dur {
-        Some(dur) => sleep(dur).await,
-        _ => core::future::pending().await,
     }
 }
 

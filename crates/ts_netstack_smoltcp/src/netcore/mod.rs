@@ -35,9 +35,9 @@ mod wake_device;
 
 #[doc(inline)]
 pub use command::{
-    Channel, ChannelClosedError, Command, Error, HasChannel, InternalErrorKind, ReplyReceiver,
-    ReplySlot, ReplyState, Request, Response, raw, reply_pair, request, request_blocking,
-    request_nonblocking, stack_control, tcp, udp,
+    Channel, ChannelClosedError, Command, Error, HasChannel, InFlightRequest, InternalErrorKind,
+    ReplyPool, ReplyReceiver, ReplySlot, ReplyState, Request, Response, ReusableReply, raw,
+    reply_pair, request, request_blocking, request_nonblocking, stack_control, tcp, udp,
 };
 pub use config::Config;
 pub use pipe::{Pipe, PipeDev};
@@ -142,6 +142,12 @@ pub struct Netstack {
     /// Socket/listener resources delivered to still-live callers awaiting confirmation (`TAKEN`)
     /// or cancellation (`CANCELLED` / dropped unread) (`[H-11]`).
     pending_ack: VecDeque<(Arc<ReplyState>, ReclaimResource)>,
+    /// Set when control/lifecycle mutations could unblock a queued waiter before the next
+    /// `SocketStateChanged` event; cleared whenever `pump_waiters` completes.
+    waiters_dirty: bool,
+    /// Set when a command may have queued outbound frames (`Send`, `Connect`, `Close`,
+    /// `ShutdownWrite`); cleared once an egress pass runs.
+    egress_dirty: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -227,6 +233,8 @@ impl Netstack {
             next_half_open_seq: 1,
             next_ephemeral_port: EPHEMERAL_PORT_START,
             pending_ack: VecDeque::new(),
+            waiters_dirty: false,
+            egress_dirty: false,
         }
     }
 
@@ -282,6 +290,7 @@ impl Netstack {
         self.pending_tcp_closes.remove(&id);
         self.connecting_tcp_sockets.remove(&id);
         self.socket_set.remove(id.slot);
+        self.waiters_dirty = true;
     }
 
     /// Current generation of `slot`, or `None` if no live socket occupies that slot.
@@ -539,7 +548,15 @@ impl Netstack {
         }
     }
 
+    #[inline]
     pub(crate) fn reclaim_dropped_replies(&mut self) {
+        if self.pending_ack.is_empty() {
+            return;
+        }
+        self.reclaim_dropped_replies_slow();
+    }
+
+    fn reclaim_dropped_replies_slow(&mut self) {
         let count = self.pending_ack.len();
         for _ in 0..count {
             let Some((state, resource)) = self.pending_ack.pop_front() else {
@@ -587,6 +604,12 @@ impl Netstack {
         async move { rx.recv_async().await.ok() }
     }
 
+    /// Whether an outbound-producing command completed since the last egress attempt.
+    #[inline]
+    pub(crate) fn egress_dirty(&self) -> bool {
+        self.egress_dirty
+    }
+
     /// Set the IP addresses for this interface.
     ///
     /// Loopback addresses are automatically appended if indicated by [`Config::loopback`].
@@ -618,6 +641,7 @@ impl Netstack {
             }
         });
 
+        self.waiters_dirty = true;
         ok
     }
 
@@ -643,6 +667,26 @@ impl Netstack {
             return true;
         }
 
+        let may_emit_egress = !command.is_receive()
+            && !matches!(
+                &command,
+                Command::TcpListen(tcp::listen::Command::Accept { .. })
+                    | Command::Udp(command::udp::Command::Bind { .. })
+                    | Command::Raw(command::raw::Command::Open { .. })
+            );
+        let is_pure_data_io = matches!(
+            &command,
+            Command::TcpStream(
+                tcp::stream::Command::Send { .. }
+                    | tcp::stream::Command::Recv { .. }
+                    | tcp::stream::Command::RecvCoalesced { .. }
+            ) | Command::Udp(
+                command::udp::Command::Send { .. } | command::udp::Command::Recv { .. }
+            ) | Command::Raw(
+                command::raw::Command::Send { .. } | command::raw::Command::Recv { .. }
+            )
+        );
+
         let cmd_resp = match command {
             Command::StackControl(cmd) => self.process_stack_control(cmd),
             Command::Udp(udp) => self.process_udp(udp, handle),
@@ -654,6 +698,12 @@ impl Netstack {
 
         match cmd_resp {
             Response::WouldBlock { command, handle } => {
+                if matches!(
+                    &command,
+                    Command::TcpStream(tcp::stream::Command::Connect { .. })
+                ) {
+                    self.egress_dirty = true;
+                }
                 let req = Request {
                     command,
                     handle,
@@ -666,12 +716,18 @@ impl Netstack {
                 false
             }
             otherwise => {
+                if may_emit_egress {
+                    self.egress_dirty = true;
+                }
+                if !is_pure_data_io {
+                    self.waiters_dirty = true;
+                }
                 if let Response::Error(e) = &otherwise {
                     tracing::debug!(error = %e, "command error");
                 }
 
                 let resource = ReclaimResource::from_response(&otherwise);
-                match resp.send(otherwise) {
+                match resp.send_tracked(otherwise, resource.is_some()) {
                     Ok(Some(state)) => {
                         if let Some(res) = resource {
                             self.pending_ack.push_back((state, res));
@@ -855,6 +911,7 @@ impl Netstack {
                 .get_mut::<smoltcp::socket::tcp::Socket>(handle.slot)
                 .abort();
             self.defer_aborted_tcp_reap(handle);
+            self.waiters_dirty = true;
         }
     }
 
@@ -1018,13 +1075,12 @@ impl Netstack {
                     polled_successfully = true;
                 }
                 Poll::Pending => {
-                    // If we get a pending now but we have already polled successfully, don't return
-                    // pending (we need to report that we made progress).
-                    return if polled_successfully {
-                        Poll::Ready(changed || (budgeted && processed))
-                    } else {
-                        Poll::Pending
-                    };
+                    // If we get a pending now but we have already polled successfully, finish
+                    // running `pump_waiters()` below before reporting progress.
+                    if polled_successfully {
+                        break;
+                    }
+                    return Poll::Pending;
                 }
             }
 
@@ -1086,6 +1142,7 @@ impl Netstack {
         now: smoltcp::time::Instant,
         mut dev: Pin<&mut (impl AsyncWakeDevice + smoltcp::phy::Device + Unpin)>,
     ) -> Poll<bool> {
+        self.egress_dirty = false;
         match dev.as_mut().poll_tx(cx) {
             Poll::Ready(()) => {
                 self.tx_backpressured = false;
@@ -1124,9 +1181,21 @@ impl Netstack {
         // Pump accept first, then commands: blocked commands will have tried to run once, so they
         // will have created any listeners already (i.e. they can't affect the TCP accept loop).
         // Accepts however can unblock waiting commands.
-        self.pump_tcp_accept();
-        self.pump_blocked_commands();
+        if !self.tcp_listeners.is_empty() {
+            self.pump_tcp_accept();
+        }
+        if !self.blocked_commands.is_empty() {
+            self.pump_blocked_commands();
+        }
         self.pump_targeted_commands();
+        self.waiters_dirty = false;
+    }
+
+    #[inline]
+    fn has_disconnected_waiter(&self) -> bool {
+        self.blocked_commands
+            .iter()
+            .any(|req| req.resp.is_disconnected())
     }
 
     /// Reprocess all blocked socket commands.
@@ -1268,7 +1337,9 @@ where
         stack.service_replay_deadline(*now);
         stack.ingress_budget_exhausted = false;
         stack.metrics.record(Metric::IoPolls, 1);
-        stack.pump_waiters();
+        if stack.waiters_dirty || stack.has_disconnected_waiter() {
+            stack.pump_waiters();
+        }
 
         let now = *now;
 
@@ -1962,5 +2033,109 @@ mod teardown_delivery_tests {
             stack.socket_registry.is_empty() && stack.pending_tcp_closes.is_empty(),
             "TcpListenCommand::Close must reclaim listener socket immediately"
         );
+    }
+
+    #[test]
+    fn ingress_async_pumps_blocked_recv_in_same_poll_without_spurious_replays() {
+        use core::{future::Future, net::Ipv4Addr, pin::Pin, task::Context};
+        use futures_util::task::noop_waker;
+        use smoltcp::wire::{Ipv4Packet, Ipv4Repr, UdpPacket, UdpRepr};
+
+        let mut stack = Netstack::new(Config::default(), Instant::ZERO);
+        stack.targeted_replay = None;
+        assert!(stack.direct_set_ips([Ipv4Addr::new(198, 51, 100, 10).into()]));
+
+        let (pipe_dev, caller) = crate::WakingPipe::unbounded();
+        let mut dev = crate::WakingPipeDev {
+            pipe: pipe_dev,
+            medium: smoltcp::phy::Medium::Ip,
+            mtu: 1500,
+        };
+
+        let (bind_resp, bind_rx) = crate::netcore::reply_pair();
+        stack.process_one_cmd(crate::netcore::Request {
+            handle: None,
+            command: crate::netcore::udp::Command::Bind {
+                endpoint: "198.51.100.10:9000".parse().unwrap(),
+            }
+            .into(),
+            resp: bind_resp,
+        });
+        let handle = match bind_rx.try_recv().unwrap() {
+            crate::netcore::Response::Udp(crate::netcore::udp::Response::Bound {
+                handle, ..
+            }) => handle,
+            other => panic!("expected Bound, got {other:?}"),
+        };
+
+        // Clear initial `waiters_dirty` via one idle poll, then enqueue a `Recv` that blocks.
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        {
+            let mut poller = stack.wait_io_async(Instant::ZERO, &mut dev);
+            assert!(Pin::new(&mut poller).poll(&mut cx).is_pending());
+        }
+
+        let (recv_resp, recv_rx) = crate::netcore::reply_pair();
+        stack.process_one_cmd(crate::netcore::Request {
+            handle: Some(handle),
+            command: crate::netcore::udp::Command::Recv { max_len: None }.into(),
+            resp: recv_resp,
+        });
+        assert!(recv_rx.is_empty());
+        assert_eq!(stack.metrics.counts().replay_attempts, 0);
+
+        // Idle `wait_io_async` with no state mutation must perform zero redundant replays.
+        {
+            let mut poller = stack.wait_io_async(Instant::from_millis(1), &mut dev);
+            assert!(Pin::new(&mut poller).poll(&mut cx).is_pending());
+        }
+        assert_eq!(
+            stack.metrics.counts().replay_attempts,
+            0,
+            "idle IoPoller::poll must not replay an unchanged blocked Recv"
+        );
+
+        // Emit one valid IPv4+UDP datagram into `dev` and verify the very first `wait_io_async`
+        // poll both ingresses the packet and completes the blocked `Recv` in a single replay.
+        let payload = b"hello-fast-ingress";
+        let udp_repr = UdpRepr {
+            src_port: 9001,
+            dst_port: 9000,
+        };
+        let ip_repr = Ipv4Repr {
+            src_addr: Ipv4Addr::new(198, 51, 100, 11),
+            dst_addr: Ipv4Addr::new(198, 51, 100, 10),
+            next_header: smoltcp::wire::IpProtocol::Udp,
+            payload_len: udp_repr.header_len() + payload.len(),
+            hop_limit: 64,
+        };
+        let mut frame =
+            alloc::vec![0u8; ip_repr.buffer_len() + udp_repr.header_len() + payload.len()];
+        let mut ip_pkt = Ipv4Packet::new_unchecked(&mut frame);
+        ip_repr.emit(&mut ip_pkt, &smoltcp::phy::ChecksumCapabilities::default());
+        let mut udp_pkt = UdpPacket::new_unchecked(ip_pkt.payload_mut());
+        udp_repr.emit(
+            &mut udp_pkt,
+            &ip_repr.src_addr.into(),
+            &ip_repr.dst_addr.into(),
+            payload.len(),
+            |dst| dst.copy_from_slice(payload),
+            &smoltcp::phy::ChecksumCapabilities::default(),
+        );
+        caller.tx.send(&frame);
+
+        {
+            let mut poller = stack.wait_io_async(Instant::from_millis(2), &mut dev);
+            assert!(Pin::new(&mut poller).poll(&mut cx).is_ready());
+        }
+        assert_eq!(stack.metrics.counts().replay_attempts, 1);
+        assert_eq!(stack.metrics.counts().replay_completions, 1);
+        match recv_rx.try_recv().expect("Recv must settle in same poll") {
+            crate::netcore::Response::Udp(crate::netcore::udp::Response::RecvFrom {
+                buf, ..
+            }) => assert_eq!(&buf[..], payload),
+            other => panic!("expected RecvFrom, got {other:?}"),
+        }
     }
 }
