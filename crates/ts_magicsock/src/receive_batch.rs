@@ -314,6 +314,18 @@ impl Receiver {
 
     pub(crate) fn with_gro(gro: bool) -> Self {
         let slot_len = if gro { GRO_BUFFER_LEN } else { BUFFER_LEN };
+        Self::with_gro_and_slot_len(gro, slot_len)
+    }
+
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "linux")),
+        allow(dead_code)
+    )]
+    pub(crate) fn with_slot_len(slot_len: usize) -> Self {
+        Self::with_gro_and_slot_len(false, slot_len)
+    }
+
+    fn with_gro_and_slot_len(gro: bool, slot_len: usize) -> Self {
         let batch_cap = if gro { GRO_MAX_BATCH } else { MAX_BATCH };
         #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
         let _ = (slot_len, batch_cap);

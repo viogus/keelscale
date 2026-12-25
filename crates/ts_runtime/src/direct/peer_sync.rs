@@ -200,8 +200,8 @@ pub(super) async fn run_direct_rx(
         if batching {
             let received = tokio::select! {
                 biased;
-                _ = shutdown.changed() => break,
                 res = sock.recv_data_batch_into(&mut rx_batch) => res,
+                _ = shutdown.changed() => break,
             };
             match received {
                 Ok(()) => {
@@ -272,8 +272,8 @@ pub(super) async fn run_direct_rx(
         } else {
             let received = tokio::select! {
                 biased;
-                _ = shutdown.changed() => break,
                 res = sock.recv_data() => res,
+                _ = shutdown.changed() => break,
             };
             match received {
                 Ok(Some(data)) => {

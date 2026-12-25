@@ -1604,3 +1604,270 @@ async fn full_table_quota_refusal_does_not_evict_a_live_session() {
     }
     srv.shutdown().await;
 }
+
+async fn establish_loopback_relay_pair() -> (
+    Arc<UdpRelayServer>,
+    Arc<MagicSock>,
+    Arc<MagicSock>,
+    DiscoPublicKey,
+    DiscoPublicKey,
+) {
+    let r_disco = DiscoPrivateKey::random();
+    let r_node = NodePrivateKey::random().public_key();
+    let a_disco = DiscoPrivateKey::random();
+    let a_node = NodePrivateKey::random().public_key();
+    let b_disco = DiscoPrivateKey::random();
+    let b_node = NodePrivateKey::random().public_key();
+
+    let srv = UdpRelayServer::bind_on(
+        "127.0.0.1:0".parse().unwrap(),
+        r_disco.clone(),
+        Vec::new(),
+        Arc::new(|| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+    )
+    .await
+    .unwrap();
+    srv.allow_loopback_for_test();
+
+    let sock_r = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), r_disco.clone(), r_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true))
+            .with_peer_cap_version(Arc::new(|_| Some(CapabilityVersion::CURRENT)))
+            .with_relay_alloc_authorizer(Arc::new(move |req_node, _| *req_node == a_node)),
+    );
+    sock_r.set_relay_server(Some(Arc::clone(&srv)));
+
+    let sock_a = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), a_disco.clone(), a_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true))
+            .with_peer_cap_version(Arc::new(|_| Some(CapabilityVersion::CURRENT))),
+    );
+    let sock_b = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), b_disco.clone(), b_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true))
+            .with_peer_cap_version(Arc::new(|_| Some(CapabilityVersion::CURRENT))),
+    );
+    sock_a.allow_loopback_relay();
+    sock_b.allow_loopback_relay();
+
+    let mut alloc_req = sock_a
+        .prepare_relay_alloc_request(r_disco.public_key(), b_disco.public_key(), b_node, Some(1))
+        .unwrap()
+        .expect("alloc request prepared");
+    let RelayedDisco::Reply {
+        frame: mut alloc_resp,
+        ..
+    } = sock_r
+        .handle_relayed_disco(
+            &mut alloc_req,
+            DerpSource {
+                node_key: a_node,
+                region_id: 1,
+            },
+        )
+        .await
+    else {
+        panic!("expected 0x09 AllocateUDPRelayEndpointResponse from R");
+    };
+
+    let pump_a = {
+        let s = Arc::clone(&sock_a);
+        tokio::spawn(async move {
+            let mut batch = Vec::new();
+            loop {
+                if s.recv_data_batch_into(&mut batch).await.is_err() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    let pump_b = {
+        let s = Arc::clone(&sock_b);
+        tokio::spawn(async move {
+            let mut batch = Vec::new();
+            loop {
+                if s.recv_data_batch_into(&mut batch).await.is_err() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+
+    assert_eq!(
+        sock_a
+            .handle_relayed_disco(
+                &mut alloc_resp,
+                DerpSource {
+                    node_key: r_node,
+                    region_id: 1,
+                },
+            )
+            .await,
+        RelayedDisco::Consumed
+    );
+    let vias = sock_a.drain_via_announcements();
+    let mut via_frame = vias[0].frame.clone();
+    assert_eq!(
+        sock_b
+            .handle_relayed_disco(
+                &mut via_frame,
+                DerpSource {
+                    node_key: a_node,
+                    region_id: 1,
+                },
+            )
+            .await,
+        RelayedDisco::Consumed
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if sock_a.relay_path(&b_disco.public_key()).is_some()
+            && sock_b.relay_path(&a_disco.public_key()).is_some()
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        drop(sock_a.send_pings().await);
+        drop(sock_b.send_pings().await);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    pump_a.abort();
+    pump_b.abort();
+    drop(pump_a.await);
+    drop(pump_b.await);
+
+    (
+        srv,
+        sock_a,
+        sock_b,
+        a_disco.public_key(),
+        b_disco.public_key(),
+    )
+}
+
+#[tokio::test]
+async fn peer_relay_send_wireguard_batch_and_recv_data_batch_into_preserve_order() {
+    let _guard = crate::sock::tests::counter_test_guard().await;
+    let (srv, sock_a, sock_b, a_pub, b_pub) = establish_loopback_relay_pair().await;
+
+    let m = crate::metrics::metrics();
+    let tx_before = m.send_peer_relay.value();
+    let rx_before = m.recv_data_peer_relay.value();
+
+    // 70 packets > MAX_BATCH (64): exercises multi-chunk scatter-gather `sendmmsg` TX, batched
+    // `UdpRelayServer` forwarding, and synchronous `recv_data_batch_into` Geneve WireGuard demux.
+    let payloads: Vec<Vec<u8>> = (0..70u32)
+        .map(|i| {
+            let mut p = vec![0x04u8; 512];
+            p[0..4].copy_from_slice(&4u32.to_le_bytes()); // WireGuard transport header type 4
+            p[8..12].copy_from_slice(&i.to_be_bytes());
+            p
+        })
+        .collect();
+
+    let recv_task = {
+        let s = Arc::clone(&sock_b);
+        tokio::spawn(async move {
+            let mut collected = Vec::with_capacity(70);
+            let mut batch = Vec::with_capacity(70);
+            while collected.len() < 70 {
+                s.recv_data_batch_into(&mut batch).await.unwrap();
+                for item in batch.drain(..) {
+                    collected.push(item);
+                }
+            }
+            collected
+        })
+    };
+
+    sock_a
+        .send_wireguard_batch(&b_pub, &payloads)
+        .await
+        .expect("batched peer-relay send");
+
+    let received = tokio::time::timeout(Duration::from_secs(3), recv_task)
+        .await
+        .expect("batched peer-relay recv timeout")
+        .unwrap();
+    assert_eq!(received.len(), 70);
+    for (idx, pkt) in received.iter().enumerate() {
+        assert_eq!(pkt.from_disco, a_pub);
+        assert_eq!(pkt.data.as_ref(), payloads[idx].as_slice());
+    }
+    assert_eq!(m.send_peer_relay.value() - tx_before, 70);
+    assert_eq!(m.recv_data_peer_relay.value() - rx_before, 70);
+
+    srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "manual throughput benchmark"]
+async fn bench_peer_relay_burst_throughput() {
+    let (srv, sock_a, sock_b, _a_pub, b_pub) = establish_loopback_relay_pair().await;
+
+    const BATCH_LEN: usize = 64;
+    const TOTAL_BATCHES: usize = 2_000;
+    const PKT_LEN: usize = 1312;
+    const TARGET_RX: usize = (BATCH_LEN * TOTAL_BATCHES) * 9 / 10;
+
+    let mut template = vec![0u8; PKT_LEN];
+    template[0..4].copy_from_slice(&4u32.to_le_bytes());
+    let batch_pkts: Vec<Vec<u8>> = (0..BATCH_LEN).map(|_| template.clone()).collect();
+
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_rx = Arc::clone(&done);
+    let recv_task = {
+        let s = Arc::clone(&sock_b);
+        tokio::spawn(async move {
+            let mut rx_pkts = 0usize;
+            let mut rx_bytes = 0usize;
+            let mut batch = Vec::with_capacity(128);
+            while rx_pkts < TARGET_RX {
+                s.recv_data_batch_into(&mut batch).await.unwrap();
+                for item in batch.drain(..) {
+                    rx_pkts += 1;
+                    rx_bytes += item.data.len();
+                    ts_packet::pool::recycle_packet(item.data);
+                }
+            }
+            done_rx.store(true, Ordering::Release);
+            (rx_pkts, rx_bytes)
+        })
+    };
+
+    let start = Instant::now();
+    let mut tx_batches = 0usize;
+    while !done.load(Ordering::Acquire) {
+        sock_a
+            .send_wireguard_batch(&b_pub, &batch_pkts)
+            .await
+            .unwrap();
+        tx_batches += 1;
+        if tx_batches & 7 == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+    let (rx_pkts, rx_bytes) = recv_task.await.unwrap();
+    let elapsed = start.elapsed();
+    let mbps = (rx_bytes as f64 * 8.0) / (elapsed.as_secs_f64() * 1e6);
+    let kpps = (rx_pkts as f64) / (elapsed.as_secs_f64() * 1e3);
+    println!(
+        "peer_relay_bench: rx_pkts={rx_pkts} tx_batches={tx_batches} elapsed_ms={:.2} throughput_mbps={mbps:.1} kpps={kpps:.1}",
+        elapsed.as_secs_f64() * 1e3
+    );
+
+    srv.shutdown().await;
+}

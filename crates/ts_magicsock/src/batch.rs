@@ -274,6 +274,69 @@ pub(crate) async fn send_to_from_batch<P: AsRef<[u8]>>(
     (0, false, false)
 }
 
+/// Send `pkts` to `dst` on the shared unconnected Linux socket with a fixed wire `prefix` (e.g.
+/// the 8-byte Geneve WireGuard header) prepended via 2-element scatter-gather `iovec` + `sendmmsg`
+/// — zero heap allocations, zero userspace payload copies, and up to [`MAX_BATCH`] packets per
+/// syscall.
+#[cfg(target_os = "linux")]
+pub(crate) async fn send_prefixed_to_batch<P: AsRef<[u8]>>(
+    sock: &UdpSocket,
+    prefix: &[u8],
+    pkts: &[P],
+    dst: SocketAddr,
+    bound_addr: SocketAddr,
+    abort: &std::sync::atomic::AtomicBool,
+) -> usize {
+    let dst = crate::sock::canonical_socket_addr(dst);
+    let wire_dst = crate::pktinfo::map_dst_for_socket(dst, bound_addr.is_ipv6());
+    let mut sent = 0usize;
+    while sent < pkts.len() {
+        if abort.load(Ordering::Acquire) {
+            return sent;
+        }
+        let rest = &pkts[sent..pkts.len().min(sent + MAX_BATCH)];
+        match sock
+            .async_io(Interest::WRITABLE, || {
+                if abort.load(Ordering::Acquire) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionAborted,
+                        "only_tcp_443 active",
+                    ));
+                }
+                sys_linux::send_prefixed_chunk(sock, prefix, rest, wire_dst)
+            })
+            .await
+        {
+            Ok(n) if n > 0 => sent += n,
+            Ok(_) => return sent,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => return sent,
+            Err(e) => {
+                if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) {
+                    tracing::warn!(error = %e, "magicsock: sendmmsg unusable; batching disabled");
+                    UNCONNECTED_USABLE.store(false, Ordering::Relaxed);
+                } else {
+                    tracing::trace!(%dst, error = %e, "magicsock: prefixed sendmmsg batch failed");
+                }
+                return sent;
+            }
+        }
+    }
+    sent
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub(crate) async fn send_prefixed_to_batch<P: AsRef<[u8]>>(
+    _sock: &UdpSocket,
+    _prefix: &[u8],
+    _pkts: &[P],
+    _dst: SocketAddr,
+    _bound_addr: SocketAddr,
+    _abort: &std::sync::atomic::AtomicBool,
+) -> usize {
+    0
+}
+
 #[cfg(target_os = "linux")]
 mod sys_linux {
     use core::net::{IpAddr, SocketAddr};
@@ -377,6 +440,67 @@ mod sys_linux {
             // SAFETY: `hdrs[..n]`, `iovs[..n]`, `raw_dst`, `cmsg_buf`, and every packet slice in
             // `pkts[..n]` outlive this synchronous nonblocking call. Kernel sendmsg only reads
             // `msg_name` and `msg_control`.
+            let r = unsafe {
+                libc::sendmmsg(
+                    sock.as_raw_fd(),
+                    hdrs.as_mut_ptr(),
+                    n as _,
+                    libc::MSG_DONTWAIT as _,
+                )
+            };
+            if r >= 0 {
+                return Ok((r as usize).min(n));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINTR) {
+                return Err(err);
+            }
+        }
+        Err(std::io::Error::from_raw_os_error(libc::EINTR))
+    }
+
+    pub(super) fn send_prefixed_chunk<P: AsRef<[u8]>>(
+        sock: &UdpSocket,
+        prefix: &[u8],
+        pkts: &[P],
+        wire_dst: SocketAddr,
+    ) -> std::io::Result<usize> {
+        let n = pkts.len().min(MAX_BATCH);
+        if n == 0 {
+            return Ok(0);
+        }
+
+        let raw_dst: socket2::SockAddr = wire_dst.into();
+        let prefix_iov = libc::iovec {
+            iov_base: prefix.as_ptr().cast_mut().cast(),
+            iov_len: prefix.len(),
+        };
+        let mut iovs: [[libc::iovec; 2]; MAX_BATCH] = [[
+            prefix_iov,
+            libc::iovec {
+                iov_base: core::ptr::null_mut(),
+                iov_len: 0,
+            },
+        ]; MAX_BATCH];
+        for (pair, p) in iovs[..n].iter_mut().zip(&pkts[..n]) {
+            let p = p.as_ref();
+            pair[1].iov_base = p.as_ptr().cast_mut().cast();
+            pair[1].iov_len = p.len();
+        }
+
+        let mut hdrs: [libc::mmsghdr; MAX_BATCH] = core::array::from_fn(|i| {
+            // SAFETY: zeroed `mmsghdr` avoids platform private padding fields in `msghdr`.
+            let mut h: libc::mmsghdr = unsafe { core::mem::zeroed() };
+            h.msg_hdr.msg_name = raw_dst.as_ptr().cast_mut().cast();
+            h.msg_hdr.msg_namelen = raw_dst.len() as _;
+            h.msg_hdr.msg_iov = iovs[i].as_mut_ptr();
+            h.msg_hdr.msg_iovlen = 2 as _;
+            h
+        });
+
+        for _ in 0..3 {
+            // SAFETY: `hdrs[..n]`, `iovs[..n]`, `raw_dst`, `prefix`, and every packet slice in
+            // `pkts[..n]` outlive this synchronous nonblocking call.
             let r = unsafe {
                 libc::sendmmsg(
                     sock.as_raw_fd(),

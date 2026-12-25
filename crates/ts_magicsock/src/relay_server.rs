@@ -888,6 +888,11 @@ impl UdpRelayServerInner {
     }
 
     async fn run_pump(&self, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+        if crate::receive_batch::enabled() {
+            self.run_pump_batched(shutdown_rx).await;
+            return;
+        }
         let mut buf = vec![0u8; RELAY_RECV_BUF];
         let mut errors: u32 = 0;
         loop {
@@ -896,13 +901,13 @@ impl UdpRelayServerInner {
             }
             let recv_res = tokio::select! {
                 biased;
+                res = crate::pktinfo::recv_from(&self.sock, &mut buf) => res,
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
                         break;
                     }
                     continue;
                 }
-                res = crate::pktinfo::recv_from(&self.sock, &mut buf) => res,
             };
             match recv_res {
                 Ok((n, raw_from, local_ip)) => {
@@ -928,6 +933,246 @@ impl UdpRelayServerInner {
                 }
             }
         }
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    async fn run_pump_batched(&self, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
+        const MAX_BURST_READS: usize = 4;
+        const MAX_BATCH_PKTS: usize = 128;
+
+        let mut receiver = crate::receive_batch::Receiver::with_slot_len(RELAY_RECV_BUF);
+        let mut rx_batch: Vec<crate::receive_batch::Datagram> = Vec::with_capacity(MAX_BATCH_PKTS);
+        let mut errors: u32 = 0;
+        let mut turns: u8 = 0;
+
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            rx_batch.clear();
+            let mut hit_would_block = false;
+            let mut recv_err: Option<std::io::Error> = None;
+            for _ in 0..MAX_BURST_READS {
+                if rx_batch.len() >= MAX_BATCH_PKTS {
+                    break;
+                }
+                match self.sock.try_io(tokio::io::Interest::READABLE, || {
+                    receiver.try_recv_into(&self.sock, None, &mut rx_batch)
+                }) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        hit_would_block = true;
+                        break;
+                    }
+                    Err(e) => {
+                        recv_err = Some(e);
+                        break;
+                    }
+                }
+            }
+
+            if !rx_batch.is_empty() {
+                errors = 0;
+                self.handle_datagram_batch(&mut rx_batch).await;
+                turns = turns.saturating_add(1);
+                if turns >= 16 {
+                    turns = 0;
+                    tokio::task::yield_now().await;
+                }
+                continue;
+            }
+
+            if let Some(e) = recv_err {
+                errors = errors.saturating_add(1);
+                if errors.is_power_of_two() {
+                    tracing::debug!(error = %e, errors, "udp relay server batched recv error");
+                }
+                let wait_ms = (1u64 << errors.min(10)).min(1000);
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                }
+                continue;
+            }
+
+            if !hit_would_block {
+                continue;
+            }
+            turns = 0;
+            tokio::select! {
+                biased;
+                r = self.sock.readable() => {
+                    if r.is_err() {
+                        errors = errors.saturating_add(1);
+                        let wait_ms = (1u64 << errors.min(10)).min(1000);
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    }
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    async fn flush_relay_fwd_run(
+        &self,
+        vni: u32,
+        peer_idx: usize,
+        dst: SocketAddr,
+        dst_local_ip: Option<IpAddr>,
+        pkts: &mut Vec<ts_packet::PacketMut>,
+    ) {
+        if pkts.is_empty() {
+            return;
+        }
+        if self.only_tcp_443.load(Ordering::Acquire) {
+            ts_packet::pool::recycle_batch(pkts.drain(..));
+            return;
+        }
+        let mut sent = 0usize;
+        if pkts.len() > 1 && crate::batch::unconnected_usable() {
+            let (n, _, _) = crate::batch::send_to_from_batch(
+                &self.sock,
+                pkts,
+                dst,
+                dst_local_ip,
+                self.bound_addr,
+                false,
+                &self.only_tcp_443,
+            )
+            .await;
+            sent = n;
+        }
+        for pkt in &pkts[sent..] {
+            if self.only_tcp_443.load(Ordering::Acquire) {
+                break;
+            }
+            if let Ok(true) = crate::pktinfo::send_to_from(
+                &self.sock,
+                pkt.as_ref(),
+                dst,
+                dst_local_ip,
+                self.bound_addr,
+            )
+            .await
+            {
+                let mut st = lock_state(&self.state);
+                if let Some(sess) = st.sessions_by_vni.get_mut(&vni) {
+                    sess.slots[peer_idx].clear_bound_local_ip(dst);
+                }
+            }
+        }
+        ts_packet::pool::recycle_batch(pkts.drain(..));
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    async fn handle_datagram_batch(&self, rx_batch: &mut Vec<crate::receive_batch::Datagram>) {
+        if self.only_tcp_443.load(Ordering::Acquire) {
+            for d in rx_batch.drain(..) {
+                ts_packet::pool::recycle_packet(d.data);
+            }
+            return;
+        }
+        #[derive(Clone, Copy)]
+        struct CachedRelayRoute {
+            vni: u32,
+            from: SocketAddr,
+            local_ip: Option<IpAddr>,
+            target: Option<(usize, SocketAddr, Option<IpAddr>)>,
+        }
+
+        let now = Instant::now();
+        let bound_ip = self.bound_addr.ip();
+        let mut cached_route: Option<CachedRelayRoute> = None;
+        let mut active_run: Option<(u32, usize, SocketAddr, Option<IpAddr>)> = None;
+        let mut fwd_pkts = ts_packet::pool::acquire_packet_vec(rx_batch.len().min(64));
+
+        for mut dgram in rx_batch.drain(..) {
+            if self.only_tcp_443.load(Ordering::Acquire) {
+                ts_packet::pool::recycle_packet(dgram.data);
+                continue;
+            }
+            let from = canonical_socket_addr(dgram.from);
+            let local_ip = sanitize_rx_local_ip(bound_ip, dgram.local_ip);
+            let Some((vni, kind, offset)) = disco::geneve_prefix(dgram.data.as_ref()) else {
+                ts_packet::pool::recycle_packet(dgram.data);
+                continue;
+            };
+            if !self.client_addr_allowed(&from) {
+                ts_packet::pool::recycle_packet(dgram.data);
+                continue;
+            }
+            match kind {
+                GeneveKind::Disco { control: true } => {
+                    if let Some((rvni, rpeer_idx, rdst, rlip)) = active_run.take() {
+                        self.flush_relay_fwd_run(rvni, rpeer_idx, rdst, rlip, &mut fwd_pkts)
+                            .await;
+                    }
+                    cached_route = None;
+                    self.handle_control_disco(
+                        &mut dgram.data.as_mut()[offset..],
+                        from,
+                        local_ip,
+                        vni,
+                        now,
+                    )
+                    .await;
+                    ts_packet::pool::recycle_packet(dgram.data);
+                }
+                GeneveKind::Disco { control: false } | GeneveKind::WireGuard => {
+                    if matches!(kind, GeneveKind::WireGuard)
+                        && dgram.data.as_ref().get(1).is_none_or(|b| (b & 0xC0) != 0)
+                    {
+                        ts_packet::pool::recycle_packet(dgram.data);
+                        continue;
+                    }
+                    let route = if let Some(cached) = cached_route
+                        && cached.vni == vni
+                        && cached.from == from
+                        && cached.local_ip == local_ip
+                    {
+                        cached.target
+                    } else {
+                        let target = self.resolve_steady_state_target(from, local_ip, vni, now);
+                        cached_route = Some(CachedRelayRoute {
+                            vni,
+                            from,
+                            local_ip,
+                            target,
+                        });
+                        target
+                    };
+                    let Some((peer_idx, dst, dst_local_ip)) = route else {
+                        ts_packet::pool::recycle_packet(dgram.data);
+                        continue;
+                    };
+                    let run_key = (vni, peer_idx, dst, dst_local_ip);
+                    if let Some((rvni, rpeer_idx, rdst, rlip)) = active_run
+                        && (rvni, rpeer_idx, rdst, rlip) != run_key
+                    {
+                        self.flush_relay_fwd_run(rvni, rpeer_idx, rdst, rlip, &mut fwd_pkts)
+                            .await;
+                        cached_route = None;
+                    }
+                    active_run = Some(run_key);
+                    fwd_pkts.push(dgram.data);
+                }
+            }
+        }
+        if let Some((rvni, rpeer_idx, rdst, rlip)) = active_run {
+            self.flush_relay_fwd_run(rvni, rpeer_idx, rdst, rlip, &mut fwd_pkts)
+                .await;
+        }
+        ts_packet::pool::recycle_packet_vec(fwd_pkts);
     }
 
     async fn handle_datagram(
@@ -1287,6 +1532,39 @@ impl UdpRelayServerInner {
         }
     }
 
+    fn resolve_steady_state_target(
+        &self,
+        from: SocketAddr,
+        rx_local_ip: Option<IpAddr>,
+        vni: u32,
+        now: Instant,
+    ) -> Option<(usize, SocketAddr, Option<IpAddr>)> {
+        let mut st = lock_state(&self.state);
+        let sess = st.sessions_by_vni.get_mut(&vni)?;
+        if sess.expires_at <= now {
+            st.sessions_by_vni.remove(&vni);
+            st.prune_aux_tables();
+            return None;
+        }
+        let src_idx = if sess.slots[0].bound_addr() == Some(from) {
+            0
+        } else if sess.slots[1].bound_addr() == Some(from) {
+            1
+        } else {
+            return None;
+        };
+        if let Some(lip) = rx_local_ip
+            && let Some(ref mut b) = sess.slots[src_idx].bound
+            && b.local_ip.is_none()
+        {
+            b.local_ip = Some(lip);
+        }
+        let peer_idx = 1 - src_idx;
+        let (peer_addr, peer_lip) = sess.slots[peer_idx].bound_target()?;
+        sess.expires_at = now + sess.steady_state_lifetime;
+        Some((peer_idx, peer_addr, peer_lip))
+    }
+
     async fn forward_steady_state(
         &self,
         datagram: &[u8],
@@ -1298,35 +1576,10 @@ impl UdpRelayServerInner {
         if self.only_tcp_443.load(Ordering::Acquire) {
             return;
         }
-        let (peer_idx, dst, dst_local_ip) = {
-            let mut st = lock_state(&self.state);
-            let Some(sess) = st.sessions_by_vni.get_mut(&vni) else {
-                return;
-            };
-            if sess.expires_at <= now {
-                st.sessions_by_vni.remove(&vni);
-                st.prune_aux_tables();
-                return;
-            }
-            let src_idx = if sess.slots[0].bound_addr() == Some(from) {
-                0
-            } else if sess.slots[1].bound_addr() == Some(from) {
-                1
-            } else {
-                return;
-            };
-            if let Some(lip) = rx_local_ip
-                && let Some(ref mut b) = sess.slots[src_idx].bound
-                && b.local_ip.is_none()
-            {
-                b.local_ip = Some(lip);
-            }
-            let peer_idx = 1 - src_idx;
-            let Some((peer_addr, peer_lip)) = sess.slots[peer_idx].bound_target() else {
-                return;
-            };
-            sess.expires_at = now + sess.steady_state_lifetime;
-            (peer_idx, peer_addr, peer_lip)
+        let Some((peer_idx, dst, dst_local_ip)) =
+            self.resolve_steady_state_target(from, rx_local_ip, vni, now)
+        else {
+            return;
         };
         if self.only_tcp_443.load(Ordering::Acquire) {
             return;

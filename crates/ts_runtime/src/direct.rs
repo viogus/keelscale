@@ -880,7 +880,7 @@ async fn run_direct_tx(
         };
 
         if let Some((peer, mut first_pkts)) = first_tx {
-            let first = if first_pkts.len() > MAX_TX_COALESCE_PKTS {
+            let mut first = if first_pkts.len() > MAX_TX_COALESCE_PKTS {
                 let tail = first_pkts.split_off(MAX_TX_COALESCE_PKTS);
                 pending_tx = Some((peer, tail));
                 (peer, first_pkts)
@@ -888,7 +888,7 @@ async fn run_direct_tx(
                 (peer, first_pkts)
             };
             let mut total_pkts = first.1.len();
-            let mut batches = vec![first];
+            let mut extra_batches: Vec<(PeerId, Vec<ts_packet::PacketMut>)> = Vec::new();
             while total_pkts < MAX_TX_COALESCE_PKTS {
                 let Ok((peer_id, mut pkts)) = from_dataplane.try_recv() else {
                     break;
@@ -899,19 +899,18 @@ async fn run_direct_tx(
                     pending_tx = Some((peer_id, tail));
                 }
                 total_pkts += pkts.len();
-                if let Some((last_peer, last_pkts)) = batches.last_mut()
-                    && *last_peer == peer_id
-                {
-                    last_pkts.append(&mut pkts);
+                let last = extra_batches.last_mut().unwrap_or(&mut first);
+                if last.0 == peer_id {
+                    last.1.append(&mut pkts);
                     ts_packet::pool::recycle_packet_vec(pkts);
                 } else if !pkts.is_empty() {
-                    batches.push((peer_id, pkts));
+                    extra_batches.push((peer_id, pkts));
                 } else {
                     ts_packet::pool::recycle_packet_vec(pkts);
                 }
             }
 
-            for (peer_id, pkts) in batches {
+            for (peer_id, pkts) in core::iter::once(first).chain(extra_batches) {
                 if *shutdown.borrow() {
                     ts_packet::pool::recycle_packet_vec(pkts);
                     return;
@@ -919,14 +918,14 @@ async fn run_direct_tx(
                 if let Some(disco_key) = lookup.resolve(peer_id) {
                     tokio::select! {
                         biased;
-                        _ = shutdown.changed() => {
-                            ts_packet::pool::recycle_packet_vec(pkts);
-                            return;
-                        }
                         res = sock.send_wireguard_batch(&disco_key, &pkts) => {
                             if let Err(e) = res {
                                 tracing::trace!(error = %e, "sending direct packet");
                             }
+                        }
+                        _ = shutdown.changed() => {
+                            ts_packet::pool::recycle_packet_vec(pkts);
+                            return;
                         }
                     }
                 } else {
