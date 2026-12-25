@@ -9,6 +9,9 @@ use alloc::{format, vec::Vec};
 use core::hash::{Hash, Hasher};
 use std::io::{self, ErrorKind};
 
+use bytes::BytesMut;
+use ts_packet::PacketMut;
+
 pub(crate) const VIRTIO_NET_HDR_LEN: usize = 10;
 pub(crate) const IDEAL_BATCH_SIZE: usize = 128;
 
@@ -136,74 +139,89 @@ fn u32_ne_at<const OFF: usize, const N: usize>(buf: &[u8; N]) -> u64 {
     ]))
 }
 
+#[inline(always)]
+fn checksum_chunk_ne(chunk: &[u8]) -> u64 {
+    let mut s0: u64 = 0;
+    let mut s1: u64 = 0;
+    let mut s2: u64 = 0;
+    let mut s3: u64 = 0;
+
+    let (blocks, rem) = chunk.as_chunks::<64>();
+    for b in blocks {
+        s0 += u32_ne_at::<0, 64>(b);
+        s1 += u32_ne_at::<4, 64>(b);
+        s2 += u32_ne_at::<8, 64>(b);
+        s3 += u32_ne_at::<12, 64>(b);
+
+        s0 += u32_ne_at::<16, 64>(b);
+        s1 += u32_ne_at::<20, 64>(b);
+        s2 += u32_ne_at::<24, 64>(b);
+        s3 += u32_ne_at::<28, 64>(b);
+
+        s0 += u32_ne_at::<32, 64>(b);
+        s1 += u32_ne_at::<36, 64>(b);
+        s2 += u32_ne_at::<40, 64>(b);
+        s3 += u32_ne_at::<44, 64>(b);
+
+        s0 += u32_ne_at::<48, 64>(b);
+        s1 += u32_ne_at::<52, 64>(b);
+        s2 += u32_ne_at::<56, 64>(b);
+        s3 += u32_ne_at::<60, 64>(b);
+    }
+
+    let (blocks16, rem) = rem.as_chunks::<16>();
+    for b16 in blocks16 {
+        s0 += u32_ne_at::<0, 16>(b16);
+        s1 += u32_ne_at::<4, 16>(b16);
+        s2 += u32_ne_at::<8, 16>(b16);
+        s3 += u32_ne_at::<12, 16>(b16);
+    }
+
+    let (blocks4, mut rem) = rem.as_chunks::<4>();
+    for b4 in blocks4 {
+        s0 += u64::from(u32::from_ne_bytes(*b4));
+    }
+
+    if let [a, b, rest @ ..] = rem {
+        s1 += u64::from(u16::from_ne_bytes([*a, *b]));
+        rem = rest;
+    }
+    if let Some(&last) = rem.first() {
+        s2 += u64::from(u16::from_ne_bytes([last, 0]));
+    }
+
+    // For `chunk.len() <= 16 MiB`, `(s0 + s1) + (s2 + s3) <= 4M * u32::MAX < 2^54` (no overflow).
+    (s0 + s1) + (s2 + s3)
+}
+
 #[inline]
 fn checksum_no_fold(data: &[u8], mut acc: u64) -> u64 {
     // Process in <= 16 MiB chunks so 4-way `u32 -> u64` widening sums (<= 4M * u32::MAX < 2^54)
     // can never overflow `u64`, eliminating serial carry-chain dependencies and letting LLVM
     // auto-vectorize to AArch64 NEON / x86_64 SIMD over 64-byte cache-line blocks.
     const MAX_CHUNK: usize = 16 * 1024 * 1024;
+    if data.len() <= MAX_CHUNK {
+        let be_word = u16::from_be(fold_checksum(checksum_chunk_ne(data)));
+        return add_with_carry(acc, u64::from(be_word));
+    }
     for chunk in data.chunks(MAX_CHUNK) {
-        let mut s0: u64 = 0;
-        let mut s1: u64 = 0;
-        let mut s2: u64 = 0;
-        let mut s3: u64 = 0;
-
-        let (blocks, rem) = chunk.as_chunks::<64>();
-        for b in blocks {
-            s0 += u32_ne_at::<0, 64>(b);
-            s1 += u32_ne_at::<4, 64>(b);
-            s2 += u32_ne_at::<8, 64>(b);
-            s3 += u32_ne_at::<12, 64>(b);
-
-            s0 += u32_ne_at::<16, 64>(b);
-            s1 += u32_ne_at::<20, 64>(b);
-            s2 += u32_ne_at::<24, 64>(b);
-            s3 += u32_ne_at::<28, 64>(b);
-
-            s0 += u32_ne_at::<32, 64>(b);
-            s1 += u32_ne_at::<36, 64>(b);
-            s2 += u32_ne_at::<40, 64>(b);
-            s3 += u32_ne_at::<44, 64>(b);
-
-            s0 += u32_ne_at::<48, 64>(b);
-            s1 += u32_ne_at::<52, 64>(b);
-            s2 += u32_ne_at::<56, 64>(b);
-            s3 += u32_ne_at::<60, 64>(b);
-        }
-
-        let (blocks16, rem) = rem.as_chunks::<16>();
-        for b16 in blocks16 {
-            s0 += u32_ne_at::<0, 16>(b16);
-            s1 += u32_ne_at::<4, 16>(b16);
-            s2 += u32_ne_at::<8, 16>(b16);
-            s3 += u32_ne_at::<12, 16>(b16);
-        }
-
-        let (blocks4, mut rem) = rem.as_chunks::<4>();
-        for b4 in blocks4 {
-            s0 += u64::from(u32::from_ne_bytes(*b4));
-        }
-
-        if let [a, b, rest @ ..] = rem {
-            s1 += u64::from(u16::from_ne_bytes([*a, *b]));
-            rem = rest;
-        }
-        if let Some(&last) = rem.first() {
-            s2 += u64::from(u16::from_ne_bytes([last, 0]));
-        }
-
-        let ne_sum = add_with_carry(add_with_carry(s0, s1), add_with_carry(s2, s3));
-        let be_word = u16::from_be(fold_checksum(ne_sum));
+        let be_word = u16::from_be(fold_checksum(checksum_chunk_ne(chunk)));
         acc = add_with_carry(acc, u64::from(be_word));
     }
     acc
 }
 
-#[inline]
+#[inline(always)]
 fn fold_checksum(mut acc: u64) -> u16 {
-    while (acc >> 16) != 0 {
-        acc = (acc >> 16) + (acc & 0xFFFF);
-    }
+    // Branchless exact ones'-complement fold for all `acc` in `0..=u64::MAX`:
+    // step 1: `<= 0x1_FFFF_FFFE` (if bit 32 is 1, low32 <= 0xFFFF_FFFE);
+    // step 2: `<= 0xFFFF_FFFF` (strictly 32-bit);
+    // step 3: `<= 0x1_FFFE` (if bit 16 is 1, low16 <= 0xFFFE);
+    // step 4: `<= 0xFFFF` (strictly 16-bit).
+    acc = (acc >> 32) + (acc & 0xFFFF_FFFF);
+    acc = (acc >> 32) + (acc & 0xFFFF_FFFF);
+    acc = (acc >> 16) + (acc & 0xFFFF);
+    acc = (acc >> 16) + (acc & 0xFFFF);
     acc as u16
 }
 
@@ -212,12 +230,50 @@ fn checksum(data: &[u8], initial: u64) -> u16 {
     fold_checksum(checksum_no_fold(data, initial))
 }
 
-#[inline]
+/// Unfolded big-endian 16-bit word sum of `(src, dst, proto)` (invariant across GSO segments).
+#[inline(always)]
+fn pseudo_header_base_sum(proto: u8, src: &[u8], dst: &[u8]) -> u64 {
+    let mut sum = u64::from(proto);
+    if src.len() == 4 && dst.len() == 4 {
+        sum += u64::from(u16::from_be_bytes([src[0], src[1]]))
+            + u64::from(u16::from_be_bytes([src[2], src[3]]))
+            + u64::from(u16::from_be_bytes([dst[0], dst[1]]))
+            + u64::from(u16::from_be_bytes([dst[2], dst[3]]));
+    } else {
+        let (src_pairs, _) = src.as_chunks::<2>();
+        for p in src_pairs {
+            sum += u64::from(u16::from_be_bytes(*p));
+        }
+        let (dst_pairs, _) = dst.as_chunks::<2>();
+        for p in dst_pairs {
+            sum += u64::from(u16::from_be_bytes(*p));
+        }
+    }
+    sum
+}
+
+#[inline(always)]
 fn pseudo_header_no_fold(proto: u8, src: &[u8], dst: &[u8], transport_len: u16) -> u64 {
-    let s = checksum_no_fold(src, 0);
-    let s = checksum_no_fold(dst, s);
-    let len = transport_len.to_be_bytes();
-    checksum_no_fold(&[0, proto, len[0], len[1]], s)
+    pseudo_header_base_sum(proto, src, dst) + u64::from(transport_len)
+}
+
+/// Fast big-endian 16-bit word sum of an IPv4 header slice (even length `>= 20`).
+#[inline(always)]
+fn ipv4_header_word_sum(hdr: &[u8]) -> u64 {
+    if hdr.len() == IPV4_MIN_LEN {
+        u64::from(u16::from_be_bytes([hdr[0], hdr[1]]))
+            + u64::from(u16::from_be_bytes([hdr[2], hdr[3]]))
+            + u64::from(u16::from_be_bytes([hdr[4], hdr[5]]))
+            + u64::from(u16::from_be_bytes([hdr[6], hdr[7]]))
+            + u64::from(u16::from_be_bytes([hdr[8], hdr[9]]))
+            + u64::from(u16::from_be_bytes([hdr[10], hdr[11]]))
+            + u64::from(u16::from_be_bytes([hdr[12], hdr[13]]))
+            + u64::from(u16::from_be_bytes([hdr[14], hdr[15]]))
+            + u64::from(u16::from_be_bytes([hdr[16], hdr[17]]))
+            + u64::from(u16::from_be_bytes([hdr[18], hdr[19]]))
+    } else {
+        checksum_no_fold(hdr, 0)
+    }
 }
 
 #[inline]
@@ -367,6 +423,7 @@ pub(crate) fn estimate_rx_slots(raw: &[u8], max_slots: usize) -> usize {
 }
 
 /// Decodes a single RX virtio GSO/plain frame in `raw` and writes segmented IP packets into `out[i][out_offset..]`.
+#[cfg(test)]
 pub(crate) fn handle_virtio_read<B: AsRef<[u8]> + AsMut<[u8]>>(
     raw: &mut [u8],
     out: &mut [B],
@@ -547,6 +604,19 @@ pub(crate) fn handle_virtio_read<B: AsRef<[u8]> + AsMut<[u8]>>(
         }
     }
 
+    let pseudo_base = pseudo_header_base_sum(proto, src_addr, dst_addr);
+    let (v4_base_id, v4_base_ip_sum) = if !is_v6 {
+        let base_id = read_be16(&pkt[4..6]);
+        let orig_tot_len = read_be16(&pkt[2..4]);
+        let orig_csum = read_be16(&pkt[10..12]);
+        let full_sum = ipv4_header_word_sum(&pkt[..csum_start]);
+        let invariant_sum =
+            full_sum - u64::from(orig_tot_len) - u64::from(base_id) - u64::from(orig_csum);
+        (base_id, invariant_sum)
+    } else {
+        (0, 0)
+    };
+
     let mut data_off = hdr_len;
     let mut i = 0usize;
     while data_off < pkt.len() {
@@ -554,21 +624,19 @@ pub(crate) fn handle_virtio_read<B: AsRef<[u8]> + AsMut<[u8]>>(
         let seg_payload = seg_end - data_off;
         let (total_len, pseudo_len, ip_len) =
             segment_wire_lengths(hdr_len, csum_start, seg_payload, is_v6)?;
-        let pseudo_sum = pseudo_header_no_fold(proto, src_addr, dst_addr, pseudo_len);
+        let pseudo_sum = pseudo_base + u64::from(pseudo_len);
 
         sizes[i] = total_len;
         let seg = &mut out[i].as_mut()[out_offset..];
 
         seg[..hdr_len].copy_from_slice(&pkt[..hdr_len]);
         if !is_v6 {
+            let seg_id = v4_base_id.wrapping_add(i as u16);
             if i > 0 {
-                let id = read_be16(&seg[4..]).wrapping_add(i as u16);
-                write_be16(&mut seg[4..6], id);
+                write_be16(&mut seg[4..6], seg_id);
             }
             write_be16(&mut seg[2..4], ip_len);
-            seg[10] = 0;
-            seg[11] = 0;
-            let ip_csum = !checksum(&seg[..csum_start], 0);
+            let ip_csum = !fold_checksum(v4_base_ip_sum + u64::from(ip_len) + u64::from(seg_id));
             write_be16(&mut seg[10..12], ip_csum);
         } else {
             write_be16(&mut seg[4..6], ip_len);
@@ -605,13 +673,262 @@ pub(crate) fn handle_virtio_read<B: AsRef<[u8]> + AsMut<[u8]>>(
     Ok(i)
 }
 
-#[inline]
-fn fnv1a_bytes(mut h: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100_0000_01b3);
+/// Zero-waste RX virtio GSO/plain decoder that appends segmented [`PacketMut`]s directly into
+/// `out` using raw uninitialized-tail [`BytesMut`] slots (zeroing only `headroom` bytes instead
+/// of `1632 B` per slot, and routing `<= 256 B` non-GSO frames into the small-packet pool).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn handle_virtio_read_packets(
+    raw: &mut [u8],
+    raw_slots: &mut Vec<BytesMut>,
+    max_seg_cap: usize,
+    headroom: usize,
+    tailroom: usize,
+    out: &mut Vec<PacketMut>,
+) -> io::Result<usize> {
+    if raw.len() <= VIRTIO_NET_HDR_LEN {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "TUN frame length ({}) <= VIRTIO_NET_HDR_LEN ({VIRTIO_NET_HDR_LEN})",
+                raw.len()
+            ),
+        ));
     }
-    h
+
+    let mut hdr = VirtioNetHdr::decode(&raw[..VIRTIO_NET_HDR_LEN])?;
+    let pkt = &mut raw[VIRTIO_NET_HDR_LEN..];
+
+    if hdr.gso_type == VIRTIO_NET_HDR_GSO_NONE {
+        if pkt.len() > max_seg_cap {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "RX slot too small for non-GSO packet",
+            ));
+        }
+        if (hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) != 0 {
+            gso_none_checksum(pkt, hdr.csum_start, hdr.csum_offset)?;
+        }
+        let packet = ts_packet::pool::acquire_with_headroom_from_slice(headroom, pkt, tailroom);
+        out.push(packet);
+        return Ok(1);
+    }
+
+    if hdr.gso_size == 0 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "virtio gso_size must be non-zero",
+        ));
+    }
+    let ip_ver = pkt[0] >> 4;
+    let is_v6 = match ip_ver {
+        4 => false,
+        6 => true,
+        _ => {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("invalid IP version {ip_ver} in GSO frame"),
+            ));
+        }
+    };
+    let proto = transport_proto_for_gso(hdr.gso_type, is_v6)?;
+    let expected_csum_off = if proto == PROTO_TCP {
+        TCP_CSUM_OFF as u16
+    } else {
+        UDP_CSUM_OFF as u16
+    };
+    if hdr.csum_offset != expected_csum_off {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "virtio csum_offset mismatch for transport protocol",
+        ));
+    }
+
+    let csum_start = usize::from(hdr.csum_start);
+    let min_ip = if is_v6 { IPV6_HDR_LEN } else { IPV4_MIN_LEN };
+    if csum_start < min_ip || pkt.len() < csum_start {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "virtio csum_start invalid for IP header",
+        ));
+    }
+
+    hdr.hdr_len = if proto == PROTO_UDP {
+        hdr.csum_start
+            .checked_add(UDP_HDR_LEN as u16)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "UDP hdr_len overflow"))?
+    } else {
+        let doff_idx = csum_start + 12;
+        if doff_idx >= pkt.len() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "TCP GSO frame shorter than data offset byte",
+            ));
+        }
+        let tcp_hlen = u16::from(pkt[doff_idx] >> 4) * 4;
+        if !(TCP_MIN_LEN as u16..=TCP_MAX_LEN as u16).contains(&tcp_hlen) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("invalid TCP header length {tcp_hlen}"),
+            ));
+        }
+        hdr.csum_start
+            .checked_add(tcp_hlen)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "TCP hdr_len overflow"))?
+    };
+
+    let hdr_len = usize::from(hdr.hdr_len);
+    if pkt.len() < hdr_len {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "GSO packet shorter than computed header length",
+        ));
+    }
+    let csum_at = csum_start + usize::from(hdr.csum_offset);
+    if csum_at + 2 > hdr_len {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "checksum field outside transport header",
+        ));
+    }
+
+    let (addr_off, addr_len) = if is_v6 {
+        (IPV6_ADDR_OFF, 16)
+    } else {
+        (IPV4_ADDR_OFF, 4)
+    };
+    if csum_start < addr_off + 2 * addr_len {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "IP header shorter than address fields",
+        ));
+    }
+    let src_addr = &pkt[addr_off..addr_off + addr_len];
+    let dst_addr = &pkt[addr_off + addr_len..addr_off + 2 * addr_len];
+
+    let first_seq = if proto == PROTO_TCP {
+        if csum_start + TCP_FLAGS_OFF + 1 > hdr_len {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "TCP header missing flags/seq",
+            ));
+        }
+        read_be32(&pkt[csum_start + 4..])
+    } else {
+        0
+    };
+
+    let payload_len = pkt.len() - hdr_len;
+    if payload_len == 0 {
+        return Ok(0);
+    }
+    let gso_size = usize::from(hdr.gso_size);
+    let seg_count = (payload_len - 1) / gso_size + 1;
+    if seg_count > raw_slots.len() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "GSO segment count {seg_count} exceeds RX slots ({})",
+                raw_slots.len()
+            ),
+        ));
+    }
+
+    let max_seg_payload = payload_len.min(gso_size);
+    let (max_seg_len, _, _) = segment_wire_lengths(hdr_len, csum_start, max_seg_payload, is_v6)?;
+    if max_seg_len > max_seg_cap {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "RX output slot smaller than segmented MTU",
+        ));
+    }
+
+    let pseudo_base = pseudo_header_base_sum(proto, src_addr, dst_addr);
+    let (v4_base_id, v4_base_ip_sum) = if !is_v6 {
+        let base_id = read_be16(&pkt[4..6]);
+        let orig_tot_len = read_be16(&pkt[2..4]);
+        let orig_csum = read_be16(&pkt[10..12]);
+        let full_sum = ipv4_header_word_sum(&pkt[..csum_start]);
+        let invariant_sum =
+            full_sum - u64::from(orig_tot_len) - u64::from(base_id) - u64::from(orig_csum);
+        (base_id, invariant_sum)
+    } else {
+        (0, 0)
+    };
+
+    out.reserve(seg_count);
+    let mut data_off = hdr_len;
+    let mut i = 0usize;
+    for mut buf in raw_slots.drain(..seg_count) {
+        let seg_end = data_off.saturating_add(gso_size).min(pkt.len());
+        let seg_payload = seg_end - data_off;
+        let (total_len, pseudo_len, ip_len) =
+            segment_wire_lengths(hdr_len, csum_start, seg_payload, is_v6)
+                .expect("validated by max_seg_payload segment_wire_lengths above");
+        let pseudo_sum = pseudo_base + u64::from(pseudo_len);
+
+        buf.clear();
+        let min_buf_cap = headroom + total_len + tailroom;
+        if buf.capacity() < min_buf_cap {
+            buf.reserve(min_buf_cap);
+        }
+        if headroom > 0 {
+            buf.resize(headroom, 0);
+        }
+        buf.extend_from_slice(&pkt[..hdr_len]);
+        buf.extend_from_slice(&pkt[data_off..seg_end]);
+
+        {
+            let seg = &mut buf[headroom..headroom + total_len];
+            if !is_v6 {
+                let seg_id = v4_base_id.wrapping_add(i as u16);
+                if i > 0 {
+                    write_be16(&mut seg[4..6], seg_id);
+                }
+                write_be16(&mut seg[2..4], ip_len);
+                let ip_csum =
+                    !fold_checksum(v4_base_ip_sum + u64::from(ip_len) + u64::from(seg_id));
+                write_be16(&mut seg[10..12], ip_csum);
+            } else {
+                write_be16(&mut seg[4..6], ip_len);
+            }
+
+            seg[csum_at] = 0;
+            seg[csum_at + 1] = 0;
+
+            if proto == PROTO_TCP {
+                let seq = first_seq.wrapping_add((gso_size as u32).wrapping_mul(i as u32));
+                write_be32(&mut seg[csum_start + 4..], seq);
+                let flags = &mut seg[csum_start + TCP_FLAGS_OFF];
+                if i > 0 {
+                    *flags &= !TCP_CWR;
+                }
+                if seg_end < pkt.len() {
+                    *flags &= !(TCP_FIN | TCP_PSH);
+                }
+            } else {
+                write_be16(&mut seg[csum_start + 4..], pseudo_len);
+            }
+
+            let mut trans_csum = !checksum(&seg[csum_start..total_len], pseudo_sum);
+            if proto == PROTO_UDP && trans_csum == 0 {
+                trans_csum = u16::MAX;
+            }
+            write_be16(&mut seg[csum_at..], trans_csum);
+        }
+
+        out.push(PacketMut::from_bytes_mut_with_headroom(buf, headroom));
+        data_off = seg_end;
+        i += 1;
+    }
+
+    Ok(i)
+}
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+#[inline(always)]
+fn fx_mix(h: u64, word: u64) -> u64 {
+    (h.rotate_left(5) ^ word).wrapping_mul(FX_K)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -666,20 +983,60 @@ impl UdpFlowKey {
     }
 }
 
-struct FnvHasher(u64);
+struct FastHasher(u64);
 
-impl Hasher for FnvHasher {
+impl Hasher for FastHasher {
+    #[inline(always)]
     fn finish(&self) -> u64 {
         self.0
     }
 
+    #[inline(always)]
     fn write(&mut self, bytes: &[u8]) {
-        self.0 = fnv1a_bytes(self.0, bytes);
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        let mut h = self.0;
+        for c in chunks {
+            h = fx_mix(h, u64::from_ne_bytes(*c));
+        }
+        let mut rem = rem;
+        if let [a, b, c, d, rest @ ..] = rem {
+            h = fx_mix(h, u64::from(u32::from_ne_bytes([*a, *b, *c, *d])));
+            rem = rest;
+        }
+        if let [a, b, rest @ ..] = rem {
+            h = fx_mix(h, u64::from(u16::from_ne_bytes([*a, *b])));
+            rem = rest;
+        }
+        if let Some(&last) = rem.first() {
+            h = fx_mix(h, u64::from(last));
+        }
+        self.0 = h;
+    }
+
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = fx_mix(self.0, u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u16(&mut self, i: u16) {
+        self.0 = fx_mix(self.0, u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = fx_mix(self.0, u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = fx_mix(self.0, i);
     }
 }
 
+#[inline(always)]
 fn hash_key<K: Hash>(key: K) -> usize {
-    let mut h = FnvHasher(0xcbf2_9ce4_8422_2325);
+    let mut h = FastHasher(0xcbf2_9ce4_8422_2325);
     key.hash(&mut h);
     let v = h.finish();
     (v ^ (v >> 32)) as usize
@@ -878,11 +1235,12 @@ fn ip_headers_match(a: &[u8], b: &[u8]) -> bool {
     }
 }
 
+#[inline]
 fn ipv4_header_checksum_valid(pkt: &[u8], iph_len: usize) -> bool {
     if iph_len < IPV4_MIN_LEN || iph_len > pkt.len() {
         return false;
     }
-    !checksum(&pkt[..iph_len], 0) == 0
+    !fold_checksum(ipv4_header_word_sum(&pkt[..iph_len])) == 0
 }
 
 fn gro_wire_lengths(pkt_len: usize, iph_len: usize, is_v6: bool) -> Option<(u16, u16)> {
@@ -1297,7 +1655,7 @@ fn finish_tcp_accounting<B: GroBuffer>(
                 write_be16(&mut pkt[2..4], ip_len);
                 pkt[10] = 0;
                 pkt[11] = 0;
-                let ip_csum = !checksum(&pkt[..iph_len], 0);
+                let ip_csum = !fold_checksum(ipv4_header_word_sum(&pkt[..iph_len]));
                 write_be16(&mut pkt[10..12], ip_csum);
                 VIRTIO_NET_HDR_GSO_TCPV4
             };
@@ -1352,7 +1710,7 @@ fn finish_udp_accounting<B: GroBuffer>(
                 write_be16(&mut pkt[2..4], ip_len);
                 pkt[10] = 0;
                 pkt[11] = 0;
-                let ip_csum = !checksum(&pkt[..iph_len], 0);
+                let ip_csum = !fold_checksum(ipv4_header_word_sum(&pkt[..iph_len]));
                 write_be16(&mut pkt[10..12], ip_csum);
             }
             write_be16(&mut pkt[iph_len + 4..], trans_len);
@@ -1884,5 +2242,95 @@ mod tests {
         v6_udp[44..46].copy_from_slice(&8u16.to_be_bytes());
         v6_udp[46..48].copy_from_slice(&0u16.to_be_bytes());
         assert!(!transport_checksum_valid(&v6_udp, 40, PROTO_UDP, true));
+
+        // Branchless `fold_checksum` boundary cases across `0..=u64::MAX`.
+        assert_eq!(fold_checksum(u64::MAX), 0xFFFF);
+        assert_eq!(fold_checksum(0x1_0000_FFFF), 0x0001);
+        assert_eq!(fold_checksum(0xFFFF_FFFF_0000_0000), 0xFFFF);
+        assert_eq!(fold_checksum(0xFFFF_FFFE_FFFF_FFFF), 0xFFFE);
+    }
+
+    #[test]
+    fn handle_virtio_read_packets_matches_slice_decoder_for_gso_and_plain() {
+        // 1) GSO TCPv4 with id wraparound across 0xFFFF -> 0x0000.
+        let mut pkt = build_ipv4_tcp_seg_id(
+            0xFFFE,
+            9000,
+            TCP_ACK | TCP_CWR | TCP_PSH | TCP_FIN,
+            &[0x3C; 250],
+        );
+        let psum = fold_checksum(pseudo_header_no_fold(
+            PROTO_TCP,
+            &pkt[12..16],
+            &pkt[16..20],
+            (TCP_MIN_LEN + 250) as u16,
+        ));
+        write_be16(&mut pkt[36..38], psum);
+        let hdr = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV4 | VIRTIO_NET_HDR_GSO_ECN,
+            hdr_len: 40,
+            gso_size: 100,
+            csum_start: 20,
+            csum_offset: 16,
+        };
+        let mut raw_a = vec![0u8; VIRTIO_NET_HDR_LEN];
+        hdr.encode(&mut raw_a).unwrap();
+        raw_a.extend_from_slice(&pkt);
+        let mut raw_b = raw_a.clone();
+
+        let mut slice_out = vec![vec![0u8; 512]; 4];
+        let mut sizes = vec![0usize; 4];
+        let n_slice = handle_virtio_read(&mut raw_a, &mut slice_out, &mut sizes, 32).unwrap();
+
+        let mut raw_slots: Vec<BytesMut> = (0..4).map(|_| BytesMut::with_capacity(1664)).collect();
+        let mut pkt_out: Vec<PacketMut> = Vec::new();
+        let n_pkt =
+            handle_virtio_read_packets(&mut raw_b, &mut raw_slots, 1600, 32, 32, &mut pkt_out)
+                .unwrap();
+
+        assert_eq!(n_slice, 3);
+        assert_eq!(n_pkt, 3);
+        for i in 0..3 {
+            assert_eq!(pkt_out[i].headroom(), 32);
+            assert_eq!(pkt_out[i].as_ref(), &slice_out[i][32..32 + sizes[i]]);
+        }
+
+        // 2) Non-GSO small ACK with F_NEEDS_CSUM routes cleanly with 32B headroom.
+        let mut ack = build_ipv4_tcp_seg(42, TCP_ACK, &[]);
+        let ack_psum = fold_checksum(pseudo_header_no_fold(
+            PROTO_TCP,
+            &ack[12..16],
+            &ack[16..20],
+            TCP_MIN_LEN as u16,
+        ));
+        let expected_ack = ack.clone();
+        write_be16(&mut ack[36..38], ack_psum);
+        let mut plain_raw = vec![0u8; VIRTIO_NET_HDR_LEN];
+        VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_NONE,
+            hdr_len: 0,
+            gso_size: 0,
+            csum_start: 20,
+            csum_offset: 16,
+        }
+        .encode(&mut plain_raw)
+        .unwrap();
+        plain_raw.extend_from_slice(&ack);
+
+        let mut plain_out = Vec::new();
+        let n_plain = handle_virtio_read_packets(
+            &mut plain_raw,
+            &mut raw_slots,
+            1600,
+            32,
+            32,
+            &mut plain_out,
+        )
+        .unwrap();
+        assert_eq!(n_plain, 1);
+        assert_eq!(plain_out[0].headroom(), 32);
+        assert_eq!(plain_out[0].as_ref(), &expected_ack[..]);
     }
 }

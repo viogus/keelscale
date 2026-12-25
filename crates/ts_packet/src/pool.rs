@@ -221,6 +221,75 @@ pub fn acquire_batch_with_space(
     }
 }
 
+/// Acquire a single [`PacketMut`] populated with `src`, reserving `headroom` zeroed leading bytes
+/// and at least `tailroom` trailing spare capacity without zero-filling payload or tailroom bytes.
+pub fn acquire_with_headroom_from_slice(headroom: usize, src: &[u8], tailroom: usize) -> PacketMut {
+    let active_len = headroom
+        .checked_add(src.len())
+        .expect("packet headroom + len overflow");
+    let total_need = active_len
+        .checked_add(tailroom)
+        .expect("packet headroom + len + tailroom overflow");
+    if total_need <= SMALL_BUF_CAP {
+        let (maybe_buf, expired) = {
+            let mut pool = SMALL_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            let expired = pool.take_expired(now);
+            let popped = pool.bufs.pop().map(|(b, _)| b);
+            SMALL_POOL_NON_EMPTY.store(!pool.bufs.is_empty(), Ordering::Relaxed);
+            (popped, expired)
+        };
+        drop(expired);
+        let mut buf = match maybe_buf {
+            Some(mut b) => {
+                b.clear();
+                if b.capacity() < SMALL_BUF_CAP {
+                    b.reserve(SMALL_BUF_CAP);
+                }
+                b
+            }
+            None => BytesMut::with_capacity(SMALL_BUF_CAP),
+        };
+        if headroom > 0 {
+            buf.resize(headroom, 0);
+        }
+        buf.extend_from_slice(src);
+        return PacketMut::from_bytes_mut_with_headroom(buf, headroom);
+    }
+    if total_need <= DEFAULT_BUF_CAP {
+        let (maybe_buf, expired) = {
+            let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            let expired = pool.take_expired(now);
+            let popped = pool.bufs.pop().map(|(b, _)| b);
+            POOL_NON_EMPTY.store(!pool.bufs.is_empty(), Ordering::Relaxed);
+            (popped, expired)
+        };
+        drop(expired);
+        let mut buf = match maybe_buf {
+            Some(mut b) => {
+                b.clear();
+                if b.capacity() < DEFAULT_BUF_CAP {
+                    b.reserve(DEFAULT_BUF_CAP);
+                }
+                b
+            }
+            None => BytesMut::with_capacity(DEFAULT_BUF_CAP),
+        };
+        if headroom > 0 {
+            buf.resize(headroom, 0);
+        }
+        buf.extend_from_slice(src);
+        return PacketMut::from_bytes_mut_with_headroom(buf, headroom);
+    }
+    let mut buf = BytesMut::with_capacity(total_need);
+    if headroom > 0 {
+        buf.resize(headroom, 0);
+    }
+    buf.extend_from_slice(src);
+    PacketMut::from_bytes_mut_with_headroom(buf, headroom)
+}
+
 /// Acquire a single [`PacketMut`] populated with `src` (zero leading headroom), reusing a pooled
 /// small buffer when `src.len() <= SMALL_SLICE_MAX` or a standard MTU buffer when
 /// `src.len() <= DEFAULT_BUF_CAP`.

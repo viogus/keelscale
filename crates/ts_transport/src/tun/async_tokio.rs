@@ -10,7 +10,7 @@ use ts_packet::PacketMut;
 #[cfg(target_os = "linux")]
 use super::offload::{
     GroBuffer, GroTable, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN, estimate_rx_slots, handle_gro,
-    handle_virtio_read,
+    handle_virtio_read_packets,
 };
 use super::{AsyncTunDevice, Error};
 
@@ -186,8 +186,7 @@ impl GroBuffer for GroSlot {
 #[cfg(target_os = "linux")]
 struct LinuxRxOffload {
     orig_buf: Vec<u8>,
-    slots: Vec<PacketMut>,
-    sizes: Vec<usize>,
+    raw_slots: Vec<BytesMut>,
     slot_len: usize,
 }
 
@@ -199,8 +198,7 @@ impl LinuxRxOffload {
         // slots (~1.1 MiB RSS) at startup on every Linux node.
         Self {
             orig_buf: Vec::new(),
-            slots: Vec::new(),
-            sizes: Vec::new(),
+            raw_slots: Vec::new(),
             slot_len,
         }
     }
@@ -211,39 +209,27 @@ impl LinuxRxOffload {
         }
     }
 
-    fn prepare_slots(&mut self, needed: usize) {
-        if self.sizes.len() < needed {
-            self.sizes.resize(needed, 0);
+    fn prepare_raw_slots(&mut self, needed: usize) {
+        if needed <= 1 {
+            // Non-GSO frames (`needed == 1`) acquire their exact small/MTU buffer directly inside
+            // `handle_virtio_read_packets` without pre-popping an MTU slot.
+            return;
         }
+        let std_min_cap = TUN_HEADROOM + self.slot_len + TUN_TAILROOM;
         if needed <= INITIAL_STD_OFFLOAD_SLOTS {
-            let missing = needed.saturating_sub(self.slots.len());
+            let missing = needed.saturating_sub(self.raw_slots.len());
             if missing > 0 {
-                ts_packet::pool::acquire_batch_with_space(
-                    &mut self.slots,
-                    missing,
-                    TUN_HEADROOM,
-                    self.slot_len,
-                    TUN_TAILROOM,
-                );
+                ts_packet::pool::acquire_raw_batch(&mut self.raw_slots, missing, std_min_cap);
             }
         } else {
             let std_target = INITIAL_STD_OFFLOAD_SLOTS.min(needed);
-            let std_missing = std_target.saturating_sub(self.slots.len());
+            let std_missing = std_target.saturating_sub(self.raw_slots.len());
             if std_missing > 0 {
-                ts_packet::pool::acquire_batch_with_space(
-                    &mut self.slots,
-                    std_missing,
-                    TUN_HEADROOM,
-                    self.slot_len,
-                    TUN_TAILROOM,
-                );
+                ts_packet::pool::acquire_raw_batch(&mut self.raw_slots, std_missing, std_min_cap);
             }
-            while self.slots.len() < needed {
-                self.slots.push(PacketMut::with_space(
-                    TUN_HEADROOM,
-                    SMALL_GSO_SLOT_LEN,
-                    TUN_TAILROOM,
-                ));
+            let small_cap = TUN_HEADROOM + SMALL_GSO_SLOT_LEN + TUN_TAILROOM;
+            while self.raw_slots.len() < needed {
+                self.raw_slots.push(BytesMut::with_capacity(small_cap));
             }
         }
     }
@@ -438,8 +424,8 @@ impl AsyncTunTransport {
             if let Some(rx_lock) = &self.rx_offload
                 && let Ok(mut rx) = rx_lock.try_lock()
             {
-                rx.slots.clear();
-                rx.slots.shrink_to_fit();
+                rx.raw_slots.clear();
+                rx.raw_slots.shrink_to_fit();
             }
             if let Some(tx_lock) = &self.tx_offload {
                 return tx_lock.lock().await.maybe_trim_idle();
@@ -504,39 +490,36 @@ impl AsyncTunTransport {
                     Ok(Ok(raw_len)) => {
                         let needed =
                             estimate_rx_slots(&rx.orig_buf[..raw_len], MAX_RX_OFFLOAD_SLOTS);
-                        rx.prepare_slots(needed);
+                        rx.prepare_raw_slots(needed);
                         let LinuxRxOffload {
                             orig_buf,
-                            slots,
-                            sizes,
-                            ..
+                            raw_slots,
+                            slot_len,
                         } = &mut *rx;
-                        let res = handle_virtio_read(
+                        let max_seg_cap = if needed > INITIAL_STD_OFFLOAD_SLOTS {
+                            (*slot_len).max(SMALL_GSO_SLOT_LEN)
+                        } else {
+                            *slot_len
+                        };
+                        let res = handle_virtio_read_packets(
                             &mut orig_buf[..raw_len],
-                            &mut slots[..needed],
-                            &mut sizes[..needed],
-                            0,
+                            raw_slots,
+                            max_seg_cap,
+                            TUN_HEADROOM,
+                            TUN_TAILROOM,
+                            out,
                         );
                         match res {
-                            Ok(n) => {
-                                out.reserve(n);
-                                for (mut pkt, &len) in slots.drain(..n).zip(&sizes[..n]) {
-                                    pkt.truncate(len);
-                                    out.push(pkt);
-                                }
+                            Ok(_n) => {
                                 if needed > INITIAL_STD_OFFLOAD_SLOTS {
-                                    slots.clear();
-                                    slots.shrink_to(INITIAL_STD_OFFLOAD_SLOTS);
-                                    sizes.truncate(INITIAL_STD_OFFLOAD_SLOTS);
-                                    sizes.shrink_to(INITIAL_STD_OFFLOAD_SLOTS);
+                                    raw_slots.clear();
+                                    raw_slots.shrink_to(INITIAL_STD_OFFLOAD_SLOTS);
                                 }
                             }
                             Err(e) => {
                                 if needed > INITIAL_STD_OFFLOAD_SLOTS {
-                                    slots.clear();
-                                    slots.shrink_to(INITIAL_STD_OFFLOAD_SLOTS);
-                                    sizes.truncate(INITIAL_STD_OFFLOAD_SLOTS);
-                                    sizes.shrink_to(INITIAL_STD_OFFLOAD_SLOTS);
+                                    raw_slots.clear();
+                                    raw_slots.shrink_to(INITIAL_STD_OFFLOAD_SLOTS);
                                 }
                                 tracing::debug!(error = %e, "dropping invalid TUN offload RX frame");
                                 continue;
@@ -575,92 +558,12 @@ impl AsyncTunTransport {
 
     #[cfg(target_os = "linux")]
     async fn recv_many_offload(&self) -> Option<std::vec::IntoIter<Result<PacketMut, Error>>> {
-        let rx_lock = self.rx_offload.as_ref()?;
-        let mut out = Vec::with_capacity(MAX_TUN_BATCH);
-        loop {
-            let mut guard = match self.device.wait_ready_read().await {
-                Ok(g) => g,
-                Err(e) => {
-                    out.push(Err(e.into()));
-                    break;
-                }
-            };
-            let mut rx = rx_lock.lock().await;
-            rx.ensure_orig_buf();
-            let mut saw_eof = false;
-            let mut hit_would_block = false;
-            while out.len() < MAX_TUN_BATCH {
-                match guard.try_io(|fd_ref| fd_ref.get_ref().try_recv(&mut rx.orig_buf)) {
-                    Ok(Ok(0)) => {
-                        saw_eof = true;
-                        break;
-                    }
-                    Ok(Ok(raw_len)) => {
-                        let needed =
-                            estimate_rx_slots(&rx.orig_buf[..raw_len], MAX_RX_OFFLOAD_SLOTS);
-                        rx.prepare_slots(needed);
-                        let LinuxRxOffload {
-                            orig_buf,
-                            slots,
-                            sizes,
-                            ..
-                        } = &mut *rx;
-                        let res = handle_virtio_read(
-                            &mut orig_buf[..raw_len],
-                            &mut slots[..needed],
-                            &mut sizes[..needed],
-                            0,
-                        );
-                        match res {
-                            Ok(n) => {
-                                out.reserve(n);
-                                for (mut pkt, &len) in slots.drain(..n).zip(&sizes[..n]) {
-                                    pkt.truncate(len);
-                                    out.push(Ok(pkt));
-                                }
-                                if needed > INITIAL_STD_OFFLOAD_SLOTS {
-                                    // Drop any remaining 512B small-GSO slots so standard reads
-                                    // only ever see full-MTU slots.
-                                    slots.clear();
-                                    slots.shrink_to(INITIAL_STD_OFFLOAD_SLOTS);
-                                    sizes.truncate(INITIAL_STD_OFFLOAD_SLOTS);
-                                    sizes.shrink_to(INITIAL_STD_OFFLOAD_SLOTS);
-                                }
-                            }
-                            Err(e) => {
-                                if needed > INITIAL_STD_OFFLOAD_SLOTS {
-                                    slots.clear();
-                                    slots.shrink_to(INITIAL_STD_OFFLOAD_SLOTS);
-                                    sizes.truncate(INITIAL_STD_OFFLOAD_SLOTS);
-                                    sizes.shrink_to(INITIAL_STD_OFFLOAD_SLOTS);
-                                }
-                                tracing::debug!(error = %e, "dropping invalid TUN offload RX frame");
-                                continue;
-                            }
-                        }
-                    }
-                    Ok(Err(e)) if e.kind() == ErrorKind::InvalidInput => {
-                        tracing::debug!(error = %e, "dropping invalid TUN offload RX frame");
-                        continue;
-                    }
-                    Ok(Err(e)) => {
-                        out.push(Err(e.into()));
-                        break;
-                    }
-                    Err(_would_block) => {
-                        hit_would_block = true;
-                        break;
-                    }
-                }
-            }
-            if !hit_would_block && !saw_eof && out.len() >= MAX_TUN_BATCH {
-                guard.retain_ready();
-            }
-            if !out.is_empty() || saw_eof {
-                break;
-            }
+        self.rx_offload.as_ref()?;
+        let mut pkts = Vec::with_capacity(MAX_TUN_BATCH);
+        match self.recv_many_offload_into(&mut pkts).await? {
+            Ok(()) => Some(pkts.into_iter().map(Ok).collect::<Vec<_>>().into_iter()),
+            Err(e) => Some(std::vec![Err(e)].into_iter()),
         }
-        Some(out.into_iter())
     }
 
     async fn recv_many(&self) -> impl Iterator<Item = Result<PacketMut, Error>> {
