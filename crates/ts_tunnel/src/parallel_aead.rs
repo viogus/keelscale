@@ -14,10 +14,35 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
+    time::{Duration, Instant},
 };
 
-/// Minimum batch size before waking worker threads; smaller batches run faster inline on one core.
+/// Minimum batch size before considering worker threads; smaller batches always run inline.
 pub(crate) const PARALLEL_AEAD_THRESHOLD: usize = 12;
+
+/// Fixed per-packet ChaCha20-Poly1305 overhead in ChaCha20-equivalent bytes (Block 0 Poly1305 key
+/// derivation + tag finalize/verify + header framing).
+pub(crate) const AEAD_FIXED_OVERHEAD_BYTES: usize = 256;
+
+/// Minimum effective batch work (`payload_bytes + pkt_count * 256`) when helper 0 is warm or part
+/// of an active multi-batch stream (`<= 200 us` inter-batch gap). Keeps `12..32 x 64B` ACK bursts
+/// (`3.8..10.2 KiB` effective) inline on L1 cache while parallelizing `>= 64 x 64B` (`20.5 KiB`)
+/// and `>= 12 x 1280B` (`18.4 KiB`).
+#[cfg(feature = "ring-aead")]
+const STREAM_PARALLEL_MIN_WORK: usize = 18 * 1024;
+#[cfg(not(feature = "ring-aead"))]
+const STREAM_PARALLEL_MIN_WORK: usize = 6 * 1024;
+
+/// Minimum effective batch work to wake a cold (`Condvar`-parked) helper immediately on the very
+/// first isolated burst without waiting for a second consecutive batch.
+#[cfg(feature = "ring-aead")]
+const COLD_SINGLE_BURST_MIN_WORK: usize = 36 * 1024;
+#[cfg(not(feature = "ring-aead"))]
+const COLD_SINGLE_BURST_MIN_WORK: usize = 14 * 1024;
+
+/// Inter-batch window within which two consecutive medium bursts (`>= STREAM_PARALLEL_MIN_WORK`)
+/// indicate an active stream worth waking a sleeping helper thread.
+const STREAM_STREAK_WINDOW_NS: u64 = 200_000;
 
 /// Maximum total execution lanes (1 caller + up to 3 helper threads). Keeps thread count/RSS lean
 /// on 2-core routers (MT7981B Cortex-A53) and 2-4 vCPU VPS nodes.
@@ -28,7 +53,10 @@ const WORKER_STACK_BYTES: usize = 256 * 1024;
 /// total CPU under sustained load; 256 still absorbs wake-up latency but parks promptly once a
 /// helper is slow or preempted, cutting crypto-path CPU by ~6-8% in 4-vCPU forwarding tests.
 const CALLER_SPIN_ITERS: u32 = 256;
-const WORKER_SPIN_ITERS: u32 = 256;
+const WORKER_SPIN_CHUNK: u32 = 64;
+/// Time window a woken worker stays warm to bridge consecutive `recvmmsg`/`sendmmsg` dataplane
+/// turns (~25-45 us) during active bulk transfers before parking to 0% idle CPU.
+const WORKER_WARM_HOLD: Duration = Duration::from_micros(55);
 
 #[derive(Clone, Copy)]
 struct Task {
@@ -180,15 +208,37 @@ fn worker_loop(shared: &'static Shared, idx: usize) {
     loop {
         let mut next_gen = slot.generation.load(Ordering::Acquire);
         if next_gen == last_seen_gen {
-            for _ in 0..WORKER_SPIN_ITERS {
-                if slot.shutdown.load(Ordering::Acquire) {
-                    return;
+            #[cfg(miri)]
+            {
+                for _ in 0..8 {
+                    if slot.shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    next_gen = slot.generation.load(Ordering::Acquire);
+                    if next_gen != last_seen_gen {
+                        break;
+                    }
+                    spin_loop();
                 }
-                next_gen = slot.generation.load(Ordering::Acquire);
-                if next_gen != last_seen_gen {
-                    break;
+            }
+            #[cfg(not(miri))]
+            if last_seen_gen != 0 {
+                let spin_start = Instant::now();
+                'spin: loop {
+                    for _ in 0..WORKER_SPIN_CHUNK {
+                        if slot.shutdown.load(Ordering::Acquire) {
+                            return;
+                        }
+                        next_gen = slot.generation.load(Ordering::Acquire);
+                        if next_gen != last_seen_gen {
+                            break 'spin;
+                        }
+                        spin_loop();
+                    }
+                    if spin_start.elapsed() >= WORKER_WARM_HOLD {
+                        break;
+                    }
                 }
-                spin_loop();
             }
         }
         if next_gen == last_seen_gen {
@@ -265,6 +315,8 @@ impl Drop for DispatchGuard<'_> {
 pub(crate) struct CryptoPool {
     threads: usize,
     dispatch_busy: AtomicBool,
+    epoch: Instant,
+    last_medium_cold_ns: AtomicU64,
     shared: &'static Shared,
 }
 
@@ -278,10 +330,18 @@ impl CryptoPool {
             if std::env::var("KEEL_DISABLE_PARALLEL_AEAD").as_deref() == Ok("1") {
                 return None;
             }
-            let default_threads = thread::available_parallelism()
+            let avail = thread::available_parallelism()
                 .map(|n| n.get())
-                .unwrap_or(1)
-                .clamp(1, MAX_THREADS);
+                .unwrap_or(1);
+            // Reserve 1 core for OS/TUN/socket syscalls on 3-4 vCPU hosts so barrier-synchronized
+            // crypto does not stall on hypervisor/IRQ preemption of the 4th vCPU, while keeping 2
+            // lanes on 2-core routers and 4 lanes on >=5-core machines.
+            let default_threads = match avail {
+                0 | 1 => 1,
+                2 => 2,
+                3 | 4 => avail - 1,
+                _ => MAX_THREADS,
+            };
             let threads = std::env::var("KEEL_AEAD_THREADS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
@@ -320,24 +380,210 @@ impl CryptoPool {
         Some(Self {
             threads: spawned + 1,
             dispatch_busy: AtomicBool::new(false),
+            epoch: Instant::now(),
+            last_medium_cold_ns: AtomicU64::new(0),
             shared,
         })
     }
 
+    /// Returns `true` when `pkt_count` and `effective_work` (`payload_bytes + pkt_count * 256`)
+    /// justify multi-core dispatch given helper 0's warm/cold state and stream continuity.
+    #[inline]
+    pub(crate) fn should_parallelize(&self, pkt_count: usize, effective_work: usize) -> bool {
+        if pkt_count < PARALLEL_AEAD_THRESHOLD
+            || self.threads <= 1
+            || effective_work < STREAM_PARALLEL_MIN_WORK
+        {
+            return false;
+        }
+        if !self.shared.workers[0].sleeping.load(Ordering::Relaxed)
+            || effective_work >= COLD_SINGLE_BURST_MIN_WORK
+        {
+            return true;
+        }
+        // Helper 0 is cold and this is a medium batch (`18..36 KiB` effective, e.g. `12..24 x
+        // 1280B` or `64 x 64B`): stay inline on an isolated one-off burst, but wake helper 0 on the
+        // second burst within `200 us` so sustained medium-batch streams run at full warm speed.
+        #[cfg(miri)]
+        {
+            false
+        }
+        #[cfg(not(miri))]
+        {
+            let now_ns = (Instant::now()
+                .saturating_duration_since(self.epoch)
+                .as_nanos() as u64)
+                .max(1);
+            let prev_ns = self.last_medium_cold_ns.swap(now_ns, Ordering::Relaxed);
+            prev_ns != 0 && now_ns.saturating_sub(prev_ns) <= STREAM_STREAK_WINDOW_NS
+        }
+    }
+
+    #[inline]
+    fn choose_active_lanes(&self, len: usize, work_hint: Option<usize>) -> usize {
+        let Some(effective_work) = work_hint else {
+            return if len < 48 {
+                self.threads.min(2)
+            } else if len < 96 {
+                self.threads.min(3)
+            } else {
+                self.threads
+            };
+        };
+        let mut lanes = 2usize.min(self.threads);
+        if self.threads >= 3 && len >= 48 {
+            let w1_cold = self.shared.workers[1].sleeping.load(Ordering::Relaxed);
+            let min_w = if w1_cold { 92 * 1024 } else { 64 * 1024 };
+            if effective_work >= min_w {
+                lanes = 3;
+            }
+        }
+        if self.threads >= 4 && len >= 96 && lanes == 3 {
+            let w2_cold = self.shared.workers[2].sleeping.load(Ordering::Relaxed);
+            let min_w = if w2_cold { 148 * 1024 } else { 112 * 1024 };
+            if effective_work >= min_w {
+                lanes = 4;
+            }
+        }
+        lanes
+    }
+
     /// Execute `f(index, &mut slice[index])` across up to `self.threads` lanes, preserving
     /// completion barriers before returning.
+    #[allow(dead_code)]
     pub(crate) fn for_each_mut<T, F>(&self, slice: &mut [T], f: F)
     where
         T: Send,
         F: Fn(usize, &mut T) + Sync,
     {
-        let mut dummy = vec![(); slice.len()];
-        self.for_each_zip_mut(slice, &mut dummy, |idx, item, ()| f(idx, item));
+        self.for_each_mut_inner(slice, None, f);
+    }
+
+    /// Like [`Self::for_each_mut`], using `total_bytes` to avoid waking cold secondary helpers on
+    /// medium-sized batches.
+    pub(crate) fn for_each_mut_bytes<T, F>(&self, slice: &mut [T], total_bytes: usize, f: F)
+    where
+        T: Send,
+        F: Fn(usize, &mut T) + Sync,
+    {
+        self.for_each_mut_inner(slice, Some(total_bytes), f);
+    }
+
+    fn for_each_mut_inner<T, F>(&self, slice: &mut [T], byte_hint: Option<usize>, f: F)
+    where
+        T: Send,
+        F: Fn(usize, &mut T) + Sync,
+    {
+        let len = slice.len();
+        if len < 2 || self.threads <= 1 {
+            for (idx, item) in slice.iter_mut().enumerate() {
+                f(idx, item);
+            }
+            return;
+        }
+        if self
+            .dispatch_busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            for (idx, item) in slice.iter_mut().enumerate() {
+                f(idx, item);
+            }
+            return;
+        }
+        let _dispatch_guard = DispatchGuard(&self.dispatch_busy);
+
+        let active_lanes = self.choose_active_lanes(len, byte_hint);
+        let chunk_size = len.div_ceil(active_lanes).max(1);
+        let first_len = chunk_size.min(len);
+        let (head, mut tail) = slice.split_at_mut(first_len);
+        if tail.is_empty() {
+            for (idx, item) in head.iter_mut().enumerate() {
+                f(idx, item);
+            }
+            return;
+        }
+
+        unsafe fn invoke_single<T, F: Fn(usize, &mut T) + Sync>(
+            env: *const (),
+            base_idx: usize,
+            a_ptr: *mut u8,
+            len: usize,
+            _b_ptr: *mut u8,
+        ) {
+            // SAFETY: caller ensures `env` points to live `F` and `a_ptr` points to a unique
+            // disjoint `[T; len]` sub-slice until `WaitGuard` completes.
+            let func = unsafe { &*env.cast::<F>() };
+            // SAFETY: `a_ptr` came from `ca.as_mut_ptr()` of a disjoint `&mut [T]` chunk of `len`
+            // elements guarded by `WaitGuard`.
+            let sub = unsafe { core::slice::from_raw_parts_mut(a_ptr.cast::<T>(), len) };
+            for (offset, item) in sub.iter_mut().enumerate() {
+                func(base_idx + offset, item);
+            }
+        }
+
+        let env_ptr = (&raw const f).cast::<()>();
+        let mut worker_tasks = [Task::default(); MAX_HELPER_THREADS];
+        let mut num_worker_tasks = 0usize;
+        let mut base_idx = first_len;
+        while !tail.is_empty() && num_worker_tasks < MAX_HELPER_THREADS {
+            let take = chunk_size.min(tail.len());
+            let (ca, next_a) = tail.split_at_mut(take);
+            worker_tasks[num_worker_tasks] = Task {
+                run: invoke_single::<T, F>,
+                env: env_ptr,
+                base_idx,
+                a_ptr: ca.as_mut_ptr().cast(),
+                len: take,
+                b_ptr: core::ptr::null_mut(),
+            };
+            num_worker_tasks += 1;
+            base_idx += take;
+            tail = next_a;
+        }
+        debug_assert!(tail.is_empty());
+
+        let _marker: PhantomData<(&mut [T], &F)> = PhantomData;
+        self.run_dispatched_tasks(&worker_tasks[..num_worker_tasks], || {
+            for (offset, item) in head.iter_mut().enumerate() {
+                f(offset, item);
+            }
+        });
     }
 
     /// Execute `f(index, &mut a[index], &mut b[index])` in parallel on matching-length slices.
+    #[allow(dead_code)]
     pub(crate) fn for_each_zip_mut<A, B, F>(&self, a: &mut [A], b: &mut [B], f: F)
     where
+        A: Send,
+        B: Send,
+        F: Fn(usize, &mut A, &mut B) + Sync,
+    {
+        self.for_each_zip_mut_inner(a, b, None, f);
+    }
+
+    /// Like [`Self::for_each_zip_mut`], using `total_bytes` for warm/cold helper lane scaling.
+    pub(crate) fn for_each_zip_mut_bytes<A, B, F>(
+        &self,
+        a: &mut [A],
+        b: &mut [B],
+        total_bytes: usize,
+        f: F,
+    ) where
+        A: Send,
+        B: Send,
+        F: Fn(usize, &mut A, &mut B) + Sync,
+    {
+        self.for_each_zip_mut_inner(a, b, Some(total_bytes), f);
+    }
+
+    fn for_each_zip_mut_inner<A, B, F>(
+        &self,
+        a: &mut [A],
+        b: &mut [B],
+        byte_hint: Option<usize>,
+        f: F,
+    ) where
         A: Send,
         B: Send,
         F: Fn(usize, &mut A, &mut B) + Sync,
@@ -364,16 +610,7 @@ impl CryptoPool {
         }
         let _dispatch_guard = DispatchGuard(&self.dispatch_busy);
 
-        // Adaptive lane count: waking 3 helpers for medium batches (< 48 packets) adds CFS
-        // wakeup jitter and preempts sibling RX/TUN tasks on 4-core routers without improving
-        // crypto latency. Scale lanes cleanly with batch size.
-        let active_lanes = if len < 48 {
-            self.threads.min(2)
-        } else if len < 96 {
-            self.threads.min(3)
-        } else {
-            self.threads
-        };
+        let active_lanes = self.choose_active_lanes(len, byte_hint);
         let chunk_size = len.div_ceil(active_lanes).max(1);
         let first_len = chunk_size.min(len);
         let (head_a, mut tail_a) = a.split_at_mut(first_len);
@@ -414,8 +651,6 @@ impl CryptoPool {
         let mut num_worker_tasks = 0usize;
         let mut base_idx = first_len;
 
-        // Assign intermediate chunks to helper workers (`MAX_HELPER_THREADS` max), leaving the
-        // tail for chunk 0 or balanced chunks.
         while !tail_a.is_empty() && num_worker_tasks < MAX_HELPER_THREADS {
             let take = chunk_size.min(tail_a.len());
             let (ca, next_a) = tail_a.split_at_mut(take);
@@ -433,24 +668,29 @@ impl CryptoPool {
             tail_a = next_a;
             tail_b = next_b;
         }
-
-        // `chunk_size = len.div_ceil(active_lanes)` and `active_lanes <= MAX_THREADS`, so
-        // `tail_a` and `tail_b` MUST be empty here.
         debug_assert!(tail_a.is_empty() && tail_b.is_empty());
 
         let _marker: PhantomData<(&mut [A], &mut [B], &F)> = PhantomData;
+        self.run_dispatched_tasks(&worker_tasks[..num_worker_tasks], || {
+            for (offset, (item_a, item_b)) in head_a.iter_mut().zip(head_b.iter_mut()).enumerate() {
+                f(offset, item_a, item_b);
+            }
+        });
+    }
+
+    fn run_dispatched_tasks(&self, tasks: &[Task], run_head: impl FnOnce()) {
         self.shared
             .done
             .remaining
-            .store(num_worker_tasks, Ordering::Release);
+            .store(tasks.len(), Ordering::Release);
 
         // Install WaitGuard BEFORE notifying workers so even a panic on chunk 0 waits for all
-        // started workers to finish accessing `slice_a` / `slice_b` / `f` before unwinding.
+        // started workers to finish before unwinding.
         let mut wait_guard = WaitGuard {
             shared: self.shared,
             waited: false,
         };
-        for (idx, task) in worker_tasks[..num_worker_tasks].iter().enumerate() {
+        for (idx, task) in tasks.iter().enumerate() {
             let slot = &self.shared.workers[idx];
             // SAFETY: exclusive writer — previous batch completed (`done.remaining == 0`), so
             // worker `idx` will not read `slot.task` until `slot.generation` advances below.
@@ -469,9 +709,7 @@ impl CryptoPool {
             }
         }
 
-        for (offset, (item_a, item_b)) in head_a.iter_mut().zip(head_b.iter_mut()).enumerate() {
-            f(offset, item_a, item_b);
-        }
+        run_head();
 
         wait_guard.waited = true;
         if let Some(payload) = self.shared.wait_until_done() {
@@ -610,6 +848,35 @@ mod tests {
             for (idx, &val) in items.iter().enumerate() {
                 assert_eq!(val, idx + 11);
             }
+        }
+    }
+
+    #[test]
+    fn should_parallelize_gates_tiny_ack_batches_and_promotes_sustained_medium_streams() {
+        let pool = CryptoPool::new(4).expect("pool creates helper threads");
+        // Wait briefly so worker 0 parks into `sleeping == true`.
+        #[cfg(not(miri))]
+        for _ in 0..50 {
+            if pool.shared.workers[0].sleeping.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_micros(100));
+        }
+
+        // Below packet-count threshold always runs inline regardless of work size.
+        assert!(!pool.should_parallelize(PARALLEL_AEAD_THRESHOLD - 1, 128 * 1024));
+        // Tiny 64B ACK burst (`16 * (64 + 256) = 5,120 B`) stays inline on L1 cache.
+        assert!(!pool.should_parallelize(16, 16 * (64 + AEAD_FIXED_OVERHEAD_BYTES)));
+        // Large burst (`>= COLD_SINGLE_BURST_MIN_WORK`) dispatches immediately even when cold.
+        assert!(pool.should_parallelize(32, COLD_SINGLE_BURST_MIN_WORK));
+
+        #[cfg(not(miri))]
+        if pool.shared.workers[0].sleeping.load(Ordering::Acquire) {
+            let medium_work = STREAM_PARALLEL_MIN_WORK + 1024;
+            // First isolated medium burst while cold stays inline (`0` futex wakeups).
+            assert!(!pool.should_parallelize(16, medium_work));
+            // Immediate second medium burst within `STREAM_STREAK_WINDOW_NS` promotes to parallel.
+            assert!(pool.should_parallelize(16, medium_work));
         }
     }
 }

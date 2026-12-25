@@ -56,16 +56,102 @@ mod session;
 #[path = "../src/transport_aead.rs"]
 mod transport_aead;
 
-fn main() {
-    let n = std::env::var("BENCH_PACKETS")
+fn run_batch_sweep(backend: &str) {
+    let total_warm_pkts: usize = std::env::var("BENCH_BATCH_PACKETS")
         .ok()
-        .map(|v| v.parse::<usize>().unwrap())
-        .unwrap_or(400_000);
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(76_800);
+    let paced_rounds: usize = std::env::var("BENCH_PACED_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(600);
+
+    for &(size, batches) in &[
+        (64usize, &[1usize, 8, 12, 16, 32, 64, 128][..]),
+        (1280usize, &[1usize, 8, 12, 16, 24, 32, 64, 128, 192][..]),
+    ] {
+        for &batch_sz in batches {
+            // 1) Warm back-to-back batch seal + open (`encrypt_slice` + `decrypt`).
+            let rounds = (total_warm_pkts / batch_sz).max(200);
+            let now = Instant::now();
+            let key = [7u8; 32];
+            let id = messages::SessionId::from(1);
+            let send = session::TransmitSession::new(key.into(), id, now);
+            let mut recv = session::ReceiveSession::new(key.into(), id, now);
+
+            let make_pkt = || {
+                let mut p = PacketMut::with_capacity(64 + size + 64);
+                p.extend_from_slice(&[0u8; 32]);
+                p.truncate_front(32);
+                p.extend_from_slice(&vec![0x42u8; size]);
+                p
+            };
+            let mut batch: Vec<PacketMut> = (0..batch_sz).map(|_| make_pkt()).collect();
+
+            // Warmup call outside allocator/timer window.
+            assert_eq!(send.encrypt_slice(&mut batch), batch_sz);
+            batch = recv.decrypt(batch);
+            assert_eq!(batch.len(), batch_sz);
+
+            ALLOCATIONS.store(0, Ordering::Relaxed);
+            let start = Instant::now();
+            for _ in 0..rounds {
+                for p in &mut batch {
+                    p.truncate(size);
+                }
+                let sealed = send.encrypt_slice(black_box(&mut batch));
+                debug_assert_eq!(sealed, batch_sz);
+                batch = recv.decrypt(black_box(batch));
+                debug_assert_eq!(batch.len(), batch_sz);
+            }
+            let warm_elapsed = start.elapsed();
+            let warm_allocs = ALLOCATIONS.load(Ordering::Relaxed);
+            let warm_pkts = (rounds * batch_sz) as f64;
+            let warm_ns_pkt = warm_elapsed.as_secs_f64() * 1e9 / warm_pkts;
+
+            // 2) Paced batches (35 us simulated dataplane syscall/TUN gap between crypto bursts).
+            let p_rounds = (paced_rounds * 32 / batch_sz.max(8)).clamp(120, 800);
+            ALLOCATIONS.store(0, Ordering::Relaxed);
+            let mut paced_crypto_ns = 0.0f64;
+            for _ in 0..p_rounds {
+                let gap_start = Instant::now();
+                while gap_start.elapsed().as_nanos() < 35_000 {
+                    core::hint::spin_loop();
+                }
+                for p in &mut batch {
+                    p.truncate(size);
+                }
+                let t0 = Instant::now();
+                let sealed = send.encrypt_slice(black_box(&mut batch));
+                debug_assert_eq!(sealed, batch_sz);
+                batch = recv.decrypt(black_box(batch));
+                paced_crypto_ns += t0.elapsed().as_secs_f64() * 1e9;
+                debug_assert_eq!(batch.len(), batch_sz);
+            }
+            let paced_allocs = ALLOCATIONS.load(Ordering::Relaxed);
+            let paced_ns_pkt = paced_crypto_ns / ((p_rounds * batch_sz) as f64);
+
+            println!(
+                "batch_bench backend={backend} size={size:4} batch={batch_sz:3} warm_ns_pkt={warm_ns_pkt:7.1} warm_allocs={warm_allocs:4} paced_ns_pkt={paced_ns_pkt:7.1} paced_allocs={paced_allocs:4}"
+            );
+        }
+    }
+}
+
+fn main() {
     let backend = if cfg!(feature = "ring-aead") {
         "ring"
     } else {
         "rustcrypto"
     };
+    if std::env::args().any(|a| a == "--batch") {
+        run_batch_sweep(backend);
+        return;
+    }
+    let n = std::env::var("BENCH_PACKETS")
+        .ok()
+        .map(|v| v.parse::<usize>().unwrap())
+        .unwrap_or(400_000);
     for size in [0, 64, 1280, 1312, 1500] {
         for sample in 0..5 {
             let cipher = transport_aead::TransportCipher::new([7u8; 32].into());

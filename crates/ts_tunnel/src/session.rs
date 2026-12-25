@@ -15,7 +15,7 @@ use zeroize::Zeroize;
 
 use crate::{
     messages::{SessionId, TransportDataHeader},
-    parallel_aead::{CryptoPool, PARALLEL_AEAD_THRESHOLD},
+    parallel_aead::{AEAD_FIXED_OVERHEAD_BYTES, CryptoPool, PARALLEL_AEAD_THRESHOLD},
     replay::ReplayWindow,
     transport_aead::TransportCipher,
 };
@@ -231,13 +231,17 @@ fn seal_one(
         nonce: nonce.counter,
         ..Default::default()
     };
-    packet.grow_front(size_of::<TransportDataHeader>());
-    if header.write_to_prefix(packet.as_mut()).is_err() {
-        packet.as_mut().zeroize();
-        packet.truncate(0);
-        return false;
-    }
+    packet.extend_front_from_slice(header.as_bytes());
     true
+}
+
+#[inline]
+fn batch_effective_work(packets: &[PacketMut]) -> usize {
+    let mut sum = packets.len().saturating_mul(AEAD_FIXED_OVERHEAD_BYTES);
+    for pkt in packets {
+        sum = sum.saturating_add(pkt.len());
+    }
+    sum
 }
 
 fn compact_sealed(packets: &mut [PacketMut]) -> usize {
@@ -283,17 +287,20 @@ impl TransmitSession {
         if count >= PARALLEL_AEAD_THRESHOLD
             && let Some(pool) = CryptoPool::get()
         {
-            let any_err = AtomicBool::new(false);
-            pool.for_each_mut(&mut packets[..count], |idx, packet| {
-                if !seal_one(&self.cipher, self.id, start + idx as u64, packet) {
-                    any_err.store(true, Ordering::Relaxed);
-                }
-            });
-            return if any_err.load(Ordering::Relaxed) {
-                compact_sealed(&mut packets[..count])
-            } else {
-                count
-            };
+            let effective_work = batch_effective_work(&packets[..count]);
+            if pool.should_parallelize(count, effective_work) {
+                let any_err = AtomicBool::new(false);
+                pool.for_each_mut_bytes(&mut packets[..count], effective_work, |idx, packet| {
+                    if !seal_one(&self.cipher, self.id, start + idx as u64, packet) {
+                        any_err.store(true, Ordering::Relaxed);
+                    }
+                });
+                return if any_err.load(Ordering::Relaxed) {
+                    compact_sealed(&mut packets[..count])
+                } else {
+                    count
+                };
+            }
         }
         let mut any_err = false;
         for (idx, packet) in packets[..count].iter_mut().enumerate() {
@@ -379,12 +386,33 @@ impl TransmitSession {
     }
 }
 
+/// Compact 8-byte per-packet state used across parallel AEAD decryption phases.
+///
+/// Valid WireGuard counters satisfy `counter < REJECT_AFTER_MESSAGES` (`u64::MAX - 8192`), so the
+/// top sentinel values `u64::MAX` (`REJECT`), `u64::MAX - 1` (`AUTH_FAILED`), and bit-tagged
+/// candidate/opened states pack cleanly without a 16-byte `enum` discriminant.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct PackedSlotState(u64);
+
+impl PackedSlotState {
+    const REJECT: Self = Self(u64::MAX);
+    const AUTH_FAILED: Self = Self(u64::MAX - 1);
+    const UNOPENED: Self = Self(u64::MAX - 2);
+}
+
+/// Maximum capacity retained in [`ReceiveSession::scratch_states`] across oversized batches (`> 128`).
+const MAX_RETAINED_SCRATCH_STATES: usize = 512;
+
 /// Established session that can only receive.
 pub struct ReceiveSession {
     cipher: TransportCipher,
     id: SessionId,
     created: Instant,
     window: ReplayWindow,
+    /// Reusable per-slot state buffer for batches exceeding `INLINE_STATES` (`128`), eliminating
+    /// heap allocations on large GRO / relay bursts while occupying 0 heap bytes when unused.
+    scratch_states: Vec<PackedSlotState>,
 }
 
 impl Debug for ReceiveSession {
@@ -402,19 +430,24 @@ impl ReceiveSession {
             id,
             created: now,
             window: ReplayWindow::default(),
+            scratch_states: Vec::new(),
         }
     }
 
     /// Decrypt wireguard transport data messages in place.
     ///
     /// Returns the packets which successfully decrypted. When the batch meets
-    /// [`PARALLEL_AEAD_THRESHOLD`] and a multi-core pool is available, AEAD opens run in parallel
-    /// while [`ReplayWindow`] validation and updates remain strictly sequential in batch order.
+    /// [`PARALLEL_AEAD_THRESHOLD`] and byte/warmth thresholds on a multi-core pool, AEAD opens run
+    /// in parallel while [`ReplayWindow`] validation and updates remain strictly sequential in
+    /// batch order.
     pub fn decrypt(&mut self, mut packets: Vec<PacketMut>) -> Vec<PacketMut> {
         if packets.len() >= PARALLEL_AEAD_THRESHOLD
             && let Some(pool) = CryptoPool::get()
         {
-            return self.decrypt_parallel(packets, pool);
+            let effective_work = batch_effective_work(&packets);
+            if pool.should_parallelize(packets.len(), effective_work) {
+                return self.decrypt_parallel(packets, effective_work, pool);
+            }
         }
         let mut write = 0usize;
         for read in 0..packets.len() {
@@ -434,28 +467,18 @@ impl ReceiveSession {
     fn decrypt_parallel(
         &mut self,
         mut packets: Vec<PacketMut>,
+        total_bytes: usize,
         pool: &CryptoPool,
     ) -> Vec<PacketMut> {
-        #[derive(Clone, Copy)]
-        enum SlotState {
-            Reject,
-            Candidate(u64),
-            Opened(u64),
-            AuthFailed,
-        }
-
         const INLINE_STATES: usize = 128;
         let len = packets.len();
-        let mut stack_states = [SlotState::Reject; INLINE_STATES];
-        let mut heap_states: Vec<SlotState> = if len > INLINE_STATES {
-            vec![SlotState::Reject; len]
-        } else {
-            Vec::new()
-        };
-        let states: &mut [SlotState] = if len <= INLINE_STATES {
+        let mut stack_states = [PackedSlotState::REJECT; INLINE_STATES];
+        let states: &mut [PackedSlotState] = if len <= INLINE_STATES {
             &mut stack_states[..len]
         } else {
-            &mut heap_states[..len]
+            self.scratch_states.clear();
+            self.scratch_states.resize(len, PackedSlotState::REJECT);
+            &mut self.scratch_states[..len]
         };
         let mut candidates = 0usize;
 
@@ -463,7 +486,7 @@ impl ReceiveSession {
         for (pkt, slot) in packets.iter_mut().zip(states.iter_mut()) {
             let Ok((header, _)) = TransportDataHeader::try_ref_from_prefix(pkt.as_ref()) else {
                 tracing::debug!("decode as transport packet failed");
-                *slot = SlotState::Reject;
+                *slot = PackedSlotState::REJECT;
                 continue;
             };
 
@@ -473,73 +496,84 @@ impl ReceiveSession {
                     false,
                     "decrypt_in_place given packet with wrong receiver ID"
                 );
-                *slot = SlotState::Reject;
+                *slot = PackedSlotState::REJECT;
                 continue;
             };
 
             let counter: u64 = header.nonce.into();
             if counter >= REJECT_AFTER_MESSAGES {
                 tracing::debug!(counter, "reject packet past REJECT_AFTER_MESSAGES");
-                *slot = SlotState::Reject;
+                *slot = PackedSlotState::REJECT;
                 continue;
             }
             if !self.window.check(counter) {
                 tracing::trace!("reject old/replayed packet");
-                *slot = SlotState::Reject;
+                *slot = PackedSlotState::REJECT;
                 continue;
             }
 
             pkt.truncate_front(size_of::<TransportDataHeader>());
             candidates += 1;
-            *slot = SlotState::Candidate(counter);
+            *slot = PackedSlotState(counter);
         }
 
         // Phase B (parallel): run stateless AEAD open across worker threads on valid candidates.
         let cipher = &self.cipher;
-        if candidates >= PARALLEL_AEAD_THRESHOLD {
-            pool.for_each_zip_mut(&mut packets, states, |_, pkt, state| {
-                if let SlotState::Candidate(counter) = *state {
-                    let nonce = Nonce::from(counter);
+        let candidate_work = if candidates == len {
+            total_bytes
+        } else {
+            total_bytes.saturating_mul(candidates) / len.max(1)
+        };
+        if candidates >= PARALLEL_AEAD_THRESHOLD
+            && pool.should_parallelize(candidates, candidate_work)
+        {
+            pool.for_each_zip_mut_bytes(&mut packets, states, candidate_work, |_, pkt, state| {
+                let raw = state.0;
+                if raw < REJECT_AFTER_MESSAGES {
+                    let nonce = Nonce::from(raw);
                     *state = if cipher.open(nonce.bytes(), pkt).is_ok() {
-                        SlotState::Opened(counter)
+                        PackedSlotState(raw)
                     } else {
-                        SlotState::AuthFailed
+                        PackedSlotState::AUTH_FAILED
                     };
                 }
             });
         } else if candidates > 0 {
             for (pkt, state) in packets.iter_mut().zip(states.iter_mut()) {
-                if let SlotState::Candidate(counter) = *state {
-                    let nonce = Nonce::from(counter);
+                let raw = state.0;
+                if raw < REJECT_AFTER_MESSAGES {
+                    let nonce = Nonce::from(raw);
                     *state = if cipher.open(nonce.bytes(), pkt).is_ok() {
-                        SlotState::Opened(counter)
+                        PackedSlotState(raw)
                     } else {
-                        SlotState::AuthFailed
+                        PackedSlotState::AUTH_FAILED
                     };
+                }
+            }
+        } else {
+            for state in states.iter_mut() {
+                if state.0 < REJECT_AFTER_MESSAGES {
+                    *state = PackedSlotState::UNOPENED;
                 }
             }
         }
 
-        // Phase C (sequential): re-check ReplayWindow (catches intra-batch duplicate counters),
-        // commit accepted counters in original order, compact verified plaintexts, and recycle
-        // any rejected/failed buffers in one batch.
+        // Phase C (sequential): atomically check-and-set ReplayWindow (catches intra-batch
+        // duplicate counters), compact verified plaintexts, and recycle rejected/failed buffers.
         let mut write = 0usize;
         for (read, &state) in states.iter().enumerate() {
-            let keep = match state {
-                SlotState::Opened(counter) => {
-                    if !self.window.check(counter) {
-                        tracing::trace!("reject old/replayed packet");
-                        false
-                    } else {
-                        self.window.set(counter);
-                        true
-                    }
-                }
-                SlotState::AuthFailed => {
-                    tracing::debug!("decryption failed");
+            let keep = if state.0 < REJECT_AFTER_MESSAGES {
+                if !self.window.try_accept(state.0) {
+                    tracing::trace!("reject old/replayed packet");
                     false
+                } else {
+                    true
                 }
-                SlotState::Reject | SlotState::Candidate(_) => false,
+            } else {
+                if state.0 == PackedSlotState::AUTH_FAILED.0 {
+                    tracing::debug!("decryption failed");
+                }
+                false
             };
             if keep {
                 if write != read {
@@ -547,6 +581,9 @@ impl ReceiveSession {
                 }
                 write += 1;
             }
+        }
+        if self.scratch_states.capacity() > MAX_RETAINED_SCRATCH_STATES {
+            self.scratch_states = Vec::new();
         }
         if write < packets.len() {
             ts_packet::pool::recycle_batch(packets.drain(write..));
@@ -599,8 +636,9 @@ impl ReceiveSession {
 
         match self.cipher.open(nonce.bytes(), pkt) {
             Ok(_) => {
-                self.window.set(counter);
-                true
+                let accepted = self.window.try_accept(counter);
+                debug_assert!(accepted, "single-threaded window check just passed");
+                accepted
             }
             Err(e) => {
                 tracing::debug!(err = %e, "decryption failed");
@@ -1164,5 +1202,64 @@ mod tests {
         assert_eq!(kept, 3);
         let bodies: Vec<&[u8]> = pkts[..kept].iter().map(PacketMut::as_ref).collect();
         assert_eq!(bodies, vec![&b"a"[..], &b"b"[..], &b"c"[..]]);
+    }
+
+    #[test]
+    fn oversized_parallel_batch_reuses_scratch_states_and_caps_retained_capacity() {
+        let key: [u8; 32] = [0x3Cu8; 32];
+        let id = SessionId::from(77);
+        let now = Instant::now();
+        let send = TransmitSession::new(key.into(), id, now);
+        let mut recv = ReceiveSession::new(key.into(), id, now);
+
+        // 192 packets (> INLINE_STATES = 128) with mid-batch corrupt tag and intra-batch duplicate.
+        let mut batch1: Vec<PacketMut> = (0..192u32)
+            .map(|i| {
+                let mut p = vec![0x45u8; 1280];
+                p[4..8].copy_from_slice(&i.to_be_bytes());
+                PacketMut::from(p)
+            })
+            .collect();
+        assert_eq!(send.encrypt_slice(&mut batch1), 192);
+        let dup = batch1[17].clone();
+        *batch1[93].as_mut().last_mut().unwrap() ^= 0xAA;
+        batch1.insert(140, dup);
+
+        let out1 = if let Some(pool) = CryptoPool::get() {
+            let work = batch_effective_work(&batch1);
+            recv.decrypt_parallel(batch1, work, pool)
+        } else {
+            recv.decrypt(batch1)
+        };
+        assert_eq!(out1.len(), 191);
+        for (expected_idx, pkt) in (0..192u32).filter(|&i| i != 93).zip(out1.iter()) {
+            let got = u32::from_be_bytes(pkt.as_ref()[4..8].try_into().unwrap());
+            assert_eq!(got, expected_idx);
+        }
+
+        if CryptoPool::get().is_some() {
+            let cap_after_first = recv.scratch_states.capacity();
+            assert!((193..=MAX_RETAINED_SCRATCH_STATES).contains(&cap_after_first));
+            let ptr_after_first = recv.scratch_states.as_ptr();
+
+            // Second 192-packet batch reuses the exact same `scratch_states` backing buffer.
+            let mut batch2: Vec<PacketMut> = (0..192)
+                .map(|_| PacketMut::from(vec![0x45; 1280]))
+                .collect();
+            assert_eq!(send.encrypt_slice(&mut batch2), 192);
+            let work2 = batch_effective_work(&batch2);
+            let out2 = recv.decrypt_parallel(batch2, work2, CryptoPool::get().unwrap());
+            assert_eq!(out2.len(), 192);
+            assert_eq!(recv.scratch_states.as_ptr(), ptr_after_first);
+
+            // Freak batch > MAX_RETAINED_SCRATCH_STATES (512) sheds `scratch_states` after completion.
+            let mut huge: Vec<PacketMut> =
+                (0..540).map(|_| PacketMut::from(vec![0x45; 64])).collect();
+            assert_eq!(send.encrypt_slice(&mut huge), 540);
+            let huge_work = batch_effective_work(&huge);
+            let out_huge = recv.decrypt_parallel(huge, huge_work, CryptoPool::get().unwrap());
+            assert_eq!(out_huge.len(), 540);
+            assert_eq!(recv.scratch_states.capacity(), 0);
+        }
     }
 }

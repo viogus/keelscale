@@ -176,6 +176,7 @@ impl ReplayWindow {
     /// # Panics
     ///
     /// If [`ReplayWindow::check(counter)`] is false.
+    #[allow(dead_code)]
     pub fn set(&mut self, counter: u64) {
         if counter < self.smallest_valid() {
             panic!(
@@ -208,13 +209,45 @@ impl ReplayWindow {
         self.blocks[block_idx] |= bit_mask;
     }
 
+    /// Fused `check` + `set` in a single pass without redundant range or bit-mask recomputation.
+    ///
+    /// Returns `true` and records `counter` if it is fresh and within the acceptable window;
+    /// returns `false` without mutating state if `counter` is too old or already seen.
+    #[inline]
+    pub fn try_accept(&mut self, counter: u64) -> bool {
+        if counter > self.last {
+            let cur_block = self.block_idx_unbounded(self.last);
+            let new_block = self.block_idx_unbounded(counter);
+            let delta = new_block - cur_block;
+            if delta != 0 {
+                if delta >= Self::N_BLOCKS {
+                    self.blocks = [0; Self::N_BLOCKS as usize];
+                } else {
+                    for i in cur_block..new_block {
+                        let idx = (i + 1) & Self::BLOCK_IDX_BITMASK;
+                        self.blocks[idx as usize] = 0;
+                    }
+                }
+            }
+            self.last = counter;
+            let block_idx = (new_block & Self::BLOCK_IDX_BITMASK) as usize;
+            self.blocks[block_idx] |= 1u64 << self.bit_idx(counter);
+            return true;
+        }
+        if counter < self.smallest_valid() {
+            return false;
+        }
+        let (block_idx, bit_mask) = self.block_idx_and_bit_mask(counter);
+        if self.blocks[block_idx] & bit_mask != 0 {
+            return false;
+        }
+        self.blocks[block_idx] |= bit_mask;
+        true
+    }
+
     #[cfg(test)]
     fn check_and_set(&mut self, counter: u64) -> bool {
-        let accept = self.check(counter);
-        if accept {
-            self.set(counter);
-        }
-        accept
+        self.try_accept(counter)
     }
 
     #[cfg(test)]
@@ -390,6 +423,46 @@ mod tests {
         }
         t(&mut w, 0, true);
         t(&mut w, ws + 1, true);
+    }
+
+    #[test]
+    fn try_accept_matches_check_and_set_across_blocks_and_window_edges() {
+        let mut fused = ReplayWindow::default();
+        let mut split = ReplayWindow::default();
+        let ws = ReplayWindow::WINDOW_SIZE;
+        let sequence = [
+            0,
+            0,
+            1,
+            2,
+            63,
+            64,
+            65,
+            63,
+            130,
+            66,
+            66,
+            ws + 50,
+            50,
+            49,
+            50,
+            ws + 50 + ReplayWindow::TOTAL_BITS + 7,
+            ws + 50,
+            ws + 50 + ReplayWindow::TOTAL_BITS + 6,
+            ws + 50 + ReplayWindow::TOTAL_BITS + 6,
+        ];
+        for c in sequence {
+            let a = fused.try_accept(c);
+            let b = if split.check(c) {
+                split.set(c);
+                true
+            } else {
+                false
+            };
+            assert_eq!(a, b, "mismatch at counter {c}");
+            assert_eq!(fused.last, split.last);
+            assert_eq!(fused.blocks, split.blocks);
+        }
     }
 
     proptest::proptest! {

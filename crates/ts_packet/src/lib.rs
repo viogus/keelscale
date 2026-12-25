@@ -360,9 +360,21 @@ impl PacketMut {
 
     /// Prepends the given bytes to this [`PacketMut`]. The underlying buffer is resized if it
     /// does not have enough capacity.
+    #[inline]
     pub fn extend_front_from_slice(&mut self, slice: &[u8]) {
-        self.grow_front(slice.len());
-        self.as_mut()[..slice.len()].copy_from_slice(slice);
+        let len = slice.len();
+        if len <= self.headroom {
+            self.headroom -= len;
+            self.contents[self.headroom..self.headroom + len].copy_from_slice(slice);
+            return;
+        }
+        let shift = len - self.headroom;
+        let active_len = self.len();
+        self.contents.resize(self.contents.len() + shift, 0);
+        self.contents
+            .copy_within(self.headroom..self.headroom + active_len, len);
+        self.headroom = 0;
+        self.contents[..len].copy_from_slice(slice);
     }
 
     /// Returns a reference to an element or subslice depending on the type of index.

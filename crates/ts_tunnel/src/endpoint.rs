@@ -190,9 +190,9 @@ impl SessionState {
         if let SessionState::Active { send, .. } = self
             && !send.expired(Instant::now())
         {
-            let mut packet = vec![PacketMut::new(0)];
-            if send.encrypt_slice(&mut packet) == 1 {
-                packet.pop()
+            let mut pkt = ts_packet::pool::acquire_with_headroom_from_slice(16, &[], 16);
+            if send.encrypt_slice(core::slice::from_mut(&mut pkt)) == 1 {
+                Some(pkt)
             } else {
                 None
             }
@@ -214,9 +214,9 @@ impl SessionState {
         if let SessionState::Active { send, .. } = self
             && !send.expired(Instant::now())
         {
-            let mut packet = vec![PacketMut::from(msg)];
-            if send.encrypt_slice(&mut packet) == 1 {
-                packet.pop()
+            let mut pkt = ts_packet::pool::acquire_with_headroom_from_slice(16, msg, 32);
+            if send.encrypt_slice(core::slice::from_mut(&mut pkt)) == 1 {
+                Some(pkt)
             } else {
                 None
             }
