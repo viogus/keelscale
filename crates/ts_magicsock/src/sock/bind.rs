@@ -228,6 +228,12 @@ impl PathTable {
         self.pending_udp_rx_count > 0
     }
 
+    pub(super) fn has_any_unanswered_direct_tx(&self) -> bool {
+        self.by_active
+            .values()
+            .any(PeerPaths::has_unanswered_direct_tx)
+    }
+
     pub(super) fn set_pending_udp_rx_count(&mut self, count: usize) {
         self.pending_udp_rx_count = count;
     }

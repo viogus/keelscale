@@ -460,6 +460,9 @@ pub(crate) struct RelayPaths {
     /// `(server_disco, vni)` of the currently elected winning `RelayPath` for `peer`, applying
     /// [`RELAY_SWITCH_HYSTERESIS_MS`] anti-flap hysteresis across close 2-hop races.
     incumbent_slot: HashMap<DiscoPublicKey, RelaySlotKey>,
+    /// Peers whose relay leg was usable on the last check, so `Some -> None` trust expiry wakes
+    /// `path_confirmed_notify` without waiting for `RouteUpdater`'s 2s polling tick.
+    had_usable_peers: std::collections::HashSet<DiscoPublicKey>,
 }
 
 /// Address trust tier for pre-AEAD UDP/Geneve Disco rate-limiting (`post-35f8b10` Slice 2).
@@ -1040,6 +1043,9 @@ impl RelayPaths {
                 }
             }
         }
+        if self.had_usable_peers.remove(previous) {
+            self.had_usable_peers.insert(*current);
+        }
         if let Some(inc) = self.incumbent_slot.remove(previous)
             && moved_keys.contains(&inc)
         {
@@ -1191,12 +1197,36 @@ impl RelayPaths {
         self.by_peer.clear();
         self.by_addr_vni.clear();
         self.incumbent_slot.clear();
+        self.had_usable_peers.clear();
+    }
+
+    /// Record that `peer` currently holds a confirmed, usable relay leg.
+    pub(crate) fn mark_usable(&mut self, peer: DiscoPublicKey) {
+        self.had_usable_peers.insert(peer);
+    }
+
+    /// Reconcile `had_usable_peers` against `best_usable(peer, now)` and return `true` if any
+    /// peer's usable relay leg transitioned from `Some` to `None`.
+    pub(crate) fn take_lapsed_usable(&mut self, now: Instant) -> bool {
+        let now_usable: std::collections::HashSet<DiscoPublicKey> = self
+            .by_peer
+            .keys()
+            .copied()
+            .filter(|peer| self.best_usable(peer, now).is_some())
+            .collect();
+        let lapsed = self
+            .had_usable_peers
+            .iter()
+            .any(|peer| !now_usable.contains(peer));
+        self.had_usable_peers = now_usable;
+        lapsed
     }
 
     /// Drop a peer's relay paths entirely (it left the netmap, or the caller is tearing it down).
     pub(crate) fn remove(&mut self, peer: &DiscoPublicKey) {
         self.forget_addrs(peer);
         self.incumbent_slot.remove(peer);
+        self.had_usable_peers.remove(peer);
         self.by_peer.remove(peer);
     }
 
@@ -1285,6 +1315,7 @@ impl RelayPaths {
         self.by_peer.clear();
         self.by_addr_vni.clear();
         self.incumbent_slot.clear();
+        self.had_usable_peers.clear();
     }
 
     /// Every peer key currently tracked in `by_peer`.

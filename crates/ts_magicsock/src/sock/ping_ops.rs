@@ -68,12 +68,16 @@ impl MagicSock {
             // Snapshot the work to do without holding the lock across awaits.
             let mut to_ping: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)> =
                 Vec::new();
+            let mut any_trust_lapsed = false;
             {
                 let mut paths = lock(&self.paths);
                 let mut expired_pending = false;
                 for (&peer, pp) in paths.iter_mut() {
                     if pp.expire_pending_udp_rx(now) {
                         expired_pending = true;
+                    }
+                    if pp.take_trust_lapsed(now) {
+                        any_trust_lapsed = true;
                     }
                     pp.prune_expired_pings(now);
                     // Apply Go's cadence gates (heartbeat only while active, 5s discovery floor on
@@ -91,6 +95,14 @@ impl MagicSock {
                         self.has_pending_udp_rx.store(false, Ordering::Release);
                     }
                 }
+                if !paths.has_any_unanswered_direct_tx() {
+                    self.has_unanswered_direct_tx
+                        .store(false, Ordering::Release);
+                }
+            }
+            if any_trust_lapsed {
+                self.path_confirmed_notify.notify_one();
+                self.relay_standby_notify.notify_one();
             }
             self.emit_disco_pings(to_ping).await?
         } else {
@@ -100,6 +112,82 @@ impl MagicSock {
         // back to DERP exactly like a direct one.
         let relayed = self.send_relay_pings_at(now).await?;
         Ok(direct + relayed)
+    }
+
+    /// Drive RTT-adaptive rapid blackhole probing across peers with unanswered outbound direct-UDP
+    /// traffic as of `now`, returning the next wake deadline (`None` when all peers are idle or
+    /// healthy so the pinger sleeps with zero extra timer wakeups).
+    pub async fn drive_fast_failover_at(&self, now: Instant) -> Result<Option<Duration>, Error> {
+        if self.only_tcp_443() || !self.path_policy().allows_direct() {
+            self.has_unanswered_direct_tx
+                .store(false, Ordering::Release);
+            return Ok(None);
+        }
+        if !self.has_unanswered_direct_tx.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+
+        let mut to_ping: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)> =
+            Vec::new();
+        let mut next_wait: Option<Duration> = None;
+        let mut any_expired = false;
+        let mut any_degraded = false;
+        {
+            let mut paths = lock(&self.paths);
+            let mut any_armed = false;
+            for (&peer, pp) in paths.iter_mut() {
+                if !pp.has_unanswered_direct_tx() {
+                    continue;
+                }
+                match pp.step_fast_failover(now) {
+                    crate::path::FastFailoverAction::Idle => {}
+                    crate::path::FastFailoverAction::Wait(wait) => {
+                        any_armed = true;
+                        next_wait = Some(next_wait.map_or(wait, |cur| cur.min(wait)));
+                    }
+                    crate::path::FastFailoverAction::Probe {
+                        best,
+                        next_wait: wait,
+                        became_degraded,
+                    } => {
+                        any_armed = true;
+                        any_degraded |= became_degraded;
+                        next_wait = Some(next_wait.map_or(wait, |cur| cur.min(wait)));
+                        let local_ip = pp.candidate_local_ip(best);
+                        let tx_id = disco::random_tx_id();
+                        pp.note_fast_probe_sent(tx_id, best, now);
+                        to_ping.push((peer, best, local_ip, tx_id));
+                    }
+                    crate::path::FastFailoverAction::ExpiredBest { discovery_addrs } => {
+                        any_expired = true;
+                        any_degraded = true;
+                        Self::queue_candidate_pings(
+                            peer,
+                            None,
+                            pp,
+                            discovery_addrs,
+                            now,
+                            &mut to_ping,
+                        );
+                    }
+                }
+            }
+            if !any_armed {
+                self.has_unanswered_direct_tx
+                    .store(false, Ordering::Release);
+            }
+        }
+
+        if any_expired {
+            self.path_confirmed_notify.notify_one();
+        }
+        if any_degraded {
+            self.relay_standby_notify.notify_one();
+        }
+        if !to_ping.is_empty() {
+            self.emit_disco_pings(to_ping).await?;
+        }
+        Ok(next_wait)
     }
 
     #[inline]
@@ -533,10 +621,21 @@ impl MagicSock {
         }
     }
 
-    /// Notifier signalled whenever a solicited disco pong transitions a peer's confirmed direct
-    /// path from `None` to `Some`.
+    /// Notifier signalled whenever a peer's confirmed UDP path transitions (`None <-> Some`), so
+    /// `RouteUpdater` can promote or demote that peer immediately without waiting up to 2s.
     pub fn path_confirmed_notify(&self) -> Arc<Notify> {
         self.path_confirmed_notify.clone()
+    }
+
+    /// Notifier signalled when outbound direct-UDP traffic arms rapid blackhole probing.
+    pub fn fast_failover_notify(&self) -> Arc<Notify> {
+        self.fast_failover_notify.clone()
+    }
+
+    /// Notifier signalled when rapid blackhole probing detects direct-path degradation or expiry
+    /// so `run_relay_allocator` can allocate a standby `PeerRelay` immediately.
+    pub fn relay_standby_notify(&self) -> Arc<Notify> {
+        self.relay_standby_notify.clone()
     }
 
     /// The candidate endpoint addresses currently known for a peer (learned and/or

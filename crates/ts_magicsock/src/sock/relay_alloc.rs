@@ -332,11 +332,17 @@ impl MagicSock {
             let mut paths = lock(&self.paths);
             paths.invalidate_all_best();
             self.has_pending_udp_rx.store(false, Ordering::Release);
+            self.has_unanswered_direct_tx
+                .store(false, Ordering::Release);
         } else if !prev.allows_direct() {
             let mut paths = lock(&self.paths);
             for pp in paths.values_mut() {
                 pp.reset_ping_floors();
             }
+        }
+        if prev != policy {
+            self.path_confirmed_notify.notify_one();
+            self.relay_standby_notify.notify_one();
         }
     }
 
@@ -417,12 +423,33 @@ impl MagicSock {
     /// Select which confirmed UDP leg (`Direct` vs `PeerRelay`) should carry WireGuard packets for
     /// `peer` as of `now`, updating anti-flap hysteresis state.
     pub fn select_udp_leg(&self, peer: &DiscoPublicKey, now: Instant) -> Option<SelectedUdpLeg> {
+        self.select_udp_leg_inner(peer, now, false)
+    }
+
+    /// Outbound WireGuard send variant of [`select_udp_leg`](Self::select_udp_leg): arms rapid
+    /// blackhole monitoring on the leading edge when a direct path is chosen while no recent
+    /// inbound direct packet was seen (`0` extra locks in steady-state bidirectional traffic).
+    pub(super) fn select_udp_leg_for_send(
+        &self,
+        peer: &DiscoPublicKey,
+        now: Instant,
+    ) -> Option<SelectedUdpLeg> {
+        self.select_udp_leg_inner(peer, now, true)
+    }
+
+    fn select_udp_leg_inner(
+        &self,
+        peer: &DiscoPublicKey,
+        now: Instant,
+        mark_tx: bool,
+    ) -> Option<SelectedUdpLeg> {
         let policy = self.path_policy();
         if self.only_tcp_443() {
             return None;
         }
         let relay_cost_override = self.relay_cost_permille();
 
+        let mut needs_tx_arm = false;
         let direct_snap: Option<(SocketAddr, Option<IpAddr>, bool, ProbeQuality)> =
             if policy.allows_direct() {
                 let paths = lock(&self.paths);
@@ -430,6 +457,13 @@ impl MagicSock {
                     let (addr, local_ip) = pp.best_addr_and_local_ip(now)?;
                     let allow_gso = !pp.candidate_gso_disabled(addr);
                     let quality = pp.best_quality(now).unwrap_or_default();
+                    if mark_tx
+                        && !pp.is_heartbeat_disabled()
+                        && !pp.has_unanswered_direct_tx()
+                        && !pp.is_direct_rx_fresh(now)
+                    {
+                        needs_tx_arm = true;
+                    }
                     Some((addr, local_ip, allow_gso, quality))
                 })
             } else {
@@ -471,6 +505,15 @@ impl MagicSock {
         match chosen? {
             ActiveUdpLeg::Direct => {
                 let (addr, local_ip, allow_gso, _) = direct_snap?;
+                if needs_tx_arm {
+                    let armed = lock(&self.paths)
+                        .get_mut(peer)
+                        .is_some_and(|pp| pp.note_direct_tx(now));
+                    if armed {
+                        self.has_unanswered_direct_tx.store(true, Ordering::Release);
+                        self.fast_failover_notify.notify_one();
+                    }
+                }
                 Some(SelectedUdpLeg::Direct {
                     addr,
                     local_ip,
@@ -545,7 +588,7 @@ impl MagicSock {
         if self.only_tcp_443() {
             return false;
         }
-        self.peek_udp_leg(peer, Instant::now()).is_some()
+        self.peek_udp_leg(peer, Self::clock_now()).is_some()
     }
 
     /// Live summary of `peer`'s active UDP leg (`Direct` or `PeerRelay`), including EWMA RTT,

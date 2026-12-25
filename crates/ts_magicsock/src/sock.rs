@@ -304,6 +304,17 @@ pub struct MagicSock {
     /// Fast-path flag indicating at least one peer has an unconfirmed `pending_udp_rx` entry, so
     /// post-AEAD confirmation skips locking `self.paths` in steady state.
     has_pending_udp_rx: AtomicBool,
+    /// Monotonic socket creation baseline used to pack 40-bit millisecond stamps into
+    /// [`direct_rx_slots`](Self::direct_rx_slots).
+    created_at: Instant,
+    /// Lock-free 64-set × 2-way cache (`1 KiB`) throttling `PeerPaths::note_direct_rx` updates to
+    /// [`crate::path::DIRECT_RX_STAMP_THROTTLE`] (`50ms`) during steady-state bidirectional
+    /// WireGuard traffic (`0` `paths` mutex acquisitions for 49.99ms out of every 50ms).
+    direct_rx_slots: Box<[[std::sync::atomic::AtomicU64; 2]; 64]>,
+    /// Fast-path flag indicating at least one peer has armed `unanswered_direct_tx_since`, so the
+    /// very first inbound authenticated packet disarms it immediately without waiting for the 50ms
+    /// throttle window.
+    has_unanswered_direct_tx: AtomicBool,
     /// Whether control has told this node that its network tolerates nothing but TCP on port 443
     /// (the `only-tcp-443` node attribute on the **self** node, Go magicsock's `Conn.onlyTCP443`).
     ///
@@ -327,8 +338,15 @@ pub struct MagicSock {
     /// `paths`/`addr_to_disco`/`reflexive`/`stun_in_flight` — never nested with them.
     ping_waiters: Arc<Mutex<PingWaiterMap>>,
     /// Woken whenever a solicited disco pong transitions a peer's `best_addr` from `None` to
-    /// `Some`, so the route updater can promote that peer immediately without waiting up to 2s.
+    /// `Some` (or a confirmed UDP path expires/invalidates `Some` to `None`), so the route updater
+    /// promotes or demotes that peer immediately without waiting up to 2s.
     path_confirmed_notify: Arc<Notify>,
+    /// Woken on the leading edge when an outbound direct-UDP send arms rapid blackhole monitoring.
+    fast_failover_notify: Arc<Notify>,
+    /// Woken when rapid blackhole probing marks an active direct path degraded or expired so
+    /// `run_relay_allocator` starts standby `PeerRelay` allocation immediately instead of waiting
+    /// up to 2s for `RELAY_ALLOC_TICK`.
+    relay_standby_notify: Arc<Notify>,
     /// Per-peer **peer-relay** paths: a relay `addr:port` + VNI that a `CallMeMaybeVia` advertised
     /// and the bind handshake confirmed. See [`crate::relay`].
     ///
@@ -489,7 +507,7 @@ impl MagicSock {
         let sock_tx = tokio::sync::watch::Sender::new(Some(Arc::new(sock)));
         let rebound = sock_tx.subscribe();
         let initial_gen = (rand::rng().next_u32() & 0x00FF_FFFF).max(1);
-        let now_init = Instant::now();
+        let now_init = Self::clock_now();
         let our_disco_pub = our_disco.public_key();
         let our_disco_cofactor_id = ts_keys::x25519_cofactor_id(&our_disco_pub.to_bytes());
         let ms = Self {
@@ -538,9 +556,19 @@ impl MagicSock {
             symmetric_nat: AtomicBool::new(false),
             silent_disco: AtomicBool::new(false),
             has_pending_udp_rx: AtomicBool::new(false),
+            created_at: now_init,
+            direct_rx_slots: Box::new(core::array::from_fn(|_| {
+                [
+                    std::sync::atomic::AtomicU64::new(0),
+                    std::sync::atomic::AtomicU64::new(0),
+                ]
+            })),
+            has_unanswered_direct_tx: AtomicBool::new(false),
             only_tcp_443: AtomicBool::new(false),
             ping_waiters: Default::default(),
             path_confirmed_notify: Arc::new(Notify::new()),
+            fast_failover_notify: Arc::new(Notify::new()),
+            relay_standby_notify: Arc::new(Notify::new()),
             relay_paths: Default::default(),
             recent_ping_txids: Default::default(),
             recent_disco_nonces: Default::default(),
@@ -1599,6 +1627,86 @@ impl MagicSock {
         self.silent_disco.load(Ordering::Relaxed)
     }
 
+    /// Monotonic clock aligned with `tokio::time` so `tokio::time::pause()` deterministic tests
+    /// and production runtime share the exact same time base (`std::time::Instant::now()` when
+    /// unpaused).
+    #[inline]
+    pub(super) fn clock_now() -> Instant {
+        tokio::time::Instant::now().into_std()
+    }
+
+    #[inline]
+    fn note_authenticated_direct_rx(
+        &self,
+        peer: &DiscoPublicKey,
+        confirmed_src: SocketAddr,
+        confirmed_local_ip: Option<IpAddr>,
+        now: Instant,
+    ) {
+        const MS40_MASK: u64 = (1u64 << 40) - 1;
+        let throttle_ms = crate::path::DIRECT_RX_STAMP_THROTTLE.as_millis() as u64;
+        let b = peer.to_bytes();
+        let idx = (u16::from_le_bytes([b[0], b[1]]) as usize) & 63;
+        let tag24 = (u64::from(u32::from_le_bytes([b[2], b[3], b[4], 0]))) | 1;
+        let now_ms40 = ((now.saturating_duration_since(self.created_at).as_millis() as u64)
+            .saturating_add(1))
+            & MS40_MASK;
+        let now_ms40 = now_ms40.max(1);
+        let urgent = self.has_unanswered_direct_tx.load(Ordering::Acquire);
+        let set = &self.direct_rx_slots[idx];
+        let w0 = set[0].load(Ordering::Relaxed);
+        let w1 = set[1].load(Ordering::Relaxed);
+        if !urgent {
+            if (w0 >> 40) == tag24 && now_ms40.saturating_sub(w0 & MS40_MASK) < throttle_ms {
+                return;
+            }
+            if (w1 >> 40) == tag24 && now_ms40.saturating_sub(w1 & MS40_MASK) < throttle_ms {
+                return;
+            }
+        }
+
+        let canon_clip = confirmed_local_ip.map(|ip| ip.to_canonical());
+        let mut stamped = false;
+        let mut clear_urgent = false;
+        {
+            let mut paths = lock(&self.paths);
+            if let Some(pp) = paths.get_mut(peer)
+                && pp.stored_best() == Some(confirmed_src)
+            {
+                let lip_ok = match (pp.candidate_local_ip(confirmed_src), canon_clip) {
+                    (Some(cand_lip), Some(clip)) => cand_lip.to_canonical() == clip,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                };
+                if lip_ok {
+                    let was_armed = pp.has_unanswered_direct_tx();
+                    pp.note_direct_rx(now);
+                    stamped = true;
+                    if was_armed && !paths.has_any_unanswered_direct_tx() {
+                        clear_urgent = true;
+                    }
+                }
+            }
+        }
+        if clear_urgent {
+            self.has_unanswered_direct_tx
+                .store(false, Ordering::Release);
+        }
+        if stamped {
+            let packed = (tag24 << 40) | now_ms40;
+            let target_way = if (w0 >> 40) == tag24 {
+                0
+            } else if (w1 >> 40) == tag24 {
+                1
+            } else if (w0 & MS40_MASK) <= (w1 & MS40_MASK) {
+                0
+            } else {
+                1
+            };
+            set[target_way].store(packed, Ordering::Relaxed);
+        }
+    }
+
     /// Confirm a previously recorded pending UDP receive after WireGuard AEAD verifies a direct
     /// UDP packet from `(confirmed_src, confirmed_local_ip)` (`Dual 2A H-02`, `Dual 2A #3`).
     pub fn confirm_authenticated_udp_rx(
@@ -1611,16 +1719,19 @@ impl MagicSock {
             return;
         }
         let confirmed_src = canonical_socket_addr(confirmed_src);
-        let now = Instant::now();
+        let now = Self::clock_now();
         let mut fresh_confirm = false;
+        let mut newly_retrusted = false;
         if self.silent_disco.load(Ordering::Relaxed)
             && self.has_pending_udp_rx.load(Ordering::Acquire)
         {
             let mut paths = lock(&self.paths);
             if let Some(pp) = paths.get_mut(peer) {
                 let had_before = pp.has_pending_udp_rx();
+                let was_trusted = pp.best_addr(now).is_some();
                 fresh_confirm =
                     pp.confirm_pending_udp_rx_with_local_ip(confirmed_src, confirmed_local_ip, now);
+                newly_retrusted = !was_trusted && fresh_confirm && pp.best_addr(now).is_some();
                 let has_after = pp.has_pending_udp_rx();
                 paths.note_pending_udp_rx_delta(had_before, has_after);
                 if had_before && !has_after && !paths.has_any_pending_udp_rx() {
@@ -1628,6 +1739,10 @@ impl MagicSock {
                 }
             }
         }
+        if newly_retrusted {
+            self.path_confirmed_notify.notify_one();
+        }
+        self.note_authenticated_direct_rx(peer, confirmed_src, confirmed_local_ip, now);
         if lock(&self.addr_to_disco).get(&confirmed_src).copied() != Some(*peer) {
             let _owners = lock(&self.endpoint_owners);
             let existing = lock(&self.addr_to_disco).get(&confirmed_src).copied();
@@ -2004,18 +2119,26 @@ impl MagicSock {
 
         if eps.is_empty() {
             let _owners = lock(&self.endpoint_owners);
+            let now = Self::clock_now();
+            let mut dropped_trusted = false;
             let (removed, inserted_path) = {
                 let mut paths = lock(&self.paths);
                 let removed = if !paths.contains_key(&peer) {
                     Vec::new()
                 } else {
                     let pp = self.peer_paths_entry(&mut paths, peer);
+                    let was_trusted = pp.best_addr(now).is_some();
                     let had_before = pp.has_pending_udp_rx();
                     let rem = pp.reconcile_netmap_candidates(std::iter::empty());
+                    dropped_trusted = was_trusted && pp.best_addr(now).is_none();
                     let has_after = pp.has_pending_udp_rx();
                     paths.note_pending_udp_rx_delta(had_before, has_after);
                     if had_before && !has_after && !paths.has_any_pending_udp_rx() {
                         self.has_pending_udp_rx.store(false, Ordering::Release);
+                    }
+                    if !paths.has_any_unanswered_direct_tx() {
+                        self.has_unanswered_direct_tx
+                            .store(false, Ordering::Release);
                     }
                     rem
                 };
@@ -2023,6 +2146,9 @@ impl MagicSock {
                 let inserted = paths.contains_key(&peer);
                 (removed, inserted)
             };
+            if dropped_trusted {
+                self.path_confirmed_notify.notify_one();
+            }
             if inserted_path {
                 self.record_path_cofactor(peer);
             }
@@ -2051,16 +2177,22 @@ impl MagicSock {
         }
 
         let _owners = lock(&self.endpoint_owners);
-        let (removed, inserted_path, verified_other_claims) = {
-            let now = Instant::now();
+        let (removed, inserted_path, verified_other_claims, dropped_trusted) = {
+            let now = Self::clock_now();
             let mut paths = lock(&self.paths);
             let pp = self.peer_paths_entry(&mut paths, peer);
+            let was_trusted = pp.best_addr(now).is_some();
             let had_before = pp.has_pending_udp_rx();
             let rem = pp.reconcile_netmap_candidates(eps.iter().copied());
+            let dropped = was_trusted && pp.best_addr(now).is_none();
             let has_after = pp.has_pending_udp_rx();
             paths.note_pending_udp_rx_delta(had_before, has_after);
             if had_before && !has_after && !paths.has_any_pending_udp_rx() {
                 self.has_pending_udp_rx.store(false, Ordering::Release);
+            }
+            if !paths.has_any_unanswered_direct_tx() {
+                self.has_unanswered_direct_tx
+                    .store(false, Ordering::Release);
             }
             paths.sync_peer_candidates(peer);
             // Only block an unclaimed `set_netmap_endpoints` claim if another peer has a
@@ -2082,8 +2214,11 @@ impl MagicSock {
                 })
                 .collect();
             let inserted = paths.contains_key(&peer);
-            (rem, inserted, verified_claims)
+            (rem, inserted, verified_claims, dropped)
         };
+        if dropped_trusted {
+            self.path_confirmed_notify.notify_one();
+        }
         let a2d_other_owners: Vec<(SocketAddr, DiscoPublicKey)> = {
             let a2d = lock(&self.addr_to_disco);
             eps.iter()
@@ -2283,23 +2418,26 @@ impl MagicSock {
 
         let _owners = lock(&self.endpoint_owners);
         // Locked disjointly, never nested (as in `rebind`).
+        let mut dropped_trusted = false;
         let (moved, needs_probe, evicted_from_target) = {
+            let now = Self::clock_now();
             let mut paths = lock(&self.paths);
-            match paths.remove_active(previous) {
+            let res = match paths.remove_active(previous) {
                 Some(mut state) if !paths.contains_key(current) => {
-                    let keep_confirmed = state.confirmed_by() == Some(*current)
-                        && state.best_addr(Instant::now()).is_some();
+                    let was_trusted = state.best_addr(now).is_some();
+                    let keep_confirmed = state.confirmed_by() == Some(*current) && was_trusted;
                     if !keep_confirmed {
                         state.invalidate_disco_path();
+                        dropped_trusted = was_trusted;
                     }
                     state.set_inactive_disco(None);
                     paths.insert_active(*current, state);
                     (true, !keep_confirmed, Vec::new())
                 }
                 Some(mut prev_state) => {
-                    let now = Instant::now();
-                    let prev_confirmed_by_current = prev_state.confirmed_by() == Some(*current)
-                        && prev_state.best_addr(now).is_some();
+                    let was_prev_trusted = prev_state.best_addr(now).is_some();
+                    let prev_confirmed_by_current =
+                        prev_state.confirmed_by() == Some(*current) && was_prev_trusted;
                     let cur_unconfirmed = paths
                         .get(current)
                         .is_some_and(|pp| pp.best_addr(now).is_none());
@@ -2314,6 +2452,7 @@ impl MagicSock {
                         (true, false, evicted)
                     } else {
                         prev_state.invalidate_disco_path();
+                        dropped_trusted = was_prev_trusted && cur_unconfirmed;
                         let evicted = if let Some(cur_pp) = paths.get_mut(current) {
                             cur_pp.merge_candidates_preserving_source(&prev_state, now)
                         } else {
@@ -2332,8 +2471,16 @@ impl MagicSock {
                     }
                 }
                 None => (false, false, Vec::new()),
+            };
+            if !paths.has_any_unanswered_direct_tx() {
+                self.has_unanswered_direct_tx
+                    .store(false, Ordering::Release);
             }
+            res
         };
+        if dropped_trusted {
+            self.path_confirmed_notify.notify_one();
+        }
         self.record_path_cofactor(*current);
         self.migrate_disco_relay_state(previous, current);
         let evicted_set: std::collections::HashSet<SocketAddr> =

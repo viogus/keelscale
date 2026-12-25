@@ -371,6 +371,7 @@ pub(super) async fn run_relay_allocator(
     let mut interval = tokio::time::interval(RELAY_ALLOC_TICK);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let via_notify = sock.via_ready_notify();
+    let standby_notify = sock.relay_standby_notify();
     let mut attempts_by_target: HashMap<DiscoPublicKey, usize> = HashMap::new();
     let mut tick_count: u64 = 0;
 
@@ -388,6 +389,21 @@ pub(super) async fn run_relay_allocator(
                 if live_self_node_seen.load(std::sync::atomic::Ordering::Acquire) {
                     flush_via_announcements(&sock, &relay).await;
                 }
+            }
+            _ = standby_notify.notified() => {
+                if !live_self_node_seen.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
+                flush_via_announcements(&sock, &relay).await;
+                drive_relay_alloc_round(
+                    &sock,
+                    &peer_db,
+                    &self_node,
+                    &cap_grants_rx,
+                    &relay,
+                    &mut attempts_by_target,
+                )
+                .await;
             }
             _ = interval.tick() => {
                 if !live_self_node_seen.load(std::sync::atomic::Ordering::Acquire) {

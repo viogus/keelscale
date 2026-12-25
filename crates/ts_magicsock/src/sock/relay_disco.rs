@@ -621,6 +621,7 @@ impl MagicSock {
         // refresh pong for as long as the path lives, so accumulating would let one peer's relay
         // grow the attribution map without bound by varying its source port.
         relay.set_confirmed_addrs(path_owner, server_disco, [addr, from], vni);
+        relay.mark_usable(path_owner);
         drop(relay);
         m.peer_relay_bound.inc();
         if !had_usable {
@@ -739,11 +740,16 @@ impl MagicSock {
         if self.only_tcp_443() {
             return Ok(0);
         }
-        let candidates = {
+        let (candidates, relay_lapsed) = {
             let mut relay = lock(&self.relay_paths);
             relay.prune_stale_slots(now);
-            relay.wanting_ping(now, RELAY_REFRESH_LEAD)
+            let lapsed = relay.take_lapsed_usable(now);
+            (relay.wanting_ping(now, RELAY_REFRESH_LEAD), lapsed)
         };
+        if relay_lapsed {
+            self.path_confirmed_notify.notify_one();
+            self.relay_standby_notify.notify_one();
+        }
         let mut due = Vec::with_capacity(candidates.len());
         for (peer, srv, addr, vni, is_confirmed) in candidates {
             if !is_confirmed || self.is_peer_active(&peer, now) {
@@ -804,7 +810,16 @@ impl MagicSock {
 
     /// Forget `peer`\'s relay path (it left the netmap, or the caller is tearing it down).
     pub fn forget_relay_path(&self, peer: &DiscoPublicKey) {
-        lock(&self.relay_paths).remove(peer);
+        let now = Self::clock_now();
+        let had_usable = {
+            let mut relay = lock(&self.relay_paths);
+            let had = relay.best_usable(peer, now).is_some();
+            relay.remove(peer);
+            had
+        };
+        if had_usable {
+            self.path_confirmed_notify.notify_one();
+        }
     }
 
     /// The one place the peer-relay leg writes to the socket.
@@ -1694,18 +1709,34 @@ impl MagicSock {
                     m.disco_ping_recv_rejected.inc();
                     return Ok(());
                 };
-                if let Some(ip) = local_ip {
+                {
+                    let ping_now = Self::clock_now();
+                    let mut clear_urgent = false;
                     let mut paths = lock(&self.paths);
                     if let Some(pp) = paths.get_mut(&path_owner) {
-                        // Do not let an unbest/cross-interface Ping clobber a trusted best path's
-                        // validated `local_ip` (prevents sticky RFC1918 LAN IP poisoning on WAN).
-                        let protect_best = pp.best_addr(Instant::now()) == Some(canon_from)
-                            && pp
-                                .candidate_local_ip(canon_from)
-                                .is_some_and(|cur| cur != ip.to_canonical());
-                        if !protect_best {
-                            pp.set_candidate_local_ip(canon_from, Some(ip));
+                        if let Some(ip) = local_ip {
+                            // Do not let an unbest/cross-interface Ping clobber a trusted best path's
+                            // validated `local_ip` (prevents sticky RFC1918 LAN IP poisoning on WAN).
+                            let protect_best = pp.best_addr(ping_now) == Some(canon_from)
+                                && pp
+                                    .candidate_local_ip(canon_from)
+                                    .is_some_and(|cur| cur != ip.to_canonical());
+                            if !protect_best {
+                                pp.set_candidate_local_ip(canon_from, Some(ip));
+                            }
                         }
+                        if pp.stored_best() == Some(canon_from) {
+                            let was_armed = pp.has_unanswered_direct_tx();
+                            pp.note_direct_rx(ping_now);
+                            if was_armed && !paths.has_any_unanswered_direct_tx() {
+                                clear_urgent = true;
+                            }
+                        }
+                    }
+                    drop(paths);
+                    if clear_urgent {
+                        self.has_unanswered_direct_tx
+                            .store(false, Ordering::Release);
                     }
                 }
                 if contested && self.allow_derp_peer_signal(path_owner, 5) {
@@ -1785,22 +1816,27 @@ impl MagicSock {
                 }
                 let local_ip = self.sanitize_local_ip(local_ip);
                 let (latency, newly_confirmed, confirmed_target) = {
-                    let now = Instant::now();
+                    let now = Self::clock_now();
+                    let mut clear_urgent = false;
                     let mut paths = lock(&self.paths);
                     let direct_hit = if let Some(pp) = paths.get_mut(&sender) {
                         let target = pp.in_flight_target(&tx_id);
                         let had_best = pp.best_addr(now).is_some();
+                        let was_armed = pp.has_unanswered_direct_tx();
                         let res = pp
                             .note_pong_from_with_local_ip(tx_id, from, local_ip, now, sender)
                             .map(|rtt| (rtt, !had_best, target.map(|t| (sender, t))));
                         if res.is_some() {
+                            if was_armed && !paths.has_any_unanswered_direct_tx() {
+                                clear_urgent = true;
+                            }
                             paths.sync_peer_candidates(sender);
                         }
                         res
                     } else {
                         None
                     };
-                    match direct_hit {
+                    let out = match direct_hit {
                         Some((rtt, newly, tgt)) => (Some(rtt), newly, tgt),
                         // Also check entries carrying `sender` in their inactive slot: before a
                         // promoted key moves `PeerPaths`, outbound probes to `inactive_disco`
@@ -1810,22 +1846,38 @@ impl MagicSock {
                                 |(active, pp)| {
                                     let target = pp.in_flight_target(&tx_id);
                                     let had_best = pp.best_addr(now).is_some();
+                                    let was_armed = pp.has_unanswered_direct_tx();
                                     pp.note_pong_from_with_local_ip(
                                         tx_id, from, local_ip, now, sender,
                                     )
                                     .map(|rtt| {
-                                        (active, Some(rtt), !had_best, target.map(|t| (active, t)))
+                                        (
+                                            active,
+                                            was_armed,
+                                            Some(rtt),
+                                            !had_best,
+                                            target.map(|t| (active, t)),
+                                        )
                                     })
                                 },
                             );
-                            if let Some((active, rtt, newly, tgt)) = res {
+                            if let Some((active, was_armed, rtt, newly, tgt)) = res {
+                                if was_armed && !paths.has_any_unanswered_direct_tx() {
+                                    clear_urgent = true;
+                                }
                                 paths.sync_peer_candidates(active);
                                 (rtt, newly, tgt)
                             } else {
                                 (None, false, None)
                             }
                         }
+                    };
+                    drop(paths);
+                    if clear_urgent {
+                        self.has_unanswered_direct_tx
+                            .store(false, Ordering::Release);
                     }
+                    out
                 };
                 let solicited = latency.is_some();
                 tracing::trace!(%sender, %from, ?tx_id, ?latency, solicited,
@@ -2119,7 +2171,7 @@ impl MagicSock {
             return None;
         }
         let paths = lock(&self.paths);
-        paths.get(peer)?.best_addr(Instant::now())
+        paths.get(peer)?.best_addr(Self::clock_now())
     }
 
     /// The current best confirmed direct address for a peer **and its last-measured RTT**, or `None`
@@ -2133,7 +2185,7 @@ impl MagicSock {
             return None;
         }
         let paths = lock(&self.paths);
-        paths.get(peer)?.best_addr_and_latency(Instant::now())
+        paths.get(peer)?.best_addr_and_latency(Self::clock_now())
     }
 
     /// Drop all path state for peers absent from `live`.

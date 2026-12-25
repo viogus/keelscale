@@ -1654,3 +1654,173 @@ fn cross_source_pong_does_not_pin_local_ip() {
         "a pong from a different source must not pin local_ip onto the pinged candidate"
     );
 }
+
+#[test]
+fn fast_failover_expires_blackholed_best_subsecond_and_probes_alternates() {
+    let primary: SocketAddr = "203.0.113.160:41641".parse().unwrap();
+    let alt: SocketAddr = "198.51.100.160:41641".parse().unwrap();
+    let mut p = PeerPaths::default();
+    p.add_netmap_candidates([primary, alt]);
+    let start = Instant::now();
+
+    // Confirm primary with 4 healthy 10ms pongs.
+    for i in 0..4u8 {
+        let t = start + Duration::from_millis(u64::from(i) * 20);
+        p.note_ping_sent(tx(i + 1), primary, t);
+        p.note_pong(tx(i + 1), primary, t + Duration::from_millis(10));
+    }
+    // Mark `alt` as probed >5s earlier so it isn't floored when primary expires, and simulate 6s
+    // passing since initial confirmation plus one refresh pong at +5s.
+    let refresh_at = start + Duration::from_secs(5);
+    p.note_ping_sent(tx(99), alt, start);
+    p.note_ping_sent(tx(10), primary, refresh_at);
+    p.note_pong(tx(10), primary, refresh_at + Duration::from_millis(10));
+
+    // Within 100ms of the pong, outbound TX does NOT arm fast failover (zero steady-state overhead).
+    assert!(!p.note_direct_tx(refresh_at + Duration::from_millis(60)));
+    assert_eq!(
+        p.step_fast_failover(refresh_at + Duration::from_millis(60)),
+        FastFailoverAction::Idle
+    );
+
+    // At +160ms after the last inbound RX, outbound TX arms fast failover.
+    let t0 = refresh_at + Duration::from_millis(160);
+    assert!(p.note_direct_tx(t0));
+    assert_eq!(
+        p.step_fast_failover(t0 + Duration::from_millis(60)),
+        FastFailoverAction::Wait(Duration::from_millis(90))
+    );
+
+    // +150ms: rapid probe #1.
+    let t1 = t0 + Duration::from_millis(150);
+    assert_eq!(
+        p.step_fast_failover(t1),
+        FastFailoverAction::Probe {
+            best: primary,
+            next_wait: Duration::from_millis(120),
+            became_degraded: false,
+        }
+    );
+    p.note_fast_probe_sent(tx(21), primary, t1);
+
+    // +270ms: probe #1 timed out (1/6 = 16% loss -> became_degraded = true), rapid probe #2 emitted.
+    let t2 = t1 + Duration::from_millis(120);
+    assert_eq!(
+        p.step_fast_failover(t2),
+        FastFailoverAction::Probe {
+            best: primary,
+            next_wait: Duration::from_millis(120),
+            became_degraded: true,
+        }
+    );
+    p.note_fast_probe_sent(tx(22), primary, t2);
+    assert!(p.best_quality(t2).unwrap().is_degraded());
+
+    // +390ms: probe #2 timed out, rapid probe #3 emitted.
+    let t3 = t2 + Duration::from_millis(120);
+    assert_eq!(
+        p.step_fast_failover(t3),
+        FastFailoverAction::Probe {
+            best: primary,
+            next_wait: Duration::from_millis(120),
+            became_degraded: false,
+        }
+    );
+    p.note_fast_probe_sent(tx(23), primary, t3);
+
+    // +510ms: probe #3 timed out -> trust_until cleared immediately and `alt` returned for discovery!
+    let t4 = t3 + Duration::from_millis(120);
+    match p.step_fast_failover(t4) {
+        FastFailoverAction::ExpiredBest { discovery_addrs } => {
+            assert!(
+                discovery_addrs.contains(&alt),
+                "alternate candidate must be probed immediately when primary blackholes"
+            );
+        }
+        other => panic!("expected ExpiredBest at +510ms, got {other:?}"),
+    }
+    assert_eq!(p.best_addr(t4), None);
+    assert!(!p.has_unanswered_direct_tx());
+
+    // Verify 5s prune does NOT double-count losses already attributed by fast failover.
+    let losses_at_expiry = p.remembered_direct_quality(t4).unwrap().loss_pct();
+    p.prune_expired_pings(t4 + Duration::from_secs(6));
+    assert_eq!(
+        p.remembered_direct_quality(t4 + Duration::from_secs(6))
+            .unwrap()
+            .loss_pct(),
+        losses_at_expiry,
+        "disarmed fast-probe in_flight entries must not double-count loss at PING_TIMEOUT"
+    );
+}
+
+#[test]
+fn fast_failover_high_rtt_scales_timers_and_pong_cancels_without_false_loss() {
+    let transoceanic: SocketAddr = "203.0.113.161:41641".parse().unwrap();
+    let mut p = PeerPaths::default();
+    p.add_netmap_candidates([transoceanic]);
+    let start = Instant::now();
+
+    // 180ms RTT link -> suspect_silence = 4*180ms = 720ms, probe_spacing = min(3*180ms, 500ms) = 500ms.
+    p.note_ping_sent(tx(1), transoceanic, start);
+    p.note_pong(tx(1), transoceanic, start + Duration::from_millis(180));
+
+    let t0 = start + Duration::from_millis(400);
+    assert!(p.note_direct_tx(t0));
+    assert_eq!(
+        p.step_fast_failover(t0 + Duration::from_millis(300)),
+        FastFailoverAction::Wait(Duration::from_millis(420)),
+        "high-RTT link must wait 4*RTT (720ms) rather than firing at 250ms"
+    );
+
+    let t_probe = t0 + Duration::from_millis(720);
+    assert_eq!(
+        p.step_fast_failover(t_probe),
+        FastFailoverAction::Probe {
+            best: transoceanic,
+            next_wait: Duration::from_millis(500),
+            became_degraded: false,
+        }
+    );
+    p.note_fast_probe_sent(tx(2), transoceanic, t_probe);
+
+    // Pong arrives 180ms later (unidirectional sender over high-RTT link): cancels with 0% loss.
+    let t_pong = t_probe + Duration::from_millis(180);
+    p.note_pong(tx(2), transoceanic, t_pong);
+    assert!(!p.has_unanswered_direct_tx());
+    assert_eq!(p.step_fast_failover(t_pong), FastFailoverAction::Idle);
+    assert_eq!(p.best_quality(t_pong).unwrap().loss_pct(), 0);
+    assert_eq!(p.best_addr(t_pong), Some(transoceanic));
+}
+
+#[test]
+fn fast_failover_stays_inert_when_idle_or_bidirectional_or_silent_disco() {
+    let addr: SocketAddr = "203.0.113.162:41641".parse().unwrap();
+    let mut p = PeerPaths::default();
+    p.add_netmap_candidates([addr]);
+    let start = Instant::now();
+    p.note_ping_sent(tx(1), addr, start);
+    p.note_pong(tx(1), addr, start + Duration::from_millis(8));
+
+    // 1. Idle: never transmits -> Idle forever.
+    assert_eq!(
+        p.step_fast_failover(start + Duration::from_secs(2)),
+        FastFailoverAction::Idle
+    );
+
+    // 2. Bidirectional: `note_direct_rx` every 50ms keeps `note_direct_tx` returning `false`.
+    let mut t = start + Duration::from_millis(50);
+    for _ in 0..20 {
+        p.note_direct_rx(t);
+        assert!(!p.note_direct_tx(t + Duration::from_millis(30)));
+        t += Duration::from_millis(50);
+    }
+
+    // 3. Silent-disco: `set_heartbeat_disabled(true)` suppresses fast probes completely.
+    p.set_heartbeat_disabled(true);
+    assert!(!p.note_direct_tx(t + Duration::from_secs(1)));
+    assert_eq!(
+        p.step_fast_failover(t + Duration::from_secs(2)),
+        FastFailoverAction::Idle
+    );
+}

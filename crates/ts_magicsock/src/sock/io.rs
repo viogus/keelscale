@@ -23,7 +23,7 @@ impl MagicSock {
         }
         let m = crate::metrics::metrics();
         let leg = self
-            .select_udp_leg(peer, Instant::now())
+            .select_udp_leg_for_send(peer, Self::clock_now())
             .ok_or(Error::NoPath)?;
         match leg {
             SelectedUdpLeg::Direct { addr, local_ip, .. } => {
@@ -77,7 +77,7 @@ impl MagicSock {
             return Ok(());
         }
         let mut rest = pkts;
-        match self.select_udp_leg(peer, Instant::now()) {
+        match self.select_udp_leg_for_send(peer, Self::clock_now()) {
             Some(SelectedUdpLeg::Direct {
                 addr,
                 local_ip,

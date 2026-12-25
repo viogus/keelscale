@@ -985,27 +985,66 @@ fn discovery_now() -> std::time::Instant {
     tokio::time::Instant::now().into_std()
 }
 
-/// Periodically (re)ping candidate endpoints to confirm and keep direct paths alive. Only peers
-/// with recent traffic are pinged; see [`MagicSock::send_pings_at`].
+/// Periodically (re)ping candidate endpoints to confirm and keep direct paths alive, and drive
+/// zero-overhead rapid blackhole probing whenever outbound direct traffic goes unanswered. Only
+/// peers with recent traffic are pinged; see [`MagicSock::send_pings_at`] and
+/// [`MagicSock::drive_fast_failover_at`].
 async fn run_pinger(sock: Arc<MagicSock>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
     let mut interval = tokio::time::interval(PING_INTERVAL);
     // If a tick is missed (e.g. send_pings ran long under load), space the next tick a full period
     // out rather than firing a burst of catch-up ticks back-to-back.
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let fast_notify = sock.fast_failover_notify();
+    let mut next_fast_wait: Option<Duration> = None;
 
     while !*shutdown.borrow() {
-        tokio::select! {
-            biased;
-            _ = shutdown.changed() => break,
-            _ = interval.tick() => {
+        let drive_fast = match next_fast_wait {
+            Some(wait) => {
                 tokio::select! {
                     biased;
                     _ = shutdown.changed() => break,
-                    res = sock.send_pings_at(discovery_now()) => {
-                        if let Err(e) = res {
-                            tracing::trace!(error = %e, "sending disco pings");
-                        }
+                    _ = tokio::time::sleep(wait) => true,
+                    _ = fast_notify.notified() => true,
+                    _ = interval.tick() => false,
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => break,
+                    _ = fast_notify.notified() => true,
+                    _ = interval.tick() => false,
+                }
+            }
+        };
+
+        if drive_fast {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => break,
+                res = sock.drive_fast_failover_at(discovery_now()) => match res {
+                    Ok(wait) => next_fast_wait = wait,
+                    Err(e) => {
+                        tracing::trace!(error = %e, "driving fast blackhole probes");
+                        next_fast_wait = None;
                     }
+                },
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => break,
+                res = sock.send_pings_at(discovery_now()) => {
+                    if let Err(e) = res {
+                        tracing::trace!(error = %e, "sending disco pings");
+                    }
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => break,
+                res = sock.drive_fast_failover_at(discovery_now()) => {
+                    next_fast_wait = res.unwrap_or(None);
                 }
             }
         }

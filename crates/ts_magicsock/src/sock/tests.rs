@@ -10683,3 +10683,174 @@ async fn relay_server_verifier_rejects_unlisted_servers_but_accepts_own_disco() 
         "relay server not present in the netmap must be rejected"
     );
 }
+
+#[tokio::test]
+async fn active_blackhole_fails_over_subsecond_to_warm_relay_and_derp_while_unidirectional_survives()
+ {
+    // 1. Healthy unidirectional stream over real OS UDP sockets: B runs `recv_data()` so it
+    // answers A's rapid probe at +250ms with a solicited Pong; A must NOT drop or degrade Direct.
+    let (a_disco, b_disco) = (DiscoPrivateKey::random(), DiscoPrivateKey::random());
+    let (a_node, b_node) = (
+        ts_keys::NodePrivateKey::random().public_key(),
+        ts_keys::NodePrivateKey::random().public_key(),
+    );
+    let a = Arc::new(
+        MagicSock::bind(localhost(), a_disco.clone(), a_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true)),
+    );
+    let b = Arc::new(
+        MagicSock::bind(localhost(), b_disco.clone(), b_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true)),
+    );
+    let a_addr = a.local_addr().unwrap();
+    let b_addr = b.local_addr().unwrap();
+    a.add_peer_endpoints_unfiltered(b_disco.public_key(), [b_addr]);
+    b.add_peer_endpoints_unfiltered(a_disco.public_key(), [a_addr]);
+
+    let b_pump = {
+        let b = b.clone();
+        tokio::spawn(async move { while let Ok(Some(_)) = b.recv_data().await {} })
+    };
+    let a_pump = {
+        let a = a.clone();
+        tokio::spawn(async move { while let Ok(Some(_)) = a.recv_data().await {} })
+    };
+
+    let rtt = a
+        .ping_now(&b_disco.public_key(), Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(rtt.is_some(), "initial direct path confirmed");
+    assert_eq!(a.best_addr(&b_disco.public_key()), Some(b_addr));
+
+    // Wait 120ms past the confirming pong so `is_direct_rx_fresh` (100ms) opens, then send
+    // unidirectional outbound WireGuard traffic.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    a.send_wireguard(&b_disco.public_key(), &[4u8; 64])
+        .await
+        .unwrap();
+    let wait1 = a
+        .drive_fast_failover_at(MagicSock::clock_now())
+        .await
+        .unwrap();
+    assert!(wait1.is_some(), "unanswered TX armed fast probe timer");
+
+    // Sleep past `suspect_silence` (150ms): A emits 1 fast probe over real UDP, B answers with a
+    // real Pong, and A disarms fast failover with 0% loss!
+    tokio::time::sleep(Duration::from_millis(165)).await;
+    let _ = a
+        .drive_fast_failover_at(MagicSock::clock_now())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        a.drive_fast_failover_at(MagicSock::clock_now())
+            .await
+            .unwrap(),
+        None,
+        "pong from live unidirectional peer disarms fast failover with zero further wakeups"
+    );
+    assert_eq!(a.best_addr(&b_disco.public_key()), Some(b_addr));
+    assert_eq!(
+        a.peer_udp_path_summary(&b_disco.public_key())
+            .unwrap()
+            .loss_pct,
+        0
+    );
+
+    // 2. Now simulate a sudden blackhole on B (stop B's pump, pause mock time, and install a warm
+    // PeerRelay leg on A).
+    b_pump.abort();
+    a_pump.abort();
+    tokio::time::pause();
+    let relay_srv_disco = DiscoPrivateKey::random().public_key();
+    let relay_addr: SocketAddr = "198.51.100.200:40000".parse().unwrap();
+    {
+        let now = MagicSock::clock_now();
+        let ep = RelayServerEndpoint {
+            server_disco: relay_srv_disco,
+            client_disco: [a_disco.public_key(), b_disco.public_key()],
+            lamport_id: 1,
+            vni: 42,
+            bind_lifetime: Duration::from_secs(30),
+            steady_state_lifetime: Duration::from_secs(300),
+            addr_ports: vec![relay_addr],
+        };
+        let mut rp = lock(&a.relay_paths);
+        assert!(rp.insert_at(b_disco.public_key(), ep, 1, now));
+        let slot = rp.get_by_vni_mut(&b_disco.public_key(), 42).unwrap();
+        slot.note_answered(relay_addr);
+        let rtx = disco::random_tx_id();
+        assert!(slot.note_ping_sent(rtx, relay_addr, now));
+        assert!(
+            slot.note_pong(rtx, now + Duration::from_millis(18))
+                .is_some()
+        );
+        rp.mark_usable(b_disco.public_key());
+    }
+
+    // Initially Direct (<= 5ms, 0% loss) beats the 18ms PeerRelay under Auto.
+    tokio::time::advance(Duration::from_millis(150)).await;
+    assert!(matches!(
+        a.select_udp_leg_for_send(&b_disco.public_key(), MagicSock::clock_now()),
+        Some(SelectedUdpLeg::Direct { .. })
+    ));
+
+    // Drive fast blackhole probing across +150ms (probe #1) and +270ms (probe #1 timeout -> loss):
+    // Auto shifts to the warm PeerRelay in ~270ms instead of waiting 6,500ms!
+    tokio::time::advance(Duration::from_millis(150)).await;
+    let _ = a
+        .drive_fast_failover_at(MagicSock::clock_now())
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_millis(120)).await;
+    let _ = a
+        .drive_fast_failover_at(MagicSock::clock_now())
+        .await
+        .unwrap();
+    assert_eq!(
+        a.select_udp_leg(&b_disco.public_key(), MagicSock::clock_now()),
+        Some(SelectedUdpLeg::PeerRelay {
+            addr: relay_addr,
+            vni: 42,
+        }),
+        "Auto must fail over from blackholed Direct to warm PeerRelay in ~270ms"
+    );
+
+    // 3. Remove the PeerRelay leg and finish probes #2/#3 (+390ms, +510ms): Direct trust expires
+    // in ~510ms (vs 6,500ms) AND wakes `path_confirmed_notify` immediately for DERP fallback.
+    a.forget_relay_path(&b_disco.public_key());
+    let path_notify = a.path_confirmed_notify();
+    let notified = tokio::spawn(async move {
+        path_notify.notified().await;
+    });
+    tokio::task::yield_now().await;
+
+    tokio::time::advance(Duration::from_millis(120)).await;
+    let _ = a
+        .drive_fast_failover_at(MagicSock::clock_now())
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_millis(120)).await;
+    let final_wait = a
+        .drive_fast_failover_at(MagicSock::clock_now())
+        .await
+        .unwrap();
+    assert_eq!(final_wait, None);
+    assert!(
+        !a.has_udp_path(&b_disco.public_key()),
+        "blackholed direct path must expire in ~510ms so traffic falls back to DERP"
+    );
+    tokio::time::timeout(Duration::from_millis(50), notified)
+        .await
+        .expect("path_confirmed_notify must fire immediately on Some -> None direct expiry")
+        .unwrap();
+
+    a_pump.abort();
+}

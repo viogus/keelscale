@@ -150,6 +150,52 @@ const PING_TIMEOUT: Duration = Duration::from_secs(5);
 /// [`set_heartbeat_disabled`](PeerPaths::set_heartbeat_disabled).
 const DISCO_PING_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Minimum interval (`50ms`) between direct-UDP receive timestamp updates so high-PPS
+/// bidirectional traffic avoids taking the `paths` mutex on every batch while keeping the
+/// unanswered-TX detector continuously disarmed.
+pub(crate) const DIRECT_RX_STAMP_THROTTLE: Duration = Duration::from_millis(50);
+
+/// Window (`100ms`, `2 * DIRECT_RX_STAMP_THROTTLE`) during which a recent direct-UDP receive keeps
+/// outbound direct sends from arming the rapid blackhole detector (`0` extra locks or wakeups in
+/// steady-state bidirectional traffic).
+const DIRECT_RX_FRESH_WINDOW: Duration = Duration::from_millis(100);
+
+/// Lower/upper bounds (`150ms..=800ms`) on `4 * ewma_rtt` of outbound silence without any inbound
+/// direct UDP packet before emitting the first rapid blackhole probe (`150ms` stays well above
+/// Linux `40ms` delayed-ACK timers while scaling automatically up to `800ms` on high-RTT links).
+const FAST_FAILOVER_SUSPECT_MIN: Duration = Duration::from_millis(150);
+const FAST_FAILOVER_SUSPECT_MAX: Duration = Duration::from_millis(800);
+
+/// Lower/upper bounds (`120ms..=500ms`) on `3 * ewma_rtt` spacing between rapid blackhole probes,
+/// giving both LAN/regional links (`>= 6x..120x` RTT) and high-RTT links (`3x` RTT) full
+/// round-trip headroom without false loss attribution.
+const FAST_FAILOVER_PROBE_MIN: Duration = Duration::from_millis(120);
+const FAST_FAILOVER_PROBE_MAX: Duration = Duration::from_millis(500);
+
+/// Consecutive unanswered rapid blackhole probes (`3`) required to expire `trust_until` early
+/// instead of waiting out the full `6.5s` `TRUST_DURATION`.
+const FAST_FAILOVER_MAX_UNANSWERED: u8 = 3;
+
+/// Next step computed by [`PeerPaths::step_fast_failover`] for an active peer with unanswered
+/// outbound direct-UDP traffic.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FastFailoverAction {
+    /// Peer is idle, receiving healthy inbound traffic, under `silent-disco`, or has no trusted
+    /// direct path to monitor.
+    Idle,
+    /// Re-check after this non-zero duration.
+    Wait(Duration),
+    /// Emit a rapid blackhole probe to `best` now and re-check after `next_wait`.
+    Probe {
+        best: SocketAddr,
+        next_wait: Duration,
+        became_degraded: bool,
+    },
+    /// Three rapid probes went unanswered: `trust_until` was cleared immediately and any eligible
+    /// alternate candidates are returned for immediate discovery probing.
+    ExpiredBest { discovery_addrs: Vec<SocketAddr> },
+}
+
 /// Latency at or below which the confirmed best path is "good enough" that we stop full-pinging the
 /// other candidates — Go magicsock `goodEnoughLatency` (5ms), the `wantFullPingLocked` quiet-down.
 /// On a good direct path (e.g. same-DC / LAN <5ms — common for the fork's public-VPS topology) this
@@ -363,6 +409,24 @@ pub struct PeerPaths {
     /// from `best` under silent-disco so multi-homed forged packets cannot clobber the real slot
     /// before WireGuard AEAD verifies (`RT2 M-3`).
     pending_udp_rx: [Option<(SocketAddr, Option<core::net::IpAddr>, Instant)>; 4],
+    /// Most recent authenticated direct-UDP receive timestamp from this peer (solicited Disco
+    /// `Pong`, authenticated inbound `Ping` from `best`, or AEAD-verified WireGuard data from
+    /// `best`), throttled to [`DIRECT_RX_STAMP_THROTTLE`].
+    last_direct_rx_at: Option<Instant>,
+    /// Earliest outbound direct-UDP send timestamp not yet answered by any authenticated direct
+    /// inbound packet (`last_direct_rx_at >= unanswered_direct_tx_since`).
+    unanswered_direct_tx_since: Option<Instant>,
+    /// Consecutive rapid blackhole probes sent during the current unanswered-TX window.
+    fast_probes_sent: u8,
+    /// Timestamp when the most recent rapid blackhole probe was sent.
+    last_fast_probe_at: Option<Instant>,
+    /// `TxId` of the currently pending rapid blackhole probe so its timeout attributes loss
+    /// immediately at `probe_spacing` and disarms `track_loss` in `in_flight` to prevent
+    /// double-counting at `PING_TIMEOUT`.
+    pending_fast_probe_txid: Option<TxId>,
+    /// Whether `best_addr` was trusted on the previous pinger/failover check, allowing `Some -> None`
+    /// natural trust expiry to wake `path_confirmed_notify` immediately.
+    was_trusted_on_last_tick: bool,
 }
 
 impl PeerPaths {
@@ -661,9 +725,187 @@ impl PeerPaths {
         self.pending_udp_rx = [None; 4];
     }
 
+    fn clear_fast_failover_state(&mut self) {
+        self.unanswered_direct_tx_since = None;
+        self.fast_probes_sent = 0;
+        self.last_fast_probe_at = None;
+        self.pending_fast_probe_txid = None;
+    }
+
+    /// Whether control's `silent-disco` heartbeat suppression is active for this peer.
+    #[inline]
+    pub fn is_heartbeat_disabled(&self) -> bool {
+        self.heartbeat_disabled
+    }
+
+    /// Whether an outbound direct-UDP send is currently awaiting inbound confirmation.
+    #[inline]
+    pub fn has_unanswered_direct_tx(&self) -> bool {
+        self.unanswered_direct_tx_since.is_some()
+    }
+
+    /// Whether authenticated inbound direct-UDP traffic was observed within
+    /// `DIRECT_RX_FRESH_WINDOW` of `now`.
+    #[inline]
+    pub fn is_direct_rx_fresh(&self, now: Instant) -> bool {
+        self.last_direct_rx_at
+            .is_some_and(|rx| now.saturating_duration_since(rx) < DIRECT_RX_FRESH_WINDOW)
+    }
+
+    /// Record authenticated inbound direct-UDP activity at `now` and disarm any pending rapid
+    /// blackhole probe sequence.
+    #[inline]
+    pub fn note_direct_rx(&mut self, now: Instant) {
+        self.last_direct_rx_at = Some(self.last_direct_rx_at.map_or(now, |t| t.max(now)));
+        self.clear_fast_failover_state();
+    }
+
+    /// Record an outbound direct-UDP send at `now`. Arms `unanswered_direct_tx_since` and returns
+    /// `true` only on the leading edge when a trusted direct path exists, heartbeats are enabled,
+    /// no fresh inbound direct RX was seen within `DIRECT_RX_FRESH_WINDOW`, and no unanswered-TX
+    /// window is already active.
+    #[inline]
+    pub fn note_direct_tx(&mut self, now: Instant) -> bool {
+        if self.heartbeat_disabled
+            || self.unanswered_direct_tx_since.is_some()
+            || self.best_addr(now).is_none()
+            || self.is_direct_rx_fresh(now)
+        {
+            return false;
+        }
+        self.unanswered_direct_tx_since = Some(now);
+        self.fast_probes_sent = 0;
+        self.last_fast_probe_at = None;
+        self.pending_fast_probe_txid = None;
+        true
+    }
+
+    /// Record a rapid blackhole probe dispatched to `to` at `sent`.
+    pub fn note_fast_probe_sent(&mut self, tx_id: TxId, to: SocketAddr, sent: Instant) {
+        self.note_ping_sent_tracked(tx_id, to, sent, true);
+        self.pending_fast_probe_txid = Some(tx_id);
+    }
+
+    /// Detect whether `best_addr(now)` transitioned from `Some` to `None` since the previous check
+    /// (for example due to natural `TRUST_DURATION` expiry).
+    pub fn take_trust_lapsed(&mut self, now: Instant) -> bool {
+        let trusted_now = self.best_addr(now).is_some();
+        let lapsed = self.was_trusted_on_last_tick && !trusted_now;
+        self.was_trusted_on_last_tick = trusted_now;
+        if !trusted_now {
+            self.clear_fast_failover_state();
+        }
+        lapsed
+    }
+
+    /// Advance the RTT-adaptive rapid blackhole probe state machine as of `now`.
+    pub fn step_fast_failover(&mut self, now: Instant) -> FastFailoverAction {
+        let Some(tx_since) = self.unanswered_direct_tx_since else {
+            return FastFailoverAction::Idle;
+        };
+        if self.heartbeat_disabled
+            || now.saturating_duration_since(tx_since) > SESSION_ACTIVE_TIMEOUT
+        {
+            self.clear_fast_failover_state();
+            return FastFailoverAction::Idle;
+        }
+        let Some(best) = self.best_addr(now) else {
+            self.clear_fast_failover_state();
+            return FastFailoverAction::Idle;
+        };
+        if self.last_direct_rx_at.is_some_and(|rx| rx >= tx_since) {
+            self.clear_fast_failover_state();
+            return FastFailoverAction::Idle;
+        }
+
+        let rtt = self
+            .best_quality(now)
+            .and_then(|q| q.ewma_rtt())
+            .or_else(|| self.candidates.get(&best).and_then(|c| c.latency))
+            .unwrap_or(Duration::from_millis(25));
+        let suspect_silence = rtt
+            .saturating_mul(4)
+            .clamp(FAST_FAILOVER_SUSPECT_MIN, FAST_FAILOVER_SUSPECT_MAX);
+        let probe_spacing = rtt
+            .saturating_mul(3)
+            .clamp(FAST_FAILOVER_PROBE_MIN, FAST_FAILOVER_PROBE_MAX);
+
+        if self.fast_probes_sent == 0 {
+            let elapsed = now.saturating_duration_since(tx_since);
+            if elapsed < suspect_silence {
+                return FastFailoverAction::Wait(
+                    (suspect_silence - elapsed).max(Duration::from_millis(1)),
+                );
+            }
+            self.fast_probes_sent = 1;
+            self.last_fast_probe_at = Some(now);
+            return FastFailoverAction::Probe {
+                best,
+                next_wait: probe_spacing,
+                became_degraded: false,
+            };
+        }
+
+        let last_probe = self.last_fast_probe_at.unwrap_or(tx_since);
+        let since_probe = now.saturating_duration_since(last_probe);
+        if since_probe < probe_spacing {
+            return FastFailoverAction::Wait(
+                (probe_spacing - since_probe).max(Duration::from_millis(1)),
+            );
+        }
+
+        // Previous rapid probe went unanswered across a full RTT-scaled window (`>= 3 * ewma_rtt`,
+        // `>= 200ms`): attribute its loss immediately and disarm `track_loss` on the retained
+        // `in_flight` entry so a 5s prune never double-counts it while a very late pong can still
+        // match and recover.
+        let was_degraded = self
+            .candidates
+            .get(&best)
+            .is_some_and(|c| c.quality.sample_count() > 0 && c.quality.is_degraded());
+        if let Some(prev_tx) = self.pending_fast_probe_txid.take()
+            && let Some(inflight) = self.in_flight.get_mut(&prev_tx)
+            && inflight.track_loss
+        {
+            inflight.track_loss = false;
+            if let Some(cand) = self.candidates.get_mut(&inflight.to) {
+                if cand
+                    .quality_at
+                    .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE)
+                {
+                    cand.quality = ProbeQuality::default();
+                }
+                cand.quality_at = Some(now);
+                cand.quality.record_loss();
+            }
+        }
+        let now_degraded = self
+            .candidates
+            .get(&best)
+            .is_some_and(|c| c.quality.sample_count() > 0 && c.quality.is_degraded());
+        let became_degraded = !was_degraded && now_degraded;
+
+        if self.fast_probes_sent >= FAST_FAILOVER_MAX_UNANSWERED {
+            self.trust_until = None;
+            self.was_trusted_on_last_tick = false;
+            self.clear_fast_failover_state();
+            let discovery_addrs = self.candidates_to_ping(now);
+            return FastFailoverAction::ExpiredBest { discovery_addrs };
+        }
+
+        self.fast_probes_sent = self.fast_probes_sent.saturating_add(1);
+        self.last_fast_probe_at = Some(now);
+        FastFailoverAction::Probe {
+            best,
+            next_wait: probe_spacing,
+            became_degraded,
+        }
+    }
+
     pub fn set_heartbeat_disabled(&mut self, disabled: bool) {
         self.heartbeat_disabled = disabled;
-        if !disabled {
+        if disabled {
+            self.clear_fast_failover_state();
+        } else {
             self.clear_pending_udp_rx();
         }
     }
@@ -693,6 +935,8 @@ impl PeerPaths {
     pub fn note_recv_activity(&mut self, src: SocketAddr, now: Instant) {
         if self.heartbeat_disabled && self.best == Some(src) {
             self.trust_until = Some(now + TRUST_DURATION);
+            self.was_trusted_on_last_tick = true;
+            self.note_direct_rx(now);
             self.clear_pending_udp_rx();
         }
     }
@@ -798,6 +1042,8 @@ impl PeerPaths {
                 .any(|&(src, pending_lip, _)| src == confirmed_src && pending_lip == canon_clip)
         {
             self.trust_until = Some(now + TRUST_DURATION);
+            self.was_trusted_on_last_tick = true;
+            self.note_direct_rx(now);
             self.clear_pending_udp_rx();
             return true;
         }
@@ -943,9 +1189,11 @@ impl PeerPaths {
         self.best = None;
         self.best_source_verified = false;
         self.trust_until = None;
+        self.was_trusted_on_last_tick = false;
         self.confirmed_by = None;
         self.best_confirmed_at = None;
         self.clear_pending_udp_rx();
+        self.clear_fast_failover_state();
         self.in_flight.clear();
         for cand in self.candidates.values_mut() {
             cand.local_ip = None;
@@ -1006,10 +1254,12 @@ impl PeerPaths {
     /// mapping changed, so the best address is stale as an address and is cleared outright.
     pub fn invalidate_disco_path(&mut self) {
         self.trust_until = None;
+        self.was_trusted_on_last_tick = false;
         self.confirmed_by = None;
         self.best_confirmed_at = None;
         self.best_source_verified = false;
         self.clear_pending_udp_rx();
+        self.clear_fast_failover_state();
         self.in_flight.clear();
         self.last_full_ping = None;
         for cand in self.candidates.values_mut() {
@@ -1088,9 +1338,11 @@ impl PeerPaths {
             self.best = None;
             self.best_source_verified = false;
             self.trust_until = None;
+            self.was_trusted_on_last_tick = false;
             self.confirmed_by = None;
             self.best_confirmed_at = None;
             self.clear_pending_udp_rx();
+            self.clear_fast_failover_state();
         }
 
         // Drop any in-flight pings aimed at removed addresses so a late pong can't resurrect a
@@ -1419,6 +1671,7 @@ impl PeerPaths {
             }
             cand.quality_at = Some(now);
             cand.quality.record_pong(latency);
+            self.note_direct_rx(now);
             self.recompute_best(now, to);
         }
         Some(latency)
@@ -1699,6 +1952,7 @@ impl PeerPaths {
         // matching pong wins even if the dead best had a much faster RTT.
         if self.best == Some(confirmed) {
             self.trust_until = Some(now + TRUST_DURATION);
+            self.was_trusted_on_last_tick = true;
             self.best_confirmed_at = Some(now);
         }
         // Per-pong detail at trace, like every other per-message line in this crate; the one event
