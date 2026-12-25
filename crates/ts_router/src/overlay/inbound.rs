@@ -28,7 +28,33 @@ pub struct Router {
 /// The result of routing a batch of packets.
 pub type Result = HashMap<OverlayTransportId, Vec<PacketMut>>;
 
+/// Allocation-free fast outcome when an inbound batch delivers to at most one overlay transport.
+#[derive(Debug)]
+pub enum FastResult {
+    /// Every packet in the batch was dropped.
+    Empty,
+    /// Every surviving packet delivers to a single overlay transport (kept in place in `packets`).
+    Single(OverlayTransportId, Vec<PacketMut>),
+    /// Multi-overlay fallback.
+    Many(Result),
+}
+
 impl Router {
+    #[inline]
+    fn resolve_target(&self, addr: IpAddr) -> Option<OverlayTransportId> {
+        match self.table.lookup(addr) {
+            Some(&RouteAction::ToOverlay(key)) => Some(key),
+            Some(RouteAction::Drop) => {
+                tracing::trace!(%addr, "route_inbound: explicit drop");
+                None
+            }
+            None => {
+                tracing::trace!(%addr, "route_inbound: no route");
+                None
+            }
+        }
+    }
+
     /// Assigns a batch of packets to their next hop.
     ///
     /// Packets that don't match any routes are dropped.
@@ -39,74 +65,175 @@ impl Router {
     }
 
     /// Route a packet vector, reusing both the input and output vector allocations.
-    pub fn route_vec(&self, mut packets: Vec<PacketMut>) -> Result {
-        let lower = packets.len();
-        let out = self.route_iter(packets.drain(..), lower);
-        recycle_packet_vec(packets);
-        out
+    pub fn route_vec(&self, packets: Vec<PacketMut>) -> Result {
+        match self.route_vec_fast(packets) {
+            FastResult::Empty => HashMap::new(),
+            FastResult::Single(id, vec) => HashMap::from([(id, vec)]),
+            FastResult::Many(map) => map,
+        }
+    }
+
+    /// Zero-`HashMap` fast path: keeps single-overlay batches in place inside `packets` without
+    /// allocating a `HashMap` or moving `PacketMut` headers to a second `Vec`.
+    pub fn route_vec_fast(&self, mut packets: Vec<PacketMut>) -> FastResult {
+        if packets.is_empty() {
+            recycle_packet_vec(packets);
+            return FastResult::Empty;
+        }
+
+        let mut cached_addr: Option<IpAddr> = None;
+        let mut cached_target: Option<OverlayTransportId> = None;
+        let mut single_target: Option<OverlayTransportId> = None;
+        let mut write = 0usize;
+        let len = packets.len();
+        let mut idx = 0usize;
+
+        while idx < len {
+            let Some(addr) = packets[idx].get_dst_addr() else {
+                idx += 1;
+                continue;
+            };
+            let target = if cached_addr == Some(addr) {
+                cached_target
+            } else {
+                let resolved = self.resolve_target(addr);
+                cached_addr = Some(addr);
+                cached_target = resolved;
+                resolved
+            };
+            match target {
+                None => {
+                    idx += 1;
+                }
+                Some(key) if single_target.is_none() || single_target == Some(key) => {
+                    single_target = Some(key);
+                    if write != idx {
+                        packets.swap(write, idx);
+                    }
+                    write += 1;
+                    idx += 1;
+                }
+                Some(_) => {
+                    let mut out: Result = HashMap::new();
+                    let mut tail = packets.split_off(idx);
+                    if write < packets.len() {
+                        ts_packet::pool::recycle_batch(packets.drain(write..));
+                    }
+                    let mut active = match single_target {
+                        Some(id) => Some((id, packets)),
+                        None => {
+                            recycle_packet_vec(packets);
+                            None
+                        }
+                    };
+                    self.route_into(
+                        tail.drain(..),
+                        0,
+                        &mut cached_addr,
+                        &mut cached_target,
+                        &mut active,
+                        &mut out,
+                    );
+                    recycle_packet_vec(tail);
+                    Self::flush_active(active, &mut out);
+                    return FastResult::Many(out);
+                }
+            }
+        }
+
+        if write < packets.len() {
+            ts_packet::pool::recycle_batch(packets.drain(write..));
+        }
+        match single_target {
+            Some(id) if !packets.is_empty() => FastResult::Single(id, packets),
+            _ => {
+                recycle_packet_vec(packets);
+                FastResult::Empty
+            }
+        }
+    }
+
+    fn flush_active(active: Option<(OverlayTransportId, Vec<PacketMut>)>, out: &mut Result) {
+        if let Some((key, mut vec)) = active {
+            if let Some(existing) = out.get_mut(&key) {
+                existing.append(&mut vec);
+                recycle_packet_vec(vec);
+            } else {
+                out.insert(key, vec);
+            }
+        }
     }
 
     fn route_iter(&self, iter: impl Iterator<Item = PacketMut>, lower: usize) -> Result {
         let mut out: Result = HashMap::new();
         let mut cached_addr: Option<IpAddr> = None;
         let mut cached_target: Option<OverlayTransportId> = None;
-        // Fast path: keep the current target's Vec in a local variable so consecutive packets to
-        // the same overlay transport (99.9% of batches) avoid repeated `HashMap` lookups.
         let mut active: Option<(OverlayTransportId, Vec<PacketMut>)> = None;
+        self.route_into(
+            iter,
+            lower,
+            &mut cached_addr,
+            &mut cached_target,
+            &mut active,
+            &mut out,
+        );
+        Self::flush_active(active, &mut out);
+        out
+    }
 
+    fn route_into(
+        &self,
+        iter: impl Iterator<Item = PacketMut>,
+        lower: usize,
+        cached_addr: &mut Option<IpAddr>,
+        cached_target: &mut Option<OverlayTransportId>,
+        active: &mut Option<(OverlayTransportId, Vec<PacketMut>)>,
+        out: &mut Result,
+    ) {
         for packet in iter {
             let Some(addr) = packet.get_dst_addr() else {
+                ts_packet::pool::recycle_packet(packet);
                 continue;
             };
-            let target = if cached_addr == Some(addr) {
-                cached_target
+            let target = if *cached_addr == Some(addr) {
+                *cached_target
             } else {
-                let resolved = match self.table.lookup(addr) {
-                    Some(&RouteAction::ToOverlay(key)) => Some(key),
-                    Some(RouteAction::Drop) => {
-                        tracing::trace!(%addr, "route_inbound: explicit drop");
-                        None
-                    }
-                    None => {
-                        tracing::trace!(%addr, "route_inbound: no route");
-                        None
-                    }
-                };
-                cached_addr = Some(addr);
-                cached_target = resolved;
+                let resolved = self.resolve_target(addr);
+                *cached_addr = Some(addr);
+                *cached_target = resolved;
                 resolved
             };
             let Some(key) = target else {
+                ts_packet::pool::recycle_packet(packet);
                 continue;
             };
-            match &mut active {
+            match active {
                 Some((cur_key, vec)) if *cur_key == key => vec.push(packet),
                 Some((cur_key, vec)) => {
-                    let mut next_vec = out.remove(&key).unwrap_or_default();
+                    let mut next_vec = out.remove(&key).unwrap_or_else(|| acquire_packet_vec(0));
                     next_vec.push(packet);
                     let prev_key = std::mem::replace(cur_key, key);
                     let prev_vec = std::mem::replace(vec, next_vec);
-                    out.entry(prev_key)
-                        .or_insert_with(|| acquire_packet_vec(0))
-                        .extend(prev_vec);
+                    match out.entry(prev_key) {
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(prev_vec);
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                            let mut prev_vec = prev_vec;
+                            e.get_mut().append(&mut prev_vec);
+                            recycle_packet_vec(prev_vec);
+                        }
+                    }
                 }
                 None => {
                     let mut next_vec = out
                         .remove(&key)
                         .unwrap_or_else(|| acquire_packet_vec(lower));
                     next_vec.push(packet);
-                    active = Some((key, next_vec));
+                    *active = Some((key, next_vec));
                 }
             }
         }
-        if let Some((key, vec)) = active {
-            if let Some(existing) = out.get_mut(&key) {
-                existing.extend(vec);
-            } else {
-                out.insert(key, vec);
-            }
-        }
-        out
     }
 
     /// Replaces the router's current routes with the provided ones.
@@ -201,5 +328,42 @@ mod tests {
             HashMap::from([(1.into(), vec![local])]),
             "only the routed-local dst is delivered; the unrouted dst is dropped"
         );
+    }
+
+    #[test]
+    fn route_vec_fast_preserves_single_overlay_and_multi_overlay_batches() {
+        let mut routes = Table::default();
+        routes.insert(
+            "100.64.0.1/32".parse().unwrap(),
+            RouteAction::ToOverlay(1.into()),
+        );
+        routes.insert(
+            "100.64.0.2/32".parse().unwrap(),
+            RouteAction::ToOverlay(2.into()),
+        );
+        let mut router = Router::default();
+        router.swap(routes);
+
+        let p1 = v4_packet("100.64.0.1".parse().unwrap(), b"p1");
+        let drop1 = v4_packet("8.8.8.8".parse().unwrap(), b"drop");
+        let p2 = v4_packet("100.64.0.1".parse().unwrap(), b"p2");
+        match router.route_vec_fast(vec![drop1.clone(), p1.clone(), drop1, p2.clone()]) {
+            FastResult::Single(id, pkts) => {
+                assert_eq!(id, 1.into());
+                assert_eq!(pkts, vec![p1.clone(), p2.clone()]);
+            }
+            other => panic!("expected Single, got {other:?}"),
+        }
+
+        let q1 = v4_packet("100.64.0.2".parse().unwrap(), b"q1");
+        match router.route_vec_fast(vec![p1.clone(), q1.clone(), p2.clone()]) {
+            FastResult::Many(map) => {
+                assert_eq!(
+                    map,
+                    HashMap::from([(1.into(), vec![p1, p2]), (2.into(), vec![q1])])
+                );
+            }
+            other => panic!("expected Many, got {other:?}"),
+        }
     }
 }

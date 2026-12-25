@@ -1809,6 +1809,9 @@ pub struct DataPlane {
     /// Scheduled range for `wg_next`, avoiding per-batch `Scheduler::add` + `Handle::cancel`
     /// churn when WireGuard's next-event deadline has not changed.
     wg_next_range: Option<ts_tunnel::scheduler::TimeRange>,
+    /// Last observed `self.wireguard.scheduler_generation()`, skipping `endpoint.scheduler`
+    /// mutex acquisition when no WireGuard timer changed.
+    wg_sched_gen: Option<u64>,
 
     /// Optional debug packet-capture hook (Go `tstun.Wrapper` capture hook). `None` (the default)
     /// means no capture and zero datapath overhead. Installed/cleared at runtime by the dataplane
@@ -1878,6 +1881,7 @@ impl DataPlane {
             packet_filter: Arc::new(ts_packetfilter::DropAllFilter),
             wg_next: None,
             wg_next_range: None,
+            wg_sched_gen: None,
             capture: None,
             flows: flowtrack::FlowCache::default(),
             disco_advertisement: None,
@@ -1902,24 +1906,18 @@ impl DataPlane {
     pub fn set_node_key(&mut self, my_key: NodeKeyPair) -> bool {
         let changed = self.wireguard.set_node_key(my_key);
         if changed {
+            self.wg_sched_gen = None;
             self.sync_wg_next_event();
         }
         changed
     }
 
-    /// Processes packets originating from the local device.
-    ///
-    /// Packets carrying TSMP are refused here (Go `tstun.filterPacketOutboundToWireGuard`): the
-    /// inter-node control channel must only ever carry messages this node built, never bytes a host
-    /// process handed us. See `outbound_packet_carries_tsmp` for why, and for the one shape Go
-    /// forwards that this refuses.
-    #[tracing::instrument(skip_all, fields(n_packets = packets.len()))]
-    pub fn process_outbound(&mut self, mut packets: Vec<PacketMut>) -> OutboundResult {
+    fn filter_and_track_outbound(&mut self, packets: &mut Vec<PacketMut>) {
         // The capture tee runs first, and so still sees the packets dropped just below — Go tees to
         // its capture hook in `Wrapper.Read` before calling the outbound filter, so a pcap taken on
         // either implementation shows the refused packet.
         if let Some(hook) = &self.capture {
-            for p in &packets {
+            for p in packets.iter() {
                 hook(CapturePath::FromLocal, p.as_ref());
             }
         }
@@ -1963,16 +1961,12 @@ impl DataPlane {
             ts_packet::pool::recycle_batch(packets.drain(write..));
         }
 
-        // Go `filter.Filter.UpdateOutboundFlowState`, called from `RunOut` for every packet read
-        // off the TUN and — since upstream `e0677ccc7` — from `net/tstun`'s injected path too,
-        // because packets produced by netstack never pass `RunOut` and "a netstack-side dial of UDP
-        // would send fine but the reply would be dropped as `no matching rule`". Every outbound
-        // packet in this engine comes from the netstack, so this is that call site. It runs after
-        // the TSMP refusal above, matching Go's order in `filterPacketOutboundToWireGuard`, and
-        // before `or_out.route` consumes the batch.
-        let flow_now = Instant::now();
-        for p in &packets {
+        // Lazily sample `Instant::now()` only when an outbound UDP/SCTP packet actually needs
+        // reverse-flow tracking; pure TCP/ICMP batches skip the clock call completely.
+        let mut flow_now: Option<Instant> = None;
+        for p in packets.iter() {
             if let Some((proto, src, dst)) = outbound_udp_or_sctp_flow(p.as_ref()) {
+                let ts = *flow_now.get_or_insert_with(Instant::now);
                 let is_self_origin = if !self.local_flow_self_addrs.is_empty() {
                     self.local_flow_self_addrs.contains(&src.ip())
                 } else {
@@ -1981,9 +1975,20 @@ impl DataPlane {
                         .is_some_and(|adv| adv.self_addrs.contains(&src.ip()))
                 };
                 self.flows
-                    .record_outbound_classified_at(proto, src, dst, is_self_origin, flow_now);
+                    .record_outbound_classified_at(proto, src, dst, is_self_origin, ts);
             }
         }
+    }
+
+    /// Processes packets originating from the local device.
+    ///
+    /// Packets carrying TSMP are refused here (Go `tstun.filterPacketOutboundToWireGuard`): the
+    /// inter-node control channel must only ever carry messages this node built, never bytes a host
+    /// process handed us. See `outbound_packet_carries_tsmp` for why, and for the one shape Go
+    /// forwards that this refuses.
+    #[tracing::instrument(skip_all, fields(n_packets = packets.len()))]
+    pub fn process_outbound(&mut self, mut packets: Vec<PacketMut>) -> OutboundResult {
+        self.filter_and_track_outbound(&mut packets);
 
         let or::outbound::Result {
             to_wireguard,
@@ -2017,11 +2022,94 @@ impl DataPlane {
         }
     }
 
+    /// Zero-`HashMap` single-peer outbound fast path used by the async dataplane loop.
+    pub(crate) fn process_outbound_fast(
+        &mut self,
+        mut packets: Vec<PacketMut>,
+    ) -> FastOutboundResult {
+        self.filter_and_track_outbound(&mut packets);
+
+        match self.or_out.route_vec_fast(packets) {
+            or::outbound::FastResult::Empty => {
+                self.sync_wg_next_event();
+                FastOutboundResult {
+                    to_peers: FastUnderlayOut::Empty,
+                    loopback: FastOverlayIn::Empty,
+                    active_peers: InlinePeers::Empty,
+                }
+            }
+            or::outbound::FastResult::SingleWireguard(peer, pkts) => {
+                let active_peers = if pkts.is_empty() {
+                    InlinePeers::Empty
+                } else {
+                    InlinePeers::One(peer)
+                };
+                let encrypted = self.wireguard.send_single(ts_tunnel::PeerId(peer.0), pkts);
+                let to_peers = if encrypted.is_empty() {
+                    ts_packet::pool::recycle_packet_vec(encrypted);
+                    FastUnderlayOut::Empty
+                } else if let Some(&tid) = self.ur_out.table.get(&peer) {
+                    FastUnderlayOut::Single((tid, peer), encrypted)
+                } else {
+                    ts_packet::pool::recycle_packet_vec(encrypted);
+                    FastUnderlayOut::Empty
+                };
+                self.sync_wg_next_event();
+                FastOutboundResult {
+                    to_peers,
+                    loopback: FastOverlayIn::Empty,
+                    active_peers,
+                }
+            }
+            or::outbound::FastResult::General(or::outbound::Result {
+                to_wireguard,
+                loopback,
+            }) => {
+                let active_peers = InlinePeers::Many(
+                    to_wireguard
+                        .iter()
+                        .filter(|(_, pkts)| !pkts.is_empty())
+                        .map(|(peer, _)| *peer)
+                        .collect(),
+                );
+                let ts_tunnel::SendResult {
+                    to_peers: encrypted,
+                } = self.wireguard.send(
+                    to_wireguard
+                        .into_iter()
+                        .map(|(k, v)| (ts_tunnel::PeerId(k.0), v)),
+                );
+                let to_peers = FastUnderlayOut::Many(
+                    self.ur_out
+                        .route(encrypted.into_iter().map(|(k, v)| (PeerId(k.0), v))),
+                );
+                let loopback = if loopback.is_empty() {
+                    FastOverlayIn::Empty
+                } else {
+                    FastOverlayIn::Many(loopback)
+                };
+                self.sync_wg_next_event();
+                FastOutboundResult {
+                    to_peers,
+                    loopback,
+                    active_peers,
+                }
+            }
+        }
+    }
+
     /// Synchronize the scheduler's WireGuard timer handle with `self.wireguard.next_event()`,
-    /// skipping the `Scheduler::add` + `Handle::cancel` churn when the scheduled range is
-    /// unchanged.
+    /// skipping both the inner scheduler mutex and outer `Scheduler::add` + `Handle::cancel`
+    /// churn when no WireGuard timer has mutated.
     #[inline]
     fn sync_wg_next_event(&mut self) {
+        let cur_gen = self.wireguard.scheduler_generation();
+        if self.wg_sched_gen == Some(cur_gen)
+            && self.wg_next.as_ref().is_none_or(Handle::is_pending)
+        {
+            return;
+        }
+        self.wg_sched_gen = Some(cur_gen);
         if let Some(next) = self.wireguard.next_event() {
             if self.wg_next.as_ref().is_some_and(Handle::is_pending)
                 && self.wg_next_range == Some(next)
@@ -2093,37 +2181,105 @@ impl DataPlane {
         authenticated_origin: bool,
         packets: Vec<PacketMut>,
     ) -> InboundResult {
-        let recv_res = self.wireguard.recv_from_origin_vec(
+        let fast = self.process_inbound_fast(from, authenticated_origin, packets);
+        let to_local = match fast.to_local {
+            FastOverlayIn::Empty => HashMap::new(),
+            FastOverlayIn::Single(id, pkts) => HashMap::from([(id, pkts)]),
+            FastOverlayIn::Many(map) => map,
+        };
+        let to_peers = match fast.to_peers {
+            FastUnderlayOut::Empty => HashMap::new(),
+            FastUnderlayOut::Single(key, pkts) => HashMap::from([(key, pkts)]),
+            FastUnderlayOut::Many(map) => map,
+        };
+        InboundResult {
+            to_local,
+            to_peers,
+            learned_disco_keys: fast.learned_disco_keys,
+            rejected_flows: fast.rejected_flows,
+            handshake_responded_peers: fast.handshake_responded_peers,
+            authenticated_udp_peers: fast.authenticated_udp_peers.into_vec(),
+        }
+    }
+
+    /// Zero-`HashMap` single-peer inbound fast path used by the async dataplane loop.
+    pub(crate) fn process_inbound_fast(
+        &mut self,
+        from: Option<PeerId>,
+        authenticated_origin: bool,
+        packets: Vec<PacketMut>,
+    ) -> FastInboundResult {
+        let recv_res = self.wireguard.recv_from_origin_fast(
             from.map(|p| ts_tunnel::PeerId(p.0)),
             authenticated_origin,
             packets,
         );
-        self.finish_inbound_recv(authenticated_origin, recv_res)
+        self.finish_inbound_recv_fast(authenticated_origin, recv_res)
     }
 
     fn finish_inbound_recv(
         &mut self,
         authenticated_origin: bool,
-        ts_tunnel::RecvResult {
+        rest: ts_tunnel::RecvResult,
+    ) -> InboundResult {
+        let fast = self.finish_inbound_recv_fast(
+            authenticated_origin,
+            ts_tunnel::FastRecvResult {
+                single_local: None,
+                single_auth_peer: None,
+                rest,
+            },
+        );
+        let to_local = match fast.to_local {
+            FastOverlayIn::Empty => HashMap::new(),
+            FastOverlayIn::Single(id, pkts) => HashMap::from([(id, pkts)]),
+            FastOverlayIn::Many(map) => map,
+        };
+        let to_peers = match fast.to_peers {
+            FastUnderlayOut::Empty => HashMap::new(),
+            FastUnderlayOut::Single(key, pkts) => HashMap::from([(key, pkts)]),
+            FastUnderlayOut::Many(map) => map,
+        };
+        InboundResult {
             to_local,
             to_peers,
-            sessions_established,
-            authenticated_peers,
-        }: ts_tunnel::RecvResult,
-    ) -> InboundResult {
-        let authenticated_udp_peers = if authenticated_origin || authenticated_peers.is_empty() {
-            Vec::new()
+            learned_disco_keys: fast.learned_disco_keys,
+            rejected_flows: fast.rejected_flows,
+            handshake_responded_peers: fast.handshake_responded_peers,
+            authenticated_udp_peers: fast.authenticated_udp_peers.into_vec(),
+        }
+    }
+
+    fn finish_inbound_recv_fast(
+        &mut self,
+        authenticated_origin: bool,
+        ts_tunnel::FastRecvResult {
+            single_local: fast_single_local,
+            single_auth_peer,
+            rest:
+                ts_tunnel::RecvResult {
+                    to_local,
+                    to_peers,
+                    sessions_established,
+                    authenticated_peers,
+                },
+        }: ts_tunnel::FastRecvResult,
+    ) -> FastInboundResult {
+        let authenticated_udp_peers = if authenticated_origin {
+            InlineAuthUdpPeers::Empty
+        } else if !authenticated_peers.is_empty() {
+            InlineAuthUdpPeers::Many(
+                authenticated_peers
+                    .into_iter()
+                    .map(|(p, src, lip)| (PeerId(p.0), src, lip))
+                    .collect(),
+            )
+        } else if let Some((p, src, lip)) = single_auth_peer {
+            InlineAuthUdpPeers::One((PeerId(p.0), src, lip))
         } else {
-            authenticated_peers
-                .into_iter()
-                .map(|(p, src, lip)| (PeerId(p.0), src, lip))
-                .collect()
+            InlineAuthUdpPeers::Empty
         };
 
-        // Record peers we just answered a handshake for before `ur_out.route` runs: on the
-        // hot transport-data RX path `to_peers` is empty (zero allocation), while on a cold-start
-        // initiation from a passive peer `ur_out` may hold no DERP or direct route and drop the
-        // response before any underlay queue sees it.
         let handshake_responded_peers = if to_peers.is_empty() {
             Vec::new()
         } else {
@@ -2138,6 +2294,11 @@ impl DataPlane {
         };
 
         if let Some(hook) = &self.capture {
+            if let Some((_, ref pkts)) = fast_single_local {
+                for p in pkts {
+                    hook(CapturePath::FromPeer, p.as_ref());
+                }
+            }
             for packets in to_local.values() {
                 for p in packets {
                     hook(CapturePath::FromPeer, p.as_ref());
@@ -2145,16 +2306,7 @@ impl DataPlane {
             }
         }
 
-        // The TSMP messages this batch consumes or synthesizes (Go `tstun.Wrapper`'s
-        // `discoKeyAdvertisementPub` publisher, its `trackOpenPreFilterIn` hook, and its
-        // `InjectOutbound` of a rejected-connection reply). Filled in by the packet-filter stage
-        // below, which is the point at which a packet has both been attributed to a peer and been
-        // decoded far enough to know it is TSMP.
         let mut harvest = InboundHarvest::default();
-
-        // Hoisted out of the filter closure below, which borrows `self.flows` mutably. One
-        // timestamp per received batch keeps the flow-cache idle-TTL check off the vDSO call
-        // path per packet.
         let reject_cfg = RejectConfig {
             disabled: self.disable_tsmp_rejected,
             peerapi_port: self.peerapi_port,
@@ -2219,11 +2371,12 @@ impl DataPlane {
                 packets
             };
 
-        // Fast path: steady-state RX batches come from a single peer, so avoid allocating an
-        // outer `Vec<Vec<PacketMut>>` and preserve exact `size_hint()` for `or_in.route`.
         let mut single_local: Option<Vec<PacketMut>> = None;
         let mut multi_local: Vec<Vec<PacketMut>> = Vec::new();
-        if to_local.len() <= 1 {
+        if let Some((peer_id, packets)) = fast_single_local {
+            debug_assert!(to_local.is_empty());
+            single_local = Some(filter_peer_packets(peer_id, packets));
+        } else if to_local.len() <= 1 {
             if let Some((peer_id, packets)) = to_local.into_iter().next() {
                 single_local = Some(filter_peer_packets(peer_id, packets));
             }
@@ -2234,25 +2387,8 @@ impl DataPlane {
                 .collect();
         }
 
-        // TSMP disco-key advertisement, send side (Go capability version 144). wireguard-go calls
-        // `peer.SendPriorityMessage()` the moment a keypair becomes current for forward
-        // transmission — on the initiator when the handshake response lands, and on the responder
-        // when the first transport packet authenticates on the new keypair (`device/receive.go`).
-        // `sessions_established` is exactly those two moments; the message is Go's
-        // `magicsock.Conn.PriorityMessageForPeer` return value. A peer we must not advertise to
-        // (see [`DiscoAdvertisementState::advertisement_for`]) simply gets nothing, and the fresh
-        // session is otherwise untouched.
         let mut to_peers = to_peers;
 
-        // TSMP rejected-connection replies, send side (Go `tstun.Wrapper.InjectOutbound`, called
-        // from `filterPacketInboundFromWireGuard` on an ACL drop). Each goes to the peer whose own
-        // packet was dropped — the peer whose session decrypted it, which the source filter has
-        // already bound to that packet's source address, so this is the same node Go reaches by
-        // routing the injected packet on its destination IP.
-        //
-        // These deliberately bypass `process_outbound`'s TSMP refusal: that refusal exists to stop
-        // a *host process* writing TSMP into the tun, and upstream's injected packets skip the
-        // outbound filter for the same reason.
         if !harvest.rejects_to_send.is_empty() {
             let mut by_peer: HashMap<ts_tunnel::PeerId, Vec<PacketMut>> = HashMap::new();
             for (peer, packet) in std::mem::take(&mut harvest.rejects_to_send) {
@@ -2267,7 +2403,8 @@ impl DataPlane {
             }
         }
 
-        if !self.packet_filter.is_lockdown()
+        if !sessions_established.is_empty()
+            && !self.packet_filter.is_lockdown()
             && let Some(advert) = self.disco_advertisement.clone()
         {
             let mut priority: HashMap<ts_tunnel::PeerId, Vec<PacketMut>> = HashMap::new();
@@ -2280,14 +2417,6 @@ impl DataPlane {
                     priority.entry(peer).or_default().extend(packets);
                 }
             }
-            // Splice priority disco advertisement ahead of packets flushed during `Endpoint::recv`.
-            // Only the wire order is restored, not Go's nonce order: those flushed packets were
-            // sealed first and so hold the lower nonces, where Go would have numbered the priority
-            // message first. That is invisible to the peer. A WireGuard receiver accepts an
-            // earlier counter after a later one by construction, and the inversion is bounded by
-            // the send queue a session flushes on activation (`MAX_QUEUED_PER_PEER`, 32 packets) —
-            // two orders of magnitude inside the 8128-packet anti-replay window WireGuard
-            // receivers carry (`ts_tunnel`'s `ReplayWindow::WINDOW_SIZE`, wireguard-go parity).
             for (peer, mut packets) in priority {
                 let queued = to_peers.entry(peer).or_default();
                 packets.append(queued);
@@ -2296,45 +2425,56 @@ impl DataPlane {
         }
 
         let to_local = if let Some(packets) = single_local {
-            self.or_in.route_vec(packets)
+            match self.or_in.route_vec_fast(packets) {
+                or::inbound::FastResult::Empty => FastOverlayIn::Empty,
+                or::inbound::FastResult::Single(id, pkts) => FastOverlayIn::Single(id, pkts),
+                or::inbound::FastResult::Many(map) => FastOverlayIn::Many(map),
+            }
         } else if !multi_local.is_empty() {
-            self.or_in.route(multi_local.into_iter().flatten())
+            let routed = self.or_in.route(multi_local.into_iter().flatten());
+            if routed.is_empty() {
+                FastOverlayIn::Empty
+            } else {
+                FastOverlayIn::Many(routed)
+            }
         } else {
-            HashMap::new()
+            FastOverlayIn::Empty
         };
-        let mut fb_responses: Vec<((UnderlayTransportId, PeerId), PacketMut)> = Vec::new();
-        if !self.fallback_ur_out.is_empty() && !to_peers.is_empty() {
-            for (&peer_id, pkts) in &to_peers {
-                let tp = ts_transport::PeerId(peer_id.0);
-                if let Some(&fb_tid) = self.fallback_ur_out.get(&tp)
-                    && self.ur_out.table.get(&tp) != Some(&fb_tid)
-                {
-                    for pkt in pkts {
-                        let is_resp = pkt.len() == 92 && pkt[..4] == [2, 0, 0, 0];
-                        let is_cookie = pkt.len() == 64 && pkt[..4] == [3, 0, 0, 0];
-                        if is_resp || is_cookie {
-                            fb_responses.push(((fb_tid, tp), pkt.clone()));
+
+        let to_peers = if to_peers.is_empty() {
+            FastUnderlayOut::Empty
+        } else {
+            let mut fb_responses: Vec<((UnderlayTransportId, PeerId), PacketMut)> = Vec::new();
+            if !self.fallback_ur_out.is_empty() {
+                for (&peer_id, pkts) in &to_peers {
+                    let tp = ts_transport::PeerId(peer_id.0);
+                    if let Some(&fb_tid) = self.fallback_ur_out.get(&tp)
+                        && self.ur_out.table.get(&tp) != Some(&fb_tid)
+                    {
+                        for pkt in pkts {
+                            let is_resp = pkt.len() == 92 && pkt[..4] == [2, 0, 0, 0];
+                            let is_cookie = pkt.len() == 64 && pkt[..4] == [3, 0, 0, 0];
+                            if is_resp || is_cookie {
+                                fb_responses.push(((fb_tid, tp), pkt.clone()));
+                            }
                         }
                     }
                 }
             }
-        }
-        let mut to_peers = if to_peers.is_empty() {
-            HashMap::new()
-        } else {
-            self.ur_out.route(
+            let mut routed = self.ur_out.route(
                 to_peers
                     .into_iter()
                     .map(|(k, v)| (ts_transport::PeerId(k.0), v)),
-            )
+            );
+            for (key, pkt) in fb_responses {
+                routed.entry(key).or_default().push(pkt);
+            }
+            FastUnderlayOut::Many(routed)
         };
-        for (key, pkt) in fb_responses {
-            to_peers.entry(key).or_default().push(pkt);
-        }
 
         self.sync_wg_next_event();
 
-        InboundResult {
+        FastInboundResult {
             to_local,
             to_peers,
             learned_disco_keys: harvest.learned_disco_keys,
@@ -2366,6 +2506,7 @@ impl DataPlane {
                 Subsystem::Wireguard => {
                     self.wg_next = None;
                     self.wg_next_range = None;
+                    self.wg_sched_gen = None;
                     let res = self.wireguard.dispatch_events(now);
                     to_peers.extend(
                         res.to_peers
@@ -2474,6 +2615,76 @@ pub struct InboundResult {
 pub struct EventResult {
     /// Encrypted packets to be sent to wireguard peers by the underlay.
     pub to_peers: HashMap<(UnderlayTransportId, PeerId), Vec<PacketMut>>,
+}
+
+pub(crate) enum FastUnderlayOut {
+    Empty,
+    Single((UnderlayTransportId, PeerId), Vec<PacketMut>),
+    Many(HashMap<(UnderlayTransportId, PeerId), Vec<PacketMut>>),
+}
+
+pub(crate) enum FastOverlayIn {
+    Empty,
+    Single(OverlayTransportId, Vec<PacketMut>),
+    Many(HashMap<OverlayTransportId, Vec<PacketMut>>),
+}
+
+pub(crate) enum InlinePeers {
+    Empty,
+    One(PeerId),
+    Many(Vec<PeerId>),
+}
+
+impl InlinePeers {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[PeerId] {
+        match self {
+            Self::Empty => &[],
+            Self::One(p) => core::slice::from_ref(p),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+}
+
+pub(crate) enum InlineAuthUdpPeers {
+    Empty,
+    One((PeerId, core::net::SocketAddr, Option<core::net::IpAddr>)),
+    Many(Vec<(PeerId, core::net::SocketAddr, Option<core::net::IpAddr>)>),
+}
+
+impl InlineAuthUdpPeers {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[(PeerId, core::net::SocketAddr, Option<core::net::IpAddr>)] {
+        match self {
+            Self::Empty => &[],
+            Self::One(item) => core::slice::from_ref(item),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    fn into_vec(self) -> Vec<(PeerId, core::net::SocketAddr, Option<core::net::IpAddr>)> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::One(item) => vec![item],
+            Self::Many(v) => v,
+        }
+    }
+}
+
+pub(crate) struct FastOutboundResult {
+    pub(crate) to_peers: FastUnderlayOut,
+    pub(crate) loopback: FastOverlayIn,
+    pub(crate) active_peers: InlinePeers,
+}
+
+pub(crate) struct FastInboundResult {
+    pub(crate) to_local: FastOverlayIn,
+    pub(crate) to_peers: FastUnderlayOut,
+    pub(crate) learned_disco_keys: Vec<(PeerId, ts_packet::tsmp::DiscoKeyAdvertisement)>,
+    #[allow(dead_code)]
+    pub(crate) rejected_flows: Vec<(PeerId, ts_packet::tsmp::TailscaleRejectedHeader)>,
+    pub(crate) handshake_responded_peers: Vec<PeerId>,
+    pub(crate) authenticated_udp_peers: InlineAuthUdpPeers,
 }
 
 #[cfg(test)]

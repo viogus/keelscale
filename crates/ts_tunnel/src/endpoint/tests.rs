@@ -3865,3 +3865,45 @@ fn post_7f7a06a_cofactor_collision_removes_prior_peer_entry() {
     assert_eq!(ep.peer_key(p2), None);
     assert_eq!(ep.peer_key(p1), Some(k1));
 }
+
+#[test]
+fn parked_timers_and_fast_single_peer_paths_eliminate_scheduler_churn() {
+    let interval = Duration::from_millis(200);
+    let (mut a_ep, mut b_ep, a_peer, b_peer) = establish_session(Some(interval), b"hello");
+
+    // Seed initial reactive keepalive and new-handshake handles with one round-trip.
+    let first_tx = a_ep.send_single(a_peer, vec![PacketMut::from(&b"seed-a"[..])]);
+    let b_rx = b_ep.recv_from_origin_fast(Some(b_peer), false, first_tx);
+    assert_eq!(b_rx.single_local.as_ref().map(|(_, v)| v.len()), Some(1));
+    let first_reply = b_ep.send_single(b_peer, vec![PacketMut::from(&b"seed-b"[..])]);
+    let a_rx = a_ep.recv_from_origin_fast(Some(a_peer), false, first_reply);
+    assert_eq!(a_rx.single_local.as_ref().map(|(_, v)| v.len()), Some(1));
+
+    let gen_a = a_ep.scheduler_generation();
+    let gen_b = b_ep.scheduler_generation();
+
+    // 32 bidirectional send_single <-> recv_from_origin_fast rounds must reuse parked handles
+    // without mutating either endpoint's Scheduler once.
+    for _ in 0..32 {
+        let tx = a_ep.send_single(a_peer, vec![PacketMut::from(&b"ping"[..])]);
+        let rx_b = b_ep.recv_from_origin_fast(Some(b_peer), false, tx);
+        assert_eq!(rx_b.single_local.as_ref().map(|(_, v)| v.len()), Some(1));
+        assert!(rx_b.rest.to_local.is_empty());
+
+        let reply = b_ep.send_single(b_peer, vec![PacketMut::from(&b"pong"[..])]);
+        let rx_a = a_ep.recv_from_origin_fast(Some(a_peer), false, reply);
+        assert_eq!(rx_a.single_local.as_ref().map(|(_, v)| v.len()), Some(1));
+        assert!(rx_a.rest.to_local.is_empty());
+    }
+
+    assert_eq!(
+        a_ep.scheduler_generation(),
+        gen_a,
+        "bidirectional steady-state traffic must not churn A's scheduler"
+    );
+    assert_eq!(
+        b_ep.scheduler_generation(),
+        gen_b,
+        "bidirectional steady-state traffic must not churn B's scheduler"
+    );
+}

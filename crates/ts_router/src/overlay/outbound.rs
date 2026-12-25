@@ -42,7 +42,47 @@ pub struct Result {
     pub loopback: HashMap<OverlayTransportId, Vec<PacketMut>>,
 }
 
+/// Allocation-free fast outcome when a batch routes to at most one WireGuard peer and no loopback.
+#[derive(Debug)]
+pub enum FastResult {
+    /// Every packet in the batch was dropped.
+    Empty,
+    /// Every surviving packet routes to a single WireGuard peer (kept in place in the input `Vec`).
+    SingleWireguard(PeerId, Vec<PacketMut>),
+    /// Multi-peer or loopback fallback.
+    General(Result),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CachedHop {
+    Drop,
+    Wireguard(PeerId),
+    Loopback(OverlayTransportId),
+}
+
 impl Router {
+    #[inline]
+    fn resolve_hop(&self, addr: IpAddr) -> CachedHop {
+        match self.table.lookup(addr) {
+            Some(RouteAction::Wireguard(peer)) => {
+                tracing::trace!(%addr, %peer, "route_outbound: wireguard");
+                CachedHop::Wireguard(*peer)
+            }
+            Some(RouteAction::Loopback(id)) => {
+                tracing::trace!(%addr, overlay_id = ?id, "route_outbound: loopback");
+                CachedHop::Loopback(*id)
+            }
+            Some(RouteAction::Drop) => {
+                tracing::trace!(%addr, "route_outbound: explicit drop");
+                CachedHop::Drop
+            }
+            None => {
+                tracing::trace!(%addr, "route_outbound: no route");
+                CachedHop::Drop
+            }
+        }
+    }
+
     /// Assigns a batch of packets to their next hop.
     ///
     /// Packets that don't match any routes are dropped.
@@ -53,58 +93,154 @@ impl Router {
     }
 
     /// Route a packet vector, reusing both the input and output vector allocations.
-    pub fn route_vec(&self, mut packets: Vec<PacketMut>) -> Result {
-        let lower = packets.len();
-        let out = self.route_iter(packets.drain(..), lower);
-        recycle_packet_vec(packets);
-        out
+    pub fn route_vec(&self, packets: Vec<PacketMut>) -> Result {
+        match self.route_vec_fast(packets) {
+            FastResult::Empty => Result::default(),
+            FastResult::SingleWireguard(peer, vec) => {
+                let mut ret = Result::default();
+                ret.to_wireguard.insert(peer, vec);
+                ret
+            }
+            FastResult::General(ret) => ret,
+        }
     }
 
-    fn route_iter(&self, iter: impl Iterator<Item = PacketMut>, lower: usize) -> Result {
-        #[derive(Clone, Copy)]
-        enum CachedHop {
-            Drop,
-            Wireguard(PeerId),
-            Loopback(OverlayTransportId),
+    /// Zero-`HashMap` fast path: keeps single-peer WireGuard batches in place inside `packets`
+    /// without allocating a `HashMap` or moving `PacketMut` headers to a second `Vec`.
+    pub fn route_vec_fast(&self, mut packets: Vec<PacketMut>) -> FastResult {
+        if packets.is_empty() {
+            recycle_packet_vec(packets);
+            return FastResult::Empty;
         }
 
-        let mut ret = Result::default();
         let mut cached_addr: Option<IpAddr> = None;
         let mut cached_hop = CachedHop::Drop;
-        let mut active_wg: Option<(PeerId, Vec<PacketMut>)> = None;
+        let mut single_peer: Option<PeerId> = None;
+        let mut write = 0usize;
+        let len = packets.len();
+        let mut idx = 0usize;
 
-        for packet in iter {
-            let Some(addr) = packet.get_dst_addr() else {
-                recycle_packet(packet);
+        while idx < len {
+            let Some(addr) = packets[idx].get_dst_addr() else {
+                idx += 1;
                 continue;
             };
             let hop = if cached_addr == Some(addr) {
                 cached_hop
             } else {
-                let resolved = match self.table.lookup(addr) {
-                    Some(RouteAction::Wireguard(peer)) => {
-                        tracing::trace!(%addr, %peer, "route_outbound: wireguard");
-                        CachedHop::Wireguard(*peer)
-                    }
-                    Some(RouteAction::Loopback(id)) => {
-                        tracing::trace!(%addr, overlay_id = ?id, "route_outbound: loopback");
-                        CachedHop::Loopback(*id)
-                    }
-                    Some(RouteAction::Drop) => {
-                        tracing::trace!(%addr, "route_outbound: explicit drop");
-                        CachedHop::Drop
-                    }
-                    None => {
-                        tracing::trace!(%addr, "route_outbound: no route");
-                        CachedHop::Drop
-                    }
-                };
+                let h = self.resolve_hop(addr);
                 cached_addr = Some(addr);
-                cached_hop = resolved;
+                cached_hop = h;
+                h
+            };
+            match hop {
+                CachedHop::Drop => {
+                    idx += 1;
+                }
+                CachedHop::Wireguard(peer)
+                    if single_peer.is_none() || single_peer == Some(peer) =>
+                {
+                    single_peer = Some(peer);
+                    if write != idx {
+                        packets.swap(write, idx);
+                    }
+                    write += 1;
+                    idx += 1;
+                }
+                _ => {
+                    // Diverged to a second WireGuard peer or a loopback transport: spill the
+                    // single-peer prefix `0..write` and route the remaining `idx..len` items.
+                    let mut ret = Result::default();
+                    let mut tail = packets.split_off(idx);
+                    if write < packets.len() {
+                        ts_packet::pool::recycle_batch(packets.drain(write..));
+                    }
+                    let mut active_wg = match single_peer {
+                        Some(peer) => Some((peer, packets)),
+                        None => {
+                            recycle_packet_vec(packets);
+                            None
+                        }
+                    };
+                    self.route_into(
+                        tail.drain(..),
+                        0,
+                        &mut cached_addr,
+                        &mut cached_hop,
+                        &mut active_wg,
+                        &mut ret,
+                    );
+                    recycle_packet_vec(tail);
+                    Self::flush_active_wg(active_wg, &mut ret);
+                    return FastResult::General(ret);
+                }
+            }
+        }
+
+        if write < packets.len() {
+            ts_packet::pool::recycle_batch(packets.drain(write..));
+        }
+        match single_peer {
+            Some(peer) if !packets.is_empty() => FastResult::SingleWireguard(peer, packets),
+            _ => {
+                recycle_packet_vec(packets);
+                FastResult::Empty
+            }
+        }
+    }
+
+    fn flush_active_wg(active_wg: Option<(PeerId, Vec<PacketMut>)>, ret: &mut Result) {
+        if let Some((peer, mut vec)) = active_wg {
+            if let Some(existing) = ret.to_wireguard.get_mut(&peer) {
+                existing.append(&mut vec);
+                recycle_packet_vec(vec);
+            } else {
+                ret.to_wireguard.insert(peer, vec);
+            }
+        }
+    }
+
+    fn route_iter(&self, iter: impl Iterator<Item = PacketMut>, lower: usize) -> Result {
+        let mut ret = Result::default();
+        let mut cached_addr: Option<IpAddr> = None;
+        let mut cached_hop = CachedHop::Drop;
+        let mut active_wg: Option<(PeerId, Vec<PacketMut>)> = None;
+        self.route_into(
+            iter,
+            lower,
+            &mut cached_addr,
+            &mut cached_hop,
+            &mut active_wg,
+            &mut ret,
+        );
+        Self::flush_active_wg(active_wg, &mut ret);
+        ret
+    }
+
+    fn route_into(
+        &self,
+        iter: impl Iterator<Item = PacketMut>,
+        lower: usize,
+        cached_addr: &mut Option<IpAddr>,
+        cached_hop: &mut CachedHop,
+        active_wg: &mut Option<(PeerId, Vec<PacketMut>)>,
+        ret: &mut Result,
+    ) {
+        for packet in iter {
+            let Some(addr) = packet.get_dst_addr() else {
+                recycle_packet(packet);
+                continue;
+            };
+            let hop = if *cached_addr == Some(addr) {
+                *cached_hop
+            } else {
+                let resolved = self.resolve_hop(addr);
+                *cached_addr = Some(addr);
+                *cached_hop = resolved;
                 resolved
             };
             match hop {
-                CachedHop::Wireguard(peer) => match &mut active_wg {
+                CachedHop::Wireguard(peer) => match active_wg {
                     Some((cur_peer, vec)) if *cur_peer == peer => vec.push(packet),
                     Some((cur_peer, vec)) => {
                         let mut next_vec = ret
@@ -131,7 +267,7 @@ impl Router {
                             .remove(&peer)
                             .unwrap_or_else(|| acquire_packet_vec(lower));
                         next_vec.push(packet);
-                        active_wg = Some((peer, next_vec));
+                        *active_wg = Some((peer, next_vec));
                     }
                 },
                 CachedHop::Loopback(id) => {
@@ -145,16 +281,6 @@ impl Router {
                 }
             }
         }
-        if let Some((peer, mut vec)) = active_wg {
-            if let Some(existing) = ret.to_wireguard.get_mut(&peer) {
-                existing.append(&mut vec);
-                recycle_packet_vec(vec);
-            } else {
-                ret.to_wireguard.insert(peer, vec);
-            }
-        }
-
-        ret
     }
 
     /// Replaces the router's current routes with the provided ones.
@@ -216,5 +342,54 @@ mod tests {
             loopback: HashMap::from([(magicdns, vec![pkt_magicdns])]),
         };
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn route_vec_fast_preserves_single_peer_and_diverged_batches() {
+        let peer_a = PeerId(0);
+        let peer_b = PeerId(1);
+        let magicdns = 42.into();
+
+        let mut routes = Table::default();
+        routes.insert(
+            "1.2.3.4/32".parse().unwrap(),
+            RouteAction::Wireguard(peer_a),
+        );
+        routes.insert(
+            "2.3.4.0/24".parse().unwrap(),
+            RouteAction::Wireguard(peer_b),
+        );
+        routes.insert(
+            "100.100.100.100/32".parse().unwrap(),
+            RouteAction::Loopback(magicdns),
+        );
+        let mut router = Router::default();
+        router.swap(routes);
+
+        let a1 = v4_packet("1.2.3.4".parse().unwrap(), b"a1");
+        let drop1 = v4_packet("8.8.8.8".parse().unwrap(), b"drop");
+        let a2 = v4_packet("1.2.3.4".parse().unwrap(), b"a2");
+        match router.route_vec_fast(vec![drop1.clone(), a1.clone(), drop1, a2.clone()]) {
+            FastResult::SingleWireguard(peer, pkts) => {
+                assert_eq!(peer, peer_a);
+                assert_eq!(pkts, vec![a1.clone(), a2.clone()]);
+            }
+            other => panic!("expected SingleWireguard, got {other:?}"),
+        }
+
+        let b1 = v4_packet("2.3.4.9".parse().unwrap(), b"b1");
+        let dns = v4_packet("100.100.100.100".parse().unwrap(), b"dns");
+        match router.route_vec_fast(vec![a1.clone(), b1.clone(), a2.clone(), dns.clone()]) {
+            FastResult::General(res) => {
+                assert_eq!(
+                    res,
+                    Result {
+                        to_wireguard: HashMap::from([(peer_a, vec![a1, a2]), (peer_b, vec![b1]),]),
+                        loopback: HashMap::from([(magicdns, vec![dns])]),
+                    }
+                );
+            }
+            other => panic!("expected General fallback, got {other:?}"),
+        }
     }
 }

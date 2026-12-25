@@ -16,7 +16,10 @@ use ts_packet::PacketMut;
 use ts_transport::{OverlayTransportId, PeerId, UnderlayTransportId};
 use ts_tunnel::NodeKeyPair;
 
-use crate::{EventResult, InboundResult, OutboundResult};
+use crate::{
+    EventResult, FastInboundResult, FastOutboundResult, FastOverlayIn, FastUnderlayOut,
+    InlineAuthUdpPeers, InlinePeers,
+};
 
 /// Bounded capacity for dataplane overlay/underlay queues so kernel TUN/socket buffers provide
 /// backpressure instead of letting userspace `Vec<PacketMut>` allocations grow without bound.
@@ -852,69 +855,58 @@ impl DataPlane {
         let mut core = self.core_state.lock().await;
 
         let mut learned_disco_keys = Vec::new();
-        let mut outbound_active_peers = Vec::new();
+        let mut outbound_active_peers = InlinePeers::Empty;
         let mut handshake_responded_peers = Vec::new();
-        let mut authenticated_udp_peers = Vec::new();
+        let mut authenticated_udp_peers = InlineAuthUdpPeers::Empty;
 
         let (to_peers, to_local) = match select_result {
             SelectResult::OverlayDown(overlay_down) => {
-                let OutboundResult {
+                let FastOutboundResult {
                     to_peers,
                     loopback,
                     active_peers,
-                } = core.sync.process_outbound(overlay_down);
+                } = core.sync.process_outbound_fast(overlay_down);
                 outbound_active_peers = active_peers;
 
-                (Some(to_peers), Some(loopback))
+                (to_peers, loopback)
             }
             SelectResult::UnderlayUp {
                 peer_id,
                 authenticated,
                 packets: underlay_up,
             } => {
-                let InboundResult {
+                let FastInboundResult {
                     to_local,
                     to_peers,
                     learned_disco_keys: learned,
-                    // Peers' TSMP rejected-connection messages are logged (at `debug!` — the
-                    // record is peer-supplied and unmatched, so it must not be able to drive an
-                    // operator's default-level log) and dropped by the filter step that parses
-                    // them; nothing in this task has a flow table to match them against, so there
-                    // is no second consumer here yet.
                     rejected_flows: _,
                     handshake_responded_peers: responded,
                     authenticated_udp_peers: auth_udp,
-                } = core.sync.process_inbound_from_origin_vec(
-                    Some(peer_id),
-                    authenticated,
-                    underlay_up,
-                );
+                } = core
+                    .sync
+                    .process_inbound_fast(Some(peer_id), authenticated, underlay_up);
 
                 learned_disco_keys = learned;
                 handshake_responded_peers = responded;
                 authenticated_udp_peers = auth_udp;
 
-                (Some(to_peers), Some(to_local))
+                (to_peers, to_local)
             }
             SelectResult::Event => {
                 let EventResult { to_peers } = core.sync.process_events();
-                (Some(to_peers), None)
+                (FastUnderlayOut::Many(to_peers), FastOverlayIn::Empty)
             }
-            SelectResult::TransportsChanged => (None, None),
+            SelectResult::TransportsChanged => (FastUnderlayOut::Empty, FastOverlayIn::Empty),
         };
 
-        if let Some(to_peers) = to_peers {
-            write_to_underlay(&core, to_peers).await;
-        }
+        write_fast_to_underlay(&core, to_peers);
+        write_fast_to_overlay(&core, to_local);
 
-        if let Some(to_local) = to_local {
-            write_to_overlay(&core, to_local).await;
-        }
-
-        if !outbound_active_peers.is_empty()
+        let active_slice = outbound_active_peers.as_slice();
+        if !active_slice.is_empty()
             && let Some(hook) = &core.outbound_activity_hook
         {
-            hook(&outbound_active_peers);
+            hook(active_slice);
         }
 
         if !handshake_responded_peers.is_empty()
@@ -923,10 +915,11 @@ impl DataPlane {
             hook(&handshake_responded_peers);
         }
 
-        if !authenticated_udp_peers.is_empty()
+        let auth_udp_slice = authenticated_udp_peers.as_slice();
+        if !auth_udp_slice.is_empty()
             && let Some(hook) = &core.authenticated_udp_rx_hook
         {
-            hook(&authenticated_udp_peers);
+            hook(auth_udp_slice);
         }
 
         if !learned_disco_keys.is_empty()
@@ -994,20 +987,75 @@ impl DataPlane {
     }
 }
 
-async fn write_to_overlay(slf: &CoreState, packets: HashMap<OverlayTransportId, Vec<PacketMut>>) {
-    for (id, packets) in packets {
-        if let Some(queue) = slf.overlay_transports.get(&id) {
-            tracing::trace!(overlay_id = ?id, n_packets = packets.len());
-            match queue.try_send(packets) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(dropped)) => {
-                    tracing::trace!(overlay_id = ?id, n_packets = dropped.len(), "overlay queue full; tail-dropping batch");
-                    ts_packet::pool::recycle_packet_vec(dropped);
-                }
-                Err(mpsc::error::TrySendError::Closed(dropped)) => {
-                    tracing::debug!(overlay_id = ?id, "overlay queue closed during send");
-                    ts_packet::pool::recycle_packet_vec(dropped);
-                }
+#[inline]
+fn send_one_overlay(slf: &CoreState, id: OverlayTransportId, packets: Vec<PacketMut>) {
+    if let Some(queue) = slf.overlay_transports.get(&id) {
+        tracing::trace!(overlay_id = ?id, n_packets = packets.len());
+        match queue.try_send(packets) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(dropped)) => {
+                tracing::trace!(overlay_id = ?id, n_packets = dropped.len(), "overlay queue full; tail-dropping batch");
+                ts_packet::pool::recycle_packet_vec(dropped);
+            }
+            Err(mpsc::error::TrySendError::Closed(dropped)) => {
+                tracing::debug!(overlay_id = ?id, "overlay queue closed during send");
+                ts_packet::pool::recycle_packet_vec(dropped);
+            }
+        }
+    } else {
+        ts_packet::pool::recycle_packet_vec(packets);
+    }
+}
+
+#[inline]
+fn write_fast_to_overlay(slf: &CoreState, out: FastOverlayIn) {
+    match out {
+        FastOverlayIn::Empty => {}
+        FastOverlayIn::Single(id, packets) => send_one_overlay(slf, id, packets),
+        FastOverlayIn::Many(map) => {
+            for (id, packets) in map {
+                send_one_overlay(slf, id, packets);
+            }
+        }
+    }
+}
+
+#[inline]
+fn send_one_underlay(
+    slf: &CoreState,
+    tid: UnderlayTransportId,
+    peer_id: PeerId,
+    packets: Vec<PacketMut>,
+) {
+    tracing::trace!(underlay_id = ?tid, %peer_id, n_packets = packets.len());
+
+    if let Some(queue) = slf.underlay_transports.get(&tid) {
+        match queue.try_send((peer_id, packets)) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full((_, dropped))) => {
+                tracing::trace!(underlay_id = ?tid, %peer_id, n_packets = dropped.len(), "underlay queue full; tail-dropping batch");
+                ts_packet::pool::recycle_packet_vec(dropped);
+            }
+            Err(mpsc::error::TrySendError::Closed((_, dropped))) => {
+                tracing::debug!(underlay_id = ?tid, %peer_id, "underlay queue closed during send");
+                ts_packet::pool::recycle_packet_vec(dropped);
+            }
+        }
+    } else {
+        ts_packet::pool::recycle_packet_vec(packets);
+    }
+}
+
+#[inline]
+fn write_fast_to_underlay(slf: &CoreState, out: FastUnderlayOut) {
+    match out {
+        FastUnderlayOut::Empty => {}
+        FastUnderlayOut::Single((tid, peer_id), packets) => {
+            send_one_underlay(slf, tid, peer_id, packets);
+        }
+        FastUnderlayOut::Many(map) => {
+            for ((tid, peer_id), packets) in map {
+                send_one_underlay(slf, tid, peer_id, packets);
             }
         }
     }
@@ -1018,21 +1066,7 @@ async fn write_to_underlay(
     packets: impl IntoIterator<Item = ((UnderlayTransportId, PeerId), Vec<PacketMut>)>,
 ) {
     for ((tid, peer_id), packets) in packets {
-        tracing::trace!(underlay_id = ?tid, %peer_id, n_packets = packets.len());
-
-        if let Some(queue) = slf.underlay_transports.get(&tid) {
-            match queue.try_send((peer_id, packets)) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full((_, dropped))) => {
-                    tracing::trace!(underlay_id = ?tid, %peer_id, n_packets = dropped.len(), "underlay queue full; tail-dropping batch");
-                    ts_packet::pool::recycle_packet_vec(dropped);
-                }
-                Err(mpsc::error::TrySendError::Closed((_, dropped))) => {
-                    tracing::debug!(underlay_id = ?tid, %peer_id, "underlay queue closed during send");
-                    ts_packet::pool::recycle_packet_vec(dropped);
-                }
-            }
-        }
+        send_one_underlay(slf, tid, peer_id, packets);
     }
 }
 

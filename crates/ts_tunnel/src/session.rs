@@ -1,9 +1,6 @@
 use core::fmt::{Debug, Formatter};
 use std::{
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -105,54 +102,49 @@ const fn padding_size(len: usize) -> usize {
 // power of two; guard that invariant at compile time (mirrors the message-count ordering assert).
 const _: () = assert!(PADDING_MULTIPLE.is_power_of_two());
 
-/// A generator of monotonically increasing 64-bit nonces.
+/// A lock-free generator of monotonically increasing 64-bit nonces.
 #[derive(Default)]
 struct NonceGenerator {
-    nonce: Mutex<u64>,
+    nonce: AtomicU64,
 }
 
 impl NonceGenerator {
     /// Reserve a batch of consecutive nonces.
     ///
     /// The reserved range is fully consumed even if the returned NonceIter isn't.
+    #[inline]
     fn batch(&self, num: usize) -> NonceIter {
-        // Recover from poisoning rather than propagating the panic: the guarded value is a single u64
-        // counter with no cross-field invariant, so a poisoned lock only means a prior holder panicked
-        // (e.g. the unreachable exhaustion guard) — the counter itself is always valid to read/advance.
-        // Propagating the poison would permanently brick this session's nonce path (and a panic here can
-        // become UB across the FFI boundary).
-        let mut nonce = self
-            .nonce
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Clamp at REJECT_AFTER_MESSAGES rather than allowing any single batch to issue nonces at
-        // or past the hard ceiling (defense-in-depth alongside `expired()`), and never panic on
-        // overflow (`saturating_add`).
-        let start = (*nonce).min(REJECT_AFTER_MESSAGES);
-        let end = nonce.saturating_add(num as u64).min(REJECT_AFTER_MESSAGES);
-        let ret = NonceIter { cur: start, end };
-        *nonce = (*nonce).max(end);
-        ret
+        let mut cur = self.nonce.load(Ordering::Relaxed);
+        loop {
+            // Clamp at REJECT_AFTER_MESSAGES rather than allowing any single batch to issue nonces
+            // at or past the hard ceiling (defense-in-depth alongside `expired()`), and never panic
+            // on overflow (`saturating_add`).
+            let start = cur.min(REJECT_AFTER_MESSAGES);
+            let end = cur.saturating_add(num as u64).min(REJECT_AFTER_MESSAGES);
+            let next = cur.max(end);
+            match self
+                .nonce
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return NonceIter { cur: start, end },
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// The next nonce that would be issued — i.e. the count of nonces already consumed. Used to
     /// drive volume-based rotation ([`REKEY_AFTER_MESSAGES`]) and the hard ceiling
     /// ([`REJECT_AFTER_MESSAGES`]) without consuming a nonce.
+    #[inline]
     fn count(&self) -> u64 {
-        *self
-            .nonce
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.nonce.load(Ordering::Relaxed)
     }
 
     /// Test-only: seed the counter directly so volume-threshold logic (which is otherwise reachable
     /// only after ~2^64 packets) can be exercised without exhausting the generator.
     #[cfg(test)]
     fn set_count(&self, value: u64) {
-        *self
-            .nonce
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = value;
+        self.nonce.store(value, Ordering::Relaxed);
     }
 }
 struct NonceIter {

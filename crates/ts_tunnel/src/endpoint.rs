@@ -388,12 +388,15 @@ struct Peer {
     last_seen_timestamp: Option<TAI64N>,
     cookie_sender: MACSender,
     keepalive: Option<Handle<Event>>,
+    parked_keepalive: Option<Handle<Event>>,
+    keepalive_rearm_at: Option<Instant>,
     send_another_keepalive: bool,
     /// Pending persistent-keepalive timer, if a persistent keepalive is configured and a session is
     /// (or was) active. Distinct from `keepalive` (the reactive WireGuard §6.5 keepalive): this one
     /// re-arms unconditionally and fires on a totally idle tunnel. See
     /// [`PeerConfig::persistent_keepalive_interval`].
     persistent_keepalive: Option<Handle<Event>>,
+    persistent_keepalive_rearm_at: Option<Instant>,
     /// Pending "stopped hearing back" handshake timer (wireguard-go `peer.timers.newHandshake`, armed
     /// by `timersDataSent`). After we send an authenticated data packet we expect to hear *something*
     /// authenticated back within `KEEPALIVE_TIMEOUT + REKEY_TIMEOUT` (~15s); if not, the path has
@@ -404,6 +407,8 @@ struct Peer {
     /// *in-flight* initiation): this one covers a send-active / receive-silent session that neither
     /// of those recovers promptly. See [`new_handshake_delay`].
     new_handshake: Option<Handle<Event>>,
+    parked_new_handshake: Option<Handle<Event>>,
+    new_handshake_rearm_at: Option<Instant>,
     /// Consecutive failed handshake-initiation retransmits for the current attempt (Go wireguard-go
     /// `peer.timers.handshakeAttempts`). Incremented each time `REKEY_TIMEOUT` fires with no
     /// response; reset to 0 when a *fresh* (non-retry) handshake is started or a handshake completes.
@@ -445,9 +450,14 @@ impl Peer {
             last_seen_timestamp: None,
             cookie_sender: macs,
             keepalive: None,
+            parked_keepalive: None,
+            keepalive_rearm_at: None,
             send_another_keepalive: false,
             persistent_keepalive: None,
+            persistent_keepalive_rearm_at: None,
             new_handshake: None,
+            parked_new_handshake: None,
+            new_handshake_rearm_at: None,
             handshake_attempts: 0,
             static_shared,
             handshake_recv_tokens_mt: 8_000,
@@ -536,6 +546,14 @@ impl Peer {
         if self.new_handshake.is_some() {
             return; // already pending — don't re-arm (Go !IsPending guard)
         }
+        if let Some(parked) = self.parked_new_handshake.take()
+            && parked.is_pending()
+        {
+            self.new_handshake = Some(parked);
+            self.new_handshake_rearm_at = Some(Instant::now());
+            return;
+        }
+        self.new_handshake_rearm_at = None;
         // Forward-only window like the retransmit timer: never fire before the jittered target.
         let target = Instant::now() + new_handshake_delay();
         let tr = TimeRange::new(target, target + HANDSHAKE_RETRANSMIT_COALESCE);
@@ -546,15 +564,45 @@ impl Peer {
     /// `timersAnyAuthenticatedPacketReceived` → `newHandshake.Del()`): any authenticated packet
     /// received — data, keepalive, or a completed handshake — proves the peer is still reachable on
     /// this path, so the re-initiate is no longer needed.
+    ///
+    /// Parks the scheduled handle without locking or mutating `Scheduler` so rapid bidirectional
+    /// `send` ↔ `recv` batches reuse the existing slot allocation-free.
     fn cancel_new_handshake(&mut self) {
+        self.new_handshake_rearm_at = None;
+        if let Some(handle) = self.new_handshake.take()
+            && let Some(old) = self.parked_new_handshake.replace(handle)
+        {
+            old.cancel();
+        }
+    }
+
+    fn cancel_new_handshake_eager(&mut self) {
+        self.new_handshake_rearm_at = None;
         if let Some(handle) = self.new_handshake.take() {
+            handle.cancel();
+        }
+        if let Some(handle) = self.parked_new_handshake.take() {
             handle.cancel();
         }
     }
 
     fn cancel_keepalive(&mut self) {
         self.send_another_keepalive = false;
+        self.keepalive_rearm_at = None;
+        if let Some(handle) = self.keepalive.take()
+            && let Some(old) = self.parked_keepalive.replace(handle)
+        {
+            old.cancel();
+        }
+    }
+
+    fn cancel_keepalive_eager(&mut self) {
+        self.send_another_keepalive = false;
+        self.keepalive_rearm_at = None;
         if let Some(handle) = self.keepalive.take() {
+            handle.cancel();
+        }
+        if let Some(handle) = self.parked_keepalive.take() {
             handle.cancel();
         }
     }
@@ -564,53 +612,59 @@ impl Peer {
             self.send_another_keepalive = true;
             return;
         }
+        if let Some(parked) = self.parked_keepalive.take()
+            && parked.is_pending()
+        {
+            self.keepalive = Some(parked);
+            self.keepalive_rearm_at = Some(Instant::now());
+            return;
+        }
+        self.keepalive_rearm_at = None;
         let tr = TimeRange::new_around(Instant::now() + KEEPALIVE_TIMEOUT, Duration::from_secs(1));
         self.keepalive = Some(scheduler.add(tr, Event::MaybeSendKeepalive(self.id)));
     }
 
-    /// (Re)arm the persistent-keepalive timer for this peer's configured interval, cancelling any
-    /// previously-scheduled persistent keepalive.
-    ///
-    /// Called both when a session becomes active and after every *outgoing authenticated* packet, so
-    /// the timer always measures the time since the last outbound traffic — a persistent keepalive
-    /// only fires once the tunnel has been silent (outbound) for a full interval. No-op when the peer
-    /// has no persistent keepalive configured. Note this is independent of the reactive `keepalive`
-    /// timer (WireGuard §6.5), which is armed only by *inbound* traffic.
+    #[inline]
+    fn persistent_keepalive_range(arm_at: Instant, interval: Duration) -> TimeRange {
+        let deadline = arm_at + interval;
+        let lead = Duration::from_secs(1).min(interval / 4);
+        TimeRange::new(
+            deadline.checked_sub(lead).unwrap_or(arm_at).max(arm_at),
+            deadline,
+        )
+    }
+
+    /// (Re)arm the persistent-keepalive timer for this peer's configured interval, deferring
+    /// scheduler mutation while an existing handle is still pending so active outbound traffic
+    /// incurs zero per-batch `Arc` allocations or scheduler mutex locks.
     fn arm_persistent_keepalive(&mut self, scheduler: &mut Scheduler<Event>) {
-        // `effective_persistent_keepalive` normalizes a `Some(ZERO)` / sub-minimum interval to
-        // `None` (WireGuard treats `PersistentKeepalive = 0` as "off"; a near-zero interval would
-        // otherwise re-arm every tick — a send-flood). Reading it here is the single chokepoint that
-        // arms the timer, so the guard applies everywhere the keepalive is (re)armed.
         let Some(interval) = self.config.effective_persistent_keepalive() else {
             return;
         };
-        // Fire *at* the interval, never after it. The scheduler dispatches at the END of a
-        // `TimeRange`, so the window must end at `now + interval`; we give it a small lead so a
-        // batched dispatch can coalesce nearby peers' keepalives without ever pushing a keepalive
-        // *past* the interval. Pushing it later would risk the NAT/relay mapping (≈30s UDP timeout,
-        // which the 25s default sits under) expiring before the refresh — so, unlike the one-shot
-        // reactive keepalive (WireGuard §6.5, which jitters ±1s around its deadline), a recurring
-        // persistent keepalive must not jitter upward. Each peer's timer is anchored to its own
-        // last-send instant, so peers are naturally desynchronized without added jitter.
         let now = Instant::now();
-        let deadline = now + interval;
-        // Lead = min(1s, interval/4), clamped so the window start never precedes `now`.
-        let lead = Duration::from_secs(1).min(interval / 4);
-        let tr = TimeRange::new(deadline.checked_sub(lead).unwrap_or(now).max(now), deadline);
+        if self
+            .persistent_keepalive
+            .as_ref()
+            .is_some_and(Handle::is_pending)
+        {
+            self.persistent_keepalive_rearm_at = Some(now);
+            return;
+        }
+        self.persistent_keepalive_rearm_at = None;
+        let tr = Self::persistent_keepalive_range(now, interval);
         let handle = scheduler.add(tr, Event::PersistentKeepalive(self.id));
         if let Some(prev) = self.persistent_keepalive.replace(handle) {
             prev.cancel();
         }
     }
 
-    // TODO: consider replacing outparam with plain SendResult that supports merging.
     fn send(
         &mut self,
         endpoint: &mut EndpointState,
         packets: Vec<PacketMut>,
-        out: &mut SendResult,
+        out: &mut impl QueueToPeer,
     ) {
-        if let Some(mut packets) = self.session.encrypt_or_queue(endpoint, packets) {
+        if let Some(packets) = self.session.encrypt_or_queue(endpoint, packets) {
             tracing::trace!("enqueueing packets to peer");
             // Outgoing authenticated traffic resets the persistent-keepalive timer: we only need to
             // emit a persistent keepalive once the tunnel has gone silent for a full interval. It
@@ -621,7 +675,7 @@ impl Peer {
                 self.arm_persistent_keepalive(&mut endpoint.scheduler);
                 self.arm_new_handshake(&mut endpoint.scheduler);
             }
-            out.queue_to_peer(self.id).append(&mut packets);
+            out.push_to_peer_vec(self.id, packets);
             // Fall through to check if the session is in need of rotation.
         }
 
@@ -732,7 +786,7 @@ impl Peer {
         // Any outbound packet satisfies a pending reactive keepalive (`[M-17]`).
         self.cancel_keepalive();
         self.arm_persistent_keepalive(&mut endpoint.scheduler);
-        out.queue_to_peer(self.id).append(&mut packets);
+        out.push_to_peer_vec(self.id, packets);
 
         // The keypair is now current for forward transmission: this is where wireguard-go calls
         // `peer.SendPriorityMessage()` on the initiator (`device/receive.go`, after
@@ -747,7 +801,7 @@ impl Peer {
         endpoint: &mut EndpointState,
         session_id: SessionId,
         packets: Vec<PacketMut>,
-        out: &mut RecvResult,
+        out: &mut impl RecvSink,
     ) {
         self.recv_transport_data_at(endpoint, session_id, packets, Instant::now(), out);
     }
@@ -758,7 +812,7 @@ impl Peer {
         session_id: SessionId,
         mut packets: Vec<PacketMut>,
         now: Instant,
-        out: &mut RecvResult,
+        out: &mut impl RecvSink,
     ) {
         if let Some(session) = self.session.get_recv_at(session_id, now) {
             packets = session.decrypt(packets);
@@ -829,7 +883,7 @@ impl Peer {
 
         // The peer initiated and we responded; this transport packet confirms the tentative
         // responder session: we are the RESPONDER of this keypair (must not receive-rekey it).
-        let mut packets_for_peer = self
+        let packets_for_peer = self
             .session
             .activate(endpoint, session, /* is_initiator = */ false);
         // A fresh send session is live (responder side): start the persistent-keepalive clock.
@@ -837,7 +891,7 @@ impl Peer {
         if !packets_for_peer.is_empty() {
             self.cancel_keepalive();
             self.arm_new_handshake(&mut endpoint.scheduler);
-            out.queue_to_peer(self.id).append(&mut packets_for_peer);
+            out.push_to_peer_vec(self.id, packets_for_peer);
         } else if data_received {
             self.schedule_keepalive(&mut endpoint.scheduler);
         }
@@ -909,8 +963,30 @@ impl Peer {
     /// `SendHandshakeInitiation(false)`). The handle has already fired, so clear it. Skip if a
     /// handshake is already in flight (a retransmit is already driving recovery) — mirrors Go, where
     /// `SendHandshakeInitiation` early-returns while one is pending.
-    fn new_handshake_timeout(&mut self, endpoint: &mut EndpointState, out: &mut EventResult) {
-        self.new_handshake = None; // the timer fired; the handle is spent
+    fn new_handshake_timeout(
+        &mut self,
+        now: Instant,
+        endpoint: &mut EndpointState,
+        out: &mut EventResult,
+    ) {
+        if self.new_handshake.take().is_none() {
+            // Cancelled (parked) prior to firing.
+            self.parked_new_handshake = None;
+            self.new_handshake_rearm_at = None;
+            return;
+        }
+        if let Some(rearm_at) = self.new_handshake_rearm_at.take() {
+            let target = rearm_at + new_handshake_delay();
+            let tr_true = TimeRange::new(target, target + HANDSHAKE_RETRANSMIT_COALESCE);
+            if now < tr_true.start() {
+                self.new_handshake = Some(
+                    endpoint
+                        .scheduler
+                        .add(tr_true, Event::NewHandshakeTimeout(self.id)),
+                );
+                return;
+            }
+        }
         if self.handshake.is_active() {
             // A handshake is already in flight (its retransmit timer is recovering the path); don't
             // start a second one.
@@ -958,7 +1034,7 @@ impl Peer {
             // unreachable peer, we must not let a still-pending re-initiate fire and start another
             // handshake to it (which would partially defeat the give-up bound). The next outbound
             // packet re-arms it after a fresh send, as intended.
-            self.cancel_new_handshake();
+            self.cancel_new_handshake_eager();
             return;
         }
 
@@ -966,9 +1042,27 @@ impl Peer {
         self.start_handshake(endpoint, out, true);
     }
 
-    fn send_keepalive(&mut self, scheduler: &mut Scheduler<Event>, out: &mut EventResult) {
-        // This timer has fired; clear the spent handle before deciding whether to re-arm.
-        self.keepalive = None;
+    fn send_keepalive(
+        &mut self,
+        now: Instant,
+        scheduler: &mut Scheduler<Event>,
+        out: &mut EventResult,
+    ) {
+        if self.keepalive.take().is_none() {
+            // Cancelled (parked) prior to firing.
+            self.parked_keepalive = None;
+            self.keepalive_rearm_at = None;
+            self.send_another_keepalive = false;
+            return;
+        }
+        if let Some(rearm_at) = self.keepalive_rearm_at.take() {
+            let tr_true =
+                TimeRange::new_around(rearm_at + KEEPALIVE_TIMEOUT, Duration::from_secs(1));
+            if now < tr_true.start() {
+                self.keepalive = Some(scheduler.add(tr_true, Event::MaybeSendKeepalive(self.id)));
+                return;
+            }
+        }
 
         let Some(packet) = self.session.encrypt_keepalive() else {
             self.send_another_keepalive = false;
@@ -996,9 +1090,27 @@ impl Peer {
     /// detected and rekey still fires. If the session has expired or gone away, we do **not** re-arm:
     /// `encrypt_keepalive` returns `None`, the timer lapses, and the peer falls back to handshake on
     /// the next outbound packet (rather than busy-looping keepalives on a dead session).
-    fn send_persistent_keepalive(&mut self, endpoint: &mut EndpointState, out: &mut EventResult) {
+    fn send_persistent_keepalive(
+        &mut self,
+        now: Instant,
+        endpoint: &mut EndpointState,
+        out: &mut EventResult,
+    ) {
         // This timer has fired; drop the stale handle before deciding whether to re-arm.
         self.persistent_keepalive = None;
+        if let Some(rearm_at) = self.persistent_keepalive_rearm_at.take()
+            && let Some(interval) = self.config.effective_persistent_keepalive()
+        {
+            let tr_true = Self::persistent_keepalive_range(rearm_at, interval);
+            if now < tr_true.start() {
+                self.persistent_keepalive = Some(
+                    endpoint
+                        .scheduler
+                        .add(tr_true, Event::PersistentKeepalive(self.id)),
+                );
+                return;
+            }
+        }
 
         let Some(packet) = self.session.encrypt_keepalive() else {
             // If persistent keepalive is still configured and no handshake is in flight, start a
@@ -1029,11 +1141,12 @@ impl Peer {
     }
 
     fn cancel_all_timers(&mut self) {
-        self.cancel_keepalive();
+        self.cancel_keepalive_eager();
+        self.persistent_keepalive_rearm_at = None;
         if let Some(handle) = self.persistent_keepalive.take() {
             handle.cancel();
         }
-        self.cancel_new_handshake();
+        self.cancel_new_handshake_eager();
     }
 
     fn shutdown(&mut self, endpoint: &mut EndpointState) {
@@ -1428,15 +1541,12 @@ impl Endpoint {
                 // actually live; otherwise the timer is armed at the next session activation.
                 let new_interval = peer.config.effective_persistent_keepalive();
                 if new_interval != prev_interval {
-                    match new_interval {
-                        Some(_) if !matches!(peer.session, SessionState::None(_)) => {
-                            peer.arm_persistent_keepalive(&mut self.state.scheduler);
-                        }
-                        _ => {
-                            if let Some(handle) = peer.persistent_keepalive.take() {
-                                handle.cancel();
-                            }
-                        }
+                    peer.persistent_keepalive_rearm_at = None;
+                    if let Some(handle) = peer.persistent_keepalive.take() {
+                        handle.cancel();
+                    }
+                    if new_interval.is_some() && !matches!(peer.session, SessionState::None(_)) {
+                        peer.arm_persistent_keepalive(&mut self.state.scheduler);
                     }
                 }
 
@@ -1477,6 +1587,7 @@ impl Endpoint {
         for (peer_id, packets) in packets {
             let Some(peer) = self.peers.get_mut(&peer_id) else {
                 tracing::warn!(?peer_id, "no peer stored for id");
+                ts_packet::pool::recycle_packet_vec(packets);
                 continue;
             };
 
@@ -1489,6 +1600,28 @@ impl Endpoint {
             peer.send(&mut self.state, packets, &mut ret);
         }
         ret
+    }
+
+    /// Zero-`HashMap` fast path for sending a single-peer packet batch in place.
+    pub fn send_single(&mut self, peer_id: PeerId, packets: Vec<PacketMut>) -> Vec<PacketMut> {
+        let Some(peer) = self.peers.get_mut(&peer_id) else {
+            tracing::warn!(?peer_id, "no peer stored for id");
+            ts_packet::pool::recycle_packet_vec(packets);
+            return Vec::new();
+        };
+
+        tracing::debug!(
+            ?peer_id,
+            n_packets = packets.len(),
+            "processing send_single packets"
+        );
+
+        let mut single = SinglePeerOut {
+            target: peer_id,
+            packets: Vec::new(),
+        };
+        peer.send(&mut self.state, packets, &mut single);
+        single.packets
     }
 
     /// Send one *priority* message to `peer_id` on its current WireGuard keypair.
@@ -1575,18 +1708,18 @@ impl Endpoint {
         self.recv_from_origin(from, false, packets)
     }
 
-    /// Vector-recycling fast path for [`Endpoint::recv_from_origin`]: decrypts homogeneous
-    /// single-session transport-data batches directly in place without intermediate bucket/vector
-    /// allocations, falling back to `recv_from_origin` and recycling `packets` otherwise.
-    pub fn recv_from_origin_vec(
+    /// Zero-`HashMap` single-session fast path for [`Endpoint::recv_from_origin`]: decrypts
+    /// homogeneous single-session transport-data batches directly in place without allocating
+    /// `RecvResult::to_local` (`HashMap`) or `RecvResult::authenticated_peers` (`Vec`).
+    pub fn recv_from_origin_fast(
         &mut self,
         from: Option<PeerId>,
         authenticated_origin: bool,
         mut packets: Vec<PacketMut>,
-    ) -> RecvResult {
+    ) -> FastRecvResult {
         if packets.is_empty() {
             ts_packet::pool::recycle_packet_vec(packets);
-            return RecvResult::default();
+            return FastRecvResult::default();
         }
         let first_sid = match Message::try_from(packets[0].as_ref()) {
             Ok(Message::TransportDataHeader(hdr)) => Some(hdr.receiver_id),
@@ -1600,7 +1733,7 @@ impl Endpoint {
                 )
             })
         {
-            let mut ret = RecvResult::default();
+            let mut ret = FastRecvResult::default();
             let Some(&target_peer_id) = self.state.ids.get_by_session_id(&session_id) else {
                 tracing::debug!(?session_id, "session not found");
                 ts_packet::pool::recycle_packet_vec(packets);
@@ -1623,9 +1756,32 @@ impl Endpoint {
             }
             return ret;
         }
-        let ret = self.recv_from_origin(from, authenticated_origin, packets.drain(..));
+        let rest = self.recv_from_origin(from, authenticated_origin, packets.drain(..));
         ts_packet::pool::recycle_packet_vec(packets);
-        ret
+        FastRecvResult {
+            single_local: None,
+            single_auth_peer: None,
+            rest,
+        }
+    }
+
+    /// Vector-recycling fast path for [`Endpoint::recv_from_origin`]: decrypts homogeneous
+    /// single-session transport-data batches directly in place without intermediate bucket/vector
+    /// allocations, falling back to `recv_from_origin` and recycling `packets` otherwise.
+    pub fn recv_from_origin_vec(
+        &mut self,
+        from: Option<PeerId>,
+        authenticated_origin: bool,
+        packets: Vec<PacketMut>,
+    ) -> RecvResult {
+        let mut fast = self.recv_from_origin_fast(from, authenticated_origin, packets);
+        if let Some((peer, pkts)) = fast.single_local {
+            fast.rest.push_to_local_vec(peer, pkts);
+        }
+        if let Some((peer, src, lip)) = fast.single_auth_peer {
+            fast.rest.note_authenticated_peer(peer, Some((src, lip)));
+        }
+        fast.rest
     }
 
     /// Receive packets attributed to `from`, specifying whether the origin transport authenticated
@@ -2271,23 +2427,30 @@ impl Endpoint {
                     let Some(peer) = self.peers.get_mut(&peer_id) else {
                         continue;
                     };
-                    peer.send_keepalive(&mut self.state.scheduler, &mut out);
+                    peer.send_keepalive(now, &mut self.state.scheduler, &mut out);
                 }
                 Event::PersistentKeepalive(peer_id) => {
                     let Some(peer) = self.peers.get_mut(&peer_id) else {
                         continue;
                     };
-                    peer.send_persistent_keepalive(&mut self.state, &mut out);
+                    peer.send_persistent_keepalive(now, &mut self.state, &mut out);
                 }
                 Event::NewHandshakeTimeout(peer_id) => {
                     let Some(peer) = self.peers.get_mut(&peer_id) else {
                         continue;
                     };
-                    peer.new_handshake_timeout(&mut self.state, &mut out);
+                    peer.new_handshake_timeout(now, &mut self.state, &mut out);
                 }
             }
         }
         out
+    }
+
+    /// Monotonic generation of the internal WireGuard timer [`Scheduler`], enabling lock-free
+    /// skip of `next_event()` checks when no timer state changed.
+    #[inline]
+    pub fn scheduler_generation(&self) -> u64 {
+        self.state.scheduler.generation()
     }
 
     /// Returns the next time range in which [`Endpoint::dispatch_events`] should next be called to
@@ -2324,8 +2487,63 @@ impl Endpoint {
     }
 }
 
+fn insert_or_append_peer_vec(
+    map: &mut HashMap<PeerId, Vec<PacketMut>>,
+    peer: PeerId,
+    mut packets: Vec<PacketMut>,
+) {
+    if packets.is_empty() {
+        ts_packet::pool::recycle_packet_vec(packets);
+        return;
+    }
+    match map.entry(peer) {
+        std::collections::hash_map::Entry::Vacant(e) => {
+            e.insert(packets);
+        }
+        std::collections::hash_map::Entry::Occupied(mut e) => {
+            e.get_mut().append(&mut packets);
+            ts_packet::pool::recycle_packet_vec(packets);
+        }
+    }
+}
+
 trait QueueToPeer {
     fn queue_to_peer(&mut self, peer: PeerId) -> &mut Vec<PacketMut>;
+
+    fn push_to_peer_vec(&mut self, peer: PeerId, mut packets: Vec<PacketMut>) {
+        if packets.is_empty() {
+            ts_packet::pool::recycle_packet_vec(packets);
+            return;
+        }
+        self.queue_to_peer(peer).append(&mut packets);
+        ts_packet::pool::recycle_packet_vec(packets);
+    }
+}
+
+struct SinglePeerOut {
+    target: PeerId,
+    packets: Vec<PacketMut>,
+}
+
+impl QueueToPeer for SinglePeerOut {
+    fn queue_to_peer(&mut self, peer: PeerId) -> &mut Vec<PacketMut> {
+        debug_assert_eq!(peer, self.target);
+        &mut self.packets
+    }
+
+    fn push_to_peer_vec(&mut self, peer: PeerId, mut packets: Vec<PacketMut>) {
+        debug_assert_eq!(peer, self.target);
+        if packets.is_empty() {
+            ts_packet::pool::recycle_packet_vec(packets);
+            return;
+        }
+        if self.packets.is_empty() {
+            self.packets = packets;
+        } else {
+            self.packets.append(&mut packets);
+            ts_packet::pool::recycle_packet_vec(packets);
+        }
+    }
 }
 
 /// The outcome of attempting to send packets to peers.
@@ -2338,6 +2556,98 @@ pub struct SendResult {
 impl QueueToPeer for SendResult {
     fn queue_to_peer(&mut self, peer: PeerId) -> &mut Vec<PacketMut> {
         self.to_peers.entry(peer).or_default()
+    }
+
+    fn push_to_peer_vec(&mut self, peer: PeerId, packets: Vec<PacketMut>) {
+        insert_or_append_peer_vec(&mut self.to_peers, peer, packets);
+    }
+}
+
+trait RecvSink: QueueToPeer {
+    fn push_to_local_vec(&mut self, peer: PeerId, packets: Vec<PacketMut>);
+    fn note_session_established(&mut self, peer: PeerId);
+    fn note_authenticated_peer(
+        &mut self,
+        peer: PeerId,
+        direct_udp_src: Option<(core::net::SocketAddr, Option<core::net::IpAddr>)>,
+    );
+}
+
+/// Zero-`HashMap` single-peer fast-path receive outcome for [`Endpoint::recv_from_origin_fast`].
+#[derive(Debug, Default)]
+pub struct FastRecvResult {
+    /// Single-peer decrypted local batch on the homogeneous transport-data fast path.
+    pub single_local: Option<(PeerId, Vec<PacketMut>)>,
+    /// Single direct-UDP `(peer, src, local_ip)` tuple when at most one distinct tuple was seen.
+    pub single_auth_peer: Option<(PeerId, core::net::SocketAddr, Option<core::net::IpAddr>)>,
+    /// Fallback/auxiliary multi-peer or control fields.
+    pub rest: RecvResult,
+}
+
+impl QueueToPeer for FastRecvResult {
+    fn queue_to_peer(&mut self, peer: PeerId) -> &mut Vec<PacketMut> {
+        self.rest.queue_to_peer(peer)
+    }
+
+    fn push_to_peer_vec(&mut self, peer: PeerId, packets: Vec<PacketMut>) {
+        self.rest.push_to_peer_vec(peer, packets);
+    }
+}
+
+impl RecvSink for FastRecvResult {
+    fn push_to_local_vec(&mut self, peer: PeerId, mut packets: Vec<PacketMut>) {
+        if packets.is_empty() {
+            ts_packet::pool::recycle_packet_vec(packets);
+            return;
+        }
+        if self.rest.to_local.is_empty() {
+            match &mut self.single_local {
+                None => {
+                    self.single_local = Some((peer, packets));
+                }
+                Some((existing_peer, existing_pkts)) if *existing_peer == peer => {
+                    existing_pkts.append(&mut packets);
+                    ts_packet::pool::recycle_packet_vec(packets);
+                }
+                Some(_) => {
+                    if let Some((p0, v0)) = self.single_local.take() {
+                        self.rest.push_to_local_vec(p0, v0);
+                    }
+                    self.rest.push_to_local_vec(peer, packets);
+                }
+            }
+        } else {
+            self.rest.push_to_local_vec(peer, packets);
+        }
+    }
+
+    fn note_session_established(&mut self, peer: PeerId) {
+        self.rest.note_session_established(peer);
+    }
+
+    #[inline]
+    fn note_authenticated_peer(
+        &mut self,
+        peer: PeerId,
+        direct_udp_src: Option<(core::net::SocketAddr, Option<core::net::IpAddr>)>,
+    ) {
+        let Some((src, lip)) = direct_udp_src else {
+            return;
+        };
+        let tuple = (peer, src, lip);
+        if self.rest.authenticated_peers.is_empty() {
+            match self.single_auth_peer {
+                None => self.single_auth_peer = Some(tuple),
+                Some(existing) if existing == tuple => {}
+                Some(first) => {
+                    self.single_auth_peer = None;
+                    self.rest.authenticated_peers.push(first);
+                    self.rest.authenticated_peers.push(tuple);
+                }
+            }
+        } else if !self.rest.authenticated_peers.contains(&tuple) {
+            self.rest.authenticated_peers.push(tuple);
+        }
     }
 }
 
@@ -2363,24 +2673,11 @@ pub struct RecvResult {
     pub authenticated_peers: Vec<(PeerId, core::net::SocketAddr, Option<core::net::IpAddr>)>,
 }
 
-impl RecvResult {
-    fn push_to_local_vec(&mut self, peer: PeerId, mut packets: Vec<PacketMut>) {
-        if packets.is_empty() {
-            ts_packet::pool::recycle_packet_vec(packets);
-            return;
-        }
-        match self.to_local.entry(peer) {
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(packets);
-            }
-            std::collections::hash_map::Entry::Occupied(mut e) => {
-                e.get_mut().append(&mut packets);
-                ts_packet::pool::recycle_packet_vec(packets);
-            }
-        }
+impl RecvSink for RecvResult {
+    fn push_to_local_vec(&mut self, peer: PeerId, packets: Vec<PacketMut>) {
+        insert_or_append_peer_vec(&mut self.to_local, peer, packets);
     }
 
-    /// Record that `peer`'s keypair just became current for forward transmission.
     fn note_session_established(&mut self, peer: PeerId) {
         self.sessions_established.push(peer);
     }
@@ -2402,6 +2699,10 @@ impl QueueToPeer for RecvResult {
     fn queue_to_peer(&mut self, peer: PeerId) -> &mut Vec<PacketMut> {
         self.to_peers.entry(peer).or_default()
     }
+
+    fn push_to_peer_vec(&mut self, peer: PeerId, packets: Vec<PacketMut>) {
+        insert_or_append_peer_vec(&mut self.to_peers, peer, packets);
+    }
 }
 
 /// The outcome of processing an Event.
@@ -2414,6 +2715,10 @@ pub struct EventResult {
 impl QueueToPeer for EventResult {
     fn queue_to_peer(&mut self, peer: PeerId) -> &mut Vec<PacketMut> {
         self.to_peers.entry(peer).or_default()
+    }
+
+    fn push_to_peer_vec(&mut self, peer: PeerId, packets: Vec<PacketMut>) {
+        insert_or_append_peer_vec(&mut self.to_peers, peer, packets);
     }
 }
 

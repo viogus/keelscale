@@ -1,7 +1,10 @@
 pub use std::time::{Duration, Instant};
 use std::{
     cmp::min,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 /// A range of time between two [`Instant`]s.
@@ -79,6 +82,7 @@ pub struct Scheduler<E> {
     // before upgrading `Weak` ensures `dispatch` / `reschedule` never observe a concurrent
     // external strong reference.
     events: Arc<Mutex<Vec<Arc<FutureEvent<E>>>>>,
+    generation: Arc<AtomicU64>,
 }
 
 fn lock_events<E>(m: &Mutex<Vec<Arc<FutureEvent<E>>>>) -> MutexGuard<'_, Vec<Arc<FutureEvent<E>>>> {
@@ -89,11 +93,18 @@ impl<E> Default for Scheduler<E> {
     fn default() -> Self {
         Self {
             events: Default::default(),
+            generation: Arc::new(AtomicU64::new(1)),
         }
     }
 }
 
 impl<E> Scheduler<E> {
+    /// Monotonic counter incremented whenever scheduled events are added, cancelled, rescheduled,
+    /// cleared, or dispatched, enabling lock-free change checks by outer schedulers.
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
     /// Returns the index of the first element of events whose start time is less than or
     /// equal to `t`, or events.len() if no such element exists.
     ///
@@ -125,15 +136,21 @@ impl<E> Scheduler<E> {
         let mut events = lock_events(&self.events);
         let idx = Scheduler::partition_point(&events, when.start);
         events.insert(idx, event);
+        self.generation.fetch_add(1, Ordering::Release);
         Handle {
             events: Arc::downgrade(&self.events),
+            generation: Arc::downgrade(&self.generation),
             event: weak_event,
         }
     }
 
     /// Cancel all pending events, leaving the scheduler idle.
     pub fn clear(&mut self) {
-        lock_events(&self.events).clear();
+        let mut events = lock_events(&self.events);
+        if !events.is_empty() {
+            events.clear();
+            self.generation.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Removes events that are due to happen at or before `now` from the scheduler's queue,
@@ -148,6 +165,7 @@ impl<E> Scheduler<E> {
             return Vec::new().into_iter();
         }
         let to_dispatch = events.split_off(idx);
+        self.generation.fetch_add(1, Ordering::Release);
 
         // Drain while still holding `events`: `Handle::cancel` and `Handle::reschedule` only
         // upgrade `Weak` inside the same mutex, so no other strong ref can exist here.
@@ -232,6 +250,7 @@ impl<E> Scheduler<E> {
 /// the related event.
 pub struct Handle<E> {
     events: Weak<Mutex<Vec<Arc<FutureEvent<E>>>>>,
+    generation: Weak<AtomicU64>,
     event: Weak<FutureEvent<E>>,
 }
 
@@ -261,6 +280,9 @@ impl<E> Handle<E> {
                 return;
             };
             let removed = events.remove(idx);
+            if let Some(g) = self.generation.upgrade() {
+                g.fetch_add(1, Ordering::Release);
+            }
             (event, removed)
         };
         // Drop strong `Arc`s after releasing `events` so custom `E::Drop` cannot re-enter the lock.
@@ -284,10 +306,14 @@ impl<E> Handle<E> {
 
         let idx = Scheduler::partition_point(&events, when.start);
         events.insert(idx, event);
+        if let Some(g) = self.generation.upgrade() {
+            g.fetch_add(1, Ordering::Release);
+        }
         drop(events);
 
         Some(Handle {
             events: self.events,
+            generation: self.generation,
             event: weak,
         })
     }
