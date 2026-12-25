@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use ts_packet::PacketMut;
+use ts_packet::{PacketMut, pool::recycle_packet_vec};
 use ts_transport::{PeerId, UnderlayTransportId};
 
 /// Routes packets that originate from the local device.
@@ -24,9 +24,18 @@ impl Router {
 
         for (peer_id, packets) in batches {
             if let Some(transport) = self.table.get(&peer_id) {
-                ret.entry((*transport, peer_id))
-                    .or_default()
-                    .extend(packets);
+                match ret.entry((*transport, peer_id)) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(packets);
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                        let mut packets = packets;
+                        e.get_mut().append(&mut packets);
+                        recycle_packet_vec(packets);
+                    }
+                }
+            } else {
+                recycle_packet_vec(packets);
             }
         }
 

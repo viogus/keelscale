@@ -190,11 +190,7 @@ pub(crate) fn push_received_slice(
     if len == 0 && gro_stride.is_some() {
         return;
     }
-    let copy = if len <= INPLACE_COPY_THRESHOLD {
-        ts_packet::PacketMut::from(raw)
-    } else {
-        ts_packet::pool::acquire_from_slice(raw)
-    };
+    let copy = ts_packet::pool::acquire_from_slice(raw);
     out.push(Datagram::new(copy, from, local_ip));
 }
 
@@ -600,6 +596,7 @@ mod sys {
     ) {
         let mut total_pooled = 0usize;
         let mut max_pooled_len = 0usize;
+        let mut total_small_pooled = 0usize;
         let mut total_dgrams = 0usize;
         for meta in metas.iter().flatten() {
             let len = meta.len;
@@ -614,7 +611,9 @@ mod sys {
                 }
             } else if len > 0 || meta.gro_stride.is_none() {
                 total_dgrams += 1;
-                if len > INPLACE_COPY_THRESHOLD && len <= ts_packet::pool::DEFAULT_BUF_CAP {
+                if len <= INPLACE_COPY_THRESHOLD {
+                    total_small_pooled += 1;
+                } else if len <= ts_packet::pool::DEFAULT_BUF_CAP {
                     total_pooled += 1;
                     max_pooled_len = max_pooled_len.max(len);
                 }
@@ -625,6 +624,12 @@ mod sys {
         if total_pooled > 0 {
             ts_packet::pool::acquire_raw_batch(scratch_bufs, total_pooled, max_pooled_len);
         }
+        let small_base = scratch_bufs.len();
+        if total_small_pooled > 0 {
+            ts_packet::pool::acquire_small_raw_batch(scratch_bufs, total_small_pooled);
+        }
+        let mut mtu_cursor = 0usize;
+        let mut small_cursor = small_base;
         out.reserve(total_dgrams);
 
         for (slot, maybe_meta) in buffers.iter_mut().zip(metas.iter()) {
@@ -650,9 +655,13 @@ mod sys {
                     let mut off = 0usize;
                     while off < len {
                         let end = (off + stride).min(len);
-                        let mut buf = scratch_bufs
-                            .pop()
-                            .unwrap_or_else(|| BytesMut::with_capacity(stride));
+                        let mut buf = if mtu_cursor < small_base {
+                            let b = core::mem::take(&mut scratch_bufs[mtu_cursor]);
+                            mtu_cursor += 1;
+                            b
+                        } else {
+                            BytesMut::with_capacity(stride)
+                        };
                         buf.extend_from_slice(&raw[off..end]);
                         out.push(Datagram::new_with_trunc(
                             ts_packet::PacketMut::from_bytes_mut(buf),
@@ -677,11 +686,23 @@ mod sys {
                 }
             } else if len > 0 || meta.gro_stride.is_none() {
                 let pkt = if len <= INPLACE_COPY_THRESHOLD {
-                    ts_packet::PacketMut::from(raw)
+                    let mut buf = if small_cursor < scratch_bufs.len() {
+                        let b = core::mem::take(&mut scratch_bufs[small_cursor]);
+                        small_cursor += 1;
+                        b
+                    } else {
+                        BytesMut::with_capacity(ts_packet::pool::SMALL_BUF_CAP)
+                    };
+                    buf.extend_from_slice(raw);
+                    ts_packet::PacketMut::from_bytes_mut(buf)
                 } else if len <= ts_packet::pool::DEFAULT_BUF_CAP {
-                    let mut buf = scratch_bufs
-                        .pop()
-                        .unwrap_or_else(|| BytesMut::with_capacity(len));
+                    let mut buf = if mtu_cursor < small_base {
+                        let b = core::mem::take(&mut scratch_bufs[mtu_cursor]);
+                        mtu_cursor += 1;
+                        b
+                    } else {
+                        BytesMut::with_capacity(len)
+                    };
                     buf.extend_from_slice(raw);
                     ts_packet::PacketMut::from_bytes_mut(buf)
                 } else {
@@ -696,6 +717,7 @@ mod sys {
             }
             slot.clear();
         }
+        scratch_bufs.clear();
         if scratch_bufs.capacity() > 256 {
             scratch_bufs.shrink_to(256);
         }

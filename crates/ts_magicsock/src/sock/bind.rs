@@ -71,14 +71,15 @@ pub(super) struct BatchDemuxCache {
 
 pub(super) const MAX_DEMUX_BATCH: usize = 128;
 
-pub(super) async fn demux_receive_batch_with<
+pub(super) async fn demux_receive_batch_into_with<
     C: Send,
     F: core::future::Future<Output = (Result<Option<ReceivedData>, Error>, C)> + Send,
 >(
     state: &mut ReceiveState,
+    out: &mut Vec<ReceivedData>,
     mut ctx: C,
     mut demux: impl FnMut(crate::receive_batch::Datagram, C) -> F + Send,
-) -> (Result<Vec<ReceivedData>, Error>, C) {
+) -> (Result<(), Error>, C) {
     for _ in 0..MAX_DEMUX_BATCH {
         let Some(datagram) = state.pending.pop_front() else {
             break;
@@ -96,7 +97,9 @@ pub(super) async fn demux_receive_batch_with<
             Err(error) => return (Err(error), ctx),
         }
     }
-    (Ok(state.ready.drain(..).collect()), ctx)
+    out.reserve(state.ready.len());
+    out.extend(state.ready.drain(..));
+    (Ok(()), ctx)
 }
 
 #[cfg(test)]
@@ -106,12 +109,14 @@ pub(super) async fn demux_receive_batch<
     state: &mut ReceiveState,
     mut demux: impl FnMut(crate::receive_batch::Datagram) -> F + Send,
 ) -> Result<Vec<ReceivedData>, Error> {
-    demux_receive_batch_with(state, (), move |d, ()| {
+    let mut out = Vec::new();
+    demux_receive_batch_into_with(state, &mut out, (), move |d, ()| {
         let fut = demux(d);
         async move { (fut.await, ()) }
     })
     .await
-    .0
+    .0?;
+    Ok(out)
 }
 
 /// Per-peer path map paired with O(1) `inactive_disco -> active_disco`,

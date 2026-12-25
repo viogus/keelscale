@@ -318,11 +318,13 @@ fn coalesce_same_peer_underlay(
                 let remaining = MAX_COALESCED_PKTS - underlay_pkts.len();
                 if more.len() > remaining {
                     let tail = more.split_off(remaining);
-                    underlay_pkts.extend(more);
+                    underlay_pkts.append(&mut more);
+                    ts_packet::pool::recycle_packet_vec(more);
                     *pending_underlay = Some((next_peer, tail));
                     break;
                 }
-                underlay_pkts.extend(more);
+                underlay_pkts.append(&mut more);
+                ts_packet::pool::recycle_packet_vec(more);
             }
             Ok(other) => {
                 *pending_underlay = Some(other);
@@ -350,10 +352,12 @@ fn coalesce_overlay_batches(
         let remaining = MAX_COALESCED_PKTS - overlay_pkts.len();
         if more.len() > remaining {
             *pending_overlay = Some(more.split_off(remaining));
-            overlay_pkts.extend(more);
+            overlay_pkts.append(&mut more);
+            ts_packet::pool::recycle_packet_vec(more);
             break;
         }
-        overlay_pkts.extend(more);
+        overlay_pkts.append(&mut more);
+        ts_packet::pool::recycle_packet_vec(more);
     }
     overlay_pkts
 }
@@ -880,7 +884,7 @@ impl DataPlane {
                     rejected_flows: _,
                     handshake_responded_peers: responded,
                     authenticated_udp_peers: auth_udp,
-                } = core.sync.process_inbound_from_origin(
+                } = core.sync.process_inbound_from_origin_vec(
                     Some(peer_id),
                     authenticated,
                     underlay_up,
@@ -998,10 +1002,11 @@ async fn write_to_overlay(slf: &CoreState, packets: HashMap<OverlayTransportId, 
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(dropped)) => {
                     tracing::trace!(overlay_id = ?id, n_packets = dropped.len(), "overlay queue full; tail-dropping batch");
-                    ts_packet::pool::recycle_batch(dropped);
+                    ts_packet::pool::recycle_packet_vec(dropped);
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(mpsc::error::TrySendError::Closed(dropped)) => {
                     tracing::debug!(overlay_id = ?id, "overlay queue closed during send");
+                    ts_packet::pool::recycle_packet_vec(dropped);
                 }
             }
         }
@@ -1020,10 +1025,11 @@ async fn write_to_underlay(
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full((_, dropped))) => {
                     tracing::trace!(underlay_id = ?tid, %peer_id, n_packets = dropped.len(), "underlay queue full; tail-dropping batch");
-                    ts_packet::pool::recycle_batch(dropped);
+                    ts_packet::pool::recycle_packet_vec(dropped);
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(mpsc::error::TrySendError::Closed((_, dropped))) => {
                     tracing::debug!(underlay_id = ?tid, %peer_id, "underlay queue closed during send");
+                    ts_packet::pool::recycle_packet_vec(dropped);
                 }
             }
         }

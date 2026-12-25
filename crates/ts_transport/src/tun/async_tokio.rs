@@ -1,10 +1,7 @@
 use core::fmt;
-use std::{io::ErrorKind, string::String, sync::Mutex};
 #[cfg(target_os = "linux")]
-use std::{
-    time::{Duration, Instant},
-    vec::Vec,
-};
+use std::time::{Duration, Instant};
+use std::{io::ErrorKind, string::String, sync::Mutex, vec::Vec};
 
 #[cfg(target_os = "linux")]
 use bytes::BytesMut;
@@ -449,6 +446,131 @@ impl AsyncTunTransport {
             }
         }
         ts_packet::pool::maybe_trim_idle()
+    }
+
+    /// Read a batch of TUN packets directly into caller-owned `out` without allocating an
+    /// intermediate `Vec<Result<PacketMut, Error>>`.
+    pub async fn recv_batch_into(&self, out: &mut Vec<PacketMut>) -> Result<(), Error> {
+        #[cfg(target_os = "linux")]
+        if self.offload
+            && let Some(res) = self.recv_many_offload_into(out).await
+        {
+            return res;
+        }
+        let start_len = out.len();
+        let mut first_err: Option<Error> = None;
+        for item in self.recv_many().await {
+            match item {
+                Ok(pkt) => out.push(pkt),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if out.len() == start_len
+            && let Some(err) = first_err
+        {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn recv_many_offload_into(&self, out: &mut Vec<PacketMut>) -> Option<Result<(), Error>> {
+        let rx_lock = self.rx_offload.as_ref()?;
+        let start_len = out.len();
+        let mut pending_err: Option<Error> = None;
+        loop {
+            let mut guard = match self.device.wait_ready_read().await {
+                Ok(g) => g,
+                Err(e) => {
+                    pending_err = Some(e.into());
+                    break;
+                }
+            };
+            let mut rx = rx_lock.lock().await;
+            rx.ensure_orig_buf();
+            let mut saw_eof = false;
+            let mut hit_would_block = false;
+            while out.len() - start_len < MAX_TUN_BATCH {
+                match guard.try_io(|fd_ref| fd_ref.get_ref().try_recv(&mut rx.orig_buf)) {
+                    Ok(Ok(0)) => {
+                        saw_eof = true;
+                        break;
+                    }
+                    Ok(Ok(raw_len)) => {
+                        let needed =
+                            estimate_rx_slots(&rx.orig_buf[..raw_len], MAX_RX_OFFLOAD_SLOTS);
+                        rx.prepare_slots(needed);
+                        let LinuxRxOffload {
+                            orig_buf,
+                            slots,
+                            sizes,
+                            ..
+                        } = &mut *rx;
+                        let res = handle_virtio_read(
+                            &mut orig_buf[..raw_len],
+                            &mut slots[..needed],
+                            &mut sizes[..needed],
+                            0,
+                        );
+                        match res {
+                            Ok(n) => {
+                                out.reserve(n);
+                                for (mut pkt, &len) in slots.drain(..n).zip(&sizes[..n]) {
+                                    pkt.truncate(len);
+                                    out.push(pkt);
+                                }
+                                if needed > INITIAL_STD_OFFLOAD_SLOTS {
+                                    slots.clear();
+                                    slots.shrink_to(INITIAL_STD_OFFLOAD_SLOTS);
+                                    sizes.truncate(INITIAL_STD_OFFLOAD_SLOTS);
+                                    sizes.shrink_to(INITIAL_STD_OFFLOAD_SLOTS);
+                                }
+                            }
+                            Err(e) => {
+                                if needed > INITIAL_STD_OFFLOAD_SLOTS {
+                                    slots.clear();
+                                    slots.shrink_to(INITIAL_STD_OFFLOAD_SLOTS);
+                                    sizes.truncate(INITIAL_STD_OFFLOAD_SLOTS);
+                                    sizes.shrink_to(INITIAL_STD_OFFLOAD_SLOTS);
+                                }
+                                tracing::debug!(error = %e, "dropping invalid TUN offload RX frame");
+                                continue;
+                            }
+                        }
+                    }
+                    Ok(Err(e)) if e.kind() == ErrorKind::InvalidInput => {
+                        tracing::debug!(error = %e, "dropping invalid TUN offload RX frame");
+                        continue;
+                    }
+                    Ok(Err(e)) => {
+                        pending_err = Some(e.into());
+                        break;
+                    }
+                    Err(_would_block) => {
+                        hit_would_block = true;
+                        break;
+                    }
+                }
+            }
+            if !hit_would_block && !saw_eof && out.len() - start_len >= MAX_TUN_BATCH {
+                guard.retain_ready();
+            }
+            if out.len() > start_len || saw_eof || pending_err.is_some() {
+                break;
+            }
+        }
+        if out.len() == start_len
+            && let Some(err) = pending_err
+        {
+            Some(Err(err))
+        } else {
+            Some(Ok(()))
+        }
     }
 
     #[cfg(target_os = "linux")]

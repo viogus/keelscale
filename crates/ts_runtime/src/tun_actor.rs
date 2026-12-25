@@ -1458,7 +1458,10 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                 };
                 while bufs.len() < MAX_DOWN_COALESCED_PKTS {
                     match down.try_recv() {
-                        Ok(more) => bufs.extend(more),
+                        Ok(mut more) => {
+                            bufs.append(&mut more);
+                            ts_packet::pool::recycle_packet_vec(more);
+                        }
                         Err(_) => break,
                     }
                 }
@@ -1480,12 +1483,14 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                     let allowed = self_v4_rx.borrow().clone();
                     let self_v6 = *self_v6_rx.borrow();
                     let now = std::time::Instant::now();
-                    let mut to_tun = Vec::with_capacity(bufs.len());
-                    for pkt in bufs {
+                    let mut to_tun = ts_packet::pool::acquire_packet_vec(bufs.len());
+                    for pkt in bufs.drain(..) {
                         match peerapi_datapath.classify(pkt.as_ref(), &allowed, self_v6, port, now)
                         {
                             PeerApiDatapathAction::Pass => to_tun.push(pkt),
-                            PeerApiDatapathAction::Drop => {}
+                            PeerApiDatapathAction::Drop => {
+                                ts_packet::pool::recycle_packet(pkt);
+                            }
                             PeerApiDatapathAction::Divert => {
                                 let tx = match &peerapi_tx {
                                     Some(tx) => tx,
@@ -1522,16 +1527,21 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                                     }
                                 };
                                 let _ = tx.try_send(pkt.as_ref());
+                                ts_packet::pool::recycle_packet(pkt);
                             }
                         }
                     }
+                    ts_packet::pool::recycle_packet_vec(bufs);
                     bufs = to_tun;
                     if bufs.is_empty() {
+                        ts_packet::pool::recycle_packet_vec(bufs);
                         idle_wait = Some(IDLE_TRIM_AFTER);
                         continue;
                     }
                 }
-                if let Err(e) = dev_down.send(bufs).await {
+                let send_res = dev_down.send(bufs.drain(..)).await;
+                ts_packet::pool::recycle_packet_vec(bufs);
+                if let Err(e) = send_res {
                     tracing::warn!(error = %e, "tun send error");
                 }
                 idle_wait = Some(IDLE_TRIM_AFTER);

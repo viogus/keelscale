@@ -1925,31 +1925,43 @@ impl DataPlane {
         }
 
         let mut cached_src_out: Option<(std::net::IpAddr, bool)> = None;
-        packets.retain(|p| {
-            if outbound_packet_carries_tsmp(p.as_ref()) {
+        let mut write = 0usize;
+        for read in 0..packets.len() {
+            let allow = if outbound_packet_carries_tsmp(packets[read].as_ref()) {
                 tracing::debug!("[unexpected] TSMP packet written into the tun; dropping");
                 metric_out_to_wg_drop_tsmp().inc();
-                return false;
-            }
-            if let Some(ref src_filter_out) = self.src_filter_out {
-                let Some(src) = p.get_src_addr() else {
+                false
+            } else if let Some(ref src_filter_out) = self.src_filter_out {
+                if let Some(src) = packets[read].get_src_addr() {
+                    if let Some((last_ip, last_ok)) = cached_src_out
+                        && last_ip == src
+                    {
+                        last_ok
+                    } else {
+                        let allowed = src_filter_out.lookup(src).is_some();
+                        cached_src_out = Some((src, allowed));
+                        if !allowed {
+                            tracing::trace!(%src, "dropping outbound packet with unauthorized source IP");
+                        }
+                        allowed
+                    }
+                } else {
                     tracing::trace!("dropping outbound packet without parseable source IP");
-                    return false;
-                };
-                if let Some((last_ip, last_ok)) = cached_src_out
-                    && last_ip == src
-                {
-                    return last_ok;
+                    false
                 }
-                let allowed = src_filter_out.lookup(src).is_some();
-                cached_src_out = Some((src, allowed));
-                if !allowed {
-                    tracing::trace!(%src, "dropping outbound packet with unauthorized source IP");
-                    return false;
+            } else {
+                true
+            };
+            if allow {
+                if write != read {
+                    packets.swap(write, read);
                 }
+                write += 1;
             }
-            true
-        });
+        }
+        if write < packets.len() {
+            ts_packet::pool::recycle_batch(packets.drain(write..));
+        }
 
         // Go `filter.Filter.UpdateOutboundFlowState`, called from `RunOut` for every packet read
         // off the TUN and — since upstream `e0677ccc7` — from `net/tstun`'s injected path too,
@@ -1976,7 +1988,7 @@ impl DataPlane {
         let or::outbound::Result {
             to_wireguard,
             loopback,
-        } = self.or_out.route(packets);
+        } = self.or_out.route_vec(packets);
 
         let active_peers = to_wireguard
             .iter()
@@ -2065,16 +2077,40 @@ impl DataPlane {
         authenticated_origin: bool,
         packets: impl IntoIterator<Item = PacketMut>,
     ) -> InboundResult {
-        let ts_tunnel::RecvResult {
-            to_local,
-            to_peers,
-            sessions_established,
-            authenticated_peers,
-        } = self.wireguard.recv_from_origin(
+        let recv_res = self.wireguard.recv_from_origin(
             from.map(|p| ts_tunnel::PeerId(p.0)),
             authenticated_origin,
             packets,
         );
+        self.finish_inbound_recv(authenticated_origin, recv_res)
+    }
+
+    /// Vector-recycling variant of [`DataPlane::process_inbound_from_origin`] used by the async
+    /// dataplane task to reuse inbound batch containers end to end.
+    pub fn process_inbound_from_origin_vec(
+        &mut self,
+        from: Option<PeerId>,
+        authenticated_origin: bool,
+        packets: Vec<PacketMut>,
+    ) -> InboundResult {
+        let recv_res = self.wireguard.recv_from_origin_vec(
+            from.map(|p| ts_tunnel::PeerId(p.0)),
+            authenticated_origin,
+            packets,
+        );
+        self.finish_inbound_recv(authenticated_origin, recv_res)
+    }
+
+    fn finish_inbound_recv(
+        &mut self,
+        authenticated_origin: bool,
+        ts_tunnel::RecvResult {
+            to_local,
+            to_peers,
+            sessions_established,
+            authenticated_peers,
+        }: ts_tunnel::RecvResult,
+    ) -> InboundResult {
         let authenticated_udp_peers = if authenticated_origin || authenticated_peers.is_empty() {
             Vec::new()
         } else {

@@ -791,9 +791,7 @@ impl Peer {
                 for p in &packets {
                     out.note_authenticated_peer(self.id, p.direct_udp_src());
                 }
-                out.queue_to_local_with_capacity(self.id, packets.len())
-                    .append(&mut packets);
-                ts_packet::pool::recycle_packet_vec(packets);
+                out.push_to_local_vec(self.id, packets);
 
                 if data_received {
                     self.schedule_keepalive(&mut endpoint.scheduler);
@@ -813,7 +811,7 @@ impl Peer {
             return;
         }
 
-        let Some((session, mut packets)) = self.handshake.confirm(session_id, packets, now) else {
+        let Some((session, packets)) = self.handshake.confirm(session_id, packets, now) else {
             // TODO: log
             return;
         };
@@ -827,9 +825,7 @@ impl Peer {
         for p in &packets {
             out.note_authenticated_peer(self.id, p.direct_udp_src());
         }
-        out.queue_to_local_with_capacity(self.id, packets.len())
-            .append(&mut packets);
-        ts_packet::pool::recycle_packet_vec(packets);
+        out.push_to_local_vec(self.id, packets);
 
         // The peer initiated and we responded; this transport packet confirms the tentative
         // responder session: we are the RESPONDER of this keypair (must not receive-rekey it).
@@ -1579,6 +1575,59 @@ impl Endpoint {
         self.recv_from_origin(from, false, packets)
     }
 
+    /// Vector-recycling fast path for [`Endpoint::recv_from_origin`]: decrypts homogeneous
+    /// single-session transport-data batches directly in place without intermediate bucket/vector
+    /// allocations, falling back to `recv_from_origin` and recycling `packets` otherwise.
+    pub fn recv_from_origin_vec(
+        &mut self,
+        from: Option<PeerId>,
+        authenticated_origin: bool,
+        mut packets: Vec<PacketMut>,
+    ) -> RecvResult {
+        if packets.is_empty() {
+            ts_packet::pool::recycle_packet_vec(packets);
+            return RecvResult::default();
+        }
+        let first_sid = match Message::try_from(packets[0].as_ref()) {
+            Ok(Message::TransportDataHeader(hdr)) => Some(hdr.receiver_id),
+            _ => None,
+        };
+        if let Some(session_id) = first_sid
+            && packets[1..].iter().all(|p| {
+                matches!(
+                    Message::try_from(p.as_ref()),
+                    Ok(Message::TransportDataHeader(hdr)) if hdr.receiver_id == session_id
+                )
+            })
+        {
+            let mut ret = RecvResult::default();
+            let Some(&target_peer_id) = self.state.ids.get_by_session_id(&session_id) else {
+                tracing::debug!(?session_id, "session not found");
+                ts_packet::pool::recycle_packet_vec(packets);
+                return ret;
+            };
+            if authenticated_origin && from.is_some_and(|origin_id| origin_id != target_peer_id) {
+                tracing::trace!(
+                    ?from,
+                    ?target_peer_id,
+                    "dropping cross-peer authenticated transport data"
+                );
+                ts_packet::pool::recycle_packet_vec(packets);
+                return ret;
+            }
+            if let Some(peer) = self.peers.get_mut(&target_peer_id) {
+                peer.recv_transport_data(&mut self.state, session_id, packets, &mut ret);
+            } else {
+                tracing::warn!(?target_peer_id, "no peer found");
+                ts_packet::pool::recycle_packet_vec(packets);
+            }
+            return ret;
+        }
+        let ret = self.recv_from_origin(from, authenticated_origin, packets.drain(..));
+        ts_packet::pool::recycle_packet_vec(packets);
+        ret
+    }
+
     /// Receive packets attributed to `from`, specifying whether the origin transport authenticated
     /// the sender (DERP/authenticated relay) versus an unauthenticated UDP source (`[H-06]`).
     pub fn recv_from_origin(
@@ -1697,10 +1746,12 @@ impl Endpoint {
     ) {
         let Some(&target_peer_id) = self.state.ids.get_by_session_id(&session_id) else {
             tracing::debug!(?session_id, "session not found");
+            ts_packet::pool::recycle_packet_vec(packets);
             return;
         };
         if !self.peers.contains_key(&target_peer_id) {
             tracing::warn!(?target_peer_id, "no peer found");
+            ts_packet::pool::recycle_packet_vec(packets);
             return;
         }
         let pre_len = packets.len();
@@ -2313,14 +2364,20 @@ pub struct RecvResult {
 }
 
 impl RecvResult {
-    fn queue_to_local_with_capacity(
-        &mut self,
-        peer: PeerId,
-        capacity: usize,
-    ) -> &mut Vec<PacketMut> {
-        self.to_local
-            .entry(peer)
-            .or_insert_with(|| ts_packet::pool::acquire_packet_vec(capacity))
+    fn push_to_local_vec(&mut self, peer: PeerId, mut packets: Vec<PacketMut>) {
+        if packets.is_empty() {
+            ts_packet::pool::recycle_packet_vec(packets);
+            return;
+        }
+        match self.to_local.entry(peer) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(packets);
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                e.get_mut().append(&mut packets);
+                ts_packet::pool::recycle_packet_vec(packets);
+            }
+        }
     }
 
     /// Record that `peer`'s keypair just became current for forward transmission.

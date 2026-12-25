@@ -135,7 +135,7 @@ impl OverlayToDataplane {
                     n_packets = dropped.len(),
                     "overlay->dataplane queue full; tail-dropping batch"
                 );
-                ts_packet::pool::recycle_batch(dropped);
+                ts_packet::pool::recycle_packet_vec(dropped);
                 self.activity.note_send();
                 Ok(())
             }
@@ -429,7 +429,7 @@ impl UnderlayToDataplane {
                     n_packets = dropped.len(),
                     "underlay->dataplane queue full; tail-dropping batch"
                 );
-                ts_packet::pool::recycle_batch(dropped);
+                ts_packet::pool::recycle_packet_vec(dropped);
                 Ok(())
             }
             Err(mpsc::error::TrySendError::Closed(v)) => Err(mpsc::error::SendError(v)),

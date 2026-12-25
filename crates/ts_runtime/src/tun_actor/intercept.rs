@@ -595,37 +595,32 @@ pub(super) async fn up_pump(
                 track.record(pkt.as_ref(), now);
             }
         }
-        up.send(core::mem::take(outbound)).is_ok()
+        let batch = core::mem::replace(outbound, ts_packet::pool::acquire_packet_vec(64));
+        up.send(batch).is_ok()
     };
+    let mut outbound: Vec<ts_packet::PacketMut> = ts_packet::pool::acquire_packet_vec(64);
     loop {
-        // Fast path: drain the non-`Send` recv iterator directly into `outbound` while no packet in
-        // the batch targets `100.100.100.100`, avoiding a second `Vec` allocation, `dns_view_rx`
-        // borrow churn, and `etherparse` on 99.99% of outbound TUN packets. Once any service-IP
-        // packet appears, buffer it and all remaining packets into `slow_batch` to preserve exact
-        // ordering across inline replies/intercepts.
-        let mut outbound: Vec<ts_packet::PacketMut> = Vec::new();
-        let mut slow_batch: Vec<ts_packet::PacketMut> = Vec::new();
-        {
-            let recv_iter = dev_up.recv().await.into_iter();
-            let (lower, _) = recv_iter.size_hint();
-            outbound.reserve(lower);
-            for pkt in recv_iter {
-                match pkt {
-                    Ok(p) => {
-                        if slow_batch.is_empty()
-                            && !is_ipv4_service_ip(p.as_ref())
-                            && !is_ipv6_service_ip(p.as_ref())
-                        {
-                            outbound.push(p);
-                        } else {
-                            slow_batch.push(p);
-                        }
-                    }
-                    Err(e) => tracing::warn!(error = %e, "tun recv error"),
-                }
-            }
+        // Fast path: read directly into a pooled `Vec<PacketMut>` without an intermediate
+        // `Vec<Result<PacketMut, Error>>` allocation. When no packet in the batch targets the
+        // MagicDNS service IP, hand `outbound` straight to the dataplane.
+        if let Err(e) = dev_up.recv_batch_into(&mut outbound).await {
+            tracing::warn!(error = %e, "tun recv error");
         }
-        for p in slow_batch {
+        if !outbound
+            .iter()
+            .any(|p| is_ipv4_service_ip(p.as_ref()) || is_ipv6_service_ip(p.as_ref()))
+        {
+            if !flush_outbound(&mut outbound) {
+                ts_packet::pool::recycle_packet_vec(outbound);
+                return;
+            }
+            while forwards.try_join_next().is_some() {}
+            continue;
+        }
+        let mut slow_batch =
+            core::mem::replace(&mut outbound, ts_packet::pool::acquire_packet_vec(64));
+        let mut closed = false;
+        for p in slow_batch.drain(..) {
             if !is_ipv4_service_ip(p.as_ref()) && !is_ipv6_service_ip(p.as_ref()) {
                 outbound.push(p);
                 continue;
@@ -649,16 +644,20 @@ pub(super) async fn up_pump(
                 }
                 // Malformed query: consumed but dropped silently; never forward to
                 // the overlay.
-                Intercept::Dropped => {}
+                Intercept::Dropped => {
+                    ts_packet::pool::recycle_packet(p);
+                }
                 // Quad-100, but not DNS. The service IP is ours; absorb it here so
                 // it never reaches the overlay router, where a selected exit node's
                 // `0.0.0.0/0` would match it and encrypt it to that peer. A TCP
                 // segment to an unserved port is answered with a RST inline so the
                 // host fails fast instead of retransmitting its SYN.
                 Intercept::Absorbed { reset } => {
+                    ts_packet::pool::recycle_packet(p);
                     if let Some(reset) = reset {
                         if !flush_outbound(&mut outbound) {
-                            return;
+                            closed = true;
+                            break;
                         }
                         send_local_reply(&dev_up, reset, "service ip tcp reset").await;
                     }
@@ -669,7 +668,9 @@ pub(super) async fn up_pump(
                 // written back here. Never forwarded to the overlay.
                 Intercept::DnsStream => {
                     if !flush_outbound(&mut outbound) {
-                        return;
+                        ts_packet::pool::recycle_packet(p);
+                        closed = true;
+                        break;
                     }
                     let tx = match &dns_tcp_tx {
                         Some(tx) => tx,
@@ -685,11 +686,14 @@ pub(super) async fn up_pump(
                         ),
                     };
                     let _ = tx.try_send(p.as_ref());
+                    ts_packet::pool::recycle_packet(p);
                 }
                 // Authoritative reply (fast path): write it back into the TUN inline.
                 Intercept::Reply { response, src } => {
+                    ts_packet::pool::recycle_packet(p);
                     if !flush_outbound(&mut outbound) {
-                        return;
+                        closed = true;
+                        break;
                     }
                     send_dns_reply(&dev_up, src, &response).await;
                 }
@@ -703,8 +707,10 @@ pub(super) async fn up_pump(
                     retry,
                     src,
                 } => {
+                    ts_packet::pool::recycle_packet(p);
                     if !flush_outbound(&mut outbound) {
-                        return;
+                        closed = true;
+                        break;
                     }
                     // Non-blockingly reap completed forwards before enforcing MAX_INFLIGHT_FORWARDS.
                     // Never `.await` inside `up_pump`: dropping excess queries fails open for the
@@ -729,7 +735,9 @@ pub(super) async fn up_pump(
                 }
             }
         }
-        if !flush_outbound(&mut outbound) {
+        ts_packet::pool::recycle_packet_vec(slow_batch);
+        if closed || !flush_outbound(&mut outbound) {
+            ts_packet::pool::recycle_packet_vec(outbound);
             return;
         }
         // Reap finished forward tasks without blocking (mirrors `magic_dns.rs:632`).

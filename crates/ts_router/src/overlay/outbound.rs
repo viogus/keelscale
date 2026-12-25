@@ -3,7 +3,10 @@
 use std::{collections::HashMap, net::IpAddr};
 
 use ts_bart::{RoutingTable, Table};
-use ts_packet::PacketMut;
+use ts_packet::{
+    PacketMut,
+    pool::{acquire_packet_vec, recycle_packet, recycle_packet_vec},
+};
 use ts_transport::{OverlayTransportId, PeerId};
 
 /// An outbound routing action.
@@ -44,6 +47,20 @@ impl Router {
     ///
     /// Packets that don't match any routes are dropped.
     pub fn route(&self, packets: impl IntoIterator<Item = PacketMut>) -> Result {
+        let iter = packets.into_iter();
+        let (lower, _) = iter.size_hint();
+        self.route_iter(iter, lower)
+    }
+
+    /// Route a packet vector, reusing both the input and output vector allocations.
+    pub fn route_vec(&self, mut packets: Vec<PacketMut>) -> Result {
+        let lower = packets.len();
+        let out = self.route_iter(packets.drain(..), lower);
+        recycle_packet_vec(packets);
+        out
+    }
+
+    fn route_iter(&self, iter: impl Iterator<Item = PacketMut>, lower: usize) -> Result {
         #[derive(Clone, Copy)]
         enum CachedHop {
             Drop,
@@ -56,8 +73,9 @@ impl Router {
         let mut cached_hop = CachedHop::Drop;
         let mut active_wg: Option<(PeerId, Vec<PacketMut>)> = None;
 
-        for packet in packets {
+        for packet in iter {
             let Some(addr) = packet.get_dst_addr() else {
+                recycle_packet(packet);
                 continue;
             };
             let hop = if cached_addr == Some(addr) {
@@ -89,30 +107,48 @@ impl Router {
                 CachedHop::Wireguard(peer) => match &mut active_wg {
                     Some((cur_peer, vec)) if *cur_peer == peer => vec.push(packet),
                     Some((cur_peer, vec)) => {
-                        let mut next_vec = ret.to_wireguard.remove(&peer).unwrap_or_default();
+                        let mut next_vec = ret
+                            .to_wireguard
+                            .remove(&peer)
+                            .unwrap_or_else(|| acquire_packet_vec(0));
                         next_vec.push(packet);
                         let prev_peer = std::mem::replace(cur_peer, peer);
                         let prev_vec = std::mem::replace(vec, next_vec);
-                        ret.to_wireguard
-                            .entry(prev_peer)
-                            .or_default()
-                            .extend(prev_vec);
+                        match ret.to_wireguard.entry(prev_peer) {
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                e.insert(prev_vec);
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut e) => {
+                                let mut prev_vec = prev_vec;
+                                e.get_mut().append(&mut prev_vec);
+                                recycle_packet_vec(prev_vec);
+                            }
+                        }
                     }
                     None => {
-                        let mut next_vec = ret.to_wireguard.remove(&peer).unwrap_or_default();
+                        let mut next_vec = ret
+                            .to_wireguard
+                            .remove(&peer)
+                            .unwrap_or_else(|| acquire_packet_vec(lower));
                         next_vec.push(packet);
                         active_wg = Some((peer, next_vec));
                     }
                 },
                 CachedHop::Loopback(id) => {
-                    ret.loopback.entry(id).or_default().push(packet);
+                    ret.loopback
+                        .entry(id)
+                        .or_insert_with(|| acquire_packet_vec(0))
+                        .push(packet);
                 }
-                CachedHop::Drop => {}
+                CachedHop::Drop => {
+                    recycle_packet(packet);
+                }
             }
         }
-        if let Some((peer, vec)) = active_wg {
+        if let Some((peer, mut vec)) = active_wg {
             if let Some(existing) = ret.to_wireguard.get_mut(&peer) {
-                existing.extend(vec);
+                existing.append(&mut vec);
+                recycle_packet_vec(vec);
             } else {
                 ret.to_wireguard.insert(peer, vec);
             }

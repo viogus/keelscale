@@ -42,13 +42,32 @@ const MIN_RECYCLE_CAP: usize = DEFAULT_BUF_CAP;
 /// Maximum `BytesMut` capacity eligible for recycling (excludes 64 KiB GRO slabs).
 pub const MAX_RECYCLE_CAP: usize = 2560;
 
-struct PoolState {
-    /// LIFO stack of `(buf, recycled_at)` pairs; monotonically non-decreasing in timestamp so
+/// Maximum number of recycled small (ACK/control) packet buffers retained during active traffic
+/// (`~640 KiB` peak at `SMALL_BUF_CAP`, trimmed back to `0 B` after `POOL_IDLE_TRIM`).
+pub const MAX_POOLED_SMALL_BUFFERS: usize = 2048;
+
+/// Default backing capacity for pooled small packets (fits `32 B` headroom + `256 B` payload +
+/// `32 B` WireGuard/tail headroom without reallocating).
+pub const SMALL_BUF_CAP: usize = 320;
+
+/// Maximum slice length routed to the small-packet pool (`SMALL_BUF_CAP - 64` leaves room for
+/// WireGuard/Geneve/virtio headers and AEAD tag without growing out of the small tier).
+pub const SMALL_SLICE_MAX: usize = 256;
+
+/// Minimum `BytesMut` capacity eligible for small-tier recycling (strictly above `256 B` so
+/// `split_to` sub-slices of tight `<= 256 B` GRO buffers are never recycled).
+const SMALL_MIN_RECYCLE_CAP: usize = SMALL_BUF_CAP;
+
+/// Maximum `BytesMut` capacity eligible for small-tier recycling.
+pub const SMALL_MAX_RECYCLE_CAP: usize = 512;
+
+struct TimedPool<T> {
+    /// LIFO stack of `(item, recycled_at)` pairs; monotonically non-decreasing in timestamp so
     /// expired cold entries always form a contiguous prefix `0..cutoff`.
-    bufs: Vec<(BytesMut, Instant)>,
+    bufs: Vec<(T, Instant)>,
 }
 
-impl PoolState {
+impl<T> TimedPool<T> {
     const fn new() -> Self {
         Self { bufs: Vec::new() }
     }
@@ -70,9 +89,9 @@ impl PoolState {
         )
     }
 
-    /// Remove and return all cold buffers whose age is `>= POOL_IDLE_TRIM`, so the caller drops
+    /// Remove and return all cold entries whose age is `>= POOL_IDLE_TRIM`, so the caller drops
     /// them outside the mutex.
-    fn take_expired(&mut self, now: Instant) -> Vec<(BytesMut, Instant)> {
+    fn take_expired(&mut self, now: Instant) -> Vec<(T, Instant)> {
         if self.bufs.is_empty() {
             return Vec::new();
         }
@@ -95,30 +114,55 @@ impl PoolState {
     }
 }
 
+type PoolState = TimedPool<BytesMut>;
+
 static POOL: Mutex<PoolState> = Mutex::new(PoolState::new());
 /// Fast-path hint indicating whether `POOL` currently holds at least one entry. Updated inside
 /// `POOL.lock()` so rejected tiny-packet trickle only acquires the lock when cold entries exist.
 static POOL_NON_EMPTY: AtomicBool = AtomicBool::new(false);
 
-/// Clear `buf`, reclaim any front offset on unique `KIND_VEC` buffers, and reject buffers whose
-/// true backing capacity falls outside `[MIN_RECYCLE_CAP, MAX_RECYCLE_CAP]`.
+static SMALL_POOL: Mutex<PoolState> = Mutex::new(PoolState::new());
+static SMALL_POOL_NON_EMPTY: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PoolTier {
+    Reject,
+    Small,
+    Default,
+}
+
+/// Clear `buf`, reclaim any front offset on unique `KIND_VEC` buffers, and classify its true
+/// backing capacity into the standard MTU tier (`[1664, 2560]`), the small ACK tier (`[320, 512]`),
+/// or `Reject`.
 ///
 /// Note: `bytes::BytesMut` does not expose a public `is_unique()` check for non-unique `KIND_ARC`
-/// slices whose visible capacity already falls inside `[MIN_RECYCLE_CAP, MAX_RECYCLE_CAP]`;
-/// callers must not recycle `split_to` / `split_off` sub-slices carved out of larger slabs.
+/// slices whose visible capacity already falls inside a tier; callers must not recycle `split_to` /
+/// `split_off` sub-slices carved out of larger slabs.
 #[inline]
-fn prepare_for_pool(buf: &mut BytesMut) -> bool {
+fn classify_for_pool(buf: &mut BytesMut) -> PoolTier {
     buf.clear();
     // Reject any unique backing allocation larger than `MAX_RECYCLE_CAP` (e.g. a front-advanced
-    // 64 KiB buffer whose remaining visible capacity happens to sit in `[1664, 2560]`).
+    // 64 KiB buffer whose remaining visible capacity happens to sit in `[320, 2560]`).
     if buf.try_reclaim(MAX_RECYCLE_CAP + 1) {
-        return false;
+        return PoolTier::Reject;
     }
     // Rewind any leading offset on unique `KIND_VEC` buffers so full capacity is restored.
     let probe = buf.capacity().saturating_add(1);
     let _ = buf.try_reclaim(probe);
     let cap = buf.capacity();
-    (MIN_RECYCLE_CAP..=MAX_RECYCLE_CAP).contains(&cap)
+    if (MIN_RECYCLE_CAP..=MAX_RECYCLE_CAP).contains(&cap) {
+        PoolTier::Default
+    } else if (SMALL_MIN_RECYCLE_CAP..=SMALL_MAX_RECYCLE_CAP).contains(&cap) {
+        PoolTier::Small
+    } else {
+        PoolTier::Reject
+    }
+}
+
+#[cfg(test)]
+#[inline]
+fn prepare_for_pool(buf: &mut BytesMut) -> bool {
+    classify_for_pool(buf) == PoolTier::Default
 }
 
 /// Acquire `count` [`PacketMut`] buffers with `(headroom, len, tailroom)` using at most one pool
@@ -178,8 +222,31 @@ pub fn acquire_batch_with_space(
 }
 
 /// Acquire a single [`PacketMut`] populated with `src` (zero leading headroom), reusing a pooled
-/// buffer when `src.len() <= DEFAULT_BUF_CAP`.
+/// small buffer when `src.len() <= SMALL_SLICE_MAX` or a standard MTU buffer when
+/// `src.len() <= DEFAULT_BUF_CAP`.
 pub fn acquire_from_slice(src: &[u8]) -> PacketMut {
+    if src.len() <= SMALL_SLICE_MAX {
+        let (maybe_buf, expired) = {
+            let mut pool = SMALL_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            let expired = pool.take_expired(now);
+            let popped = pool.bufs.pop().map(|(b, _)| b);
+            SMALL_POOL_NON_EMPTY.store(!pool.bufs.is_empty(), Ordering::Relaxed);
+            (popped, expired)
+        };
+        drop(expired);
+        if let Some(mut buf) = maybe_buf {
+            buf.clear();
+            if buf.capacity() < SMALL_BUF_CAP {
+                buf.reserve(SMALL_BUF_CAP);
+            }
+            buf.extend_from_slice(src);
+            return PacketMut::from_bytes_mut(buf);
+        }
+        let mut buf = BytesMut::with_capacity(SMALL_BUF_CAP);
+        buf.extend_from_slice(src);
+        return PacketMut::from_bytes_mut(buf);
+    }
     if src.len() <= DEFAULT_BUF_CAP {
         let (maybe_buf, expired) = {
             let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -203,6 +270,40 @@ pub fn acquire_from_slice(src: &[u8]) -> PacketMut {
         return PacketMut::from_bytes_mut(buf);
     }
     PacketMut::from(src)
+}
+
+/// Acquire `count` recycled small-tier [`BytesMut`] buffers (with `len == 0` and capacity
+/// `>= SMALL_BUF_CAP`) in a single lock acquisition, filling any shortfall outside the lock.
+pub fn acquire_small_raw_batch(out: &mut Vec<BytesMut>, count: usize) {
+    if count == 0 {
+        return;
+    }
+    out.reserve(count);
+    let start_len = out.len();
+    let expired = {
+        let mut pool = SMALL_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let expired = pool.take_expired(now);
+        let take = count.min(pool.bufs.len());
+        if take > 0 {
+            let split = pool.bufs.len() - take;
+            out.extend(pool.bufs.drain(split..).map(|(b, _)| b));
+        }
+        SMALL_POOL_NON_EMPTY.store(!pool.bufs.is_empty(), Ordering::Relaxed);
+        expired
+    };
+    drop(expired);
+
+    let reused = out.len() - start_len;
+    for buf in &mut out[start_len..] {
+        buf.clear();
+        if buf.capacity() < SMALL_BUF_CAP {
+            buf.reserve(SMALL_BUF_CAP);
+        }
+    }
+    for _ in reused..count {
+        out.push(BytesMut::with_capacity(SMALL_BUF_CAP));
+    }
 }
 
 /// Acquire `count` recycled [`BytesMut`] buffers (with `len == 0` and capacity `>= min_cap`) in a
@@ -240,43 +341,77 @@ pub fn acquire_raw_batch(out: &mut Vec<BytesMut>, count: usize, min_cap: usize) 
     }
 }
 
-/// Return a batch of finished [`PacketMut`]s to the recycle pool in a single lock acquisition.
+/// Return a batch of finished [`PacketMut`]s to the recycle pools in at most one lock acquisition
+/// per non-empty tier.
 ///
 /// Iterator advancement, buffer preparation, and dropping of rejected/overflow buffers all occur
-/// outside the pool mutex. Callers must not pass `split_to` / `split_off` sub-slices of large slabs.
+/// outside the pool mutexes. Callers must not pass `split_to` / `split_off` sub-slices of large slabs.
 pub fn recycle_batch<I: IntoIterator<Item = PacketMut>>(packets: I) {
-    let mut ready: Vec<BytesMut> = Vec::new();
+    let mut ready_default: Vec<BytesMut> = Vec::new();
+    let mut ready_small: Vec<BytesMut> = Vec::new();
     for pkt in packets {
-        if ready.len() >= MAX_POOLED_BUFFERS {
-            break;
-        }
         let mut buf = pkt.into_bytes_mut();
-        if prepare_for_pool(&mut buf) {
-            ready.push(buf);
+        match classify_for_pool(&mut buf) {
+            PoolTier::Default => {
+                if ready_default.len() < MAX_POOLED_BUFFERS {
+                    ready_default.push(buf);
+                }
+            }
+            PoolTier::Small => {
+                if ready_small.len() < MAX_POOLED_SMALL_BUFFERS {
+                    ready_small.push(buf);
+                }
+            }
+            PoolTier::Reject => {}
         }
     }
-    if ready.is_empty() {
-        if POOL_NON_EMPTY.load(Ordering::Relaxed) {
+    if ready_default.is_empty() && ready_small.is_empty() {
+        if POOL_NON_EMPTY.load(Ordering::Relaxed)
+            || SMALL_POOL_NON_EMPTY.load(Ordering::Relaxed)
+            || PACKET_VEC_POOL_NON_EMPTY.load(Ordering::Relaxed)
+        {
             let _ = maybe_trim_idle();
         }
         return;
     }
-    let expired = {
-        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        let expired = pool.take_expired(now);
-        let ts = pool.monotonic_ts(now);
-        let room = MAX_POOLED_BUFFERS.saturating_sub(pool.bufs.len());
-        let keep = room.min(ready.len());
-        if keep > 0 {
-            let split = ready.len() - keep;
-            pool.bufs.extend(ready.drain(split..).map(|b| (b, ts)));
-        }
-        POOL_NON_EMPTY.store(!pool.bufs.is_empty(), Ordering::Relaxed);
-        expired
-    };
-    drop(expired);
-    drop(ready);
+    if !ready_default.is_empty() {
+        let expired = {
+            let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            let expired = pool.take_expired(now);
+            let ts = pool.monotonic_ts(now);
+            let room = MAX_POOLED_BUFFERS.saturating_sub(pool.bufs.len());
+            let keep = room.min(ready_default.len());
+            if keep > 0 {
+                let split = ready_default.len() - keep;
+                pool.bufs
+                    .extend(ready_default.drain(split..).map(|b| (b, ts)));
+            }
+            POOL_NON_EMPTY.store(!pool.bufs.is_empty(), Ordering::Relaxed);
+            expired
+        };
+        drop(expired);
+        drop(ready_default);
+    }
+    if !ready_small.is_empty() {
+        let expired = {
+            let mut pool = SMALL_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            let expired = pool.take_expired(now);
+            let ts = pool.monotonic_ts(now);
+            let room = MAX_POOLED_SMALL_BUFFERS.saturating_sub(pool.bufs.len());
+            let keep = room.min(ready_small.len());
+            if keep > 0 {
+                let split = ready_small.len() - keep;
+                pool.bufs
+                    .extend(ready_small.drain(split..).map(|b| (b, ts)));
+            }
+            SMALL_POOL_NON_EMPTY.store(!pool.bufs.is_empty(), Ordering::Relaxed);
+            expired
+        };
+        drop(expired);
+        drop(ready_small);
+    }
 }
 
 /// Return a single finished [`PacketMut`] to the recycle pool if eligible.
@@ -284,66 +419,110 @@ pub fn recycle_batch<I: IntoIterator<Item = PacketMut>>(packets: I) {
 /// Callers must not pass `split_to` / `split_off` sub-slices of large slabs.
 pub fn recycle_packet(pkt: PacketMut) {
     let mut buf = pkt.into_bytes_mut();
-    if !prepare_for_pool(&mut buf) {
-        if POOL_NON_EMPTY.load(Ordering::Relaxed) {
-            let _ = maybe_trim_idle();
+    let (target_pool, flag, max_cap) = match classify_for_pool(&mut buf) {
+        PoolTier::Default => (&POOL, &POOL_NON_EMPTY, MAX_POOLED_BUFFERS),
+        PoolTier::Small => (&SMALL_POOL, &SMALL_POOL_NON_EMPTY, MAX_POOLED_SMALL_BUFFERS),
+        PoolTier::Reject => {
+            if POOL_NON_EMPTY.load(Ordering::Relaxed)
+                || SMALL_POOL_NON_EMPTY.load(Ordering::Relaxed)
+                || PACKET_VEC_POOL_NON_EMPTY.load(Ordering::Relaxed)
+            {
+                let _ = maybe_trim_idle();
+            }
+            return;
         }
-        return;
-    }
+    };
     let (expired, overflow) = {
-        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pool = target_pool.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let expired = pool.take_expired(now);
         let ts = pool.monotonic_ts(now);
-        let overflow = if pool.bufs.len() < MAX_POOLED_BUFFERS {
+        let overflow = if pool.bufs.len() < max_cap {
             pool.bufs.push((buf, ts));
             None
         } else {
             Some(buf)
         };
-        POOL_NON_EMPTY.store(!pool.bufs.is_empty(), Ordering::Relaxed);
+        flag.store(!pool.bufs.is_empty(), Ordering::Relaxed);
         (expired, overflow)
     };
     drop(expired);
     drop(overflow);
 }
 
-/// Release any pool buffers whose idle age is at least [`POOL_IDLE_TRIM`].
+#[inline]
+fn min_opt_duration(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
+    }
+}
+
+/// Release any pooled packet buffers or batch containers whose idle age is at least
+/// [`POOL_IDLE_TRIM`].
 ///
-/// Returns `Some(remaining)` if fresh buffers remain (indicating when the oldest remaining entry
-/// will expire), or `None` when the pool is empty.
+/// Returns `Some(remaining)` if fresh entries remain (indicating when the oldest remaining entry
+/// will expire), or `None` when all pools are empty.
 pub fn maybe_trim_idle() -> Option<Duration> {
-    let (expired, next) = {
+    let now = Instant::now();
+    let (exp_default, next_default) = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
         let expired = pool.take_expired(now);
         let next = pool.next_expiry(now);
         POOL_NON_EMPTY.store(!pool.bufs.is_empty(), Ordering::Relaxed);
         (expired, next)
     };
-    drop(expired);
-    next
+    drop(exp_default);
+
+    let (exp_small, next_small) = {
+        let mut pool = SMALL_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let expired = pool.take_expired(now);
+        let next = pool.next_expiry(now);
+        SMALL_POOL_NON_EMPTY.store(!pool.bufs.is_empty(), Ordering::Relaxed);
+        (expired, next)
+    };
+    drop(exp_small);
+
+    let (exp_vecs, next_vecs) = {
+        let mut pool = PACKET_VEC_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let expired = pool.take_expired(now);
+        let next = pool.next_expiry(now);
+        PACKET_VEC_POOL_NON_EMPTY.store(!pool.bufs.is_empty(), Ordering::Relaxed);
+        (expired, next)
+    };
+    drop(exp_vecs);
+
+    min_opt_duration(min_opt_duration(next_default, next_small), next_vecs)
 }
 
 /// Maximum number of recycled `Vec<PacketMut>` batch containers kept for reuse.
 ///
-/// The batch containers themselves are small (typically 64–128 `PacketMut` slots, ~7–14 KiB), but
-/// per-batch allocation/free of them churns musl `mallocng` groups on the steady-state dataplane
-/// path. Keeping a bounded LIFO of empty vectors removes that allocator churn without changing
-/// packet buffer ownership.
-pub const MAX_POOLED_PACKET_VECS: usize = 32;
+/// Each 64–128-element `Vec<PacketMut>` backing array is ~6–13 KiB (right at or above musl
+/// `mallocng`'s `mmap`/`munmap` threshold). Retaining up to 64 active containers across TUN,
+/// dataplane, router, tunnel, and direct TX/RX tasks eliminates steady-state `mmap`/`munmap`
+/// page-fault churn while trimming back to `0 B` after [`POOL_IDLE_TRIM`] of inactivity.
+pub const MAX_POOLED_PACKET_VECS: usize = 64;
 
 /// Maximum capacity eligible for `Vec<PacketMut>` recycling.
 const MAX_POOLED_PACKET_VEC_CAPACITY: usize = 512;
 
-static PACKET_VEC_POOL: Mutex<Vec<Vec<PacketMut>>> = Mutex::new(Vec::new());
+static PACKET_VEC_POOL: Mutex<TimedPool<Vec<PacketMut>>> = Mutex::new(TimedPool::new());
+static PACKET_VEC_POOL_NON_EMPTY: AtomicBool = AtomicBool::new(false);
 
 /// Acquire an empty `Vec<PacketMut>` with at least `capacity` slots, reusing a pooled allocation
 /// when available.
 pub fn acquire_packet_vec(capacity: usize) -> Vec<PacketMut> {
     let capacity = capacity.min(MAX_POOLED_PACKET_VEC_CAPACITY);
-    let mut pool = PACKET_VEC_POOL.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(mut vec) = pool.pop() {
+    let (popped, expired) = {
+        let mut pool = PACKET_VEC_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let expired = pool.take_expired(now);
+        let popped = pool.bufs.pop().map(|(v, _)| v);
+        PACKET_VEC_POOL_NON_EMPTY.store(!pool.bufs.is_empty(), Ordering::Relaxed);
+        (popped, expired)
+    };
+    drop(expired);
+    if let Some(mut vec) = popped {
         vec.clear();
         if vec.capacity() < capacity {
             vec.reserve(capacity);
@@ -354,21 +533,31 @@ pub fn acquire_packet_vec(capacity: usize) -> Vec<PacketMut> {
 }
 
 /// Return a `Vec<PacketMut>` to the batch-container pool. Any packets still inside it are
-/// recycled individually first; oversized containers are simply dropped.
+/// recycled as a single batch first; oversized containers are simply dropped.
 pub fn recycle_packet_vec(mut vec: Vec<PacketMut>) {
     if !vec.is_empty() {
-        for packet in vec.drain(..) {
-            recycle_packet(packet);
-        }
+        recycle_batch(vec.drain(..));
     }
     let capacity = vec.capacity();
     if capacity == 0 || capacity > MAX_POOLED_PACKET_VEC_CAPACITY {
         return;
     }
-    let mut pool = PACKET_VEC_POOL.lock().unwrap_or_else(|e| e.into_inner());
-    if pool.len() < MAX_POOLED_PACKET_VECS {
-        pool.push(vec);
-    }
+    let (expired, overflow) = {
+        let mut pool = PACKET_VEC_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let expired = pool.take_expired(now);
+        let ts = pool.monotonic_ts(now);
+        let overflow = if pool.bufs.len() < MAX_POOLED_PACKET_VECS {
+            pool.bufs.push((vec, ts));
+            None
+        } else {
+            Some(vec)
+        };
+        PACKET_VEC_POOL_NON_EMPTY.store(!pool.bufs.is_empty(), Ordering::Relaxed);
+        (expired, overflow)
+    };
+    drop(expired);
+    drop(overflow);
 }
 
 #[cfg(test)]
@@ -526,7 +715,8 @@ mod tests {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut pool = PACKET_VEC_POOL.lock().unwrap_or_else(|e| e.into_inner());
-            pool.clear();
+            pool.bufs.clear();
+            PACKET_VEC_POOL_NON_EMPTY.store(false, Ordering::Relaxed);
         }
         let mut v = acquire_packet_vec(64);
         v.push(PacketMut::new(32));
@@ -538,5 +728,54 @@ mod tests {
         assert_eq!(again.as_ptr(), ptr);
         assert!(again.is_empty());
         recycle_packet_vec(again);
+    }
+
+    #[test]
+    fn small_pool_reuses_ack_buffers_without_touching_default_pool() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            POOL.lock().unwrap_or_else(|e| e.into_inner()).bufs.clear();
+            POOL_NON_EMPTY.store(false, Ordering::Relaxed);
+            SMALL_POOL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .bufs
+                .clear();
+            SMALL_POOL_NON_EMPTY.store(false, Ordering::Relaxed);
+        }
+
+        let mut ack = acquire_from_slice(&[0x5A; 84]);
+        assert_eq!(ack.len(), 84);
+        assert_eq!(ack.capacity(), SMALL_BUF_CAP);
+        let ptr_before = ack.as_ref().as_ptr();
+        // Simulate WireGuard decrypt + virtio header prepend in place.
+        ack.truncate_front(16);
+        ack.grow_front(10);
+        recycle_packet(ack);
+
+        assert_eq!(
+            POOL.lock().unwrap_or_else(|e| e.into_inner()).bufs.len(),
+            0,
+            "small ACK buffers must not enter the 1664 B MTU pool"
+        );
+        assert_eq!(
+            SMALL_POOL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .bufs
+                .len(),
+            1
+        );
+
+        let again = acquire_from_slice(&[0xA5; 64]);
+        assert_eq!(again.as_ref().as_ptr(), ptr_before);
+        recycle_packet(again);
+
+        SMALL_POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bufs
+            .clear();
+        SMALL_POOL_NON_EMPTY.store(false, Ordering::Relaxed);
     }
 }

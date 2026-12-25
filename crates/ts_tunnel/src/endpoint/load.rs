@@ -240,7 +240,7 @@ impl SessionBuckets {
     pub(super) fn push(&mut self, id: SessionId, packet: PacketMut) {
         match self {
             Self::Empty => {
-                let mut v = Vec::with_capacity(16);
+                let mut v = ts_packet::pool::acquire_packet_vec(16);
                 v.push(packet);
                 *self = Self::Single(id, v);
             }
@@ -253,14 +253,18 @@ impl SessionBuckets {
                 };
                 let mut list = Vec::with_capacity(4);
                 list.push((existing, v));
-                list.push((id, vec![packet]));
+                let mut next = ts_packet::pool::acquire_packet_vec(8);
+                next.push(packet);
+                list.push((id, next));
                 *self = Self::Many(list);
             }
             Self::Many(list) => {
                 if let Some((_, bucket)) = list.iter_mut().find(|(sid, _)| *sid == id) {
                     bucket.push(packet);
                 } else {
-                    list.push((id, vec![packet]));
+                    let mut next = ts_packet::pool::acquire_packet_vec(8);
+                    next.push(packet);
+                    list.push((id, next));
                 }
             }
         }

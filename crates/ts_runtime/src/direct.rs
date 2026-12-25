@@ -902,22 +902,25 @@ async fn run_direct_tx(
                 if let Some((last_peer, last_pkts)) = batches.last_mut()
                     && *last_peer == peer_id
                 {
-                    last_pkts.extend(pkts);
+                    last_pkts.append(&mut pkts);
+                    ts_packet::pool::recycle_packet_vec(pkts);
                 } else if !pkts.is_empty() {
                     batches.push((peer_id, pkts));
+                } else {
+                    ts_packet::pool::recycle_packet_vec(pkts);
                 }
             }
 
             for (peer_id, pkts) in batches {
                 if *shutdown.borrow() {
-                    ts_packet::pool::recycle_batch(pkts);
+                    ts_packet::pool::recycle_packet_vec(pkts);
                     return;
                 }
                 if let Some(disco_key) = lookup.resolve(peer_id) {
                     tokio::select! {
                         biased;
                         _ = shutdown.changed() => {
-                            ts_packet::pool::recycle_batch(pkts);
+                            ts_packet::pool::recycle_packet_vec(pkts);
                             return;
                         }
                         res = sock.send_wireguard_batch(&disco_key, &pkts) => {
@@ -929,7 +932,7 @@ async fn run_direct_tx(
                 } else {
                     tracing::trace!(%peer_id, "dropping direct packet for peer without disco key");
                 }
-                ts_packet::pool::recycle_batch(pkts);
+                ts_packet::pool::recycle_packet_vec(pkts);
             }
             idle_wait = Some(TX_IDLE_TRIM_AFTER);
         }

@@ -223,6 +223,15 @@ impl MagicSock {
     /// Receive at most one kernel/pump batch. Empty results mean control traffic was consumed.
     /// Unprocessed datagrams live in the socket, so cancelling this future retains the tail.
     pub async fn recv_data_batch(&self) -> Result<Vec<ReceivedData>, Error> {
+        let mut out = Vec::new();
+        self.recv_data_batch_into(&mut out).await?;
+        Ok(out)
+    }
+
+    /// Receive at most one kernel/pump batch directly into caller-owned `out` (cleared on entry),
+    /// avoiding a ~20 KiB `Vec<ReceivedData>` `mmap`/`munmap` round-trip on every burst wakeup.
+    pub async fn recv_data_batch_into(&self, out: &mut Vec<ReceivedData>) -> Result<(), Error> {
+        out.clear();
         let mut state = self.connected_rx.lock().await;
         if state.ready.is_empty()
             && let Some(error) = state.pending_error.take()
@@ -246,7 +255,7 @@ impl MagicSock {
                 ..
             } = &mut *state;
             let take = batch_scratch.len().min(MAX_DEMUX_BATCH);
-            let mut out = Vec::with_capacity(take);
+            out.reserve(take);
             let mut last_peer: Option<(SocketAddr, DiscoPublicKey)> = None;
             let mut deferred_activity: Option<(DiscoPublicKey, SocketAddr, Option<IpAddr>)> = None;
             let mut udp_pkts: i64 = 0;
@@ -350,7 +359,7 @@ impl MagicSock {
             // the control frame (now queued at the head of `pending`), return `out` immediately so
             // batch size stays strictly `<= MAX_DEMUX_BATCH` and exact FIFO is preserved.
             if !hit_control || !out.is_empty() {
-                return Ok(out);
+                return Ok(());
             }
         }
 
@@ -368,7 +377,7 @@ impl MagicSock {
             last_activity: state.last_activity,
         };
         let (result, mut cached) =
-            demux_receive_batch_with(&mut state, cache, |datagram, cache| {
+            demux_receive_batch_into_with(&mut state, out, cache, |datagram, cache| {
                 self.demux_datagram_cached(datagram, cache)
             })
             .await;

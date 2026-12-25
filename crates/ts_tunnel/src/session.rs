@@ -424,7 +424,18 @@ impl ReceiveSession {
         {
             return self.decrypt_parallel(packets, pool);
         }
-        packets.retain_mut(|packet| self.decrypt_one(packet));
+        let mut write = 0usize;
+        for read in 0..packets.len() {
+            if self.decrypt_one(&mut packets[read]) {
+                if write != read {
+                    packets.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        if write < packets.len() {
+            ts_packet::pool::recycle_batch(packets.drain(write..));
+        }
         packets
     }
 
@@ -441,14 +452,26 @@ impl ReceiveSession {
             AuthFailed,
         }
 
-        let mut states = Vec::with_capacity(packets.len());
+        const INLINE_STATES: usize = 128;
+        let len = packets.len();
+        let mut stack_states = [SlotState::Reject; INLINE_STATES];
+        let mut heap_states: Vec<SlotState> = if len > INLINE_STATES {
+            vec![SlotState::Reject; len]
+        } else {
+            Vec::new()
+        };
+        let states: &mut [SlotState] = if len <= INLINE_STATES {
+            &mut stack_states[..len]
+        } else {
+            &mut heap_states[..len]
+        };
         let mut candidates = 0usize;
 
         // Phase A (sequential): parse headers, validate receiver ID, pre-check ReplayWindow.
-        for pkt in &mut packets {
+        for (pkt, slot) in packets.iter_mut().zip(states.iter_mut()) {
             let Ok((header, _)) = TransportDataHeader::try_ref_from_prefix(pkt.as_ref()) else {
                 tracing::debug!("decode as transport packet failed");
-                states.push(SlotState::Reject);
+                *slot = SlotState::Reject;
                 continue;
             };
 
@@ -458,31 +481,31 @@ impl ReceiveSession {
                     false,
                     "decrypt_in_place given packet with wrong receiver ID"
                 );
-                states.push(SlotState::Reject);
+                *slot = SlotState::Reject;
                 continue;
-            }
+            };
 
             let counter: u64 = header.nonce.into();
             if counter >= REJECT_AFTER_MESSAGES {
                 tracing::debug!(counter, "reject packet past REJECT_AFTER_MESSAGES");
-                states.push(SlotState::Reject);
+                *slot = SlotState::Reject;
                 continue;
             }
             if !self.window.check(counter) {
                 tracing::trace!("reject old/replayed packet");
-                states.push(SlotState::Reject);
+                *slot = SlotState::Reject;
                 continue;
             }
 
             pkt.truncate_front(size_of::<TransportDataHeader>());
             candidates += 1;
-            states.push(SlotState::Candidate(counter));
+            *slot = SlotState::Candidate(counter);
         }
 
         // Phase B (parallel): run stateless AEAD open across worker threads on valid candidates.
         let cipher = &self.cipher;
         if candidates >= PARALLEL_AEAD_THRESHOLD {
-            pool.for_each_zip_mut(&mut packets, &mut states, |_, pkt, state| {
+            pool.for_each_zip_mut(&mut packets, states, |_, pkt, state| {
                 if let SlotState::Candidate(counter) = *state {
                     let nonce = Nonce::from(counter);
                     *state = if cipher.open(nonce.bytes(), pkt).is_ok() {
@@ -506,27 +529,36 @@ impl ReceiveSession {
         }
 
         // Phase C (sequential): re-check ReplayWindow (catches intra-batch duplicate counters),
-        // commit accepted counters in original order, and retain verified plaintexts.
-        let mut idx = 0usize;
-        packets.retain(|_| {
-            let state = states[idx];
-            idx += 1;
-            match state {
+        // commit accepted counters in original order, compact verified plaintexts, and recycle
+        // any rejected/failed buffers in one batch.
+        let mut write = 0usize;
+        for (read, &state) in states.iter().enumerate() {
+            let keep = match state {
                 SlotState::Opened(counter) => {
                     if !self.window.check(counter) {
                         tracing::trace!("reject old/replayed packet");
-                        return false;
+                        false
+                    } else {
+                        self.window.set(counter);
+                        true
                     }
-                    self.window.set(counter);
-                    true
                 }
                 SlotState::AuthFailed => {
                     tracing::debug!("decryption failed");
                     false
                 }
                 SlotState::Reject | SlotState::Candidate(_) => false,
+            };
+            if keep {
+                if write != read {
+                    packets.swap(write, read);
+                }
+                write += 1;
             }
-        });
+        }
+        if write < packets.len() {
+            ts_packet::pool::recycle_batch(packets.drain(write..));
+        }
         packets
     }
 

@@ -161,7 +161,7 @@ pub(super) async fn run_direct_rx(
         fn push(&mut self, peer: PeerId, pkt: ts_packet::PacketMut, cap_hint: usize) {
             match self {
                 Self::Empty => {
-                    let mut v = Vec::with_capacity(cap_hint.max(1));
+                    let mut v = ts_packet::pool::acquire_packet_vec(cap_hint.max(1));
                     v.push(pkt);
                     *self = Self::Single(peer, v);
                 }
@@ -174,17 +174,22 @@ pub(super) async fn run_direct_rx(
                     };
                     let mut map = HashMap::with_capacity(4);
                     map.insert(existing, v);
-                    map.entry(peer).or_default().push(pkt);
+                    map.entry(peer)
+                        .or_insert_with(|| ts_packet::pool::acquire_packet_vec(8))
+                        .push(pkt);
                     *self = Self::Many(map);
                 }
                 Self::Many(map) => {
-                    map.entry(peer).or_default().push(pkt);
+                    map.entry(peer)
+                        .or_insert_with(|| ts_packet::pool::acquire_packet_vec(8))
+                        .push(pkt);
                 }
             }
         }
     }
 
     let mut lookup = CachedDiscoToPeer::new(peer_db, peer_db_gen);
+    let mut rx_batch: Vec<ts_magicsock::ReceivedData> = Vec::with_capacity(128);
     let mut errors: u32 = 0;
     let mut turns: u8 = 0;
 
@@ -196,18 +201,18 @@ pub(super) async fn run_direct_rx(
             let received = tokio::select! {
                 biased;
                 _ = shutdown.changed() => break,
-                res = sock.recv_data_batch() => res,
+                res = sock.recv_data_batch_into(&mut rx_batch) => res,
             };
             match received {
-                Ok(batch) => {
+                Ok(()) => {
                     if errors > 0 {
                         tracing::debug!(errors, "direct recv pump recovered");
                         errors = 0;
                     }
-                    if !batch.is_empty() {
-                        let cap_hint = batch.len();
+                    if !rx_batch.is_empty() {
+                        let cap_hint = rx_batch.len();
                         let mut buckets = PeerBuckets::Empty;
-                        for data in batch {
+                        for data in rx_batch.drain(..) {
                             if let Some(peer_id) = lookup.resolve(data.from_disco) {
                                 buckets.push(peer_id, data.data, cap_hint);
                             } else {
