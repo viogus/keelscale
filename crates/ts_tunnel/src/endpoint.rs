@@ -1726,8 +1726,8 @@ impl Endpoint {
 
     /// Zero-`HashMap` multi-peer outbound path: encrypts each `(PeerId, Vec<PacketMut>)` batch in
     /// place (replacing queued/expired plaintexts with any emitted `HandshakeInitiation`),
-    /// flattening multi-peer AEAD sealing across [`CryptoPool`] in a single parallel pass when
-    /// total work across `>= 2` active peers meets [`PARALLEL_AEAD_THRESHOLD`].
+    /// flattening multi-peer AEAD sealing across `CryptoPool` in a single parallel pass when
+    /// total work across `>= 2` active peers meets `PARALLEL_AEAD_THRESHOLD`.
     pub fn send_batch(&mut self, batches: &mut [(PeerId, Vec<PacketMut>)]) {
         self.send_batch_at(Instant::now(), batches);
     }

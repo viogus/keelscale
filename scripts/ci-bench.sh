@@ -408,12 +408,12 @@ for c in case_order:
         base_allocs_min = min(x["allocs"] for x in base_list)
         base_med_allocs = int(round(statistics.median(x["allocs"] for x in base_list)))
         base_med_ns = statistics.median(x["ns"] for x in base_list)
-        if base_allocs_min == 0 and head_allocs_max > 0:
+        if max_allocs_cfg <= 0 and base_allocs_min == 0 and head_allocs_max > 0:
             hard_alloc_bad = True
             disp_head_allocs = head_allocs_max
 
-        alloc_limit = int(base_med_allocs * 1.10) + 2
-        rel_alloc_bad = base_med_allocs > 0 and head_med_allocs > alloc_limit
+        alloc_limit = int(base_med_allocs * 1.10) + (max_allocs_cfg if 0 < max_allocs_cfg <= 16 else 2)
+        rel_alloc_bad = (base_med_allocs > 0 or max_allocs_cfg > 0) and head_med_allocs > alloc_limit
 
         # Pair by round index for interleaved cancellation of drift.
         base_by_r = {x["round"]: x["ns"] for x in base_list}

@@ -218,4 +218,45 @@ if grep -q -- '--depth=50' "$REPO_ROOT/.github/workflows/ci.yml"; then
 fi
 echo "ok: Case 8 ci.yml preserves unshallow checkout history on PR benchmark runs"
 
+# --- Case 9: Explicit positive max_allocs tolerance (e.g. timer ceiling max_allocs=4) allows 0->2 but rejects 5 ---
+cat >"$HOOK" <<'EOF'
+#!/bin/sh
+side=$1; suite=$2
+if [ "$suite" = "dataplane" ]; then
+  if [ "$side" = "base" ]; then
+    echo "BENCH_METRIC case=dp_outbound_batch64 ns_per_op=100.00 ops=1000 allocs=0 alloc_bytes=0 max_allocs=4"
+  else
+    echo "BENCH_METRIC case=dp_outbound_batch64 ns_per_op=99.00 ops=1000 allocs=2 alloc_bytes=112 max_allocs=4"
+  fi
+else
+  echo "BENCH_METRIC case=${suite}_case ns_per_op=50.00 ops=500 allocs=0 alloc_bytes=0 max_allocs=0"
+fi
+EOF
+chmod +x "$HOOK"
+
+KEEL_BENCH_SKIP_COMPILE=1 KEEL_BENCH_FAKE_BASE=1 KEEL_BENCH_RUNNER_HOOK="$HOOK" \
+  sh "$CI_BENCH" --base FAKE_BASE --rounds 3 --summary-out "$TMP/c9a.md" >/dev/null
+grep -q 'PASS' "$TMP/c9a.md"
+
+cat >"$HOOK" <<'EOF'
+#!/bin/sh
+side=$1; suite=$2
+if [ "$suite" = "dataplane" ] && [ "$side" = "head" ]; then
+  echo "BENCH_METRIC case=dp_outbound_batch64 ns_per_op=99.00 ops=1000 allocs=5 alloc_bytes=280 max_allocs=4"
+elif [ "$suite" = "dataplane" ]; then
+  echo "BENCH_METRIC case=dp_outbound_batch64 ns_per_op=100.00 ops=1000 allocs=0 alloc_bytes=0 max_allocs=4"
+else
+  echo "BENCH_METRIC case=${suite}_case ns_per_op=50.00 ops=500 allocs=0 alloc_bytes=0 max_allocs=0"
+fi
+EOF
+chmod +x "$HOOK"
+
+if KEEL_BENCH_SKIP_COMPILE=1 KEEL_BENCH_FAKE_BASE=1 KEEL_BENCH_RUNNER_HOOK="$HOOK" \
+  sh "$CI_BENCH" --base FAKE_BASE --rounds 3 --summary-out "$TMP/c9b.md" >/dev/null 2>&1; then
+  echo "FAIL: Case 9b exceeding positive max_allocs=4 unexpectedly exited 0" >&2
+  exit 1
+fi
+grep -q 'ALLOC_FAIL' "$TMP/c9b.md"
+echo "ok: Case 9 positive max_allocs ceiling tolerates bounded timer jitter (<= max_allocs) and fails above ceiling"
+
 echo "PASS: ci-bench regression gate tests"

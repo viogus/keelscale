@@ -1741,8 +1741,15 @@ async fn handshake_response_without_a_trusted_path_probes_the_initiator_once() {
     let mut pinged = 0;
     tokio::time::timeout(Duration::from_millis(100), async {
         while pinged == 0 {
+            tokio::task::yield_now().await;
             pinged += drain(&sink);
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            if pinged == 0 {
+                std::thread::sleep(Duration::from_millis(2));
+                pinged += drain(&sink);
+            }
+            if pinged == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
         }
     })
     .await
