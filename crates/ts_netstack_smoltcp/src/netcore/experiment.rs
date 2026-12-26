@@ -1,8 +1,8 @@
-//! Opt-in data-path experiments, switched by environment variables.
+//! Data-path feature switches and killswitches controlled by environment variables.
 //!
-//! Every experiment is off unless its variable is exactly `1`, on every platform. None of them is
-//! in Go's reference implementation, and none has been measured against the default build, so the
-//! default build keeps the behaviour Go has.
+//! Legacy opt-in experiments via [`enabled`] remain off unless explicitly set to `1`. Graduated
+//! production defaults (`rx_batch_enabled`, `splice_coalesce_enabled`, `targeted_replay_enabled`)
+//! are **on by default** and can be turned off via `TS_DISABLE_*=1` or `TS_EXPERIMENT_*=0`.
 
 /// Kernel receive batching (`recvmmsg`, or `recvmsg_x` on Apple), deferred netstack ingress wakes
 /// and a per-poll netstack receive budget.
@@ -68,6 +68,7 @@ fn default_on(experiment_var: &str, disable_var: &str) -> bool {
 
 /// Pure helper behind graduated default-on flags: on unless `disable == Some("1")` or
 /// `experiment == Some("0")`.
+#[cfg(any(test, feature = "std"))]
 fn is_default_on(experiment: Option<&str>, disable: Option<&str>) -> bool {
     disable != Some("1") && experiment != Some("0")
 }
@@ -104,8 +105,26 @@ mod tests {
         assert!(!super::is_default_on(None, Some("1")));
         assert!(!super::is_default_on(Some("1"), Some("1")));
         assert!(!super::is_default_on(Some("0"), None));
-        assert!(super::rx_batch_enabled());
-        assert!(super::splice_coalesce_enabled());
-        assert!(super::targeted_replay_enabled());
+        assert_eq!(
+            super::rx_batch_enabled(),
+            super::is_default_on(
+                std::env::var(super::RX_BATCH).ok().as_deref(),
+                std::env::var(super::DISABLE_RX_BATCH).ok().as_deref(),
+            )
+        );
+        assert_eq!(
+            super::splice_coalesce_enabled(),
+            super::is_default_on(
+                std::env::var(super::SPLICE_COALESCE).ok().as_deref(),
+                std::env::var(super::DISABLE_SPLICE_COALESCE).ok().as_deref(),
+            )
+        );
+        assert_eq!(
+            super::targeted_replay_enabled(),
+            super::is_default_on(
+                std::env::var(super::TARGETED_REPLAY).ok().as_deref(),
+                std::env::var(super::DISABLE_TARGETED_REPLAY).ok().as_deref(),
+            )
+        );
     }
 }

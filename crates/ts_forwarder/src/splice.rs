@@ -25,11 +25,11 @@ impl CopyPolicy {
         host_bytes: COALESCE_BYTES,
         drain: true,
     };
-    // Uploads take one large ready netstack snapshot up to 64 KiB (including ring wrap).
-    // Downloads publish 32 KiB Send commands to the stack/WG owner, halving syscall/flume churn
-    // relative to 16 KiB (and 4x relative to uncoalesced 8 KiB) while still pipelining ACKs
-    // within each window. Neither direction speculatively polls another ready read.
-    const LINUX: Self = Self {
+    // Non-Apple platforms (Linux, Android, FreeBSD, Windows): uploads take one ready netstack
+    // snapshot up to 64 KiB (including ring wrap); downloads publish 32 KiB Send commands to the
+    // stack/WG owner, halving syscall/flume churn relative to 16 KiB (and 4x relative to
+    // uncoalesced 8 KiB) while pipelining ACKs within each window without speculative re-polls.
+    const DEFAULT: Self = Self {
         overlay_bytes: COALESCE_BYTES,
         host_bytes: 32 * 1024,
         drain: false,
@@ -125,10 +125,10 @@ where
 {
     let metrics = crate::splice_metrics::enabled();
     if coalesce {
-        let policy = if cfg!(target_os = "linux") {
-            CopyPolicy::LINUX
-        } else {
+        let policy = if cfg!(target_vendor = "apple") {
             CopyPolicy::APPLE
+        } else {
+            CopyPolicy::DEFAULT
         };
         copy_coalesced(overlay, host, policy, metrics).await
     } else if metrics {
@@ -203,7 +203,7 @@ mod tests {
                 Read::Pending,
                 Read::Error,
             ])),
-            CopyPolicy::LINUX.drain,
+            CopyPolicy::DEFAULT.drain,
             false,
         );
         let mut cx = Context::from_waker(Waker::noop());
@@ -281,14 +281,17 @@ mod tests {
         };
         let mut overlay = endpoint('o', 3);
         let mut host = endpoint('h', 7);
-        let lengths = copy_coalesced(&mut overlay, &mut host, CopyPolicy::LINUX, false)
+        let lengths = copy_coalesced(&mut overlay, &mut host, CopyPolicy::DEFAULT, false)
             .await
             .unwrap();
         assert_eq!(lengths, (overlay.data.len() as u64, host.data.len() as u64));
         assert_eq!(overlay.written, host.data);
         assert_eq!(host.written, overlay.data);
         assert_eq!(COALESCE_BYTES, 64 * 1024, "must fit buf_pool::PoolTier::Bulk (65536)");
-        assert!(enabled(), "graduated splice coalescing must default to enabled");
+        assert_eq!(
+            enabled(),
+            ts_netstack_smoltcp::netcore::experiment::splice_coalesce_enabled()
+        );
         assert!(overlay.reads.iter().all(|n| *n <= COALESCE_BYTES));
         assert!(host.reads.iter().all(|n| *n <= 32 * 1024));
         assert_eq!(overlay.reads[0], 64 * 1024);
@@ -415,7 +418,7 @@ mod tests {
     #[tokio::test]
     async fn backpressure_and_both_fin_orders_are_lossless() {
         tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            for policy in [None, Some(CopyPolicy::APPLE), Some(CopyPolicy::LINUX)] {
+            for policy in [None, Some(CopyPolicy::APPLE), Some(CopyPolicy::DEFAULT)] {
                 for host_first in [false, true] {
                     let (peer, mut overlay) = tokio::io::duplex(517);
                     let (mut host, backend) = tokio::io::duplex(1031);

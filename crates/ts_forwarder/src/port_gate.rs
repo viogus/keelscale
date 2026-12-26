@@ -115,6 +115,10 @@ const MAX_HELD_PER_PORT: usize = 32;
 /// Max bytes held across all opening ports. Bounds what a port sweep can pin in the gate.
 const MAX_HELD_BYTES: usize = 1 << 20;
 
+/// Max bytes held in the gate on behalf of a single `/32` CGNAT or `/24` IPv4 source bucket (`256 KiB`),
+/// preventing one peer from exhausting the shared `1 MiB` [`MAX_HELD_BYTES`] across shards.
+const MAX_HELD_BYTES_PER_SRC: usize = 256 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Closed,
@@ -148,17 +152,27 @@ type HeldPacket = (core::net::Ipv4Addr, Vec<u8>);
 #[derive(Clone, Copy)]
 struct FragEntry {
     key: (core::net::Ipv4Addr, core::net::Ipv4Addr, u16, IpProtocol),
+    src_key: core::net::Ipv4Addr,
     port: u16,
     seen_at: u32,
 }
 
 struct PortBudgetState {
+    /// Materialized `(shard, proto, port)` listener count across all shards (`<= max_active`).
     active: usize,
     max_active: usize,
+    /// Materialized `(shard, Udp, port)` listener count across all shards (`<= max_active_udp`).
     active_udp: usize,
     max_active_udp: usize,
     max_held_bytes: usize,
+    max_held_bytes_per_src: usize,
     held_bytes: usize,
+    held_bytes_by_src: HashMap<core::net::Ipv4Addr, usize>,
+    /// Refcount (`>= 1`) of how many shards currently hold `(proto, port)` open for `src_key`.
+    /// `active_by_src` / `active_udp_by_src` count distinct `(proto, port)` keys per `src_key` so
+    /// multi-core sharding never shrinks a client's `256` TCP / `64` UDP distinct-port allowance,
+    /// while `active` / `active_udp` still enforce the hard global materialized-socket ceiling.
+    src_port_refs: HashMap<(core::net::Ipv4Addr, Proto, u16), usize>,
     active_by_src: HashMap<core::net::Ipv4Addr, usize>,
     active_udp_by_src: HashMap<core::net::Ipv4Addr, usize>,
 }
@@ -171,7 +185,10 @@ impl PortBudgetState {
             active_udp: 0,
             max_active_udp: max_active.min(crate::all_port::MAX_UDP_PORTS),
             max_held_bytes: MAX_HELD_BYTES,
+            max_held_bytes_per_src: MAX_HELD_BYTES.min(MAX_HELD_BYTES_PER_SRC),
             held_bytes: 0,
+            held_bytes_by_src: HashMap::new(),
+            src_port_refs: HashMap::new(),
             active_by_src: HashMap::new(),
             active_udp_by_src: HashMap::new(),
         }
@@ -186,7 +203,7 @@ impl PortBudgetState {
         )
     }
 
-    fn can_admit_src(&self, proto: Proto, src_key: core::net::Ipv4Addr) -> bool {
+    fn src_below_cap(&self, proto: Proto, src_key: core::net::Ipv4Addr) -> bool {
         let (per_src_cap, udp_per_src_cap) = self.per_src_caps();
         if self.active_by_src.get(&src_key).copied().unwrap_or(0) >= per_src_cap {
             return false;
@@ -199,30 +216,91 @@ impl PortBudgetState {
         true
     }
 
-    fn release_src(&mut self, proto: Proto, src: core::net::Ipv4Addr) {
-        if let Some(cnt) = self.active_by_src.get_mut(&src) {
-            *cnt = cnt.saturating_sub(1);
-            if *cnt == 0 {
-                self.active_by_src.remove(&src);
+    fn can_admit_src(&self, proto: Proto, port: u16, src_key: core::net::Ipv4Addr) -> bool {
+        if self.src_port_refs.contains_key(&(src_key, proto, port)) {
+            return true;
+        }
+        self.src_below_cap(proto, src_key)
+    }
+
+    fn acquire_src(&mut self, proto: Proto, port: u16, src_key: core::net::Ipv4Addr) {
+        let refs = self.src_port_refs.entry((src_key, proto, port)).or_insert(0);
+        if *refs == 0 {
+            *self.active_by_src.entry(src_key).or_insert(0) += 1;
+            if proto == Proto::Udp {
+                *self.active_udp_by_src.entry(src_key).or_insert(0) += 1;
             }
         }
-        if proto == Proto::Udp
-            && let Some(cnt) = self.active_udp_by_src.get_mut(&src)
-        {
-            *cnt = cnt.saturating_sub(1);
-            if *cnt == 0 {
-                self.active_udp_by_src.remove(&src);
+        *refs += 1;
+    }
+
+    fn release_src(&mut self, proto: Proto, port: u16, src: core::net::Ipv4Addr) {
+        let became_zero = if let Some(refs) = self.src_port_refs.get_mut(&(src, proto, port)) {
+            *refs = refs.saturating_sub(1);
+            if *refs == 0 {
+                self.src_port_refs.remove(&(src, proto, port));
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if became_zero {
+            if let Some(cnt) = self.active_by_src.get_mut(&src) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    self.active_by_src.remove(&src);
+                }
+            }
+            if proto == Proto::Udp
+                && let Some(cnt) = self.active_udp_by_src.get_mut(&src)
+            {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    self.active_udp_by_src.remove(&src);
+                }
             }
         }
     }
 
-    fn release_port(&mut self, proto: Proto, owner_src: Option<core::net::Ipv4Addr>) {
+    fn release_port(&mut self, proto: Proto, port: u16, owner_src: Option<core::net::Ipv4Addr>) {
         self.active = self.active.saturating_sub(1);
         if proto == Proto::Udp {
             self.active_udp = self.active_udp.saturating_sub(1);
         }
         if let Some(src) = owner_src {
-            self.release_src(proto, src);
+            self.release_src(proto, port, src);
+        }
+    }
+
+    fn can_charge_held(&self, src_key: core::net::Ipv4Addr, len: usize) -> bool {
+        self.held_bytes.saturating_add(len) <= self.max_held_bytes
+            && self
+                .held_bytes_by_src
+                .get(&src_key)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(len)
+                <= self.max_held_bytes_per_src
+    }
+
+    fn charge_held(&mut self, src_key: core::net::Ipv4Addr, len: usize) {
+        if len > 0 {
+            self.held_bytes += len;
+            *self.held_bytes_by_src.entry(src_key).or_insert(0) += len;
+        }
+    }
+
+    fn release_held_packet(&mut self, src_key: core::net::Ipv4Addr, len: usize) {
+        if len > 0 {
+            self.held_bytes = self.held_bytes.saturating_sub(len);
+            if let Some(cnt) = self.held_bytes_by_src.get_mut(&src_key) {
+                *cnt = cnt.saturating_sub(len);
+                if *cnt == 0 {
+                    self.held_bytes_by_src.remove(&src_key);
+                }
+            }
         }
     }
 }
@@ -247,6 +325,7 @@ impl SharedPortBudget {
     pub(crate) fn new_with_max_held(max_active: usize, max_held_bytes: usize) -> Self {
         let mut state = PortBudgetState::new(max_active);
         state.max_held_bytes = max_held_bytes;
+        state.max_held_bytes_per_src = max_held_bytes.min(MAX_HELD_BYTES_PER_SRC);
         Self {
             inner: Arc::new(Mutex::new(state)),
         }
@@ -256,27 +335,36 @@ impl SharedPortBudget {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Try to reserve 1 active port slot for `(proto, src_key)` in the global budget.
-    pub(crate) fn try_acquire_port(&self, proto: Proto, src_key: core::net::Ipv4Addr) -> bool {
+    /// Try to reserve 1 active port slot for `(proto, port, src_key)` in the global budget.
+    pub(crate) fn try_acquire_port(
+        &self,
+        proto: Proto,
+        port: u16,
+        src_key: core::net::Ipv4Addr,
+    ) -> bool {
         let mut b = self.lock();
-        if b.active >= b.max_active || !b.can_admit_src(proto, src_key) {
+        if b.active >= b.max_active || !b.can_admit_src(proto, port, src_key) {
             return false;
         }
         if proto == Proto::Udp && b.active_udp >= b.max_active_udp {
             return false;
         }
         b.active += 1;
-        *b.active_by_src.entry(src_key).or_insert(0) += 1;
         if proto == Proto::Udp {
             b.active_udp += 1;
-            *b.active_udp_by_src.entry(src_key).or_insert(0) += 1;
         }
+        b.acquire_src(proto, port, src_key);
         true
     }
 
     /// Release 1 active port slot previously reserved via [`Self::try_acquire_port`].
-    pub(crate) fn release_port(&self, proto: Proto, owner_src: Option<core::net::Ipv4Addr>) {
-        self.lock().release_port(proto, owner_src);
+    pub(crate) fn release_port(
+        &self,
+        proto: Proto,
+        port: u16,
+        owner_src: Option<core::net::Ipv4Addr>,
+    ) {
+        self.lock().release_port(proto, port, owner_src);
     }
 }
 
@@ -301,16 +389,20 @@ struct Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         let mut b = self.budget.lock();
-        b.held_bytes = b.held_bytes.saturating_sub(self.local_held_bytes);
-        self.local_held_bytes = 0;
-        for slot in &self.tcp {
-            if slot.state != State::Closed {
-                b.release_port(Proto::Tcp, slot.owner_src);
+        for (_, pkts) in core::mem::take(&mut self.held) {
+            for (src, pkt) in pkts {
+                b.release_held_packet(src, pkt.len());
             }
         }
-        for slot in &self.udp {
+        self.local_held_bytes = 0;
+        for (port, slot) in self.tcp.iter().enumerate() {
             if slot.state != State::Closed {
-                b.release_port(Proto::Udp, slot.owner_src);
+                b.release_port(Proto::Tcp, port as u16, slot.owner_src);
+            }
+        }
+        for (port, slot) in self.udp.iter().enumerate() {
+            if slot.state != State::Closed {
+                b.release_port(Proto::Udp, port as u16, slot.owner_src);
             }
         }
     }
@@ -435,9 +527,9 @@ impl PortGate {
             let ip_id = ip.ident();
             let is_frag = ip.more_frags() || ip.frag_offset() != 0;
             let is_first_frag = ip.frag_offset() == 0;
-            let now_s = inner.now();
             const FRAG_TTL_SECS: u32 = 5;
             const MAX_FRAG_ENTRIES: usize = 64;
+            const MAX_FRAG_ENTRIES_PER_SRC: usize = 16;
             let frag_key = (src_ip, dst_ip, ip_id, proto_hdr);
             let opt_port =
                 if is_first_frag && matches!(proto_hdr, IpProtocol::Tcp | IpProtocol::Udp) {
@@ -447,6 +539,7 @@ impl PortGate {
                     }
                     Some(u16::from_be_bytes([payload[2], payload[3]]))
                 } else if is_frag {
+                    let now_s = inner.now();
                     inner
                         .frags
                         .retain(|f| now_s.saturating_sub(f.seen_at) < FRAG_TTL_SECS);
@@ -502,6 +595,8 @@ impl PortGate {
                     return Admit::Dropped;
                 }
                 if is_first_frag {
+                    let now_s = inner.now();
+                    let frag_src_key = src_quota_key(src_ip);
                     inner
                         .frags
                         .retain(|f| now_s.saturating_sub(f.seen_at) < FRAG_TTL_SECS);
@@ -509,11 +604,23 @@ impl PortGate {
                         existing.port = port;
                         existing.seen_at = now_s;
                     } else {
-                        if inner.frags.len() >= MAX_FRAG_ENTRIES {
+                        let src_cnt = inner
+                            .frags
+                            .iter()
+                            .filter(|f| f.src_key == frag_src_key)
+                            .count();
+                        if src_cnt >= MAX_FRAG_ENTRIES_PER_SRC {
+                            if let Some(pos) =
+                                inner.frags.iter().position(|f| f.src_key == frag_src_key)
+                            {
+                                inner.frags.remove(pos);
+                            }
+                        } else if inner.frags.len() >= MAX_FRAG_ENTRIES {
                             inner.frags.pop_front();
                         }
                         inner.frags.push_back(FragEntry {
                             key: frag_key,
+                            src_key: frag_src_key,
                             port,
                             seen_at: now_s,
                         });
@@ -528,14 +635,13 @@ impl PortGate {
         let Some((proto, port, initiating, src_ip, _dst_ip)) = classify(packet) else {
             return inner.pass(packet, admit);
         };
-        let src_key = src_quota_key(src_ip);
-        let now = inner.now();
         let slot_state = inner.slots(proto)[port as usize].state;
         match slot_state {
             State::Open => inner.pass(packet, admit),
-            State::Opening if initiating => inner.hold(proto, port, src_key, packet),
+            State::Opening if initiating => inner.hold(proto, port, src_quota_key(src_ip), packet),
             State::Closing if initiating => {
-                if !inner.budget.lock().can_admit_src(proto, src_key) {
+                let src_key = src_quota_key(src_ip);
+                if !inner.budget.lock().src_below_cap(proto, src_key) {
                     return Admit::Dropped;
                 }
                 inner.hold(proto, port, src_key, packet)
@@ -546,44 +652,36 @@ impl PortGate {
                 if packet.len() > 16 * 1024 {
                     return Admit::Dropped;
                 }
+                let src_key = src_quota_key(src_ip);
                 {
                     let mut b = inner.budget.lock();
                     if b.active >= b.max_active {
                         tracing::debug!(?proto, %port, "port gate: at max active ports; dropping");
                         return Admit::Dropped;
                     }
-                    let (per_src_cap, udp_per_src_cap) = b.per_src_caps();
-                    if b.active_by_src.get(&src_key).copied().unwrap_or(0) >= per_src_cap {
+                    if !b.can_admit_src(proto, port, src_key) {
                         tracing::debug!(?proto, %port, %src_ip, "port gate: at per-src port cap; dropping");
                         return Admit::Dropped;
                     }
-                    if proto == Proto::Udp {
-                        if b.active_udp >= b.max_active_udp {
-                            tracing::debug!(%port, "port gate: at max active udp ports; dropping");
-                            return Admit::Dropped;
-                        }
-                        if b.active_udp_by_src.get(&src_key).copied().unwrap_or(0)
-                            >= udp_per_src_cap
-                        {
-                            tracing::debug!(%port, %src_ip, "port gate: at per-src udp port cap; dropping");
-                            return Admit::Dropped;
-                        }
+                    if proto == Proto::Udp && b.active_udp >= b.max_active_udp {
+                        tracing::debug!(%port, "port gate: at max active udp ports; dropping");
+                        return Admit::Dropped;
                     }
-                    if b.held_bytes.saturating_add(packet.len()) > b.max_held_bytes {
+                    if !b.can_charge_held(src_key, packet.len()) {
                         return Admit::Dropped;
                     }
                     b.active += 1;
-                    *b.active_by_src.entry(src_key).or_insert(0) += 1;
                     if proto == Proto::Udp {
                         b.active_udp += 1;
-                        *b.active_udp_by_src.entry(src_key).or_insert(0) += 1;
                     }
-                    b.held_bytes += packet.len();
+                    b.acquire_src(proto, port, src_key);
+                    b.charge_held(src_key, packet.len());
                 }
+                let now = inner.now();
                 let Some(generation) = inner.request_open(proto, port, now, src_key) else {
                     let mut b = inner.budget.lock();
-                    b.held_bytes = b.held_bytes.saturating_sub(packet.len());
-                    b.release_port(proto, Some(src_key));
+                    b.release_held_packet(src_key, packet.len());
+                    b.release_port(proto, port, Some(src_key));
                     return Admit::Dropped;
                 };
                 tracing::trace!(?proto, %port, generation, "port gate: opening");
@@ -660,26 +758,26 @@ impl PortGate {
 
             let reopen_owner = {
                 let mut b = inner.budget.lock();
-                b.held_bytes = b.held_bytes.saturating_sub(old_bytes);
-                if let Some(src) = old_owner {
-                    b.release_src(proto, src);
+                for (src, pkt) in &raw_held {
+                    b.release_held_packet(*src, pkt.len());
                 }
-                let kept: Vec<(core::net::Ipv4Addr, Vec<u8>)> = raw_held
-                    .into_iter()
-                    .filter(|(src, _)| b.can_admit_src(proto, *src))
-                    .collect();
-                let kept_bytes: usize = kept.iter().map(|(_, p)| p.len()).sum();
-                if let Some(&(new_owner, _)) = kept.first()
-                    && b.held_bytes.saturating_add(kept_bytes) <= b.max_held_bytes
-                {
-                    b.held_bytes += kept_bytes;
-                    *b.active_by_src.entry(new_owner).or_insert(0) += 1;
-                    if proto == Proto::Udp {
-                        *b.active_udp_by_src.entry(new_owner).or_insert(0) += 1;
+                if let Some(src) = old_owner {
+                    b.release_src(proto, port, src);
+                }
+                let mut kept = Vec::with_capacity(raw_held.len());
+                let mut kept_bytes = 0usize;
+                for (src, pkt) in raw_held {
+                    if b.can_admit_src(proto, port, src) && b.can_charge_held(src, pkt.len()) {
+                        b.charge_held(src, pkt.len());
+                        kept_bytes += pkt.len();
+                        kept.push((src, pkt));
                     }
+                }
+                if let Some(&(new_owner, _)) = kept.first() {
+                    b.acquire_src(proto, port, new_owner);
                     Some((new_owner, kept, kept_bytes))
                 } else {
-                    b.release_port(proto, None);
+                    b.release_port(proto, port, None);
                     None
                 }
             };
@@ -705,7 +803,7 @@ impl PortGate {
             slot.state = State::Closed;
             slot.owner_src.take()
         };
-        inner.budget.release_port(proto, owner_src);
+        inner.budget.release_port(proto, port, owner_src);
         None
     }
 
@@ -815,11 +913,14 @@ impl Inner {
 
     fn take_held(&mut self, proto: Proto, port: u16) -> Vec<(core::net::Ipv4Addr, Vec<u8>)> {
         let held = self.held.remove(&(proto, port)).unwrap_or_default();
-        let freed: usize = held.iter().map(|(_, p)| p.len()).sum();
-        if freed > 0 {
-            self.local_held_bytes = self.local_held_bytes.saturating_sub(freed);
+        if !held.is_empty() {
+            let mut freed = 0usize;
             let mut b = self.budget.lock();
-            b.held_bytes = b.held_bytes.saturating_sub(freed);
+            for (src, pkt) in &held {
+                freed += pkt.len();
+                b.release_held_packet(*src, pkt.len());
+            }
+            self.local_held_bytes = self.local_held_bytes.saturating_sub(freed);
         }
         held
     }
@@ -849,10 +950,10 @@ impl Inner {
         }
         {
             let mut b = self.budget.lock();
-            if b.held_bytes.saturating_add(packet.len()) > b.max_held_bytes {
+            if !b.can_charge_held(src_ip, packet.len()) {
                 return Admit::Dropped;
             }
-            b.held_bytes += packet.len();
+            b.charge_held(src_ip, packet.len());
         }
         held.push((src_ip, packet.to_vec()));
         self.local_held_bytes += packet.len();
@@ -1467,5 +1568,81 @@ mod tests {
         assert_eq!(shards[0].0.ingress(&tcp(3000, true, false)), Admit::Held);
         assert_eq!(shards[1].0.ingress(&tcp(3001, true, false)), Admit::Held);
         assert_eq!(shards[2].0.ingress(&tcp(3002, true, false)), Admit::Dropped);
+    }
+
+    #[test]
+    fn multi_shard_same_port_charges_one_distinct_per_src_port_and_caps_per_src_held_bytes() {
+        // Large global active cap (1024) so MAX_UDP_PORTS_PER_SRC (64) is the binding per-src limit.
+        let budget = SharedPortBudget::new(1024);
+        let mut shards: Vec<(PortGate, OpenRequests, WakingPipe)> = (0..4)
+            .map(|_| {
+                let (ours, ns) = WakingPipe::unbounded();
+                let (g, reqs) = PortGate::new_with_budget(ours.tx, budget.clone());
+                (g, reqs, ns)
+            })
+            .collect();
+
+        // One client (`100.64.0.1`) opens the SAME 64 UDP ports (`1..=64`) across ALL 4 shards
+        // (`256` materialized UDP shard-listeners == MAX_UDP_PORTS, `64` distinct ports for src).
+        for port in 1..=64u16 {
+            for (g, reqs, _ns) in &mut shards {
+                assert_eq!(
+                    g.ingress(&udp(port)),
+                    Admit::Held,
+                    "same port {port} across 4 shards must count as 1 distinct UDP port for client"
+                );
+                let r = reqs.0.try_recv().unwrap();
+                g.mark_open(r);
+            }
+        }
+        assert_eq!(budget.lock().active_udp, 256);
+        assert_eq!(
+            budget.lock().active_udp_by_src.get(&core::net::Ipv4Addr::new(100, 64, 0, 1)),
+            Some(&64)
+        );
+        // 65th distinct UDP port (and 257th global UDP shard-listener) is rejected.
+        assert_eq!(shards[0].0.ingress(&udp(65)), Admit::Dropped);
+
+        // Per-source held-byte sub-cap (`256 KiB` out of `1 MiB` global): one peer holding 256 KiB
+        // across cold ports cannot starve a second peer (`100.64.0.2`).
+        let held_budget = SharedPortBudget::new(1024);
+        let (ours, _ns) = WakingPipe::unbounded();
+        let (g_hold, reqs_hold) = PortGate::new_with_budget(ours.tx, held_budget.clone());
+        let big_payload = vec![0u8; 8000]; // 8020 B total IPv4 UDP packet
+        let mk_udp = |src_last: u8, dport: u16| {
+            let mut dg = vec![0u8; 8 + big_payload.len()];
+            let mut u = UdpPacket::new_unchecked(&mut dg);
+            u.set_src_port(40000);
+            u.set_dst_port(dport);
+            u.set_len((8 + big_payload.len()) as u16);
+            u.payload_mut().copy_from_slice(&big_payload);
+            let mut p = ipv4(IpProtocol::Udp, &dg, 0);
+            Ipv4Packet::new_unchecked(&mut p)
+                .set_src_addr(core::net::Ipv4Addr::new(100, 64, 0, src_last));
+            p
+        };
+        let mut admitted_a = 0usize;
+        for p in 0..40u16 {
+            if g_hold.ingress(&mk_udp(1, 10_000 + p)) == Admit::Held {
+                admitted_a += 1;
+            }
+        }
+        assert!(
+            (30..40).contains(&admitted_a),
+            "peer A capped at 256 KiB held ({admitted_a})"
+        );
+        assert_eq!(
+            g_hold.ingress(&mk_udp(2, 20_000)),
+            Admit::Held,
+            "peer B must still be admitted under the remaining 768 KiB global hold budget"
+        );
+
+        // Also verify `request_open` send-failure rollback when `OpenRequests` receiver is dropped.
+        drop(reqs_hold);
+        let before_active = held_budget.lock().active;
+        let before_held = held_budget.lock().held_bytes;
+        assert_eq!(g_hold.ingress(&mk_udp(2, 20_001)), Admit::Dropped);
+        assert_eq!(held_budget.lock().active, before_active);
+        assert_eq!(held_budget.lock().held_bytes, before_held);
     }
 }

@@ -149,10 +149,10 @@ impl SharedForwarderQuotas {
 
 /// Which destination ports a [`Forwarder`] forwards for advertised routes.
 ///
-/// # All-port parity vs smoltcp 0.13.1
+/// # All-port parity vs smoltcp 0.14
 ///
 /// Go `tsnet`'s gVisor forwarders demultiplex *every* destination port through a single accept
-/// hook. smoltcp 0.13.1 has no such hook (see the crate-level docs for the exact source
+/// hook. smoltcp 0.14 has no such hook (see the crate-level docs for the exact source
 /// references): a SYN to a port with no listener is RST'd inside the iface ingress loop before
 /// our code runs, and a socket can only listen/bind a *fixed* port (port 0 is rejected). So
 /// there is no single-socket all-port accept, and eagerly opening 65535 listeners would make
@@ -410,14 +410,17 @@ impl<D: RealDialer> Forwarder<D> {
         // channel close while tasks are live.
         let _routes_tx = self.routes_tx;
 
-        while let Some(res) = tasks.join_next().await {
+        if let Some(res) = tasks.join_next().await {
             match res {
                 Ok(task_result) => return task_result,
                 Err(join_err) => {
                     tracing::error!(
                         error = %join_err,
-                        "forwarder task failed (panic/cancel); continuing with remaining tasks"
+                        "forwarder task failed unexpectedly (panic/cancel); aborting forwarder fail-closed"
                     );
+                    return Err(ts_netstack_smoltcp::netcore::Error::Internal(
+                        ts_netstack_smoltcp::netcore::InternalErrorKind::InternalChannelClosed,
+                    ));
                 }
             }
         }

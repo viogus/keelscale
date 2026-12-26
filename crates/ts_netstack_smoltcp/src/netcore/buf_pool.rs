@@ -46,7 +46,7 @@ impl PoolTier {
         match self {
             Self::Small => 32,
             Self::Mtu => 32,
-            Self::Bulk => 4,
+            Self::Bulk => 8,
         }
     }
 }
@@ -117,31 +117,43 @@ mod std_pool {
         let max_slots = tier.max_slots_per_shard();
         let p = pool();
         let shard_idx = p.cursor.fetch_add(1, Ordering::Relaxed) & (SHARDS - 1);
+        let shard_candidates = if tier == PoolTier::Bulk {
+            [shard_idx, (shard_idx + 1) & (SHARDS - 1)]
+        } else {
+            [shard_idx, shard_idx]
+        };
+        for (attempt, &candidate_idx) in shard_candidates.iter().enumerate() {
+            if attempt > 0 && candidate_idx == shard_idx {
+                break;
+            }
+            let tag = Some(PoolTag {
+                tier,
+                shard: candidate_idx as u8,
+            });
+            let mut guard = p.shards[candidate_idx]
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let ring = guard.ring_mut(tier);
+            let probes = ring.len().min(MAX_PROBES);
+            for _ in 0..probes {
+                let Some(mut cand) = ring.pop_front() else {
+                    break;
+                };
+                if cand.try_reclaim(tier_cap) {
+                    cand.clear();
+                    return (cand, tag);
+                }
+                if ring.len() < max_slots {
+                    ring.push_back(cand);
+                }
+            }
+        }
+
         let tag = Some(PoolTag {
             tier,
             shard: shard_idx as u8,
         });
-
-        let mut guard = p.shards[shard_idx]
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let ring = guard.ring_mut(tier);
-        let probes = ring.len().min(MAX_PROBES);
-        for _ in 0..probes {
-            let Some(mut cand) = ring.pop_front() else {
-                break;
-            };
-            if cand.try_reclaim(tier_cap) {
-                cand.clear();
-                return (cand, tag);
-            }
-            if ring.len() < max_slots {
-                ring.push_back(cand);
-            }
-        }
-        drop(guard);
-
         let mut fresh = BytesMut::with_capacity(tier_cap);
         // Promote once to `KIND_ARC` so subsequent `split().freeze()` calls allocate zero boxes.
         drop(fresh.split_to(0));

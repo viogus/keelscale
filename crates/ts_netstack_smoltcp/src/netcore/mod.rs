@@ -105,12 +105,12 @@ impl<D: smoltcp::phy::Device> smoltcp::phy::Device for InjectedSingleDevice<'_, 
     }
 }
 
-/// Threshold of queued aborted/closed TCP sockets in `pending_tcp_closes` that triggers an
-/// immediate mid-ingress `reap_closed_pending_tcp` pass during SYN floods.
-const PENDING_CLOSE_MID_POLL_REAP_THRESHOLD: usize = 64;
+/// Default ceiling on sockets awaiting graceful `FIN` teardown (`[H-06]`), used as the default for
+/// [`Config::max_pending_tcp_closes`].
+pub(crate) const MAX_PENDING_TCP_CLOSES: usize = 512;
 
-/// Hard cap on sockets awaiting graceful `FIN` teardown (`[H-06]`).
-const MAX_PENDING_TCP_CLOSES: usize = 512;
+/// Upper cap for mid-poll `reap_closed_pending_tcp` triggers during SYN/close floods.
+const MAX_MID_POLL_REAP_THRESHOLD: usize = 64;
 
 /// Maximum time a socket dropped by upper layers may remain in `FinWait1`/`FinWait2`/`LastAck`
 /// before it is forcefully aborted and reclaimed (`[H-06]`).
@@ -881,9 +881,20 @@ impl Netstack {
         }
     }
 
+    /// Configured cap on `pending_tcp_closes` and `aborted_tcp_reap` (`>= 1`).
+    #[inline]
+    pub(crate) fn max_pending_tcp_closes(&self) -> usize {
+        self.config.max_pending_tcp_closes.max(1)
+    }
+
+    #[inline]
+    fn mid_poll_reap_threshold(&self) -> usize {
+        (self.max_pending_tcp_closes() / 8).clamp(1, MAX_MID_POLL_REAP_THRESHOLD)
+    }
+
     /// Queue a forcibly aborted TCP socket to be removed after the next egress pass emits RST.
     pub(crate) fn defer_aborted_tcp_reap(&mut self, handle: SocketId) {
-        if self.aborted_tcp_reap.len() >= MAX_PENDING_TCP_CLOSES {
+        if self.aborted_tcp_reap.len() >= self.max_pending_tcp_closes() {
             let victim = self.aborted_tcp_reap.remove(0);
             if self.socket_matches::<smoltcp::socket::tcp::Socket>(victim) {
                 self.remove_socket(victim);
@@ -907,7 +918,7 @@ impl Netstack {
     /// Queue a TCP socket handle for bounded graceful close reclamation (`[H-06]`, `[M-06]`).
     pub(crate) fn queue_pending_tcp_close(&mut self, handle: SocketId) {
         if !self.pending_tcp_closes.contains_key(&handle)
-            && self.pending_tcp_closes.len() >= MAX_PENDING_TCP_CLOSES
+            && self.pending_tcp_closes.len() >= self.max_pending_tcp_closes()
         {
             // Prefer evicting the oldest socket from the remote IP occupying the most slots so one
             // peer stalling `FinWait1` cannot evict unrelated peers' draining streams (`[M-06]`).
@@ -1035,9 +1046,7 @@ impl Netstack {
                             changed = true;
                             changed_this_iter = true;
                             self.pump_tcp_accept();
-                            if self.pending_tcp_closes.len()
-                                >= PENDING_CLOSE_MID_POLL_REAP_THRESHOLD
-                            {
+                            if self.pending_tcp_closes.len() >= self.mid_poll_reap_threshold() {
                                 self.reap_closed_pending_tcp();
                             }
                         }
@@ -1056,9 +1065,7 @@ impl Netstack {
                             changed = true;
                             changed_this_iter = true;
                             self.pump_tcp_accept();
-                            if self.pending_tcp_closes.len()
-                                >= PENDING_CLOSE_MID_POLL_REAP_THRESHOLD
-                            {
+                            if self.pending_tcp_closes.len() >= self.mid_poll_reap_threshold() {
                                 self.reap_closed_pending_tcp();
                             }
 
@@ -1183,7 +1190,7 @@ impl Netstack {
                         if !self.tcp_listeners.is_empty() {
                             self.pump_tcp_accept();
                         }
-                        if self.pending_tcp_closes.len() >= PENDING_CLOSE_MID_POLL_REAP_THRESHOLD {
+                        if self.pending_tcp_closes.len() >= self.mid_poll_reap_threshold() {
                             self.reap_closed_pending_tcp();
                         }
                         tracing::trace!("socket state changed from injected ingress");
@@ -1222,7 +1229,7 @@ impl Netstack {
                     if !self.tcp_listeners.is_empty() {
                         self.pump_tcp_accept();
                     }
-                    if self.pending_tcp_closes.len() >= PENDING_CLOSE_MID_POLL_REAP_THRESHOLD {
+                    if self.pending_tcp_closes.len() >= self.mid_poll_reap_threshold() {
                         self.reap_closed_pending_tcp();
                     }
                     tracing::trace!("socket state changed");

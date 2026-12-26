@@ -233,6 +233,9 @@ impl Netstack {
                 drop(req.resp.send(Error::missing_socket().into()));
                 continue;
             }
+            if req.resp.is_disconnected() && self.settle_abandoned(&req.command, req.handle) {
+                continue;
+            }
             self.metrics.record(Metric::ReplayAttempts, 1);
             self.metrics.record(
                 if safety_net {
@@ -244,7 +247,9 @@ impl Netstack {
             );
             // Delegate reset/closed connects to `execute_cmd` -> `check_conn` so targeted replay
             // returns `Error::ConnectionReset` (matching `pump_blocked_commands` and POSIX
-            // `ECONNRESET`), then immediately reclaim rx-empty reset sockets and their queue.
+            // `ECONNRESET`). Only reclaim immediately when `check_conn` queued graceful close into
+            // `pending_tcp_closes` (never when `abort_and_reclaim_tcp` deferred removal into
+            // `aborted_tcp_reap` so `poll_egress` can emit the outbound TCP RST first, `[M-06]`).
             let is_connect = matches!(
                 req.command,
                 Command::TcpStream(crate::netcore::tcp::stream::Command::Connect { .. })
@@ -252,6 +257,8 @@ impl Netstack {
             let completed = self.execute_cmd(req);
             if completed
                 && is_connect
+                && self.pending_tcp_closes.contains_key(&key)
+                && !self.aborted_tcp_reap.contains(&key)
                 && self.socket_matches::<tcp::Socket>(key)
                 && {
                     let sock = self.socket_set.get::<tcp::Socket>(key.slot);
@@ -1152,6 +1159,103 @@ mod driver_tests {
         assert_eq!(stack.metrics.counts().safety_net_completions, 1);
         assert_eq!(stack.metrics.counts().replay_completions, 1);
         assert_eq!(stack.targeted_replay.as_ref().unwrap().pending_queues, 0);
+    }
+
+    #[test]
+    fn abandoned_connect_under_targeted_replay_defers_removal_until_rst_egress() {
+        use core::net::SocketAddr;
+
+        use bytes::Bytes;
+        use smoltcp::wire::{
+            IpProtocol, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber,
+        };
+
+        use crate::netcore::{Pipe, PipeDev};
+
+        let mut stack = stack();
+        let connect = request(
+            &mut stack,
+            None,
+            crate::netcore::tcp::stream::Command::Connect {
+                local_endpoint: endpoint(50000),
+                remote_endpoint: SocketAddr::from(([127, 0, 0, 1], 80)),
+            },
+        );
+        let handle = *stack
+            .targeted_replay
+            .as_ref()
+            .unwrap()
+            .queues
+            .keys()
+            .next()
+            .unwrap();
+        let (net, phy) = Pipe::unbounded();
+        let mut dev = PipeDev {
+            pipe: net,
+            medium: smoltcp::phy::Medium::Ip,
+            mtu: 1500,
+        };
+        // Emit initial SYN.
+        stack.poll_device_io(Instant::ZERO, &mut dev);
+        let syn_pkt = phy.rx.try_recv().expect("initial SYN emitted");
+        let ip = Ipv4Packet::new_checked(&syn_pkt[..]).unwrap();
+        let syn_tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+        let ack = (syn_tcp.seq_number().0 as u32).wrapping_add(1);
+
+        // Caller drops its connect future while SYN is in flight, then peer answers with SYN-ACK.
+        drop(connect);
+        let caps = smoltcp::phy::ChecksumCapabilities::default();
+        let reply_tcp = TcpRepr {
+            src_port: 80,
+            dst_port: 50000,
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(9000),
+            ack_number: Some(TcpSeqNumber(ack as i32)),
+            window_len: 65535,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            timestamp: None,
+            payload: &[],
+        };
+        let reply_ip = Ipv4Repr {
+            src_addr: core::net::Ipv4Addr::LOCALHOST,
+            dst_addr: core::net::Ipv4Addr::LOCALHOST,
+            next_header: IpProtocol::Tcp,
+            payload_len: reply_tcp.buffer_len(),
+            hop_limit: 64,
+        };
+        let mut wire = alloc::vec![0u8; reply_ip.buffer_len() + reply_tcp.buffer_len()];
+        reply_ip.emit(&mut Ipv4Packet::new_unchecked(&mut wire[..]), &caps);
+        reply_tcp.emit(
+            &mut TcpPacket::new_unchecked(&mut wire[reply_ip.buffer_len()..]),
+            &core::net::Ipv4Addr::LOCALHOST.into(),
+            &core::net::Ipv4Addr::LOCALHOST.into(),
+            &caps,
+        );
+        phy.tx.try_send(Bytes::from(wire)).unwrap();
+
+        // Ingress wakes targeted replay -> settle_abandoned aborts socket into aborted_tcp_reap ->
+        // egress emits RST -> post-egress drain reclaims socket and clears targeted queue.
+        stack.poll_device_io(Instant::from_millis(1), &mut dev);
+        let emitted: alloc::vec::Vec<_> = phy
+            .rx
+            .try_iter()
+            .filter_map(|p| {
+                let ip = Ipv4Packet::new_checked(&p[..]).ok()?;
+                let t = TcpPacket::new_checked(ip.payload()).ok()?;
+                Some(t.rst())
+            })
+            .collect();
+        assert!(
+            emitted.contains(&true),
+            "abandoned connect under targeted replay must still emit outbound TCP RST"
+        );
+        assert!(stack.handle_gen(handle.slot).is_none());
+        assert!(stack.targeted_replay.as_ref().unwrap().queues.is_empty());
+        assert_eq!(stack.targeted_replay.as_ref().unwrap().pending_queues, 0);
+        assert_eq!(stack.metrics.counts().replay_attempts, 0);
     }
 
     #[test]

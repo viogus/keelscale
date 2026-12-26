@@ -29,19 +29,11 @@ pub struct Config {
     ///
     /// This sizes the smoltcp send/receive window *per direction* — each socket allocates one
     /// buffer of this size for rx and another for tx, so a socket consumes roughly `2 ×
-    /// tcp_buffer_size`. smoltcp has no window auto-tuning, so this value caps the bandwidth-delay
-    /// product of a single flow: a 16 KiB window throttles a flow to roughly 1.6 Mbps at an 80 ms
-    /// RTT, which visibly throttles large model-API responses even at 1x. The default is therefore
-    /// 256 KiB per direction (~512 KiB per socket); lower it only on memory-constrained deployments
-    /// with many concurrent sockets.
-    ///
-    /// **Memory at scale (exit-node / subnet-router operators).** Because the per-socket buffers
-    /// above are eager, concurrent-flow count multiplies them directly: at the 256 KiB default a
-    /// host holding 1,000 simultaneous forwarded TCP flows pins ~512 MB just in TCP buffers, which
-    /// is a real fraction of a 4 GB exit node. This matters most on the *forwarder* netstack (it
-    /// fans out one socket per forwarded exit/subnet flow); the application netstack only carries
-    /// the local tsnet app's own sockets. If you forward many concurrent flows on a small box,
-    /// set this knob lower (e.g. 64 KiB) and accept the per-flow throughput cap as the trade.
+    /// tcp_buffer_size`. smoltcp 0.14 advertises RFC 7323 window scaling from this buffer size.
+    /// Defaults to `64 KiB` per direction (`~128 KiB` per socket) so baseline memory stays compact;
+    /// the forwarder netstack raises unconfigured deployments to `128 KiB` per direction (`~256 KiB`
+    /// per socket, `win_shift = 1`), and memory-constrained exit nodes can explicitly pass
+    /// `Some(64 * 1024)` (or smaller) to cap worst-case buffer memory.
     pub tcp_buffer_size: usize,
 
     /// TCP keep-alive probe interval applied to every TCP socket. When set, smoltcp sends a
@@ -90,6 +82,13 @@ pub struct Config {
     /// Defaults to `512` (treated as `>= 1`).
     pub max_unaccepted_tcp_sockets: usize,
 
+    /// Ceiling on TCP sockets awaiting graceful `FIN` teardown (`pending_tcp_closes`) or deferred
+    /// post-egress `RST` reclamation (`aborted_tcp_reap`) on this stack (`[H-06]`, `[M-06]`).
+    ///
+    /// Partitioned across shards by sharded forwarders so `N` shards never multiply lingering
+    /// `FinWait1` socket memory by `N`. Defaults to `512` (treated as `>= 1`).
+    pub max_pending_tcp_closes: usize,
+
     /// The default size of buffer allocated for each raw socket.
     pub raw_buffer_size: usize,
     /// The default number of pending messages supported for each raw socket.
@@ -114,6 +113,7 @@ impl Default for Config {
             tcp_timeout: Some(Duration::from_secs(120)),
             tcp_listen_backlog: 128,
             max_unaccepted_tcp_sockets: 512,
+            max_pending_tcp_closes: crate::netcore::MAX_PENDING_TCP_CLOSES,
 
             raw_buffer_size: 1024 * 4,
             raw_message_count: 32,

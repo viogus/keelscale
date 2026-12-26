@@ -146,6 +146,9 @@ struct FlowState {
     last: Arc<AtomicU64>,
     replied: Arc<core::sync::atomic::AtomicBool>,
     evicted: Arc<core::sync::atomic::AtomicBool>,
+    /// Strong handle keeping this port's `Weak<UdpPortQuota>` alive in `SharedForwarderQuotas` for
+    /// as long as any flow on this port remains active.
+    _port_quota: Arc<UdpPortQuota>,
     /// Owned per-port flow permit (shared across shards of the same destination port).
     _port_permit: Option<OwnedSemaphorePermit>,
     /// Owned permit from the optional process-wide (cross-port) flow semaphore, held for the
@@ -182,6 +185,7 @@ impl Drop for LiveFlowGuard {
 struct PendingDial {
     pkts: Vec<Vec<u8>>,
     bytes_guard: UdpPendingBytesGuard,
+    port_quota: Arc<UdpPortQuota>,
     port_permit: Option<OwnedSemaphorePermit>,
     _pending_dial_permit: OwnedSemaphorePermit,
     global_permit: Option<OwnedSemaphorePermit>,
@@ -324,6 +328,7 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                                 last,
                                 replied,
                                 evicted,
+                                _port_quota: Arc::clone(&pending.port_quota),
                                 _port_permit: pending.port_permit.take(),
                                 _global_permit: pending.global_permit.take(),
                                 _src_guard: pending.src_guard.take(),
@@ -484,6 +489,7 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                     PendingDial {
                         pkts: vec![payload.to_vec()],
                         bytes_guard,
+                        port_quota: Arc::clone(&port_quota),
                         port_permit: Some(port_permit),
                         _pending_dial_permit: pending_dial_permit,
                         global_permit,

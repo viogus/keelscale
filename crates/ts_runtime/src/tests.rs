@@ -56,6 +56,18 @@ fn netstack_config_some_overrides_buffer() {
         64 * 1024,
         "Some(n) must override the TCP buffer size that both netstacks use"
     );
+
+    // Forwarder raises `None` to 128 KiB, yet strictly honors an explicit `Some(64 * 1024)` cap.
+    let fwd_default = forwarder_netstack_config_from(&netstack_config_from(None, None), None);
+    assert_eq!(fwd_default.tcp_buffer_size, 128 * 1024);
+    assert_eq!(fwd_default.udp_buffer_size, 16_384);
+
+    let fwd_capped = forwarder_netstack_config_from(&built, Some(64 * 1024));
+    assert_eq!(
+        fwd_capped.tcp_buffer_size,
+        64 * 1024,
+        "explicit Some(64 KiB) must never be silently overridden to 128 KiB on the forwarder"
+    );
 }
 
 /// `set_advertise_routes` must feed the wire and the forwarder the IDENTICAL filtered set:

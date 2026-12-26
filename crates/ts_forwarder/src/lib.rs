@@ -73,4 +73,4 @@ pub use dialer::{
 pub use forwarder::{Forwarder, PortSpec, RouteUpdater, SharedForwarderQuotas};
 pub use ipv6_reject::reject_ipv6;
 pub use port_gate::{Admit, PortGate, SharedPortBudget};
-pub use shard::FragShardDispatcher;
+pub use shard::{FragShardDispatcher, PendingFragAffinity};

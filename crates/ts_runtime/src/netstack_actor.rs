@@ -268,7 +268,7 @@ impl Actor for NetstackActor {
             while let Some(first) = netstack_down_rx.recv_async().await {
                 // Hand the dataplane whatever is already queued as one batch, so encryption and the
                 // underlay send can work per batch rather than per packet.
-                let mut batch = Vec::with_capacity(EGRESS_BATCH);
+                let mut batch = ts_packet::pool::acquire_packet_vec(EGRESS_BATCH);
                 batch.push(crate::netstack_actor::into_packet(first));
                 while batch.len() < EGRESS_BATCH
                     && let Some(more) = netstack_down_rx.try_recv()

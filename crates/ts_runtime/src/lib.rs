@@ -411,16 +411,8 @@ impl Runtime {
         // When no forwarding is active (ordinary VPS nodes or non-SNAT TUN subnet routers), it
         // stays dormant with zero `smoltcp` allocations until `UpdateRoutes` activates forwarding
         // or a TUN-mode consumer requests the overlay channel via `LazyForwarderChannel`.
-        let mut fwd_netstack_config = netstack_config.clone();
-        let default_netstack_cfg = ts_netstack_smoltcp::netcore::Config::default();
-        if fwd_netstack_config.udp_buffer_size == default_netstack_cfg.udp_buffer_size {
-            fwd_netstack_config.udp_buffer_size = 16_384;
-        }
-        if fwd_netstack_config.tcp_buffer_size == default_netstack_cfg.tcp_buffer_size {
-            // 128 KiB per direction enables RFC 7323 window scaling (`win_shift = 1`) in smoltcp
-            // 0.14 for high-BDP exit/subnet streams while dormant forwarders allocate 0 bytes.
-            fwd_netstack_config.tcp_buffer_size = 128 * 1024;
-        }
+        let fwd_netstack_config =
+            forwarder_netstack_config_from(&netstack_config, config.tcp_buffer_size);
         let forwarder = ForwarderActor::spawn((
             env.clone(),
             fwd_netstack_config,
@@ -2081,11 +2073,11 @@ const _: () = assert!(
     "inner overlay MTU + WireGuard(32) + UDP(8) + outer-IP(20) must fit a 1500-byte physical path"
 );
 
-/// Build the netstack config shared by both userspace netstacks (application + forwarder) from the
-/// per-deployment `tcp_buffer_size` and `mtu` knobs.
+/// Build the netstack config shared by the application userspace netstack from the per-deployment
+/// `tcp_buffer_size` and `mtu` knobs.
 ///
-/// `tcp_buffer_size`: `None` keeps the netstack default (256 KiB/direction); `Some(n)` overrides it
-/// (e.g. a smaller window on a memory-constrained exit node forwarding many concurrent flows — see
+/// `tcp_buffer_size`: `None` keeps the netstack default (`64 KiB`/direction); `Some(n)` overrides it
+/// (e.g. a smaller or larger window on a memory-constrained or high-BDP node — see
 /// [`netstack::netcore::Config::tcp_buffer_size`]).
 ///
 /// `mtu`: the overlay/tunnel MTU. `None` (and a stray `0`) falls back to [`DEFAULT_OVERLAY_MTU`]
@@ -2106,6 +2098,25 @@ fn netstack_config_from(
     // the TUN's `and_then(NonZeroU16::new).unwrap_or(1280)`.
     let mtu = mtu.filter(|&m| m != 0).unwrap_or(DEFAULT_OVERLAY_MTU);
     c.mtu = usize::from(mtu);
+    c
+}
+
+/// Derive the dedicated forwarder netstack config from [`netstack_config_from`], raising
+/// `tcp_buffer_size` to `128 KiB` (`win_shift = 1` in `smoltcp 0.14`) **only** when the caller
+/// left `tcp_buffer_size` unset (`None`), so an operator's explicit `Some(64 * 1024)` cap is
+/// honored verbatim.
+fn forwarder_netstack_config_from(
+    base: &netstack::netcore::Config,
+    explicit_tcp_buffer_size: Option<usize>,
+) -> netstack::netcore::Config {
+    let mut c = base.clone();
+    let default_cfg = netstack::netcore::Config::default();
+    if c.udp_buffer_size == default_cfg.udp_buffer_size {
+        c.udp_buffer_size = 16_384;
+    }
+    if explicit_tcp_buffer_size.is_none() {
+        c.tcp_buffer_size = 128 * 1024;
+    }
     c
 }
 

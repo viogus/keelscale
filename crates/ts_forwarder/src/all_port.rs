@@ -1,8 +1,8 @@
 //! On-demand all-port forwarding.
 //!
-//! See the crate-level "All-port forwarding and the smoltcp-0.13.1 constraint" docs for why a
+//! See the crate-level "All-port forwarding and the smoltcp-0.14 constraint" docs for why a
 //! single wildcard-port listener is impossible. This module implements the closest mechanism
-//! smoltcp 0.13.1 supports: a manager that **lazily** materializes a per-port any-IP listener
+//! smoltcp 0.14 supports: a manager that **lazily** materializes a per-port any-IP listener
 //! the first time a flow to that port is observed, so steady-state socket count is the number
 //! of *active* ports — not the full 1..=65535 range (which would make every packet's accept
 //! scan `O(65535)` and is unusably slow).
@@ -75,16 +75,14 @@ pub(crate) const UDP_PORT_REAP_INTERVAL: Duration = Duration::from_secs(10);
 /// dormant per-port listeners after a scan.
 const PORT_IDLE: Duration = Duration::from_secs(120);
 
-/// Process-wide cap on concurrent in-flight TCP splices summed across *all* on-demand ports.
+/// Process-wide cap on concurrent in-flight TCP splices summed across *all* on-demand ports and
+/// shards.
 ///
 /// The per-port [`MAX_INFLIGHT_SPLICES`](crate::tcp) (512) bounds one listener, but all-port mode
-/// can spawn up to [`MAX_PORTS`] (1024) listeners, so the per-port caps multiply: 1024 × 512 ≈
-/// 524,288 concurrent splices. At ~512 KiB of netstack buffers per flow (≈256 KiB per direction)
-/// that is a ≈256 GiB ceiling — a port-sweeping peer in all-port mode could OOM the
-/// node. This shared cap bounds the *aggregate* instead. It is acquired in addition to (underneath)
-/// the per-port cap, so a single port still cannot exceed its own 512 even when the global budget
-/// is free. Sized to ~1000 concurrent TCP flows ≈ ~512 MB, rounded up to
-/// 2048 (a ≈1 GiB ceiling: generous but bounded, and 256× below the old ≈524K/≈256 GiB ceiling).
+/// can spawn up to [`MAX_PORTS`] (1024) listeners across shards, so per-port caps alone would
+/// multiply into `1024 × 512 ≈ 524,288` concurrent splices. This shared cap bounds the aggregate
+/// across all ports and shards to `2048` (`~512 MiB` of `smoltcp` socket buffers at `128 KiB` per
+/// direction, `~256 MiB` at `64 KiB` per direction, `256×` below the unbounded product).
 pub(crate) const MAX_GLOBAL_TCP_SPLICES: usize = 2048;
 
 /// Process-wide cap on concurrent UDP flows summed across *all* on-demand ports.
@@ -102,12 +100,14 @@ const MAX_PRE_READY_REPLAY_PKTS: usize = 4;
 struct RawPortBudgetGuard {
     budget: SharedPortBudget,
     proto: Proto,
+    port: u16,
     owner_src: core::net::Ipv4Addr,
 }
 
 impl Drop for RawPortBudgetGuard {
     fn drop(&mut self) {
-        self.budget.release_port(self.proto, Some(self.owner_src));
+        self.budget
+            .release_port(self.proto, self.port, Some(self.owner_src));
     }
 }
 
@@ -217,13 +217,14 @@ async fn run_tcp_all_ports_with_timeouts<D: RealDialer>(
                     continue;
                 }
                 let src_key = crate::port_gate::src_quota_key(src_ip);
-                if !port_budget.try_acquire_port(Proto::Tcp, src_key) {
+                if !port_budget.try_acquire_port(Proto::Tcp, port, src_key) {
                     tracing::warn!(%port, %src_ip, "all-port: tcp port budget reached ({MAX_PORTS} / {MAX_PORTS_PER_SRC} per-src); dropping new port");
                     continue;
                 }
                 let budget_guard = RawPortBudgetGuard {
                     budget: port_budget.clone(),
                     proto: Proto::Tcp,
+                    port,
                     owner_src: src_key,
                 };
                 tracing::debug!(%port, "all-port: starting tcp listener on demand");
@@ -330,6 +331,7 @@ async fn run_tcp_all_ports_with_timeouts<D: RealDialer>(
                 if reaped > 0 {
                     tracing::debug!(reaped, "all-port: reaped idle tcp listeners");
                 }
+                quotas.prune_dead_port_entries();
             }
         }
     }
@@ -389,13 +391,14 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                     continue;
                 }
                 let src_key = crate::port_gate::src_quota_key(src_ip);
-                if !port_budget.try_acquire_port(Proto::Udp, src_key) {
+                if !port_budget.try_acquire_port(Proto::Udp, port, src_key) {
                     tracing::warn!(%port, %src_ip, "all-port: udp port budget reached ({MAX_UDP_PORTS} / {MAX_UDP_PORTS_PER_SRC} per-src); dropping new port");
                     continue;
                 }
                 let budget_guard = RawPortBudgetGuard {
                     budget: port_budget.clone(),
                     proto: Proto::Udp,
+                    port,
                     owner_src: src_key,
                 };
                 tracing::debug!(%port, "all-port: binding udp relay on demand");
@@ -491,6 +494,7 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                 if reaped > 0 {
                     tracing::debug!(reaped, "all-port: reaped idle udp relays");
                 }
+                quotas.prune_dead_port_entries();
             }
         }
     }

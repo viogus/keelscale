@@ -11,7 +11,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
 use netstack::{
@@ -98,10 +98,30 @@ impl RealDialer for ForwarderDialer {
     }
 }
 
+/// Active fail-closed task supervisor for a running sharded forwarder.
+///
+/// Polls the `JoinSet` owning every shard's `Netstack`, downlink pump, `Forwarder`, and the single
+/// uplink dispatcher. If **any** child task terminates or panics while `!shutting_down`, the
+/// supervisor immediately calls [`stop_self_async`] on `ForwarderActor` so `RunningForwarder` drops
+/// (reclaiming `SharedPortBudget`) and `SecurityGuard` tears down forwarding fail-closed.
+struct SupervisedTasks {
+    shutting_down: Arc<AtomicBool>,
+    supervisor: tokio::task::AbortHandle,
+}
+
+impl Drop for SupervisedTasks {
+    fn drop(&mut self) {
+        self.shutting_down.store(true, Ordering::Release);
+        self.supervisor.abort();
+    }
+}
+
 struct RunningForwarder {
-    _joinset: JoinSet<()>,
+    _tasks: SupervisedTasks,
     #[cfg(feature = "tun")]
     channel: Channel,
+    #[cfg(test)]
+    shard_channels: Vec<Channel>,
     /// Live handles to swap every shard forwarder's accept/dial route table at runtime (a
     /// `set_advertise_routes`). New flows see the new set; in-flight flows keep their classification.
     route_updaters: Vec<RouteUpdater>,
@@ -116,9 +136,11 @@ struct PendingForwarder {
 }
 
 pub struct ForwarderActor {
+    slf: ActorRef<Self>,
     running: Option<RunningForwarder>,
     pending: Option<PendingForwarder>,
     is_tun_mode: bool,
+    shard_override: Option<usize>,
 }
 
 /// Lazy handle to the forwarder netstack's overlay [`Channel`].
@@ -248,20 +270,23 @@ fn forwarder_shard_count(active_forwarding: bool) -> usize {
     parse_shard_count(std::env::var("TS_FORWARDER_SHARDS").ok().as_deref(), hw)
 }
 
-/// Partition an aggregate integer ceiling `total` across `num_shards` so the sum across
-/// `0..num_shards` equals `total` (each shard gets at least `1` when `total >= num_shards`).
+/// Partition an aggregate integer ceiling `total` (`>= 1`) across `num_shards` so the sum across
+/// `0..effective_shards` never exceeds `total.max(1)`. Callers clamp `num_shards` to `<= total`
+/// when `total >= 1`.
 fn split_total_quota(total: usize, shard_idx: usize, num_shards: usize) -> usize {
     let n = num_shards.max(1);
+    let total = total.max(n);
     let base = total / n;
     let rem = total % n;
-    (base + usize::from(shard_idx < rem)).max(1)
+    base + usize::from(shard_idx < rem)
 }
 
 /// Build a [`Forwarder`] with the selected [`ForwarderDialer`] and shared [`SharedForwarderQuotas`],
 /// spawning its run loop onto `joinset`.
 #[allow(clippy::too_many_arguments)]
 fn spawn_forwarder(
-    joinset: &mut JoinSet<()>,
+    joinset: &mut JoinSet<&'static str>,
+    shard_idx: usize,
     channel: Channel,
     routes: RouteTable,
     dialer: ForwarderDialer,
@@ -285,8 +310,9 @@ fn spawn_forwarder(
     let route_updater = forwarder.route_updater();
     joinset.spawn(async move {
         if let Err(e) = forwarder.run().await {
-            tracing::error!(error = %e, "forwarder run loop exited");
+            tracing::error!(shard_idx, error = %e, "forwarder run loop exited");
         }
+        "forwarder-listeners-shard"
     });
     (route_updater, gate)
 }
@@ -378,8 +404,23 @@ impl Actor for ForwarderActor {
 
     async fn on_start(
         (env, config, netstack_up, netstack_down, is_tun_mode): Self::Args,
-        _slf: ActorRef<Self>,
+        slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
+        Self::init(
+            (env, config, netstack_up, netstack_down, is_tun_mode),
+            None,
+            slf,
+        )
+        .await
+    }
+}
+
+impl ForwarderActor {
+    async fn init(
+        (env, config, netstack_up, netstack_down, is_tun_mode): <Self as Actor>::Args,
+        shard_override: Option<usize>,
+        slf: ActorRef<Self>,
+    ) -> Result<Self, Error> {
         let routes = env.forward_routes.as_ref().clone();
         let has_explicit_ports =
             !env.forward_tcp_ports.is_empty() || !env.forward_udp_ports.is_empty();
@@ -397,11 +438,13 @@ impl Actor for ForwarderActor {
             routes,
         };
         if start_eagerly {
-            let running = start_forwarder(pending, true).await?;
+            let running = start_forwarder(pending, true, shard_override, slf.clone()).await?;
             Ok(Self {
+                slf,
                 running: Some(running),
                 pending: None,
                 is_tun_mode,
+                shard_override,
             })
         } else {
             tracing::debug!(
@@ -409,9 +452,11 @@ impl Actor for ForwarderActor {
                 "forwarder dormant (lazy netstack; no active forwarding routes)"
             );
             Ok(Self {
+                slf,
                 running: None,
                 pending: Some(pending),
                 is_tun_mode,
+                shard_override,
             })
         }
     }
@@ -425,6 +470,8 @@ struct ShardIngress {
 async fn start_forwarder(
     pending: PendingForwarder,
     active_forwarding: bool,
+    shard_override: Option<usize>,
+    slf: ActorRef<ForwarderActor>,
 ) -> Result<RunningForwarder, Error> {
     let PendingForwarder {
         env,
@@ -434,7 +481,16 @@ async fn start_forwarder(
         routes: forward_routes,
     } = pending;
 
-    let num_shards = forwarder_shard_count(active_forwarding);
+    let raw_shards = match shard_override {
+        Some(n) if active_forwarding => n.clamp(1, HARD_MAX_SHARDS),
+        _ => forwarder_shard_count(active_forwarding),
+    };
+    // Never choose more shards than configured per-stack socket caps (`>= 1`), so partitioning
+    // never rounds aggregate `max_unaccepted_tcp_sockets` or `max_pending_tcp_closes` upward.
+    let num_shards = raw_shards
+        .min(config.max_unaccepted_tcp_sockets.max(1))
+        .min(config.max_pending_tcp_closes.max(1))
+        .max(1);
     let routes = RouteTable::new(forward_routes.iter().copied());
     let all_ports = env.forward_all_ports;
     let tcp_ports = env.forward_tcp_ports.as_ref().clone();
@@ -460,11 +516,13 @@ async fn start_forwarder(
     };
 
     let shared_quotas = SharedForwarderQuotas::new();
-    let mut joinset = JoinSet::new();
+    let mut joinset: JoinSet<&'static str> = JoinSet::new();
     let mut route_updaters = Vec::with_capacity(num_shards);
     let mut shard_ingresses = Vec::with_capacity(num_shards);
     #[cfg(feature = "tun")]
     let mut primary_channel: Option<Channel> = None;
+    #[cfg(test)]
+    let mut shard_channels: Vec<Channel> = Vec::with_capacity(num_shards);
 
     for shard_idx in 0..num_shards {
         let shard_ingress_pkts = split_total_quota(
@@ -473,9 +531,12 @@ async fn start_forwarder(
             num_shards,
         );
         let shard_max_unaccepted =
-            split_total_quota(config.max_unaccepted_tcp_sockets, shard_idx, num_shards);
+            split_total_quota(config.max_unaccepted_tcp_sockets.max(1), shard_idx, num_shards);
+        let shard_max_pending_closes =
+            split_total_quota(config.max_pending_tcp_closes.max(1), shard_idx, num_shards);
         let mut shard_cfg = config.clone();
         shard_cfg.max_unaccepted_tcp_sockets = shard_max_unaccepted;
+        shard_cfg.max_pending_tcp_closes = shard_max_pending_closes;
         shard_cfg.tcp_listen_backlog = shard_cfg.tcp_listen_backlog.min(shard_max_unaccepted);
 
         let (
@@ -490,16 +551,20 @@ async fn start_forwarder(
         if shard_idx == 0 {
             primary_channel = Some(channel.clone());
         }
+        #[cfg(test)]
+        shard_channels.push(channel.clone());
 
         joinset.spawn(async move {
             netstack.run_tokio().await;
+            "forwarder-netstack-shard"
         });
 
         // Pump packets emitted by this shard's forwarder netstack down into the dataplane.
         let shard_up = netstack_up.clone();
         joinset.spawn(async move {
             while let Some(first) = shard_down_rx.recv_async().await {
-                let mut batch = Vec::with_capacity(crate::netstack_actor::EGRESS_BATCH);
+                let mut batch =
+                    ts_packet::pool::acquire_packet_vec(crate::netstack_actor::EGRESS_BATCH);
                 batch.push(crate::netstack_actor::into_packet(first));
                 while batch.len() < crate::netstack_actor::EGRESS_BATCH
                     && let Some(more) = shard_down_rx.try_recv()
@@ -511,6 +576,7 @@ async fn start_forwarder(
                 }
             }
             tracing::warn!(shard_idx, "forwarder netstack shard downlink shut down!");
+            "forwarder-downlink-shard"
         });
 
         if let Err(e) = channel.set_any_ip(true).await {
@@ -524,6 +590,7 @@ async fn start_forwarder(
 
         let (route_updater, gate) = spawn_forwarder(
             &mut joinset,
+            shard_idx,
             channel,
             routes.clone(),
             dialer.clone(),
@@ -543,7 +610,8 @@ async fn start_forwarder(
     let reject_up = netstack_up;
     // Single uplink dispatcher: enforces the 1000/s process-wide IPv6 rejection budget, hashes
     // IPv4 flows (and quoted ICMP errors + IPv4 fragments) deterministically onto owning shards,
-    // and coalesces wakeups to at most 1 `notify_receive()` per touched shard per batch.
+    // commits fragment affinity strictly AFTER `PortGate` admission, and coalesces wakeups to at
+    // most 1 `notify_receive()` per touched shard per batch.
     joinset.spawn(async move {
         let mut reject_budget = RejectBudget::new();
         let mut dispatcher = FragShardDispatcher::with_random_seed(num_shards);
@@ -559,13 +627,13 @@ async fn start_forwarder(
                 }
                 return true;
             }
-            let shard_idx = dispatcher.shard_for_packet(b);
+            let (shard_idx, pending_frag) = dispatcher.classify_packet(b);
             let shard = &shard_ingresses[shard_idx];
             let bit = 1u8 << (shard_idx as u8);
             let pass = |pkt: &[u8]| {
                 if batching {
                     let ok = shard.tx.try_send_deferred(pkt);
-                    if ok {
+                    if ok && (dirty_shards.load(Ordering::Relaxed) & bit) == 0 {
                         dirty_shards.fetch_or(bit, Ordering::Relaxed);
                     }
                     ok
@@ -573,7 +641,7 @@ async fn start_forwarder(
                     shard.tx.try_send(pkt)
                 }
             };
-            match &shard.gate {
+            let accepted = match &shard.gate {
                 Some(gate) => {
                     (if batching {
                         gate.ingress_with(b, pass)
@@ -582,20 +650,22 @@ async fn start_forwarder(
                     }) != Admit::Dropped
                 }
                 None => pass(b),
+            };
+            if accepted && let Some(pending) = pending_frag {
+                dispatcher.commit_frag_affinity(pending);
             }
+            accepted
         };
         crate::netstack_actor::pump_ingress_with_batch_wake(
             netstack_down,
             admit,
             || {
                 if batching {
-                    let mask = dirty_shards.swap(0, Ordering::Relaxed);
-                    if mask != 0 {
-                        for (idx, shard) in shard_ingresses.iter().enumerate() {
-                            if (mask & (1u8 << (idx as u8))) != 0 {
-                                shard.tx.notify_receive();
-                            }
-                        }
+                    let mut mask = dirty_shards.swap(0, Ordering::Relaxed);
+                    while mask != 0 {
+                        let idx = mask.trailing_zeros() as usize;
+                        shard_ingresses[idx].tx.notify_receive();
+                        mask &= mask - 1;
                     }
                 }
             },
@@ -605,7 +675,33 @@ async fn start_forwarder(
         .await;
 
         tracing::warn!("forwarder netstack uplink shut down!");
+        "forwarder-uplink-dispatcher"
     });
+
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let shutting_down_sup = Arc::clone(&shutting_down);
+    let supervisor = tokio::spawn(async move {
+        if let Some(outcome) = joinset.join_next().await
+            && !shutting_down_sup.load(Ordering::Acquire)
+        {
+            match outcome {
+                Ok(role) => {
+                    tracing::error!(
+                        role,
+                        "forwarder worker exited unexpectedly; stopping ForwarderActor fail-closed"
+                    );
+                }
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        "forwarder worker panicked/cancelled; stopping ForwarderActor fail-closed"
+                    );
+                }
+            }
+            stop_self_async(&slf);
+        }
+    })
+    .abort_handle();
 
     tracing::debug!(
         num_shards,
@@ -621,9 +717,14 @@ async fn start_forwarder(
     );
 
     Ok(RunningForwarder {
-        _joinset: joinset,
+        _tasks: SupervisedTasks {
+            shutting_down,
+            supervisor,
+        },
         #[cfg(feature = "tun")]
         channel: primary_channel.expect("num_shards >= 1 guarantees shard 0 channel"),
+        #[cfg(test)]
+        shard_channels,
         route_updaters,
     })
 }
@@ -646,7 +747,9 @@ impl ForwarderActor {
                     message_ty: None,
                     target_actor: None,
                 })?;
-                let running = start_forwarder(pending, active_forwarding).await?;
+                let running =
+                    start_forwarder(pending, active_forwarding, self.shard_override, self.slf.clone())
+                        .await?;
                 Ok(self.running.insert(running))
             }
         }
@@ -945,7 +1048,59 @@ mod tests {
                 .map(|i| split_total_quota(512, i, num_shards))
                 .sum();
             assert_eq!(sum_unaccepted, 512);
+
+            let sum_pending_closes: usize = (0..num_shards)
+                .map(|i| split_total_quota(512, i, num_shards))
+                .sum();
+            assert_eq!(sum_pending_closes, 512);
         }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct InspectShardCount;
+
+    impl Message<InspectShardCount> for ForwarderActor {
+        type Reply = usize;
+
+        async fn handle(
+            &mut self,
+            _: InspectShardCount,
+            _ctx: &mut Context<Self, Self::Reply>,
+        ) -> Self::Reply {
+            self.running
+                .as_ref()
+                .map_or(0, |r| r.shard_channels.len())
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct SetShardOverride(usize);
+
+    impl Message<SetShardOverride> for ForwarderActor {
+        type Reply = ();
+
+        async fn handle(
+            &mut self,
+            SetShardOverride(shards): SetShardOverride,
+            _ctx: &mut Context<Self, Self::Reply>,
+        ) {
+            self.shard_override = Some(shards);
+        }
+    }
+
+    async fn spawn_for_test_with_shards(
+        env: Env,
+        config: netstack::netcore::Config,
+        fwd_up: crate::dataplane::OverlayToDataplane,
+        fwd_down: crate::dataplane::OverlayFromDataplane,
+        routes: Vec<ipnet::IpNet>,
+        shards: usize,
+    ) -> ActorRef<ForwarderActor> {
+        use crate::actor::Spawn as _;
+        let actor = ForwarderActor::spawn((env, config, fwd_up, fwd_down, false));
+        actor.ask(SetShardOverride(shards)).await.unwrap();
+        actor.ask(UpdateRoutes { routes }).await.unwrap();
+        actor
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -957,7 +1112,6 @@ mod tests {
         use netstack::{CreateSocket, WakingPipe, WakingPipeDev};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        use crate::actor::Spawn as _;
         use crate::dataplane::{DatapathActivity, OverlayToDataplane};
 
         let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -981,20 +1135,24 @@ mod tests {
         });
 
         let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let mut fwd_cfg = cfg(true, false);
-        fwd_cfg.forward_routes = vec!["127.0.0.0/8".parse().unwrap()];
+        let fwd_cfg = cfg(true, false);
         let env = Env::new(ts_keys::NodeState::generate(), shutdown_rx, fwd_cfg);
 
         let (fwd_up, mut from_fwd) = OverlayToDataplane::for_test(DatapathActivity::new());
         let (to_fwd, fwd_down) = tokio::sync::mpsc::channel(512);
 
-        let actor = ForwarderActor::spawn((
+        // Explicitly force 4 shards regardless of host/CI CPU count (also exercises dormant ->
+        // lazy multi-shard activation via `UpdateRoutes`).
+        let actor = spawn_for_test_with_shards(
             env,
             netstack::netcore::Config::default(),
             fwd_up,
             fwd_down,
-            false,
-        ));
+            vec!["127.0.0.0/8".parse().unwrap()],
+            4,
+        )
+        .await;
+        assert_eq!(actor.ask(InspectShardCount).await.unwrap(), 4);
 
         // Peer userspace netstack (`100.64.0.9`) exchanging raw IPv4 packets with `ForwarderActor`.
         let (peer_dev_pipe, mut peer_wire) = WakingPipe::unbounded();
@@ -1038,7 +1196,7 @@ mod tests {
             }
         });
 
-        // Drive 8 parallel TCP streams across shards simultaneously and verify full payload echo.
+        // Drive 8 parallel TCP streams across the 4 shards simultaneously and verify payload echo.
         let mut handles = Vec::new();
         for idx in 0..8u16 {
             let ch = peer_ch.clone();
@@ -1092,5 +1250,38 @@ mod tests {
         peer_run.abort();
         backend_task.abort();
         drop(actor.stop_gracefully().await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_exit_triggers_fail_closed_forwarder_actor_shutdown() {
+        use std::time::Duration;
+
+        use crate::dataplane::{DatapathActivity, OverlayToDataplane};
+
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let fwd_cfg = cfg(true, false);
+        let env = Env::new(ts_keys::NodeState::generate(), shutdown_rx, fwd_cfg);
+
+        let (fwd_up, _from_fwd) = OverlayToDataplane::for_test(DatapathActivity::new());
+        let (to_fwd, fwd_down) = tokio::sync::mpsc::channel(16);
+
+        let actor = spawn_for_test_with_shards(
+            env,
+            netstack::netcore::Config::default(),
+            fwd_up,
+            fwd_down,
+            vec!["127.0.0.0/8".parse().unwrap()],
+            4,
+        )
+        .await;
+        assert_eq!(actor.ask(InspectShardCount).await.unwrap(), 4);
+
+        // Simulate unexpected termination of the uplink pump (dataplane ingress channel dropped):
+        // the supervisor must detect the worker exit and shut `ForwarderActor` down fail-closed
+        // so `SecurityGuard` fires and all `PortGate`s drop cleanly.
+        drop(to_fwd);
+        tokio::time::timeout(Duration::from_secs(2), actor.wait_for_shutdown())
+            .await
+            .expect("ForwarderActor must shut down fail-closed when a supervised worker exits");
     }
 }

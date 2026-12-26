@@ -151,26 +151,37 @@ impl Netstack {
                 }
 
                 let result = if let TcpStreamCommand::RecvCoalesced { max_len } = cmd {
-                    // One command drains the ready RX snapshot across ring wrap. No extra
-                    // runtime round trip and no wait for a future segment to fill the buffer.
-                    let want = sock.recv_queue().min(max_len);
-                    let (mut out, tag) = crate::netcore::buf_pool::acquire_pooled_bytes_mut(want);
-                    loop {
-                        let result = sock.recv(|buf| {
-                            let n = buf.len().min(max_len - out.len());
-                            out.extend_from_slice(&buf[..n]);
-                            (n, n)
-                        });
-                        match result {
-                            Ok(n) if n == 0 || out.len() == max_len || sock.recv_queue() == 0 => {
-                                break Ok(crate::netcore::buf_pool::freeze_pooled_bytes_mut(
-                                    out, tag,
-                                ));
-                            }
-                            Ok(_) => {}
-                            Err(e) => {
-                                drop(crate::netcore::buf_pool::freeze_pooled_bytes_mut(out, tag));
-                                break Err(e);
+                    // Fast-path empty RX queue: avoid locking `buf_pool` twice on WouldBlock / EOF.
+                    let ready_bytes = sock.recv_queue();
+                    if ready_bytes == 0 {
+                        sock.recv(|_| (0, Bytes::new()))
+                    } else {
+                        // One command drains the ready RX snapshot across ring wrap. No extra
+                        // runtime round trip and no wait for a future segment to fill the buffer.
+                        let want = ready_bytes.min(max_len);
+                        let (mut out, tag) =
+                            crate::netcore::buf_pool::acquire_pooled_bytes_mut(want);
+                        loop {
+                            let result = sock.recv(|buf| {
+                                let n = buf.len().min(max_len - out.len());
+                                out.extend_from_slice(&buf[..n]);
+                                (n, n)
+                            });
+                            match result {
+                                Ok(n)
+                                    if n == 0 || out.len() == max_len || sock.recv_queue() == 0 =>
+                                {
+                                    break Ok(
+                                        crate::netcore::buf_pool::freeze_pooled_bytes_mut(out, tag),
+                                    );
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    drop(crate::netcore::buf_pool::freeze_pooled_bytes_mut(
+                                        out, tag,
+                                    ));
+                                    break Err(e);
+                                }
                             }
                         }
                     }
