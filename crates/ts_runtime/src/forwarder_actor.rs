@@ -27,7 +27,7 @@ use ts_forwarder::{
 
 use crate::{
     Error,
-    actor::{Actor, ActorRef, Context, Message},
+    actor::{Actor, ActorRef, Context, Message, WeakActorRef},
     dataplane::{OverlayFromDataplane, OverlayToDataplane},
     env::Env,
 };
@@ -136,7 +136,7 @@ struct PendingForwarder {
 }
 
 pub struct ForwarderActor {
-    slf: ActorRef<Self>,
+    slf: WeakActorRef<Self>,
     running: Option<RunningForwarder>,
     pending: Option<PendingForwarder>,
     is_tun_mode: bool,
@@ -409,7 +409,7 @@ impl Actor for ForwarderActor {
         Self::init(
             (env, config, netstack_up, netstack_down, is_tun_mode),
             None,
-            slf,
+            slf.downgrade(),
         )
         .await
     }
@@ -419,7 +419,7 @@ impl ForwarderActor {
     async fn init(
         (env, config, netstack_up, netstack_down, is_tun_mode): <Self as Actor>::Args,
         shard_override: Option<usize>,
-        slf: ActorRef<Self>,
+        slf: WeakActorRef<Self>,
     ) -> Result<Self, Error> {
         let routes = env.forward_routes.as_ref().clone();
         let has_explicit_ports =
@@ -471,7 +471,7 @@ async fn start_forwarder(
     pending: PendingForwarder,
     active_forwarding: bool,
     shard_override: Option<usize>,
-    slf: ActorRef<ForwarderActor>,
+    slf: WeakActorRef<ForwarderActor>,
 ) -> Result<RunningForwarder, Error> {
     let PendingForwarder {
         env,
@@ -698,7 +698,11 @@ async fn start_forwarder(
                     );
                 }
             }
-            stop_self_async(&slf);
+            if let Some(actor) = slf.upgrade() {
+                // Immediate abort (`kill`) bypasses any queued mailbox messages so `SecurityGuard`
+                // observes fail-closed termination without delay (`[R2-M1]`, `[R2-M2]`).
+                actor.kill();
+            }
         }
     })
     .abort_handle();
@@ -1283,5 +1287,32 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), actor.wait_for_shutdown())
             .await
             .expect("ForwarderActor must shut down fail-closed when a supervised worker exits");
+
+        // Also verify weak self-reference hygiene: dropping the sole external `ActorRef` of a
+        // running multi-shard `ForwarderActor` closes its mailbox and terminates the actor cleanly
+        // without any strong self-reference cycle (`[R2-M1]`).
+        let (_shutdown_tx2, shutdown_rx2) = tokio::sync::watch::channel(false);
+        let env2 = Env::new(ts_keys::NodeState::generate(), shutdown_rx2, cfg(true, false));
+        let (fwd_up2, _from_fwd2) = OverlayToDataplane::for_test(DatapathActivity::new());
+        let (_to_fwd2, fwd_down2) = tokio::sync::mpsc::channel(16);
+        let actor2 = spawn_for_test_with_shards(
+            env2,
+            netstack::netcore::Config::default(),
+            fwd_up2,
+            fwd_down2,
+            vec!["127.0.0.0/8".parse().unwrap()],
+            4,
+        )
+        .await;
+        let weak2 = actor2.downgrade();
+        drop(actor2);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while weak2.upgrade().is_some() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            weak2.upgrade().is_none(),
+            "dropping external ActorRef must shut down ForwarderActor without self-reference leak"
+        );
     }
 }

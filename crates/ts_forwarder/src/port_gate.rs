@@ -171,10 +171,14 @@ struct PortBudgetState {
     /// Refcount (`>= 1`) of how many shards currently hold `(proto, port)` open for `src_key`.
     /// `active_by_src` / `active_udp_by_src` count distinct `(proto, port)` keys per `src_key` so
     /// multi-core sharding never shrinks a client's `256` TCP / `64` UDP distinct-port allowance,
-    /// while `active` / `active_udp` still enforce the hard global materialized-socket ceiling.
+    /// while `materialized_by_src` / `materialized_udp_by_src` cap a single source at `50%` of
+    /// `MAX_PORTS` / `MAX_UDP_PORTS` (`512` TCP / `128` UDP) so one multi-shard peer can never
+    /// exhaust the global listener pool and lock out other tailnet peers (`[R2-I1]`).
     src_port_refs: HashMap<(core::net::Ipv4Addr, Proto, u16), usize>,
     active_by_src: HashMap<core::net::Ipv4Addr, usize>,
     active_udp_by_src: HashMap<core::net::Ipv4Addr, usize>,
+    materialized_by_src: HashMap<core::net::Ipv4Addr, usize>,
+    materialized_udp_by_src: HashMap<core::net::Ipv4Addr, usize>,
 }
 
 impl PortBudgetState {
@@ -191,6 +195,8 @@ impl PortBudgetState {
             src_port_refs: HashMap::new(),
             active_by_src: HashMap::new(),
             active_udp_by_src: HashMap::new(),
+            materialized_by_src: HashMap::new(),
+            materialized_udp_by_src: HashMap::new(),
         }
     }
 
@@ -203,7 +209,43 @@ impl PortBudgetState {
         )
     }
 
+    fn per_src_materialized_caps(&self) -> (usize, usize) {
+        const MAX_MATERIALIZED_PORTS_PER_SRC: usize = 512;
+        const MAX_MATERIALIZED_UDP_PORTS_PER_SRC: usize = 128;
+        (
+            self.max_active.min(MAX_MATERIALIZED_PORTS_PER_SRC),
+            self.max_active_udp.min(MAX_MATERIALIZED_UDP_PORTS_PER_SRC),
+        )
+    }
+
+    fn within_materialized_src_cap(&self, proto: Proto, src_key: core::net::Ipv4Addr) -> bool {
+        let (mat_cap, udp_mat_cap) = self.per_src_materialized_caps();
+        if self
+            .materialized_by_src
+            .get(&src_key)
+            .copied()
+            .unwrap_or(0)
+            >= mat_cap
+        {
+            return false;
+        }
+        if proto == Proto::Udp
+            && self
+                .materialized_udp_by_src
+                .get(&src_key)
+                .copied()
+                .unwrap_or(0)
+                >= udp_mat_cap
+        {
+            return false;
+        }
+        true
+    }
+
     fn src_below_cap(&self, proto: Proto, src_key: core::net::Ipv4Addr) -> bool {
+        if !self.within_materialized_src_cap(proto, src_key) {
+            return false;
+        }
         let (per_src_cap, udp_per_src_cap) = self.per_src_caps();
         if self.active_by_src.get(&src_key).copied().unwrap_or(0) >= per_src_cap {
             return false;
@@ -217,6 +259,9 @@ impl PortBudgetState {
     }
 
     fn can_admit_src(&self, proto: Proto, port: u16, src_key: core::net::Ipv4Addr) -> bool {
+        if !self.within_materialized_src_cap(proto, src_key) {
+            return false;
+        }
         if self.src_port_refs.contains_key(&(src_key, proto, port)) {
             return true;
         }
@@ -224,6 +269,10 @@ impl PortBudgetState {
     }
 
     fn acquire_src(&mut self, proto: Proto, port: u16, src_key: core::net::Ipv4Addr) {
+        *self.materialized_by_src.entry(src_key).or_insert(0) += 1;
+        if proto == Proto::Udp {
+            *self.materialized_udp_by_src.entry(src_key).or_insert(0) += 1;
+        }
         let refs = self.src_port_refs.entry((src_key, proto, port)).or_insert(0);
         if *refs == 0 {
             *self.active_by_src.entry(src_key).or_insert(0) += 1;
@@ -235,17 +284,33 @@ impl PortBudgetState {
     }
 
     fn release_src(&mut self, proto: Proto, port: u16, src: core::net::Ipv4Addr) {
-        let became_zero = if let Some(refs) = self.src_port_refs.get_mut(&(src, proto, port)) {
+        let (had_ref, became_zero) = if let Some(refs) = self.src_port_refs.get_mut(&(src, proto, port)) {
             *refs = refs.saturating_sub(1);
             if *refs == 0 {
                 self.src_port_refs.remove(&(src, proto, port));
-                true
+                (true, true)
             } else {
-                false
+                (true, false)
             }
         } else {
-            false
+            (false, false)
         };
+        if had_ref {
+            if let Some(cnt) = self.materialized_by_src.get_mut(&src) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    self.materialized_by_src.remove(&src);
+                }
+            }
+            if proto == Proto::Udp
+                && let Some(cnt) = self.materialized_udp_by_src.get_mut(&src)
+            {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    self.materialized_udp_by_src.remove(&src);
+                }
+            }
+        }
         if became_zero {
             if let Some(cnt) = self.active_by_src.get_mut(&src) {
                 *cnt = cnt.saturating_sub(1);
@@ -1582,9 +1647,10 @@ mod tests {
             })
             .collect();
 
-        // One client (`100.64.0.1`) opens the SAME 64 UDP ports (`1..=64`) across ALL 4 shards
-        // (`256` materialized UDP shard-listeners == MAX_UDP_PORTS, `64` distinct ports for src).
-        for port in 1..=64u16 {
+        // One client (`100.64.0.1`) opens 64 distinct UDP ports (`1..=64`), fanning 16 hot ports
+        // (`1..=16`) across ALL 4 shards (`64` materialized slots) + 48 more distinct ports (`17..=64`)
+        // on 1 shard (`112` materialized slots <= `MAX_MATERIALIZED_UDP_PORTS_PER_SRC = 128`).
+        for port in 1..=16u16 {
             for (g, reqs, _ns) in &mut shards {
                 assert_eq!(
                     g.ingress(&udp(port)),
@@ -1595,13 +1661,50 @@ mod tests {
                 g.mark_open(r);
             }
         }
-        assert_eq!(budget.lock().active_udp, 256);
+        for port in 17..=64u16 {
+            let (g, reqs, _ns) = &mut shards[(port as usize) % 4];
+            assert_eq!(g.ingress(&udp(port)), Admit::Held);
+            let r = reqs.0.try_recv().unwrap();
+            g.mark_open(r);
+        }
+        assert_eq!(budget.lock().active_udp, 112);
         assert_eq!(
             budget.lock().active_udp_by_src.get(&core::net::Ipv4Addr::new(100, 64, 0, 1)),
-            Some(&64)
+            Some(&64),
+            "client retains full 64 distinct UDP ports despite 16 ports fanned across 4 shards"
         );
-        // 65th distinct UDP port (and 257th global UDP shard-listener) is rejected.
+        // 65th distinct UDP port for `100.64.0.1` is rejected by distinct-port cap (64).
         assert_eq!(shards[0].0.ingress(&udp(65)), Admit::Dropped);
+
+        // Fanning more already-owned ports across remaining shards stops strictly at `128`
+        // materialized UDP slots (`50%` of `MAX_UDP_PORTS = 256`, `[R2-I1]`), leaving >= 128 slots
+        // guaranteed available for other tailnet peers (`100.64.0.2`)!
+        for port in 17..=40u16 {
+            for (s_idx, (g, reqs, _ns)) in shards.iter_mut().enumerate() {
+                if s_idx == (port as usize) % 4 {
+                    continue;
+                }
+                if g.ingress(&udp(port)) == Admit::Held {
+                    let r = reqs.0.try_recv().unwrap();
+                    g.mark_open(r);
+                }
+            }
+        }
+        assert_eq!(
+            budget.lock().active_udp,
+            128,
+            "single peer must never materialize more than 128 / 256 global UDP listener slots"
+        );
+        assert_eq!(shards[0].0.ingress(&udp(45)), Admit::Dropped);
+
+        let mut peer_b_udp = udp(9999);
+        Ipv4Packet::new_unchecked(&mut peer_b_udp)
+            .set_src_addr(core::net::Ipv4Addr::new(100, 64, 0, 2));
+        assert_eq!(
+            shards[0].0.ingress(&peer_b_udp),
+            Admit::Held,
+            "second peer must never be starved out of the remaining 50% global UDP port budget"
+        );
 
         // Per-source held-byte sub-cap (`256 KiB` out of `1 MiB` global): one peer holding 256 KiB
         // across cold ports cannot starve a second peer (`100.64.0.2`).
