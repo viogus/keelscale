@@ -175,10 +175,10 @@ build_suite_binary() {
   json_out="$TMP_DIR/build-${s}.jsonl"
   if [ -n "$feats" ]; then
     CARGO_TARGET_DIR="$target_dir" cargo bench --locked --manifest-path "$tree/Cargo.toml" \
-      -p "$pkg" --features "$feats" --bench "$bname" --no-run --message-format=json >"$json_out"
+      -p "$pkg" --features "$feats" --bench "$bname" --no-run --message-format=json >"$json_out" || return 1
   else
     CARGO_TARGET_DIR="$target_dir" cargo bench --locked --manifest-path "$tree/Cargo.toml" \
-      -p "$pkg" --bench "$bname" --no-run --message-format=json >"$json_out"
+      -p "$pkg" --bench "$bname" --no-run --message-format=json >"$json_out" || return 1
   fi
   exe=$(python3 - "$bname" "$json_out" <<'PY'
 import json, sys
@@ -201,9 +201,9 @@ if not found:
     sys.exit(1)
 print(found)
 PY
-  )
-  cp -f "$exe" "$out_bin"
-  chmod +x "$out_bin"
+  ) || return 1
+  cp -f "$exe" "$out_bin" || return 1
+  chmod +x "$out_bin" || return 1
 }
 
 if [ "${KEEL_BENCH_SKIP_COMPILE:-0}" != "1" ]; then

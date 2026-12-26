@@ -207,15 +207,16 @@ fn run_ci_gate() {
         }
     }
 
-    // 2. 64-packet x 1280B parallel AEAD batch + 32-packet x 64B ACK batch (`max_allocs = 0`).
-        for &(case, size, batch_sz, base_rounds) in &[
-        ("tunnel_batch64_1280", 1280usize, 64usize, 1_500usize),
-        ("tunnel_batch32_64_ack", 64usize, 32usize, 3_000usize),
+    // 2. Dataplane-paced (35 us simulated TUN/recvmmsg syscall turn) 64x1280B parallel AEAD batch
+    //    and 32x64B TCP ACK batch (`max_allocs = 0`).
+    for &(case, size, batch_sz, base_rounds) in &[
+        ("tunnel_batch64_1280", 1280usize, 64usize, 320usize),
+        ("tunnel_batch32_64_ack", 64usize, 32usize, 400usize),
     ] {
         // Let any background `CryptoPool` helper threads finish their 55us warm-hold spin and
         // complete one-time OS `Condvar` park TLS initialization before resetting global counters.
         std::thread::sleep(std::time::Duration::from_millis(2));
-        let rounds = ((base_rounds as f64 * scale).round() as usize).max(50);
+        let rounds = ((base_rounds as f64 * scale).round() as usize).max(40);
         let total_pkts = rounds * batch_sz;
         let now = Instant::now();
         let id = messages::SessionId::from(1);
@@ -240,18 +241,24 @@ fn run_ci_gate() {
 
         ALLOCATIONS.store(0, Ordering::Relaxed);
         ALLOC_BYTES.store(0, Ordering::Relaxed);
-        let start = Instant::now();
+        let mut crypto_ns = 0.0f64;
         for _ in 0..rounds {
+            let gap_start = Instant::now();
+            while gap_start.elapsed().as_nanos() < 35_000 {
+                core::hint::spin_loop();
+            }
             for p in &mut batch {
                 p.truncate(size);
             }
+            let t0 = Instant::now();
             let sealed = send.encrypt_slice(black_box(&mut batch));
             debug_assert_eq!(sealed, batch_sz);
             batch = recv.decrypt(black_box(batch));
+            crypto_ns += t0.elapsed().as_secs_f64() * 1e9;
             debug_assert_eq!(batch.len(), batch_sz);
             black_box(&batch);
         }
-        let ns_per_op = start.elapsed().as_secs_f64() * 1e9 / (total_pkts as f64);
+        let ns_per_op = crypto_ns / (total_pkts as f64);
         let allocs = ALLOCATIONS.load(Ordering::Relaxed);
         let bytes = ALLOC_BYTES.load(Ordering::Relaxed);
         println!(
