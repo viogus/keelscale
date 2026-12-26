@@ -70,6 +70,8 @@ struct FutureEvent<E> {
 ///
 /// The scheduler does not dispatch events itself, rather it provides the facilities needed for the
 /// caller to efficiently dispatch events in as few wakeups as possible.
+static NEXT_SCHEDULER_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug)]
 pub struct Scheduler<E> {
     // Currently scheduled timers, sorted by descending start of their time range.
@@ -81,6 +83,7 @@ pub struct Scheduler<E> {
     // temporary Arc upgrades taken strictly while holding `events` mutex. Acquiring `events`
     // before upgrading `Weak` ensures `dispatch` / `reschedule` never observe a concurrent
     // external strong reference.
+    instance_id: u64,
     events: Arc<Mutex<Vec<Arc<FutureEvent<E>>>>>,
     generation: Arc<AtomicU64>,
 }
@@ -92,6 +95,7 @@ fn lock_events<E>(m: &Mutex<Vec<Arc<FutureEvent<E>>>>) -> MutexGuard<'_, Vec<Arc
 impl<E> Default for Scheduler<E> {
     fn default() -> Self {
         Self {
+            instance_id: NEXT_SCHEDULER_ID.fetch_add(1, Ordering::Relaxed),
             events: Default::default(),
             generation: Arc::new(AtomicU64::new(1)),
         }
@@ -99,6 +103,13 @@ impl<E> Default for Scheduler<E> {
 }
 
 impl<E> Scheduler<E> {
+    /// Unique `(instance_id, generation)` pair identifying both this [`Scheduler`] instance and
+    /// its current timer-mutation count so replacing an inner scheduler never collides.
+    #[inline]
+    pub fn tag(&self) -> (u64, u64) {
+        (self.instance_id, self.generation())
+    }
+
     /// Monotonic counter incremented whenever scheduled events are added, cancelled, rescheduled,
     /// cleared, or dispatched, enabling lock-free change checks by outer schedulers.
     #[inline]

@@ -2453,6 +2453,12 @@ impl Endpoint {
         self.state.scheduler.generation()
     }
 
+    /// Unique `(instance_id, generation)` pair of the internal WireGuard timer [`Scheduler`].
+    #[inline]
+    pub fn scheduler_tag(&self) -> (u64, u64) {
+        self.state.scheduler.tag()
+    }
+
     /// Returns the next time range in which [`Endpoint::dispatch_events`] should next be called to
     /// dispatch events.
     ///

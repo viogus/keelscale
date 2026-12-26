@@ -244,10 +244,6 @@ impl TcpStream {
             return core::task::Poll::Ready(Ok(n));
         }
 
-        if buf.is_empty() && self.write_op.is_none() {
-            return core::task::Poll::Ready(Ok(0));
-        }
-
         let handle = self.handle;
         let cap = buf.len();
 

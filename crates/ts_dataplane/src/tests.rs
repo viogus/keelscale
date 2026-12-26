@@ -4117,3 +4117,63 @@ fn post_d1d7da5_responder_handshake_response_duplicates_to_fallback_underlay() {
         "fallback DERP underlay must receive duplicated handshake response"
     );
 }
+
+#[test]
+fn replacing_wireguard_endpoint_with_matching_generation_still_syncs_timers() {
+    let a_key = NodeKeyPair::new();
+    let b_key = NodeKeyPair::new();
+    let c_key = NodeKeyPair::new();
+    let b_pub = b_key.public;
+    let c_pub = c_key.public;
+    let wg_peer_1 = ts_tunnel::PeerId(1);
+    let wg_peer_2 = ts_tunnel::PeerId(2);
+
+    let mut dp = DataPlane::new(a_key);
+    // 1 (init) + 1 (schedule HandshakeTimeout) + 1 (cancel on remove_peer) => gen == 3, 0 timers.
+    dp.wireguard.upsert_peer(
+        wg_peer_1,
+        ts_tunnel::PeerConfig {
+            key: b_pub,
+            psk: [0u8; 32].into(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    drop(
+        dp.wireguard
+            .send([(wg_peer_1, vec![PacketMut::from(&b"one"[..])])]),
+    );
+    dp.wireguard.remove_peer(wg_peer_1);
+    drop(dp.process_outbound(Vec::new()));
+    assert!(dp.next_event().is_none());
+    let cached_gen = dp.wireguard.scheduler_generation();
+
+    // 1 (init) + 1 (peer 1 HandshakeTimeout) + 1 (peer 2 HandshakeTimeout) => gen == 3, 2 live timers.
+    let mut replacement = Endpoint::new(NodeKeyPair::new());
+    replacement.upsert_peer(
+        wg_peer_1,
+        ts_tunnel::PeerConfig {
+            key: b_pub,
+            psk: [0u8; 32].into(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    replacement.upsert_peer(
+        wg_peer_2,
+        ts_tunnel::PeerConfig {
+            key: c_pub,
+            psk: [0u8; 32].into(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    drop(replacement.send([(wg_peer_1, vec![PacketMut::from(&b"p1"[..])])]));
+    drop(replacement.send([(wg_peer_2, vec![PacketMut::from(&b"p2"[..])])]));
+    assert_eq!(replacement.scheduler_generation(), cached_gen);
+    assert!(replacement.next_event().is_some());
+
+    dp.wireguard = replacement;
+    drop(dp.process_outbound(Vec::new()));
+    assert!(
+        dp.next_event().is_some(),
+        "replacing dp.wireguard must resync wg_next even when numeric scheduler generation collides"
+    );
+}

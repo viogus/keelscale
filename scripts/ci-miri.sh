@@ -48,11 +48,12 @@ run() {
     return
   fi
   # Non-zero exit: tolerate only the documented singleton-thread message, and only if every test
-  # that ran passed (a "test result: ok" line is present and no "test result: FAILED").
+  # that ran passed (a "test result: ok" line is present and no "test result: FAILED") and no
+  # `^error` lines appear other than Miri's singleton-thread message and Cargo's abort/rerun lines.
   if grep -q 'test result: ok' "$OUT" \
      && ! grep -q 'test result: FAILED' "$OUT" \
      && grep -q 'the main thread terminated without waiting for all remaining threads' "$OUT" \
-     && [ "$(grep -c '^error' "$OUT")" -le 2 ]; then
+     && ! grep '^error' "$OUT" | grep -vE '^error: (the main thread terminated without waiting for all remaining threads|aborting due to 1 previous error|test failed, to rerun pass )' >/dev/null; then
     echo "NOTE: $label: tolerated Miri's known singleton-thread exit message (all tests passed)." >&2
     return
   fi

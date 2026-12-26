@@ -1809,9 +1809,9 @@ pub struct DataPlane {
     /// Scheduled range for `wg_next`, avoiding per-batch `Scheduler::add` + `Handle::cancel`
     /// churn when WireGuard's next-event deadline has not changed.
     wg_next_range: Option<ts_tunnel::scheduler::TimeRange>,
-    /// Last observed `self.wireguard.scheduler_generation()`, skipping `endpoint.scheduler`
-    /// mutex acquisition when no WireGuard timer changed.
-    wg_sched_gen: Option<u64>,
+    /// Last observed `self.wireguard.scheduler_tag()`, skipping `endpoint.scheduler`
+    /// mutex acquisition when neither the `Endpoint` instance nor any WireGuard timer changed.
+    wg_sched_tag: Option<(u64, u64)>,
 
     /// Optional debug packet-capture hook (Go `tstun.Wrapper` capture hook). `None` (the default)
     /// means no capture and zero datapath overhead. Installed/cleared at runtime by the dataplane
@@ -1881,7 +1881,7 @@ impl DataPlane {
             packet_filter: Arc::new(ts_packetfilter::DropAllFilter),
             wg_next: None,
             wg_next_range: None,
-            wg_sched_gen: None,
+            wg_sched_tag: None,
             capture: None,
             flows: flowtrack::FlowCache::default(),
             disco_advertisement: None,
@@ -1906,10 +1906,17 @@ impl DataPlane {
     pub fn set_node_key(&mut self, my_key: NodeKeyPair) -> bool {
         let changed = self.wireguard.set_node_key(my_key);
         if changed {
-            self.wg_sched_gen = None;
+            self.wg_sched_tag = None;
             self.sync_wg_next_event();
         }
         changed
+    }
+
+    /// Synchronize the outer [`DataPlane::events`] scheduler with `self.wireguard.next_event()`
+    /// after direct mutations to [`DataPlane::wireguard`].
+    #[inline]
+    pub fn sync_wireguard_timers(&mut self) {
+        self.sync_wg_next_event();
     }
 
     fn filter_and_track_outbound(&mut self, packets: &mut Vec<PacketMut>) {
@@ -2103,13 +2110,13 @@ impl DataPlane {
     /// churn when no WireGuard timer has mutated.
     #[inline]
     fn sync_wg_next_event(&mut self) {
-        let cur_gen = self.wireguard.scheduler_generation();
-        if self.wg_sched_gen == Some(cur_gen)
+        let cur_tag = self.wireguard.scheduler_tag();
+        if self.wg_sched_tag == Some(cur_tag)
             && self.wg_next.as_ref().is_none_or(Handle::is_pending)
         {
             return;
         }
-        self.wg_sched_gen = Some(cur_gen);
+        self.wg_sched_tag = Some(cur_tag);
         if let Some(next) = self.wireguard.next_event() {
             if self.wg_next.as_ref().is_some_and(Handle::is_pending)
                 && self.wg_next_range == Some(next)
@@ -2506,7 +2513,7 @@ impl DataPlane {
                 Subsystem::Wireguard => {
                     self.wg_next = None;
                     self.wg_next_range = None;
-                    self.wg_sched_gen = None;
+                    self.wg_sched_tag = None;
                     let res = self.wireguard.dispatch_events(now);
                     to_peers.extend(
                         res.to_peers

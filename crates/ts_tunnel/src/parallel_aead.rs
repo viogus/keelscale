@@ -42,6 +42,7 @@ const COLD_SINGLE_BURST_MIN_WORK: usize = 14 * 1024;
 
 /// Inter-batch window within which two consecutive medium bursts (`>= STREAM_PARALLEL_MIN_WORK`)
 /// indicate an active stream worth waking a sleeping helper thread.
+#[cfg_attr(miri, allow(dead_code))]
 const STREAM_STREAK_WINDOW_NS: u64 = 200_000;
 
 /// Maximum total execution lanes (1 caller + up to 3 helper threads). Keeps thread count/RSS lean
@@ -53,9 +54,11 @@ const WORKER_STACK_BYTES: usize = 256 * 1024;
 /// total CPU under sustained load; 256 still absorbs wake-up latency but parks promptly once a
 /// helper is slow or preempted, cutting crypto-path CPU by ~6-8% in 4-vCPU forwarding tests.
 const CALLER_SPIN_ITERS: u32 = 256;
+#[cfg_attr(miri, allow(dead_code))]
 const WORKER_SPIN_CHUNK: u32 = 64;
 /// Time window a woken worker stays warm to bridge consecutive `recvmmsg`/`sendmmsg` dataplane
 /// turns (~25-45 us) during active bulk transfers before parking to 0% idle CPU.
+#[cfg_attr(miri, allow(dead_code))]
 const WORKER_WARM_HOLD: Duration = Duration::from_micros(55);
 
 #[derive(Clone, Copy)]
@@ -312,6 +315,7 @@ impl Drop for DispatchGuard<'_> {
     }
 }
 
+#[cfg_attr(miri, allow(dead_code))]
 pub(crate) struct CryptoPool {
     threads: usize,
     dispatch_busy: AtomicBool,

@@ -581,7 +581,9 @@ static PACKET_VEC_POOL_NON_EMPTY: AtomicBool = AtomicBool::new(false);
 /// Acquire an empty `Vec<PacketMut>` with at least `capacity` slots, reusing a pooled allocation
 /// when available.
 pub fn acquire_packet_vec(capacity: usize) -> Vec<PacketMut> {
-    let capacity = capacity.min(MAX_POOLED_PACKET_VEC_CAPACITY);
+    if capacity > MAX_POOLED_PACKET_VEC_CAPACITY {
+        return Vec::with_capacity(capacity);
+    }
     let (popped, expired) = {
         let mut pool = PACKET_VEC_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -846,5 +848,38 @@ mod tests {
             .bufs
             .clear();
         SMALL_POOL_NON_EMPTY.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn oversized_acquire_packet_vec_returns_requested_capacity_without_evicting_pooled_vec() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut pool = PACKET_VEC_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.bufs.clear();
+            pool.bufs.push((Vec::with_capacity(64), Instant::now()));
+            PACKET_VEC_POOL_NON_EMPTY.store(true, Ordering::Relaxed);
+        }
+
+        let oversized = acquire_packet_vec(MAX_POOLED_PACKET_VEC_CAPACITY + 88);
+        assert!(
+            oversized.capacity() >= MAX_POOLED_PACKET_VEC_CAPACITY + 88,
+            "acquire_packet_vec(600) must satisfy its >= capacity contract (got {})",
+            oversized.capacity()
+        );
+
+        let preserved = acquire_packet_vec(32);
+        assert_eq!(
+            preserved.capacity(),
+            64,
+            "oversized acquire_packet_vec must leave the 64-slot pooled Vec intact"
+        );
+        recycle_packet_vec(preserved);
+
+        PACKET_VEC_POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bufs
+            .clear();
+        PACKET_VEC_POOL_NON_EMPTY.store(false, Ordering::Relaxed);
     }
 }

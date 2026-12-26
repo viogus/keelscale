@@ -598,7 +598,8 @@ impl DataPlane {
         if let Some(cached) = decode_next_event(self.cached_next_event_ns.load(Ordering::Acquire)) {
             return cached;
         }
-        let state = self.core_state.lock().await;
+        let mut state = self.core_state.lock().await;
+        state.sync.sync_wireguard_timers();
         let next = state.sync.next_event();
         self.cached_next_event_ns
             .store(encode_next_event(next), Ordering::Release);
@@ -896,7 +897,10 @@ impl DataPlane {
                 let EventResult { to_peers } = core.sync.process_events();
                 (FastUnderlayOut::Many(to_peers), FastOverlayIn::Empty)
             }
-            SelectResult::TransportsChanged => (FastUnderlayOut::Empty, FastOverlayIn::Empty),
+            SelectResult::TransportsChanged => {
+                core.sync.sync_wireguard_timers();
+                (FastUnderlayOut::Empty, FastOverlayIn::Empty)
+            }
         };
 
         write_fast_to_underlay(&core, to_peers);
@@ -961,13 +965,14 @@ impl DataPlane {
         }
         impl Drop for InnerGuard<'_> {
             fn drop(&mut self) {
+                self.guard.sync_wireguard_timers();
                 self.notify.notify_one();
             }
         }
 
         let core = self.core_state.lock().await;
         // Caller may mutate timers/peers through `&mut DataPlane`, so invalidate the lock-free
-        // next-event cache while `core_state` is held and wake a sleeping `step()` on drop (`[M-22]`).
+        // next-event cache while `core_state` is held and resync/wake `step()` on drop (`[M-22]`).
         self.cached_next_event_ns
             .store(NEXT_EVENT_INVALID, Ordering::Release);
         InnerGuard {
@@ -1553,6 +1558,45 @@ mod tests {
         assert!(
             after_second,
             "must flip back to authenticated after serving unauthenticated batch"
+        );
+    }
+
+    #[tokio::test]
+    async fn inner_guard_drop_syncs_new_wireguard_timer_into_next_event() {
+        let a_key = NodeKeyPair::new();
+        let b_key = NodeKeyPair::new();
+        let b_pub = b_key.public;
+        let wg_peer = ts_tunnel::PeerId(7);
+
+        let dp = DataPlane::new(a_key);
+        assert!(dp.read_next_event().await.is_none());
+
+        {
+            let mut inner = dp.inner().await;
+            inner.wireguard.upsert_peer(
+                wg_peer,
+                ts_tunnel::PeerConfig {
+                    key: b_pub,
+                    psk: [0u8; 32].into(),
+                    persistent_keepalive_interval: None,
+                },
+            );
+            // Direct mutation on `inner.wireguard` schedules a ~5s HandshakeTimeout inside
+            // `Endpoint`'s scheduler without running `process_outbound`.
+            drop(
+                inner
+                    .wireguard
+                    .send([(wg_peer, vec![PacketMut::from(&b"probe"[..])])]),
+            );
+            assert!(inner.wireguard.next_event().is_some());
+        }
+
+        // After `InnerGuard` drops, `read_next_event` (and `step()` on `TransportsChanged`) must
+        // immediately observe the newly scheduled WireGuard timer rather than `None`.
+        let next = dp.read_next_event().await;
+        assert!(
+            next.is_some(),
+            "InnerGuard drop must synchronize outer DataPlane wg_next with inner.wireguard timers"
         );
     }
 }
