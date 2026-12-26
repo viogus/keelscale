@@ -262,7 +262,8 @@ run_one_side() {
     fi
     [ "$rc" -eq 0 ] || return "$rc"
   else
-    bin_path="$TMP_DIR/bin/$side/$suite"
+    bin_root="${KEEL_BENCH_PREBUILT_BIN_DIR:-$TMP_DIR/bin}"
+    bin_path="$bin_root/$side/$suite"
     if [ ! -x "$bin_path" ]; then
       if [ "$side" = "base" ]; then
         return 42
@@ -270,11 +271,9 @@ run_one_side() {
       echo "ERROR: missing staged HEAD benchmark binary $bin_path" >&2
       return 1
     fi
-    if [ "$side" = "base" ]; then
-      KEEL_BENCH_SKIP_ALLOC_ASSERT=1 "$bin_path" --ci-gate >"$TMP_DIR/one.out"
-    else
-      "$bin_path" --ci-gate >"$TMP_DIR/one.out"
-    fi
+    # Defer hard allocation failure exit to `analyze_metrics` so all suites finish and the
+    # complete `ALLOC_FAIL` Markdown table is written to `--summary-out` / `$GITHUB_STEP_SUMMARY`.
+    KEEL_BENCH_SKIP_ALLOC_ASSERT=1 "$bin_path" --ci-gate >"$TMP_DIR/one.out"
   fi
   awk -v side="$side" -v suite="$suite" -v round="$round" -v pass="$pass" \
     '/^BENCH_METRIC / { print "SIDE=" side " SUITE=" suite " ROUND=" round " PASS=" pass " " $0 }' \
@@ -381,32 +380,40 @@ for c in case_order:
     use_pass = "confirm" if (c in records["confirm"] and records["confirm"][c]["head"]) else "initial"
     head_list = sorted(records[use_pass][c]["head"], key=lambda x: x["round"])
     base_list = sorted(records[use_pass][c]["base"], key=lambda x: x["round"])
-    # Also inspect initial pass for alloc violation so confirm cannot hide an initial alloc spike.
+    # Evaluate each pass's records against that pass's own `max_allocs` so scale-dependent ceilings
+    # (and initial-pass zero-alloc spikes) are checked accurately across initial + confirm passes.
     all_head = records["initial"][c]["head"] + records["confirm"][c]["head"]
     max_allocs_cfg = head_list[0]["max_allocs"]
-    head_allocs = max(x["allocs"] for x in all_head)
+    head_allocs_max = max(x["allocs"] for x in head_list)
+    head_med_allocs = int(round(statistics.median(x["allocs"] for x in head_list)))
     head_med_ns = statistics.median(x["ns"] for x in head_list)
 
-    alloc_bad = False
-    if max_allocs_cfg >= 0 and head_allocs > max_allocs_cfg:
-        alloc_bad = True
+    violating = [x for x in all_head if x["max_allocs"] >= 0 and x["allocs"] > x["max_allocs"]]
+    hard_alloc_bad = bool(violating)
+    disp_head_allocs = violating[0]["allocs"] if violating else (head_allocs_max if max_allocs_cfg == 0 else head_med_allocs)
+    disp_max_allocs = violating[0]["max_allocs"] if violating else max_allocs_cfg
 
     if mode == "smoke" or not base_list:
         base_ns_str = "—"
         delta_str = "—"
         base_alloc_str = "—"
-        if alloc_bad:
-            status = f"ALLOC_FAIL ({head_allocs} > {max_allocs_cfg})"
+        if hard_alloc_bad:
+            status = f"ALLOC_FAIL ({disp_head_allocs} > {disp_max_allocs})"
             failed = True
         elif mode == "smoke":
             status = "PASS (smoke)"
         else:
             status = "NEW (smoke-checked)"
     else:
-        base_allocs = min(x["allocs"] for x in base_list)
+        base_allocs_min = min(x["allocs"] for x in base_list)
+        base_med_allocs = int(round(statistics.median(x["allocs"] for x in base_list)))
         base_med_ns = statistics.median(x["ns"] for x in base_list)
-        if max_allocs_cfg < 0 and base_allocs == 0 and head_allocs > 0:
-            alloc_bad = True
+        if base_allocs_min == 0 and head_allocs_max > 0:
+            hard_alloc_bad = True
+            disp_head_allocs = head_allocs_max
+
+        alloc_limit = int(base_med_allocs * 1.10) + 2
+        rel_alloc_bad = base_med_allocs > 0 and head_med_allocs > alloc_limit
 
         # Pair by round index for interleaved cancellation of drift.
         base_by_r = {x["round"]: x["ns"] for x in base_list}
@@ -415,23 +422,26 @@ for c in case_order:
         delta_pct = (med_ratio - 1.0) * 100.0
         base_ns_str = f"{base_med_ns:.2f}"
         delta_str = f"{delta_pct:+.1f}%"
-        base_alloc_str = str(base_allocs)
+        base_alloc_str = str(base_med_allocs)
 
-        if alloc_bad:
-            status = f"ALLOC_FAIL (base={base_allocs}, head={head_allocs}, max={max_allocs_cfg})"
+        if hard_alloc_bad:
+            status = f"ALLOC_FAIL (base={base_med_allocs}, head={disp_head_allocs}, max={disp_max_allocs})"
             failed = True
-        elif med_ratio > threshold_ratio:
+        elif rel_alloc_bad or med_ratio > threshold_ratio:
             if stage == "initial":
                 if suite and suite not in confirm_suites:
                     confirm_suites.append(suite)
-                status = f"RETRY (>{max_reg_pct:.0f}%)"
+                status = "RETRY (allocs)" if rel_alloc_bad else f"RETRY (>{max_reg_pct:.0f}%)"
+            elif rel_alloc_bad:
+                status = f"ALLOC_FAIL (base={base_med_allocs}, head={head_med_allocs}, limit={alloc_limit})"
+                failed = True
             else:
                 status = f"REGRESSED ({delta_pct:+.1f}% > +{max_reg_pct:.0f}%)"
                 failed = True
         else:
             status = "PASS (confirmed)" if use_pass == "confirm" else "PASS"
 
-    rows.append((c, base_ns_str, f"{head_med_ns:.2f}", delta_str, base_alloc_str, str(head_allocs), status))
+    rows.append((c, base_ns_str, f"{head_med_ns:.2f}", delta_str, base_alloc_str, str(disp_head_allocs), status))
 
 if stage == "initial" and confirm_suites and not failed:
     print("CONFIRM_SUITES=" + " ".join(confirm_suites))

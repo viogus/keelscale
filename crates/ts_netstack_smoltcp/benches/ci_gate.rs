@@ -51,6 +51,7 @@ async fn main() -> common::Result<()> {
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or(1.0)
         .max(0.05);
+    let check_alloc = std::env::var_os("KEEL_BENCH_SKIP_ALLOC_ASSERT").is_none();
 
     let (ch1, ch2) = common::spawn_piped_netstacks(
         netcore::Config {
@@ -92,9 +93,18 @@ async fn main() -> common::Result<()> {
         let ns_per_op = start.elapsed().as_secs_f64() * 1e9 / (ops as f64);
         let allocs = ALLOCATIONS.load(Ordering::Relaxed);
         let bytes = ALLOC_BYTES.load(Ordering::Relaxed);
+        // Lock-free `ReplyPool` keeps steady-state UDP ping-pong at ~7 allocs/op (vs ~18 allocs/op
+        // pre-`ReplyPool`). Enforce <= 10 allocs/op hard ceiling plus relative A/B comparison.
+        let max_allocs = (ops * 10) as isize;
         println!(
-            "BENCH_METRIC case=netstack_udp_roundtrip ns_per_op={ns_per_op:.2} ops={ops} allocs={allocs} alloc_bytes={bytes} max_allocs=-1"
+            "BENCH_METRIC case=netstack_udp_roundtrip ns_per_op={ns_per_op:.2} ops={ops} allocs={allocs} alloc_bytes={bytes} max_allocs={max_allocs}"
         );
+        if check_alloc {
+            assert!(
+                allocs <= max_allocs as usize,
+                "netstack_udp_roundtrip exceeded steady-state ReplyPool allocation ceiling: {allocs} > {max_allocs} ({bytes} bytes)"
+            );
+        }
     }
 
     // 2. Steady-state TCP 64 KiB stream transfer over piped dual netstacks.

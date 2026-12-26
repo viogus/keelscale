@@ -154,4 +154,68 @@ fi
 grep -q 'ALLOC_FAIL' "$TMP/c5b.md"
 echo "ok: Case 5 missing BASE suite marks NEW while enforcing HEAD max_allocs"
 
+# --- Case 6: Non-zero-alloc (max_allocs=-1) >10%+2 regression fails even when latency is flat ---
+cat >"$HOOK" <<'EOF'
+#!/bin/sh
+side=$1; suite=$2
+if [ "$suite" = "control" ] && [ "$side" = "base" ]; then
+  echo "BENCH_METRIC case=control_netmap_100_peers ns_per_op=200.00 ops=250 allocs=1000 alloc_bytes=64000 max_allocs=-1"
+elif [ "$suite" = "control" ]; then
+  echo "BENCH_METRIC case=control_netmap_100_peers ns_per_op=198.00 ops=250 allocs=1250 alloc_bytes=80000 max_allocs=-1"
+else
+  echo "BENCH_METRIC case=${suite}_case ns_per_op=50.00 ops=500 allocs=0 alloc_bytes=0 max_allocs=0"
+fi
+EOF
+chmod +x "$HOOK"
+
+if KEEL_BENCH_SKIP_COMPILE=1 KEEL_BENCH_FAKE_BASE=1 KEEL_BENCH_RUNNER_HOOK="$HOOK" \
+  sh "$CI_BENCH" --base FAKE_BASE --rounds 5 --summary-out "$TMP/c6.md" >/dev/null 2>&1; then
+  echo "FAIL: Case 6 max_allocs=-1 allocation regression unexpectedly exited 0" >&2
+  exit 1
+fi
+grep -q 'ALLOC_FAIL' "$TMP/c6.md"
+if grep -q 'netstack_udp_roundtrip.*max_allocs=-1' "$REPO_ROOT/crates/ts_netstack_smoltcp/benches/ci_gate.rs"; then
+  echo "FAIL: Case 6b netstack_udp_roundtrip still uses unbounded max_allocs=-1" >&2
+  exit 1
+fi
+echo "ok: Case 6 max_allocs=-1 relative allocation regression and netstack_udp_roundtrip ceiling enforced"
+
+# --- Case 7: Staged real HEAD binary with in-binary assert still produces ALLOC_FAIL summary ---
+STAGE_DIR="$TMP/staged-bins"
+mkdir -p "$STAGE_DIR/head" "$STAGE_DIR/base"
+for s in packetfilter tunnel dataplane transport netstack control; do
+  cat >"$STAGE_DIR/base/$s" <<EOF
+#!/bin/sh
+[ "\${KEEL_BENCH_SKIP_ALLOC_ASSERT:-}" = "1" ] || exit 101
+echo "BENCH_METRIC case=${s}_case ns_per_op=50.00 ops=500 allocs=0 alloc_bytes=0 max_allocs=0"
+EOF
+  if [ "$s" = "tunnel" ]; then
+    cat >"$STAGE_DIR/head/$s" <<EOF
+#!/bin/sh
+# Simulate real compiled ci_gate binary panicking (exit 101) unless KEEL_BENCH_SKIP_ALLOC_ASSERT=1.
+[ "\${KEEL_BENCH_SKIP_ALLOC_ASSERT:-}" = "1" ] || { echo "thread 'main' panicked: allocs > 0" >&2; exit 101; }
+echo "BENCH_METRIC case=tunnel_case ns_per_op=45.00 ops=500 allocs=4 alloc_bytes=256 max_allocs=0"
+EOF
+  else
+    cp "$STAGE_DIR/base/$s" "$STAGE_DIR/head/$s"
+  fi
+  chmod +x "$STAGE_DIR/base/$s" "$STAGE_DIR/head/$s"
+done
+
+rc=0
+KEEL_BENCH_SKIP_COMPILE=1 KEEL_BENCH_FAKE_BASE=1 KEEL_BENCH_PREBUILT_BIN_DIR="$STAGE_DIR" \
+  sh "$CI_BENCH" --smoke --summary-out "$TMP/c7.md" >/dev/null 2>&1 || rc=$?
+if [ "$rc" -ne 1 ] || [ ! -s "$TMP/c7.md" ] || ! grep -q 'ALLOC_FAIL' "$TMP/c7.md"; then
+  echo "FAIL: Case 7 real HEAD alloc violation did not produce ALLOC_FAIL summary (rc=$rc)" >&2
+  exit 1
+fi
+echo "ok: Case 7 staged HEAD binary alloc violation writes complete ALLOC_FAIL summary"
+
+# --- Case 8: CI workflow does not shallow fetch-depth:0 checkout with --depth=50 ---
+if grep -q -- '--depth=50' "$REPO_ROOT/.github/workflows/ci.yml"; then
+  echo "FAIL: Case 8 ci.yml still uses --depth=50 after fetch-depth: 0" >&2
+  exit 1
+fi
+echo "ok: Case 8 ci.yml preserves unshallow checkout history on PR benchmark runs"
+
 echo "PASS: ci-bench regression gate tests"

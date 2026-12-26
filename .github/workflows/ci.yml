@@ -680,7 +680,9 @@ jobs:
           if echo "${GITHUB_REF:-}" | grep -q '^refs/tags/v'; then
             sh scripts/ci-bench.sh --smoke
           elif [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -n "${BASE_REF:-}" ]; then
-            git fetch --no-tags --depth=50 origin "${BASE_REF}:refs/remotes/origin/${BASE_REF}" || true
+            if ! git rev-parse --verify --quiet "origin/${BASE_REF}" >/dev/null; then
+              git fetch --no-tags origin "${BASE_REF}:refs/remotes/origin/${BASE_REF}" || true
+            fi
             sh scripts/ci-bench.sh --base "origin/${BASE_REF}" --rounds 7 --max-regression-pct 15
           elif git rev-parse --verify --quiet HEAD~1 >/dev/null; then
             sh scripts/ci-bench.sh --base HEAD~1 --rounds 7 --max-regression-pct 15
