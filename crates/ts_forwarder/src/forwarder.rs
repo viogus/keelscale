@@ -1,17 +1,151 @@
-//! The forwarder orchestrator: owns the listener/bind tasks and route state.
+//! The forwarder orchestrator: owns the listener/bind tasks, shared quotas, and route state.
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, Weak},
+};
 
+use tokio::sync::Semaphore;
 use ts_netstack_smoltcp::{WakingPipeSender, netcore::Channel};
 
 use crate::{
-    all_port::{run_gated_all_ports, run_tcp_all_ports, run_udp_all_ports},
+    all_port::{
+        MAX_GLOBAL_TCP_SPLICES, MAX_GLOBAL_UDP_FLOWS, MAX_PORTS, run_gated_all_ports,
+        run_tcp_all_ports, run_udp_all_ports,
+    },
     class::RouteTable,
     dialer::RealDialer,
-    port_gate::{OpenRequests, PortGate},
-    tcp::run_tcp_port,
-    udp::run_udp_port,
+    port_gate::{MAX_FLOWS_PER_SRC, OpenRequests, PerSrcFlowLimiter, PortGate, SharedPortBudget},
+    tcp::{MAX_INFLIGHT_SPLICES, run_tcp_port},
+    udp::{MAX_PENDING_BYTES_PER_PORT, MAX_PENDING_DIALS, MAX_UDP_FLOWS, UdpPortQuota, run_udp_port},
 };
+
+struct QuotasInner {
+    global_tcp_splices: Arc<Semaphore>,
+    global_udp_flows: Arc<Semaphore>,
+    per_src_flows: Arc<PerSrcFlowLimiter>,
+    port_budget: SharedPortBudget,
+    per_port_tcp_limit: usize,
+    per_port_udp_limit: usize,
+    tcp_ports: Mutex<HashMap<u16, Weak<Semaphore>>>,
+    udp_ports: Mutex<HashMap<u16, Weak<UdpPortQuota>>>,
+}
+
+/// Process-wide DoS and resource budgets shared across sharded [`Forwarder`] workers so running
+/// `N` multi-core `smoltcp` shards never multiplies flow, port, or memory limits by `N`.
+#[derive(Clone)]
+pub struct SharedForwarderQuotas {
+    inner: Arc<QuotasInner>,
+}
+
+impl Default for SharedForwarderQuotas {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedForwarderQuotas {
+    /// Construct a shared quota set with the standard process-wide forwarding ceilings.
+    pub fn new() -> Self {
+        Self::with_limits(
+            MAX_GLOBAL_TCP_SPLICES,
+            MAX_GLOBAL_UDP_FLOWS,
+            MAX_INFLIGHT_SPLICES,
+            MAX_UDP_FLOWS,
+            MAX_FLOWS_PER_SRC,
+            MAX_PORTS,
+        )
+    }
+
+    pub(crate) fn with_limits(
+        global_tcp: usize,
+        global_udp: usize,
+        per_port_tcp: usize,
+        per_port_udp: usize,
+        per_src_flows: usize,
+        max_active_ports: usize,
+    ) -> Self {
+        Self {
+            inner: Arc::new(QuotasInner {
+                global_tcp_splices: Arc::new(Semaphore::new(global_tcp)),
+                global_udp_flows: Arc::new(Semaphore::new(global_udp)),
+                per_src_flows: Arc::new(PerSrcFlowLimiter::new(per_src_flows)),
+                port_budget: SharedPortBudget::new(max_active_ports),
+                per_port_tcp_limit: per_port_tcp,
+                per_port_udp_limit: per_port_udp,
+                tcp_ports: Mutex::new(HashMap::new()),
+                udp_ports: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    pub(crate) fn global_tcp_splices(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.inner.global_tcp_splices)
+    }
+
+    pub(crate) fn global_udp_flows(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.inner.global_udp_flows)
+    }
+
+    pub(crate) fn per_src_flows(&self) -> Arc<PerSrcFlowLimiter> {
+        Arc::clone(&self.inner.per_src_flows)
+    }
+
+    pub(crate) fn port_budget(&self) -> SharedPortBudget {
+        self.inner.port_budget.clone()
+    }
+
+    pub(crate) fn tcp_port_semaphore(&self, port: u16) -> Arc<Semaphore> {
+        let mut map = self
+            .inner
+            .tcp_ports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&port).and_then(Weak::upgrade) {
+            return existing;
+        }
+        if map.len() >= 128 {
+            map.retain(|_, w| w.strong_count() > 0);
+        }
+        let fresh = Arc::new(Semaphore::new(self.inner.per_port_tcp_limit));
+        map.insert(port, Arc::downgrade(&fresh));
+        fresh
+    }
+
+    pub(crate) fn udp_port_quota(&self, port: u16) -> Arc<UdpPortQuota> {
+        let mut map = self
+            .inner
+            .udp_ports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&port).and_then(Weak::upgrade) {
+            return existing;
+        }
+        if map.len() >= 128 {
+            map.retain(|_, w| w.strong_count() > 0);
+        }
+        let fresh = Arc::new(UdpPortQuota::new(
+            self.inner.per_port_udp_limit,
+            MAX_PENDING_DIALS.min(self.inner.per_port_udp_limit.max(1)),
+            MAX_PENDING_BYTES_PER_PORT,
+        ));
+        map.insert(port, Arc::downgrade(&fresh));
+        fresh
+    }
+
+    pub(crate) fn prune_dead_port_entries(&self) {
+        self.inner
+            .tcp_ports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, w| w.strong_count() > 0);
+        self.inner
+            .udp_ports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, w| w.strong_count() > 0);
+    }
+}
 
 /// Which destination ports a [`Forwarder`] forwards for advertised routes.
 ///
@@ -51,19 +185,13 @@ pub struct Forwarder<D: RealDialer> {
     routes_rx: tokio::sync::watch::Receiver<RouteTable>,
     tcp: PortSpec,
     udp: PortSpec,
+    quotas: SharedForwarderQuotas,
     /// Gated all-port mode: open requests from the [`PortGate`] in front of the netstack ingress.
     gated: Option<(PortGate, OpenRequests)>,
 }
 
 impl<D: RealDialer> Forwarder<D> {
     /// Construct a forwarder for an explicit set of TCP and UDP ports.
-    ///
-    /// `channel` must address a netstack with any-IP acceptance enabled (a dedicated forwarder
-    /// netstack — never the application netstack). `tcp_ports` / `udp_ports` are the ports
-    /// forwarded for every advertised route (see the per-port parity note in the crate docs).
-    ///
-    /// This is a thin wrapper over [`Forwarder::new_with_spec`] with
-    /// [`PortSpec::Ports`]; existing callers/tests keep working unchanged.
     pub fn new(
         channel: Channel,
         routes: RouteTable,
@@ -71,23 +199,37 @@ impl<D: RealDialer> Forwarder<D> {
         tcp_ports: Vec<u16>,
         udp_ports: Vec<u16>,
     ) -> Self {
-        Self::new_with_spec(
+        Self::new_with_quotas(
+            channel,
+            routes,
+            dialer,
+            tcp_ports,
+            udp_ports,
+            SharedForwarderQuotas::new(),
+        )
+    }
+
+    /// Construct an explicit-port forwarder sharing process-wide [`SharedForwarderQuotas`] across
+    /// multi-core netstack shards.
+    pub fn new_with_quotas(
+        channel: Channel,
+        routes: RouteTable,
+        dialer: D,
+        tcp_ports: Vec<u16>,
+        udp_ports: Vec<u16>,
+        quotas: SharedForwarderQuotas,
+    ) -> Self {
+        Self::new_with_spec_and_quotas(
             channel,
             routes,
             dialer,
             PortSpec::Ports(tcp_ports),
             PortSpec::Ports(udp_ports),
+            quotas,
         )
     }
 
     /// Construct a forwarder that forwards **every** TCP and UDP port for advertised routes.
-    ///
-    /// This is the all-port subnet-router mode (gVisor-style coverage). It still classifies
-    /// every destination IP through the [`RouteTable`] and gates every flow through the
-    /// configured [`RealDialer`] — an all-port exit-node flow under [`DirectDialer`] is still
-    /// dropped at dial time. See [`PortSpec::All`] for the smoltcp-0.13.1 cost tradeoff.
-    ///
-    /// [`DirectDialer`]: crate::DirectDialer
     pub fn all_ports(channel: Channel, routes: RouteTable, dialer: D) -> Self {
         Self::new_with_spec(channel, routes, dialer, PortSpec::All, PortSpec::All)
     }
@@ -100,6 +242,18 @@ impl<D: RealDialer> Forwarder<D> {
         tcp: PortSpec,
         udp: PortSpec,
     ) -> Self {
+        Self::new_with_spec_and_quotas(channel, routes, dialer, tcp, udp, SharedForwarderQuotas::new())
+    }
+
+    /// Construct a forwarder from explicit [`PortSpec`]s and shared [`SharedForwarderQuotas`].
+    pub fn new_with_spec_and_quotas(
+        channel: Channel,
+        routes: RouteTable,
+        dialer: D,
+        tcp: PortSpec,
+        udp: PortSpec,
+        quotas: SharedForwarderQuotas,
+    ) -> Self {
         let (routes_tx, routes_rx) = tokio::sync::watch::channel(routes);
         Self {
             channel,
@@ -108,33 +262,47 @@ impl<D: RealDialer> Forwarder<D> {
             routes_rx,
             tcp,
             udp,
+            quotas,
             gated: None,
         }
     }
 
     /// Construct an all-port forwarder whose ingress goes through a [`PortGate`].
-    ///
-    /// `ingress` is the forwarder netstack's ingress queue. Every inbound packet must be offered
-    /// to the returned gate ([`PortGate::ingress`]) instead of being written to `ingress`
-    /// directly: the gate holds the first packets to a port with no listener yet and releases them
-    /// once it is registered, so no SYN, DNS query or QUIC Initial is lost to a cold port. Ports,
-    /// routes and dialing otherwise behave as in [`Forwarder::all_ports`].
     pub fn all_ports_gated(
         channel: Channel,
         routes: RouteTable,
         dialer: D,
         ingress: WakingPipeSender,
     ) -> (Self, PortGate) {
+        Self::all_ports_gated_with_quotas(
+            channel,
+            routes,
+            dialer,
+            ingress,
+            SharedForwarderQuotas::new(),
+        )
+    }
+
+    /// Construct a gated all-port forwarder sharing process-wide [`SharedForwarderQuotas`] across
+    /// multi-core netstack shards.
+    pub fn all_ports_gated_with_quotas(
+        channel: Channel,
+        routes: RouteTable,
+        dialer: D,
+        ingress: WakingPipeSender,
+        quotas: SharedForwarderQuotas,
+    ) -> (Self, PortGate) {
         let refuses_exit = dialer.refuses_direct_exit_dsts();
         let redirects_exit_dns = dialer.redirects_exit_dns();
         let refuses_exit_udp = dialer.refuses_exit_udp();
-        let (gate, requests) = PortGate::new(ingress, crate::all_port::MAX_PORTS);
-        let mut fwd = Self::new_with_spec(
+        let (gate, requests) = PortGate::new_with_budget(ingress, quotas.port_budget());
+        let mut fwd = Self::new_with_spec_and_quotas(
             channel,
             routes,
             dialer,
             PortSpec::Ports(vec![]),
             PortSpec::Ports(vec![]),
+            quotas,
         );
         fwd.gated = Some((gate.clone(), requests));
         gate.set_routes(fwd.routes_rx.clone());
@@ -155,26 +323,18 @@ impl<D: RealDialer> Forwarder<D> {
     }
 
     /// Run the forwarder.
-    ///
-    /// For [`PortSpec::Ports`] this spawns one eager listener/bind task per configured port.
-    /// For [`PortSpec::All`] it spawns the on-demand all-port manager (the private `all_port` module),
-    /// which lazily starts a per-port listener the first time a flow to that port is seen.
-    ///
-    /// Returns when any spawned task exits (which only happens if the netstack channel closes),
-    /// propagating its error.
     pub async fn run(self) -> Result<(), ts_netstack_smoltcp::netcore::Error> {
         let mut tasks = tokio::task::JoinSet::new();
-        let shared_per_src = Arc::new(crate::port_gate::PerSrcFlowLimiter::new(
-            crate::port_gate::MAX_FLOWS_PER_SRC,
-        ));
+        let quotas = self.quotas;
+        let shared_per_src = quotas.per_src_flows();
 
         if let Some((gate, requests)) = self.gated {
             let channel = self.channel.clone();
             let routes = self.routes_rx.clone();
             let dialer = self.dialer.clone();
-            let per_src = Arc::clone(&shared_per_src);
+            let q = quotas.clone();
             tasks.spawn(async move {
-                run_gated_all_ports(channel, routes, dialer, gate, requests, per_src).await
+                run_gated_all_ports(channel, routes, dialer, gate, requests, q).await
             });
         }
 
@@ -185,6 +345,7 @@ impl<D: RealDialer> Forwarder<D> {
                     let routes = self.routes_rx.clone();
                     let dialer = self.dialer.clone();
                     let per_src = Arc::clone(&shared_per_src);
+                    let port_sem = quotas.tcp_port_semaphore(port);
                     tasks.spawn(async move {
                         run_tcp_port(
                             channel,
@@ -192,7 +353,7 @@ impl<D: RealDialer> Forwarder<D> {
                             routes,
                             dialer,
                             None,
-                            None,
+                            Some(port_sem),
                             Some(per_src),
                             None,
                             None,
@@ -206,10 +367,8 @@ impl<D: RealDialer> Forwarder<D> {
                 let channel = self.channel.clone();
                 let routes = self.routes_rx.clone();
                 let dialer = self.dialer.clone();
-                let per_src = Arc::clone(&shared_per_src);
-                tasks.spawn(
-                    async move { run_tcp_all_ports(channel, routes, dialer, per_src).await },
-                );
+                let q = quotas.clone();
+                tasks.spawn(async move { run_tcp_all_ports(channel, routes, dialer, q).await });
             }
         }
 
@@ -220,6 +379,7 @@ impl<D: RealDialer> Forwarder<D> {
                     let routes = self.routes_rx.clone();
                     let dialer = self.dialer.clone();
                     let per_src = Arc::clone(&shared_per_src);
+                    let port_quota = quotas.udp_port_quota(port);
                     tasks.spawn(async move {
                         run_udp_port(
                             channel,
@@ -227,6 +387,7 @@ impl<D: RealDialer> Forwarder<D> {
                             routes,
                             dialer,
                             None,
+                            Some(port_quota),
                             Some(per_src),
                             None,
                             None,
@@ -240,10 +401,8 @@ impl<D: RealDialer> Forwarder<D> {
                 let channel = self.channel.clone();
                 let routes = self.routes_rx.clone();
                 let dialer = self.dialer.clone();
-                let per_src = Arc::clone(&shared_per_src);
-                tasks.spawn(
-                    async move { run_udp_all_ports(channel, routes, dialer, per_src).await },
-                );
+                let q = quotas.clone();
+                tasks.spawn(async move { run_udp_all_ports(channel, routes, dialer, q).await });
             }
         }
 
@@ -251,11 +410,6 @@ impl<D: RealDialer> Forwarder<D> {
         // channel close while tasks are live.
         let _routes_tx = self.routes_tx;
 
-        // Drain tasks as they finish. A per-port/manager task only returns when the netstack
-        // channel closes (returning its error), so the *first* clean return is treated as
-        // shutdown and propagated. A `JoinError` (a per-port task panicked or was cancelled)
-        // must NOT collapse the whole forwarder: it is logged at ERROR and we keep draining the
-        // remaining tasks so the rest of the forwarding plane stays up.
         while let Some(res) = tasks.join_next().await {
             match res {
                 Ok(task_result) => return task_result,
@@ -264,7 +418,6 @@ impl<D: RealDialer> Forwarder<D> {
                         error = %join_err,
                         "forwarder task failed (panic/cancel); continuing with remaining tasks"
                     );
-                    // Continue draining; one dead flow/port task must not kill all forwarding.
                 }
             }
         }
@@ -282,8 +435,62 @@ pub struct RouteUpdater {
 impl RouteUpdater {
     /// Replace the advertised route table seen by newly accepted flows.
     pub fn update(&self, routes: RouteTable) {
-        // Ignore send error: it only fails if all receivers are gone, i.e. the forwarder has
-        // shut down, in which case there is nothing to update.
         let _result = self.tx.send(routes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::net::{IpAddr, Ipv4Addr};
+
+    use super::*;
+
+    #[test]
+    fn shared_quotas_share_per_port_global_and_per_src_limits_and_prune_weak_entries() {
+        let q = SharedForwarderQuotas::with_limits(5, 5, 3, 2, 4, 8);
+        let q_shard2 = q.clone();
+
+        // Same TCP port across two shards returns the exact same `Arc<Semaphore>` capped at 3.
+        let tcp_80_s1 = q.tcp_port_semaphore(80);
+        let tcp_80_s2 = q_shard2.tcp_port_semaphore(80);
+        assert!(Arc::ptr_eq(&tcp_80_s1, &tcp_80_s2));
+        let p1 = tcp_80_s1.clone().try_acquire_owned().unwrap();
+        let p2 = tcp_80_s2.clone().try_acquire_owned().unwrap();
+        let p3 = tcp_80_s1.clone().try_acquire_owned().unwrap();
+        assert!(
+            tcp_80_s2.clone().try_acquire_owned().is_err(),
+            "4th flow on port 80 across shards must hit per-port cap (3)"
+        );
+        drop((p1, p2, p3, tcp_80_s1, tcp_80_s2));
+
+        // Same UDP port across two shards shares the exact same `UdpPortQuota` capped at 2.
+        let udp_53_s1 = q.udp_port_quota(53);
+        let udp_53_s2 = q_shard2.udp_port_quota(53);
+        assert!(Arc::ptr_eq(&udp_53_s1, &udp_53_s2));
+        let u1 = udp_53_s1.flows.clone().try_acquire_owned().unwrap();
+        let u2 = udp_53_s2.flows.clone().try_acquire_owned().unwrap();
+        assert!(
+            udp_53_s1.flows.clone().try_acquire_owned().is_err(),
+            "3rd UDP flow on port 53 across shards must hit per-port cap (2)"
+        );
+        drop((u1, u2, udp_53_s1, udp_53_s2));
+
+        // Per-source flow limiter is shared across shards.
+        let src = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 99));
+        let g1 = q.per_src_flows().try_acquire(src).unwrap();
+        let g2 = q_shard2.per_src_flows().try_acquire(src).unwrap();
+        let g3 = q.per_src_flows().try_acquire(src).unwrap();
+        let g4 = q_shard2.per_src_flows().try_acquire(src).unwrap();
+        assert!(q.per_src_flows().try_acquire(src).is_none());
+        drop((g1, g2, g3, g4));
+
+        // Sweeping dead ports must prevent unbounded Weak map growth after a 512-port scan.
+        for scanned_port in 1000..1512u16 {
+            drop(q.tcp_port_semaphore(scanned_port));
+            drop(q.udp_port_quota(scanned_port));
+        }
+        q.prune_dead_port_entries();
+        assert_eq!(q.inner.tcp_ports.lock().unwrap().len(), 0);
+        assert_eq!(q.inner.udp_ports.lock().unwrap().len(), 0);
     }
 }

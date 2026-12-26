@@ -71,12 +71,23 @@ pub(crate) fn piped_ingress_bounded(
     netstack::Netstack<netstack::WakingPipeDev>,
     netstack::WakingPipe,
 ) {
-    let max_bytes = INGRESS_QUEUE_PACKETS.saturating_mul(config.mtu);
-    let (mut stack, pipe) =
-        netstack::piped_ingress_bounded(config, INGRESS_QUEUE_PACKETS, max_bytes);
-    if ts_netstack_smoltcp::netcore::experiment::enabled(
-        ts_netstack_smoltcp::netcore::experiment::RX_BATCH,
-    ) {
+    piped_ingress_bounded_with_cap(config, INGRESS_QUEUE_PACKETS)
+}
+
+/// Build a netstack whose ingress queue holds at most `max_packets` packets and
+/// `max_packets * config.mtu` bytes (used by sharded forwarders to partition
+/// [`INGRESS_QUEUE_PACKETS`] across `N` shards without multiplying total queue memory).
+pub(crate) fn piped_ingress_bounded_with_cap(
+    config: netstack::netcore::Config,
+    max_packets: usize,
+) -> (
+    netstack::Netstack<netstack::WakingPipeDev>,
+    netstack::WakingPipe,
+) {
+    let max_packets = max_packets.max(1);
+    let max_bytes = max_packets.saturating_mul(config.mtu);
+    let (mut stack, pipe) = netstack::piped_ingress_bounded(config, max_packets, max_bytes);
+    if ts_netstack_smoltcp::netcore::experiment::rx_batch_enabled() {
         // A continuously refilled pipe must not monopolise the driver. Egress is deliberately
         // unbounded here: a single TCP socket emits only one segment per smoltcp egress pass.
         stack.set_ingress_budget(Some(128));
@@ -273,9 +284,7 @@ impl Actor for NetstackActor {
         });
 
         joinset.spawn(async move {
-            let batching = ts_netstack_smoltcp::netcore::experiment::enabled(
-                ts_netstack_smoltcp::netcore::experiment::RX_BATCH,
-            );
+            let batching = ts_netstack_smoltcp::netcore::experiment::rx_batch_enabled();
             pump_ingress_with_batch_wake(
                 netstack_down,
                 |b| {

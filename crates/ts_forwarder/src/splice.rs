@@ -8,7 +8,10 @@ use std::{
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-const COALESCE_BYTES: usize = 128 * 1024;
+/// Sized to match `ts_netstack_smoltcp::netcore::buf_pool::PoolTier::Bulk` (`65,536 B`) so every
+/// coalesced `RecvCoalesced` and `Send` hits the zero-allocation `KIND_ARC` slab pool even when
+/// `tcp_buffer_size` exceeds `64 KiB`.
+const COALESCE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy)]
 struct CopyPolicy {
@@ -22,23 +25,20 @@ impl CopyPolicy {
         host_bytes: COALESCE_BYTES,
         drain: true,
     };
-    // Uploads still take one large ready netstack snapshot (including ring wrap). Downloads
-    // publish smaller Send commands to the stack/WG owner, returning window/ACK progress
-    // sooner on a fast host socket. Neither direction speculatively polls another ready read.
+    // Uploads take one large ready netstack snapshot up to 64 KiB (including ring wrap).
+    // Downloads publish 32 KiB Send commands to the stack/WG owner, halving syscall/flume churn
+    // relative to 16 KiB (and 4x relative to uncoalesced 8 KiB) while still pipelining ACKs
+    // within each window. Neither direction speculatively polls another ready read.
     const LINUX: Self = Self {
         overlay_bytes: COALESCE_BYTES,
-        host_bytes: 16 * 1024,
+        host_bytes: 32 * 1024,
         drain: false,
     };
 }
 
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        ts_netstack_smoltcp::netcore::experiment::enabled(
-            ts_netstack_smoltcp::netcore::experiment::SPLICE_COALESCE,
-        )
-    })
+    *ENABLED.get_or_init(ts_netstack_smoltcp::netcore::experiment::splice_coalesce_enabled)
 }
 
 /// No extra storage: reads fill Tokio's bounded copy buffer. A pending overlay command stays
@@ -287,10 +287,12 @@ mod tests {
         assert_eq!(lengths, (overlay.data.len() as u64, host.data.len() as u64));
         assert_eq!(overlay.written, host.data);
         assert_eq!(host.written, overlay.data);
+        assert_eq!(COALESCE_BYTES, 64 * 1024, "must fit buf_pool::PoolTier::Bulk (65536)");
+        assert!(enabled(), "graduated splice coalescing must default to enabled");
         assert!(overlay.reads.iter().all(|n| *n <= COALESCE_BYTES));
-        assert!(host.reads.iter().all(|n| *n <= 16 * 1024));
-        assert_eq!(overlay.reads[0], COALESCE_BYTES);
-        assert_eq!(host.reads[0], 16 * 1024);
+        assert!(host.reads.iter().all(|n| *n <= 32 * 1024));
+        assert_eq!(overlay.reads[0], 64 * 1024);
+        assert_eq!(host.reads[0], 32 * 1024);
         for pair in events.lock().unwrap().as_chunks::<2>().0 {
             assert!(*pair == ['o', 'H'] || *pair == ['h', 'O']);
         }

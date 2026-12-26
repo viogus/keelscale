@@ -1,5 +1,5 @@
-//! Opt-in readiness replay (off unless `TS_EXPERIMENT_TARGETED_REPLAY=1`). One waker fans out to
-//! the FIFO for a socket generation.
+//! Dirty-socket readiness replay (default on; disable with `TS_DISABLE_TARGETED_REPLAY=1` or
+//! `TS_EXPERIMENT_TARGETED_REPLAY=0`). One waker fans out to the FIFO for a socket generation.
 use alloc::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
@@ -60,13 +60,11 @@ pub(super) struct TargetedReplay {
 #[cfg(feature = "std")]
 fn enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        crate::netcore::experiment::enabled(crate::netcore::experiment::TARGETED_REPLAY)
-    })
+    *ENABLED.get_or_init(crate::netcore::experiment::targeted_replay_enabled)
 }
 #[cfg(not(feature = "std"))]
 fn enabled() -> bool {
-    false
+    true
 }
 impl TargetedReplay {
     pub(super) fn from_env(now: Instant) -> Option<Self> {
@@ -244,23 +242,24 @@ impl Netstack {
                 },
                 1,
             );
-            // Brief 13 reclaims rx-empty reset connects before their next global replay.
-            // Readiness may arrive earlier; preserve missing_socket instead of changing the
-            // public result to ConnectionReset simply because this experiment is enabled.
-            let completed = if matches!(
+            // Delegate reset/closed connects to `execute_cmd` -> `check_conn` so targeted replay
+            // returns `Error::ConnectionReset` (matching `pump_blocked_commands` and POSIX
+            // `ECONNRESET`), then immediately reclaim rx-empty reset sockets and their queue.
+            let is_connect = matches!(
                 req.command,
                 Command::TcpStream(crate::netcore::tcp::stream::Command::Connect { .. })
-            ) && self.socket_matches::<tcp::Socket>(key)
+            );
+            let completed = self.execute_cmd(req);
+            if completed
+                && is_connect
+                && self.socket_matches::<tcp::Socket>(key)
                 && {
                     let sock = self.socket_set.get::<tcp::Socket>(key.slot);
                     sock.state() == tcp::State::Closed && !sock.can_recv()
-                } {
+                }
+            {
                 self.remove_socket(key);
-                drop(req.resp.send(Error::missing_socket().into()));
-                true
-            } else {
-                self.execute_cmd(req)
-            };
+            }
             if completed {
                 self.metrics.record(Metric::ReplayCompletions, 1);
                 self.metrics.record(
@@ -1091,7 +1090,7 @@ mod driver_tests {
     }
 
     #[test]
-    fn reset_connect_keeps_missing_socket_result_and_clears_pending_count() {
+    fn reset_connect_returns_connection_reset_and_clears_pending_count() {
         let mut stack = stack();
         let connect = request(
             &mut stack,
@@ -1113,9 +1112,7 @@ mod driver_tests {
         stack.pump_waiters();
         assert!(matches!(
             connect.try_recv(),
-            Ok(Response::Error(crate::netcore::Error::Internal(
-                crate::netcore::InternalErrorKind::BadSocketHandle
-            )))
+            Ok(Response::Error(crate::netcore::Error::ConnectionReset))
         ));
         assert!(stack.targeted_replay.as_ref().unwrap().queues.is_empty());
         assert_eq!(stack.targeted_replay.as_ref().unwrap().pending_queues, 0);
@@ -1149,9 +1146,7 @@ mod driver_tests {
         stack.service_replay_deadline(Instant::from_millis(50));
         assert!(matches!(
             connect.try_recv(),
-            Ok(Response::Error(crate::netcore::Error::Internal(
-                crate::netcore::InternalErrorKind::BadSocketHandle
-            )))
+            Ok(Response::Error(crate::netcore::Error::ConnectionReset))
         ));
         assert_eq!(stack.metrics.counts().safety_net_attempts, 1);
         assert_eq!(stack.metrics.counts().safety_net_completions, 1);
@@ -1166,7 +1161,7 @@ mod driver_tests {
         #[cfg(feature = "std")]
         assert_eq!(
             enabled(),
-            std::env::var("TS_EXPERIMENT_TARGETED_REPLAY").as_deref() == Ok("1")
+            crate::netcore::experiment::targeted_replay_enabled()
         );
     }
 }

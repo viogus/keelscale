@@ -58,6 +58,7 @@ mod dialer;
 mod forwarder;
 mod ipv6_reject;
 mod port_gate;
+mod shard;
 mod splice;
 pub mod splice_metrics;
 mod tcp;
@@ -69,6 +70,7 @@ pub use dialer::{
     ProxyExitDialer, ProxyScheme, RealDialer, invalidate_attached_subnets_cache,
     refuse_direct_host_exit_dst,
 };
-pub use forwarder::{Forwarder, PortSpec, RouteUpdater};
+pub use forwarder::{Forwarder, PortSpec, RouteUpdater, SharedForwarderQuotas};
 pub use ipv6_reject::reject_ipv6;
-pub use port_gate::{Admit, PortGate};
+pub use port_gate::{Admit, PortGate, SharedPortBudget};
+pub use shard::FragShardDispatcher;

@@ -412,10 +412,14 @@ impl Runtime {
         // stays dormant with zero `smoltcp` allocations until `UpdateRoutes` activates forwarding
         // or a TUN-mode consumer requests the overlay channel via `LazyForwarderChannel`.
         let mut fwd_netstack_config = netstack_config.clone();
-        if fwd_netstack_config.udp_buffer_size
-            == ts_netstack_smoltcp::netcore::Config::default().udp_buffer_size
-        {
+        let default_netstack_cfg = ts_netstack_smoltcp::netcore::Config::default();
+        if fwd_netstack_config.udp_buffer_size == default_netstack_cfg.udp_buffer_size {
             fwd_netstack_config.udp_buffer_size = 16_384;
+        }
+        if fwd_netstack_config.tcp_buffer_size == default_netstack_cfg.tcp_buffer_size {
+            // 128 KiB per direction enables RFC 7323 window scaling (`win_shift = 1`) in smoltcp
+            // 0.14 for high-BDP exit/subnet streams while dormant forwarders allocate 0 bytes.
+            fwd_netstack_config.tcp_buffer_size = 128 * 1024;
         }
         let forwarder = ForwarderActor::spawn((
             env.clone(),

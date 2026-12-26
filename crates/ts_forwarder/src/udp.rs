@@ -47,11 +47,93 @@ const MAX_DATAGRAM: usize = 65_535;
 pub(crate) const MAX_UDP_FLOWS: usize = 512;
 
 /// Max concurrent asynchronous `dial_udp` attempts in flight per UDP port.
-const MAX_PENDING_DIALS: usize = 64;
+pub(crate) const MAX_PENDING_DIALS: usize = 64;
 /// Max datagrams buffered per pending UDP flow while `dial_udp` completes.
 const MAX_PENDING_PKTS_PER_FLOW: usize = 4;
 /// Max total buffered payload bytes across all pending UDP dials on a single port (`256 KiB`).
-const MAX_PENDING_BYTES_PER_PORT: usize = 256 * 1024;
+pub(crate) const MAX_PENDING_BYTES_PER_PORT: usize = 256 * 1024;
+
+/// Per-UDP-port concurrency and pending-byte quota shared across shards for the same port.
+pub(crate) struct UdpPortQuota {
+    pub(crate) flows: Arc<Semaphore>,
+    pub(crate) pending_dials: Arc<Semaphore>,
+    pending_bytes: Arc<AtomicUsize>,
+    max_pending_bytes: usize,
+}
+
+impl UdpPortQuota {
+    pub(crate) fn new(max_flows: usize, max_pending_dials: usize, max_pending_bytes: usize) -> Self {
+        Self {
+            flows: Arc::new(Semaphore::new(max_flows)),
+            pending_dials: Arc::new(Semaphore::new(max_pending_dials)),
+            pending_bytes: Arc::new(AtomicUsize::new(0)),
+            max_pending_bytes,
+        }
+    }
+
+    pub(crate) fn new_default() -> Self {
+        Self::new(MAX_UDP_FLOWS, MAX_PENDING_DIALS, MAX_PENDING_BYTES_PER_PORT)
+    }
+
+    fn try_reserve_pending_bytes(&self, len: usize) -> Option<UdpPendingBytesGuard> {
+        let mut cur = self.pending_bytes.load(Ordering::Acquire);
+        loop {
+            let next = cur.checked_add(len).filter(|&n| n <= self.max_pending_bytes)?;
+            match self.pending_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(UdpPendingBytesGuard {
+                        counter: Arc::clone(&self.pending_bytes),
+                        max: self.max_pending_bytes,
+                        reserved: len,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+struct UdpPendingBytesGuard {
+    counter: Arc<AtomicUsize>,
+    max: usize,
+    reserved: usize,
+}
+
+impl UdpPendingBytesGuard {
+    fn try_add(&mut self, len: usize) -> bool {
+        let mut cur = self.counter.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(len).filter(|&n| n <= self.max) else {
+                return false;
+            };
+            match self.counter.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.reserved += len;
+                    return true;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for UdpPendingBytesGuard {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            self.counter.fetch_sub(self.reserved, Ordering::AcqRel);
+        }
+    }
+}
 
 /// State for one active UDP flow, keyed by `(peer, dst)`.
 struct FlowState {
@@ -64,6 +146,8 @@ struct FlowState {
     last: Arc<AtomicU64>,
     replied: Arc<core::sync::atomic::AtomicBool>,
     evicted: Arc<core::sync::atomic::AtomicBool>,
+    /// Owned per-port flow permit (shared across shards of the same destination port).
+    _port_permit: Option<OwnedSemaphorePermit>,
     /// Owned permit from the optional process-wide (cross-port) flow semaphore, held for the
     /// flow's lifetime: it is released when this `FlowState` is dropped (i.e. when the flow is
     /// reaped for idleness or removed on a send error), freeing a slot in the global budget.
@@ -97,7 +181,9 @@ impl Drop for LiveFlowGuard {
 
 struct PendingDial {
     pkts: Vec<Vec<u8>>,
-    bytes: usize,
+    bytes_guard: UdpPendingBytesGuard,
+    port_permit: Option<OwnedSemaphorePermit>,
+    _pending_dial_permit: OwnedSemaphorePermit,
     global_permit: Option<OwnedSemaphorePermit>,
     src_guard: Option<crate::port_gate::SrcFlowGuard>,
     task: tokio::task::AbortHandle,
@@ -157,6 +243,7 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
     routes: tokio::sync::watch::Receiver<RouteTable>,
     dialer: Arc<D>,
     global_flows: Option<Arc<Semaphore>>,
+    port_quota: Option<Arc<UdpPortQuota>>,
     per_src_flows: Option<Arc<crate::port_gate::PerSrcFlowLimiter>>,
     ready: Option<tokio::sync::oneshot::Sender<()>>,
     live: Option<Arc<AtomicUsize>>,
@@ -169,12 +256,12 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
         let _ = ready.send(());
     }
 
+    let port_quota = port_quota.unwrap_or_else(|| Arc::new(UdpPortQuota::new_default()));
     let idle = udp_idle(port);
     let epoch = Instant::now();
     let now_ms = move || u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
     let mut flows: HashMap<(SocketAddr, SocketAddr), FlowState> = HashMap::new();
     let mut pending_dials: HashMap<(SocketAddr, SocketAddr), PendingDial> = HashMap::new();
-    let mut pending_bytes: usize = 0;
     let mut next_flow_gen: u64 = 1;
     let (dial_tx, mut dial_rx) = tokio::sync::mpsc::channel::<DialOutcome>(MAX_PENDING_DIALS);
     let (evict_tx, mut evict_rx) =
@@ -200,15 +287,12 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
             Some(outcome) = dial_rx.recv() => {
                 match outcome {
                     DialOutcome::Failed { key } => {
-                        if let Some(removed) = pending_dials.remove(&key) {
-                            pending_bytes = pending_bytes.saturating_sub(removed.bytes);
-                        }
+                        pending_dials.remove(&key);
                     }
                     DialOutcome::Ok { key, dialed } => {
                         let Some(mut pending) = pending_dials.remove(&key) else {
                             continue;
                         };
-                        pending_bytes = pending_bytes.saturating_sub(pending.bytes);
                         let (peer, dst) = key;
                         let flow_gen = next_flow_gen;
                         next_flow_gen = next_flow_gen.wrapping_add(1);
@@ -240,11 +324,14 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                                 last,
                                 replied,
                                 evicted,
+                                _port_permit: pending.port_permit.take(),
                                 _global_permit: pending.global_permit.take(),
                                 _src_guard: pending.src_guard.take(),
                             },
                         );
-                        for pkt in pending.pkts.drain(..) {
+                        let pkts = core::mem::take(&mut pending.pkts);
+                        drop(pending);
+                        for pkt in pkts {
                             if let Err(e) = real.send(&pkt).await {
                                 tracing::debug!(%dst, %peer, error = %e, "udp forward send failed");
                                 flows.remove(&key);
@@ -305,33 +392,36 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                 }
                 if let Some(pending) = pending_dials.get_mut(&key) {
                     if pending.pkts.len() < MAX_PENDING_PKTS_PER_FLOW
-                        && pending_bytes.saturating_add(payload.len()) <= MAX_PENDING_BYTES_PER_PORT
+                        && pending.bytes_guard.try_add(payload.len())
                     {
-                        pending_bytes += payload.len();
-                        pending.bytes += payload.len();
                         pending.pkts.push(payload.to_vec());
                     }
                     continue;
                 }
 
-                // Bound concurrent flows per port (counting in-flight dials so bursts cannot
-                // exceed `MAX_UDP_FLOWS` while dialing asynchronously).
-                if flows.len() + pending_dials.len() >= MAX_UDP_FLOWS {
+                // Bound concurrent flows per port across all shards (counting in-flight dials).
+                let Ok(port_permit) = port_quota.flows.clone().try_acquire_owned() else {
                     tracing::warn!(
                         %dst, %peer, max = MAX_UDP_FLOWS,
                         "drop: at max concurrent udp flows"
                     );
                     continue;
-                }
-                if pending_dials.len() >= MAX_PENDING_DIALS
-                    || pending_bytes.saturating_add(payload.len()) > MAX_PENDING_BYTES_PER_PORT
-                {
+                };
+                let Ok(pending_dial_permit) = port_quota.pending_dials.clone().try_acquire_owned()
+                else {
                     tracing::debug!(
                         %dst, %peer, max = MAX_PENDING_DIALS,
-                        "drop: at max pending udp dials or byte cap"
+                        "drop: at max pending udp dials"
                     );
                     continue;
-                }
+                };
+                let Some(bytes_guard) = port_quota.try_reserve_pending_bytes(payload.len()) else {
+                    tracing::debug!(
+                        %dst, %peer,
+                        "drop: at max pending udp byte cap"
+                    );
+                    continue;
+                };
                 let global_permit = match &global_flows {
                     Some(sem) => {
                         let Ok(gp) = sem.clone().try_acquire_owned() else {
@@ -389,12 +479,13 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                     drop(dial_tx.send(outcome).await);
                 })
                 .abort_handle();
-                pending_bytes = pending_bytes.saturating_add(payload.len());
                 pending_dials.insert(
                     key,
                     PendingDial {
                         pkts: vec![payload.to_vec()],
-                        bytes: payload.len(),
+                        bytes_guard,
+                        port_permit: Some(port_permit),
+                        _pending_dial_permit: pending_dial_permit,
                         global_permit,
                         src_guard,
                         task,
@@ -637,6 +728,7 @@ mod tests {
                 backend_addr.port(),
                 routes_rx,
                 Arc::new(crate::DirectDialer),
+                None,
                 None,
                 None,
                 Some(ready_tx),

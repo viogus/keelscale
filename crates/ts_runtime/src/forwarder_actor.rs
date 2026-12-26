@@ -9,14 +9,20 @@
 //!
 //! [`NetstackActor`]: crate::netstack_actor::NetstackActor
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
+
 use netstack::{
     HasChannel,
     netcore::{Channel, NetstackControl},
 };
 use tokio::task::JoinSet;
 use ts_forwarder::{
-    Admit, DialError, DialedUdp, DirectDialer, ExitDnsDialer, FlowClass, Forwarder, HostExitDialer,
-    PortGate, ProxyExitDialer, RealDialer, RouteTable, RouteUpdater,
+    Admit, DialError, DialedUdp, DirectDialer, ExitDnsDialer, FlowClass, Forwarder,
+    FragShardDispatcher, HostExitDialer, PortGate, ProxyExitDialer, RealDialer, RouteTable,
+    RouteUpdater, SharedForwarderQuotas,
 };
 
 use crate::{
@@ -29,11 +35,12 @@ use crate::{
 /// Single non-generic dialer enum wrapping the four concrete [`RealDialer`] implementations so
 /// [`Forwarder::run`] and its TCP/UDP/all-port state machines are monomorphized once instead of
 /// four times, while preserving each dialer's structural fail-closed anti-leak invariants.
+#[derive(Clone)]
 enum ForwarderDialer {
     Direct,
     HostExit,
     ExitDns(ExitDnsDialer<HostExitDialer>),
-    Proxy(ProxyExitDialer),
+    Proxy(Arc<ProxyExitDialer>),
 }
 
 impl RealDialer for ForwarderDialer {
@@ -95,9 +102,9 @@ struct RunningForwarder {
     _joinset: JoinSet<()>,
     #[cfg(feature = "tun")]
     channel: Channel,
-    /// Live handle to swap the forwarder's accept/dial route table at runtime (a
+    /// Live handles to swap every shard forwarder's accept/dial route table at runtime (a
     /// `set_advertise_routes`). New flows see the new set; in-flight flows keep their classification.
-    route_updater: RouteUpdater,
+    route_updaters: Vec<RouteUpdater>,
 }
 
 struct PendingForwarder {
@@ -217,13 +224,41 @@ fn should_start_forwarder(
     routes.iter().any(|r| r.prefix_len() <= 1)
 }
 
-/// Build a [`Forwarder`] with the selected [`ForwarderDialer`] and spawn its run loop onto
-/// `joinset`.
-///
-/// When `all_ports` is set the explicit `tcp_ports`/`udp_ports` sets are ignored and the forwarder
-/// runs in gated all-port mode, returning the [`PortGate`] every inbound IPv4 packet must be
-/// offered to (instead of writing it to `ingress`); otherwise it forwards exactly the configured
-/// port sets.
+/// Maximum `smoltcp` forwarder shards auto-selected from CPU parallelism (or `8` via explicit
+/// `TS_FORWARDER_SHARDS` override, fitting in a 1-byte `dirty_shards` bitmask).
+const DEFAULT_MAX_SHARDS: usize = 4;
+const HARD_MAX_SHARDS: usize = 8;
+
+fn parse_shard_count(env_override: Option<&str>, hw_parallelism: usize) -> usize {
+    if let Some(raw) = env_override
+        && let Ok(parsed) = raw.trim().parse::<usize>()
+    {
+        return parsed.clamp(1, HARD_MAX_SHARDS);
+    }
+    hw_parallelism.clamp(1, DEFAULT_MAX_SHARDS)
+}
+
+fn forwarder_shard_count(active_forwarding: bool) -> usize {
+    if !active_forwarding {
+        return 1;
+    }
+    let hw = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    parse_shard_count(std::env::var("TS_FORWARDER_SHARDS").ok().as_deref(), hw)
+}
+
+/// Partition an aggregate integer ceiling `total` across `num_shards` so the sum across
+/// `0..num_shards` equals `total` (each shard gets at least `1` when `total >= num_shards`).
+fn split_total_quota(total: usize, shard_idx: usize, num_shards: usize) -> usize {
+    let n = num_shards.max(1);
+    let base = total / n;
+    let rem = total % n;
+    (base + usize::from(shard_idx < rem)).max(1)
+}
+
+/// Build a [`Forwarder`] with the selected [`ForwarderDialer`] and shared [`SharedForwarderQuotas`],
+/// spawning its run loop onto `joinset`.
 #[allow(clippy::too_many_arguments)]
 fn spawn_forwarder(
     joinset: &mut JoinSet<()>,
@@ -234,20 +269,19 @@ fn spawn_forwarder(
     tcp_ports: Vec<u16>,
     udp_ports: Vec<u16>,
     ingress: netstack::WakingPipeSender,
+    quotas: SharedForwarderQuotas,
 ) -> (RouteUpdater, Option<PortGate>) {
     let (forwarder, gate) = match forwarder_mode(all_ports) {
         ForwarderMode::AllPorts => {
-            let (f, g) = Forwarder::all_ports_gated(channel, routes, dialer, ingress);
+            let (f, g) =
+                Forwarder::all_ports_gated_with_quotas(channel, routes, dialer, ingress, quotas);
             (f, Some(g))
         }
         ForwarderMode::Ports => (
-            Forwarder::new(channel, routes, dialer, tcp_ports, udp_ports),
+            Forwarder::new_with_quotas(channel, routes, dialer, tcp_ports, udp_ports, quotas),
             None,
         ),
     };
-    // Grab the live route-update handle BEFORE `run()` consumes the forwarder, so the actor can
-    // push a new `RouteTable` (a runtime `set_advertise_routes`) onto the running forwarder. New
-    // flows pick up the change; in-flight flows keep their classification.
     let route_updater = forwarder.route_updater();
     joinset.spawn(async move {
         if let Err(e) = forwarder.run().await {
@@ -363,7 +397,7 @@ impl Actor for ForwarderActor {
             routes,
         };
         if start_eagerly {
-            let running = start_forwarder(pending).await?;
+            let running = start_forwarder(pending, true).await?;
             Ok(Self {
                 running: Some(running),
                 pending: None,
@@ -383,7 +417,15 @@ impl Actor for ForwarderActor {
     }
 }
 
-async fn start_forwarder(pending: PendingForwarder) -> Result<RunningForwarder, Error> {
+struct ShardIngress {
+    tx: netstack::WakingPipeSender,
+    gate: Option<PortGate>,
+}
+
+async fn start_forwarder(
+    pending: PendingForwarder,
+    active_forwarding: bool,
+) -> Result<RunningForwarder, Error> {
     let PendingForwarder {
         env,
         config,
@@ -392,70 +434,7 @@ async fn start_forwarder(pending: PendingForwarder) -> Result<RunningForwarder, 
         routes: forward_routes,
     } = pending;
 
-    let (
-        mut netstack,
-        netstack::WakingPipe {
-            rx: mut netstack_down_rx,
-            tx: netstack_down_tx,
-        },
-    ) = crate::netstack_actor::piped_ingress_bounded(config);
-    let channel = netstack.command_channel();
-
-    let mut joinset = JoinSet::new();
-
-    joinset.spawn(async move {
-        netstack.run_tokio().await;
-    });
-
-    // Pump packets emitted by the forwarder netstack down into the dataplane (out the overlay).
-    let reject_up = netstack_up.clone();
-    joinset.spawn(async move {
-        while let Some(first) = netstack_down_rx.recv_async().await {
-            // Hand the dataplane whatever is already queued as one batch, so encryption and the
-            // underlay send can work per batch rather than per packet.
-            let mut batch = Vec::with_capacity(crate::netstack_actor::EGRESS_BATCH);
-            batch.push(crate::netstack_actor::into_packet(first));
-            while batch.len() < crate::netstack_actor::EGRESS_BATCH
-                && let Some(more) = netstack_down_rx.try_recv()
-            {
-                batch.push(crate::netstack_actor::into_packet(more));
-            }
-            if netstack_up.send(batch).is_err() {
-                break;
-            }
-        }
-
-        tracing::warn!("forwarder netstack downlink shut down!");
-    });
-
-    // Enable any-IP acceptance BEFORE the forwarder starts accepting, so the first inbound flow
-    // to a foreign destination is captured rather than rejected. This is the dedicated forwarder
-    // netstack; never the application netstack (see `SetAnyIp` safety constraints). The netstack
-    // run loop is already spawned above, so this round-trips. A failure here means the freshly
-    // spawned netstack channel is already gone — a fatal startup error.
-    if let Err(e) = channel.set_any_ip(true).await {
-        tracing::error!(error = %e, "enabling any-IP on forwarder netstack");
-        return Err(Error {
-            kind: crate::ErrorKind::ActorGone,
-            message_ty: None,
-            target_actor: None,
-        });
-    }
-
-    // The forwarder dials precisely the prefixes we advertise (advertise == forward). The dialer
-    // is the single anti-leak chokepoint, selected here by the `forward_exit_egress` gate plus
-    // whether an upstream exit proxy is configured:
-    //
-    // - `DirectDialer` (default, fail-closed): dials real sockets bound to 0.0.0.0:0 for subnet
-    //   routes and *structurally refuses* exit-node egress, so a 0.0.0.0/0 flow routed to this
-    //   netstack is dropped at dial time, never leaked out our real IP.
-    // - `HostExitDialer` (explicit opt-in, no proxy configured): also egresses exit-node flows
-    //   via this host's real IP. Chosen only when the operator set `forward_exit_egress`, which
-    //   is an auditable, deliberate act (see its config docs).
-    // - `ProxyExitDialer` (explicit opt-in, exit proxy configured): egresses exit-node flows
-    //   through the configured upstream proxy (e.g. a residential proxy), so the node's real
-    //   origin IP never leaves. Fails closed — any proxy connect/handshake failure drops the
-    //   flow rather than falling back to a direct host-IP dial.
+    let num_shards = forwarder_shard_count(active_forwarding);
     let routes = RouteTable::new(forward_routes.iter().copied());
     let all_ports = env.forward_all_ports;
     let tcp_ports = env.forward_tcp_ports.as_ref().clone();
@@ -467,14 +446,11 @@ async fn start_forwarder(pending: PendingForwarder) -> Result<RunningForwarder, 
     let choice = dialer_choice(env.forward_exit_egress, env.exit_proxy.is_some());
     let dialer = match choice {
         DialerChoice::Proxy => {
-            // `dialer_choice` returns `Proxy` only when `exit_proxy.is_some()`, so this clone
-            // is always present; expressed as an expect so a future gate change can't silently
-            // fall through to a direct dial (which would leak the real IP).
             let proxy_config = env
                 .exit_proxy
                 .clone()
                 .expect("dialer_choice returned Proxy without an exit proxy configured");
-            ForwarderDialer::Proxy(ProxyExitDialer::new(proxy_config))
+            ForwarderDialer::Proxy(Arc::new(ProxyExitDialer::new(proxy_config)))
         }
         DialerChoice::HostExit => match env.exit_node_dns {
             Some(dns) => ForwarderDialer::ExitDns(ExitDnsDialer::new(HostExitDialer, dns)),
@@ -482,38 +458,99 @@ async fn start_forwarder(pending: PendingForwarder) -> Result<RunningForwarder, 
         },
         DialerChoice::Direct => ForwarderDialer::Direct,
     };
-    let (route_updater, gate) = spawn_forwarder(
-        &mut joinset,
-        channel.clone(),
-        routes,
-        dialer,
-        all_ports,
-        tcp_ports,
-        udp_ports,
-        netstack_down_tx.clone(),
-    );
 
-    // Pump packets the dataplane routed to this transport up into the forwarder netstack,
-    // dropping what its bounded ingress queue has no room for. This forwarder dials IPv4 only,
-    // so every IPv6 packet is answered here with a TCP RST / ICMPv6 prohibited (or dropped if
-    // it can't be answered safely) and never reaches the netstack, whose wildcard listeners
-    // would otherwise accept it. IPv4 goes through the port gate in all-port mode.
+    let shared_quotas = SharedForwarderQuotas::new();
+    let mut joinset = JoinSet::new();
+    let mut route_updaters = Vec::with_capacity(num_shards);
+    let mut shard_ingresses = Vec::with_capacity(num_shards);
+    #[cfg(feature = "tun")]
+    let mut primary_channel: Option<Channel> = None;
+
+    for shard_idx in 0..num_shards {
+        let shard_ingress_pkts = split_total_quota(
+            crate::netstack_actor::INGRESS_QUEUE_PACKETS,
+            shard_idx,
+            num_shards,
+        );
+        let shard_max_unaccepted =
+            split_total_quota(config.max_unaccepted_tcp_sockets, shard_idx, num_shards);
+        let mut shard_cfg = config.clone();
+        shard_cfg.max_unaccepted_tcp_sockets = shard_max_unaccepted;
+        shard_cfg.tcp_listen_backlog = shard_cfg.tcp_listen_backlog.min(shard_max_unaccepted);
+
+        let (
+            mut netstack,
+            netstack::WakingPipe {
+                rx: mut shard_down_rx,
+                tx: shard_down_tx,
+            },
+        ) = crate::netstack_actor::piped_ingress_bounded_with_cap(shard_cfg, shard_ingress_pkts);
+        let channel = netstack.command_channel();
+        #[cfg(feature = "tun")]
+        if shard_idx == 0 {
+            primary_channel = Some(channel.clone());
+        }
+
+        joinset.spawn(async move {
+            netstack.run_tokio().await;
+        });
+
+        // Pump packets emitted by this shard's forwarder netstack down into the dataplane.
+        let shard_up = netstack_up.clone();
+        joinset.spawn(async move {
+            while let Some(first) = shard_down_rx.recv_async().await {
+                let mut batch = Vec::with_capacity(crate::netstack_actor::EGRESS_BATCH);
+                batch.push(crate::netstack_actor::into_packet(first));
+                while batch.len() < crate::netstack_actor::EGRESS_BATCH
+                    && let Some(more) = shard_down_rx.try_recv()
+                {
+                    batch.push(crate::netstack_actor::into_packet(more));
+                }
+                if shard_up.send(batch).is_err() {
+                    break;
+                }
+            }
+            tracing::warn!(shard_idx, "forwarder netstack shard downlink shut down!");
+        });
+
+        if let Err(e) = channel.set_any_ip(true).await {
+            tracing::error!(shard_idx, error = %e, "enabling any-IP on forwarder netstack shard");
+            return Err(Error {
+                kind: crate::ErrorKind::ActorGone,
+                message_ty: None,
+                target_actor: None,
+            });
+        }
+
+        let (route_updater, gate) = spawn_forwarder(
+            &mut joinset,
+            channel,
+            routes.clone(),
+            dialer.clone(),
+            all_ports,
+            tcp_ports.clone(),
+            udp_ports.clone(),
+            shard_down_tx.clone(),
+            shared_quotas.clone(),
+        );
+        route_updaters.push(route_updater);
+        shard_ingresses.push(ShardIngress {
+            tx: shard_down_tx,
+            gate,
+        });
+    }
+
+    let reject_up = netstack_up;
+    // Single uplink dispatcher: enforces the 1000/s process-wide IPv6 rejection budget, hashes
+    // IPv4 flows (and quoted ICMP errors + IPv4 fragments) deterministically onto owning shards,
+    // and coalesces wakeups to at most 1 `notify_receive()` per touched shard per batch.
     joinset.spawn(async move {
         let mut reject_budget = RejectBudget::new();
-        let batching = ts_netstack_smoltcp::netcore::experiment::enabled(
-            ts_netstack_smoltcp::netcore::experiment::RX_BATCH,
-        );
-        let pass = |b: &[u8]| {
-            if batching {
-                netstack_down_tx.try_send_deferred(b)
-            } else {
-                netstack_down_tx.try_send(b)
-            }
-        };
+        let mut dispatcher = FragShardDispatcher::with_random_seed(num_shards);
+        let batching = ts_netstack_smoltcp::netcore::experiment::rx_batch_enabled();
+        let dirty_shards = AtomicU8::new(0);
         let admit = |b: &[u8]| {
             if b.first().is_some_and(|v| v >> 4 == 6) {
-                // Replies skip the bounded netstack ingress, so cap their rate; over budget the
-                // packet is still consumed, just not answered.
                 if reject_budget.take()
                     && let Some(reply) = ts_forwarder::reject_ipv6(b)
                     && reject_up.send(vec![reply.into()]).is_err()
@@ -522,7 +559,21 @@ async fn start_forwarder(pending: PendingForwarder) -> Result<RunningForwarder, 
                 }
                 return true;
             }
-            match &gate {
+            let shard_idx = dispatcher.shard_for_packet(b);
+            let shard = &shard_ingresses[shard_idx];
+            let bit = 1u8 << (shard_idx as u8);
+            let pass = |pkt: &[u8]| {
+                if batching {
+                    let ok = shard.tx.try_send_deferred(pkt);
+                    if ok {
+                        dirty_shards.fetch_or(bit, Ordering::Relaxed);
+                    }
+                    ok
+                } else {
+                    shard.tx.try_send(pkt)
+                }
+            };
+            match &shard.gate {
                 Some(gate) => {
                     (if batching {
                         gate.ingress_with(b, pass)
@@ -538,7 +589,14 @@ async fn start_forwarder(pending: PendingForwarder) -> Result<RunningForwarder, 
             admit,
             || {
                 if batching {
-                    netstack_down_tx.notify_receive();
+                    let mask = dirty_shards.swap(0, Ordering::Relaxed);
+                    if mask != 0 {
+                        for (idx, shard) in shard_ingresses.iter().enumerate() {
+                            if (mask & (1u8 << (idx as u8))) != 0 {
+                                shard.tx.notify_receive();
+                            }
+                        }
+                    }
                 }
             },
             "forwarder",
@@ -550,6 +608,7 @@ async fn start_forwarder(pending: PendingForwarder) -> Result<RunningForwarder, 
     });
 
     tracing::debug!(
+        num_shards,
         n_routes,
         n_tcp_ports,
         n_udp_ports,
@@ -564,8 +623,8 @@ async fn start_forwarder(pending: PendingForwarder) -> Result<RunningForwarder, 
     Ok(RunningForwarder {
         _joinset: joinset,
         #[cfg(feature = "tun")]
-        channel,
-        route_updater,
+        channel: primary_channel.expect("num_shards >= 1 guarantees shard 0 channel"),
+        route_updaters,
     })
 }
 
@@ -578,7 +637,7 @@ pub struct UpdateRoutes {
 }
 
 impl ForwarderActor {
-    async fn ensure_started(&mut self) -> Result<&RunningForwarder, Error> {
+    async fn ensure_started(&mut self, active_forwarding: bool) -> Result<&RunningForwarder, Error> {
         match self.running {
             Some(ref running) => Ok(running),
             None => {
@@ -587,7 +646,7 @@ impl ForwarderActor {
                     message_ty: None,
                     target_actor: None,
                 })?;
-                let running = start_forwarder(pending).await?;
+                let running = start_forwarder(pending, active_forwarding).await?;
                 Ok(self.running.insert(running))
             }
         }
@@ -595,7 +654,17 @@ impl ForwarderActor {
 
     #[cfg(feature = "tun")]
     pub async fn get_channel(&mut self) -> Result<(Channel,), Error> {
-        let running = self.ensure_started().await?;
+        let active = self.pending.as_ref().is_some_and(|p| {
+            let has_ports =
+                !p.env.forward_tcp_ports.is_empty() || !p.env.forward_udp_ports.is_empty();
+            should_start_forwarder(
+                p.env.snat_subnet_routes,
+                self.is_tun_mode,
+                &p.routes,
+                has_ports,
+            )
+        });
+        let running = self.ensure_started(active).await?;
         Ok((running.channel.clone(),))
     }
 
@@ -606,7 +675,10 @@ impl ForwarderActor {
     /// granted exactly the prefixes it advertises.
     pub async fn update_routes(&mut self, routes: Vec<ipnet::IpNet>) -> Result<(), Error> {
         if let Some(running) = &self.running {
-            running.route_updater.update(RouteTable::new(routes));
+            let table = RouteTable::new(routes);
+            for updater in &running.route_updaters {
+                updater.update(table.clone());
+            }
             return Ok(());
         }
         let need_start = if let Some(pending) = &mut self.pending {
@@ -627,7 +699,7 @@ impl ForwarderActor {
             });
         };
         if need_start {
-            let _ = self.ensure_started().await?;
+            let _ = self.ensure_started(true).await?;
         }
         Ok(())
     }
@@ -846,5 +918,179 @@ mod tests {
 
         // Explicit port list: must start eagerly.
         assert!(should_start_forwarder(false, true, &[], true));
+    }
+
+    #[test]
+    fn shard_count_and_quota_partitioning_conserve_global_ceilings() {
+        assert_eq!(parse_shard_count(None, 1), 1);
+        assert_eq!(parse_shard_count(None, 2), 2);
+        assert_eq!(parse_shard_count(None, 12), 4);
+        assert_eq!(parse_shard_count(Some("0"), 8), 1);
+        assert_eq!(parse_shard_count(Some("6"), 2), 6);
+        assert_eq!(parse_shard_count(Some("32"), 8), 8);
+
+        for num_shards in 1..=8 {
+            let sum_pkts: usize = (0..num_shards)
+                .map(|i| {
+                    split_total_quota(
+                        crate::netstack_actor::INGRESS_QUEUE_PACKETS,
+                        i,
+                        num_shards,
+                    )
+                })
+                .sum();
+            assert_eq!(sum_pkts, crate::netstack_actor::INGRESS_QUEUE_PACKETS);
+
+            let sum_unaccepted: usize = (0..num_shards)
+                .map(|i| split_total_quota(512, i, num_shards))
+                .sum();
+            assert_eq!(sum_unaccepted, 512);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multi_shard_forwarder_actor_forwards_parallel_tcp_streams_and_updates_routes() {
+        use core::net::{Ipv4Addr, SocketAddr};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use netstack::{CreateSocket, WakingPipe, WakingPipeDev};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use crate::actor::Spawn as _;
+        use crate::dataplane::{DatapathActivity, OverlayToDataplane};
+
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let backend_hits = Arc::new(AtomicUsize::new(0));
+        let hits_cl = Arc::clone(&backend_hits);
+        let backend_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = backend.accept().await else {
+                    break;
+                };
+                hits_cl.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    if sock.read_to_end(&mut req).await.is_ok() {
+                        drop(sock.write_all(&req).await);
+                        drop(sock.shutdown().await);
+                    }
+                });
+            }
+        });
+
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut fwd_cfg = cfg(true, false);
+        fwd_cfg.forward_routes = vec!["127.0.0.0/8".parse().unwrap()];
+        let env = Env::new(ts_keys::NodeState::generate(), shutdown_rx, fwd_cfg);
+
+        let (fwd_up, mut from_fwd) = OverlayToDataplane::for_test(DatapathActivity::new());
+        let (to_fwd, fwd_down) = tokio::sync::mpsc::channel(512);
+
+        let actor = ForwarderActor::spawn((
+            env,
+            netstack::netcore::Config::default(),
+            fwd_up,
+            fwd_down,
+            false,
+        ));
+
+        // Peer userspace netstack (`100.64.0.9`) exchanging raw IPv4 packets with `ForwarderActor`.
+        let (peer_dev_pipe, mut peer_wire) = WakingPipe::unbounded();
+        let mut peer_stack = netstack::Netstack::new(
+            WakingPipeDev {
+                pipe: peer_dev_pipe,
+                mtu: 1280,
+                medium: netstack::netcore::smoltcp::phy::Medium::Ip,
+            },
+            netstack::netcore::Config {
+                mtu: 1280,
+                ..Default::default()
+            },
+        );
+        let peer_ch = peer_stack.command_channel();
+        let peer_run = tokio::spawn(async move { peer_stack.run_tokio().await });
+        peer_ch
+            .set_ips([Ipv4Addr::new(100, 64, 0, 9).into()])
+            .await
+            .unwrap();
+
+        let to_peer_tx = peer_wire.tx.clone();
+        let pump_to_fwd = tokio::spawn(async move {
+            while let Some(pkt) = peer_wire.rx.recv_async().await {
+                let mut batch = vec![ts_packet::PacketMut::from(pkt.as_ref())];
+                while batch.len() < 32
+                    && let Some(more) = peer_wire.rx.try_recv()
+                {
+                    batch.push(ts_packet::PacketMut::from(more.as_ref()));
+                }
+                if to_fwd.send(batch).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let pump_from_fwd = tokio::spawn(async move {
+            while let Some(batch) = from_fwd.recv().await {
+                for pkt in batch {
+                    to_peer_tx.send_async(pkt.as_ref()).await;
+                }
+            }
+        });
+
+        // Drive 8 parallel TCP streams across shards simultaneously and verify full payload echo.
+        let mut handles = Vec::new();
+        for idx in 0..8u16 {
+            let ch = peer_ch.clone();
+            handles.push(tokio::spawn(async move {
+                let local = SocketAddr::from((Ipv4Addr::new(100, 64, 0, 9), 41_000 + idx));
+                let mut stream = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    ch.tcp_connect(local, backend_addr),
+                )
+                .await
+                .expect("tcp_connect timeout")
+                .expect("tcp_connect ok");
+                let payload: Vec<u8> = (0..32_768)
+                    .map(|b| ((b + usize::from(idx)) % 251) as u8)
+                    .collect();
+                stream.write_all(&payload).await.unwrap();
+                stream.shutdown_write();
+                let mut echoed = Vec::new();
+                tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut echoed))
+                    .await
+                    .expect("echo timeout")
+                    .unwrap();
+                assert_eq!(echoed, payload);
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(backend_hits.load(Ordering::Relaxed), 8);
+
+        // Revoke routes dynamically across ALL shards via `UpdateRoutes` and verify new flows drop.
+        actor
+            .ask(UpdateRoutes { routes: vec![] })
+            .await
+            .unwrap();
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(250),
+            peer_ch.tcp_connect(
+                SocketAddr::from((Ipv4Addr::new(100, 64, 0, 9), 42_999)),
+                backend_addr,
+            ),
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "revoked routes across all shards must prevent PortGate from admitting new cold/open flows"
+        );
+
+        pump_to_fwd.abort();
+        pump_from_fwd.abort();
+        peer_run.abort();
+        backend_task.abort();
+        drop(actor.stop_gracefully().await);
     }
 }
