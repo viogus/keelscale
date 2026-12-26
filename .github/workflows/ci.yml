@@ -69,6 +69,7 @@ jobs:
           sh scripts/pre-commit-privacy.sh --all
           sh scripts/test-apk-validator.sh
           sh scripts/test-keel-control-ha.sh
+          sh scripts/test-ci-bench.sh
           python3 -c '
           import glob, json, pathlib, re
           comment_re = re.compile(r"(\"(?:\\.|[^\"\\])*\")|//[^\n]*|/\*[\s\S]*?\*/")
@@ -645,8 +646,50 @@ jobs:
       - name: Offline end-to-end test (Headscale + keel-control + TUN nodes, data plane, self-heal, DERP, force-reauth, MagicDNS, live ACL, NoSNAT subnet router)
         run: KEELSCALED_BIN="$RUNNER_TEMP/e2e/keelscaled" KEEL_CONTROL_BIN="$RUNNER_TEMP/e2e/keel-control" sh scripts/e2e/run.sh
 
+  bench-regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config python3
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        with:
+          shared-key: bench
+
+      - name: Run zero-alloc and interleaved A/B benchmark regression gate
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -eu
+          if echo "${GITHUB_REF:-}" | grep -q '^refs/tags/v'; then
+            sh scripts/ci-bench.sh --smoke
+          elif [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -n "${BASE_REF:-}" ]; then
+            git fetch --no-tags --depth=50 origin "${BASE_REF}:refs/remotes/origin/${BASE_REF}" || true
+            sh scripts/ci-bench.sh --base "origin/${BASE_REF}" --rounds 7 --max-regression-pct 15
+          elif git rev-parse --verify --quiet HEAD~1 >/dev/null; then
+            sh scripts/ci-bench.sh --base HEAD~1 --rounds 7 --max-regression-pct 15
+          else
+            sh scripts/ci-bench.sh --smoke
+          fi
+
   release:
-    needs: [clippy-and-doc, feature-matrix, unit-tests-core, unit-tests-runtime, e2e, miri, asan, fuzz, build-musl, build-freebsd]
+    needs: [clippy-and-doc, feature-matrix, unit-tests-core, unit-tests-runtime, e2e, miri, asan, fuzz, bench-regression, build-musl, build-freebsd]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
