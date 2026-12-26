@@ -257,7 +257,7 @@ fn pseudo_header_no_fold(proto: u8, src: &[u8], dst: &[u8], transport_len: u16) 
     pseudo_header_base_sum(proto, src, dst) + u64::from(transport_len)
 }
 
-/// Fast big-endian 16-bit word sum of an IPv4 header slice (even length `>= 20`).
+/// Fast unfolded big-endian 16-bit word sum of an IPv4 header slice (`len >= 20`).
 #[inline(always)]
 fn ipv4_header_word_sum(hdr: &[u8]) -> u64 {
     if hdr.len() == IPV4_MIN_LEN {
@@ -272,7 +272,15 @@ fn ipv4_header_word_sum(hdr: &[u8]) -> u64 {
             + u64::from(u16::from_be_bytes([hdr[16], hdr[17]]))
             + u64::from(u16::from_be_bytes([hdr[18], hdr[19]]))
     } else {
-        checksum_no_fold(hdr, 0)
+        let mut sum = 0u64;
+        let (pairs, rem) = hdr.as_chunks::<2>();
+        for pair in pairs {
+            sum += u64::from(u16::from_be_bytes(*pair));
+        }
+        if let Some(&last) = rem.first() {
+            sum += u64::from(last) << 8;
+        }
+        sum
     }
 }
 
@@ -505,6 +513,15 @@ pub(crate) fn handle_virtio_read<B: AsRef<[u8]> + AsMut<[u8]>>(
             ErrorKind::InvalidInput,
             "virtio csum_start invalid for IP header",
         ));
+    }
+    if !is_v6 {
+        let ihl = usize::from(pkt[0] & 0x0F) * 4;
+        if ihl < IPV4_MIN_LEN || csum_start != ihl {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "virtio csum_start does not match IPv4 IHL",
+            ));
+        }
     }
 
     // Recompute transport header end cleanly rather than trusting kernel `hdr_len`.
@@ -751,6 +768,15 @@ pub(crate) fn handle_virtio_read_packets(
             "virtio csum_start invalid for IP header",
         ));
     }
+    if !is_v6 {
+        let ihl = usize::from(pkt[0] & 0x0F) * 4;
+        if ihl < IPV4_MIN_LEN || csum_start != ihl {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "virtio csum_start does not match IPv4 IHL",
+            ));
+        }
+    }
 
     hdr.hdr_len = if proto == PROTO_UDP {
         hdr.csum_start
@@ -823,15 +849,6 @@ pub(crate) fn handle_virtio_read_packets(
     }
     let gso_size = usize::from(hdr.gso_size);
     let seg_count = (payload_len - 1) / gso_size + 1;
-    if seg_count > raw_slots.len() {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            format!(
-                "GSO segment count {seg_count} exceeds RX slots ({})",
-                raw_slots.len()
-            ),
-        ));
-    }
 
     let max_seg_payload = payload_len.min(gso_size);
     let (max_seg_len, _, _) = segment_wire_lengths(hdr_len, csum_start, max_seg_payload, is_v6)?;
@@ -839,6 +856,20 @@ pub(crate) fn handle_virtio_read_packets(
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             "RX output slot smaller than segmented MTU",
+        ));
+    }
+    if seg_count == 1 && raw_slots.is_empty() {
+        // `LinuxRxOffload::prepare_raw_slots` skips pre-popping when `estimate_rx_slots == 1`,
+        // which also covers 1-segment GSO frames (`payload_len <= gso_size`).
+        ts_packet::pool::acquire_raw_batch(raw_slots, 1, headroom + max_seg_len + tailroom);
+    }
+    if seg_count > raw_slots.len() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "GSO segment count {seg_count} exceeds RX slots ({})",
+                raw_slots.len()
+            ),
         ));
     }
 
@@ -2332,5 +2363,124 @@ mod tests {
         assert_eq!(n_plain, 1);
         assert_eq!(plain_out[0].headroom(), 32);
         assert_eq!(plain_out[0].as_ref(), &expected_ack[..]);
+    }
+
+    #[test]
+    fn gso_ipv4_with_options_64k_produces_valid_header_and_tcp_checksums() {
+        let ip_hlen = 24usize; // IHL = 6 (4-byte NOP/EOL options)
+        let tcp_hlen = 20usize;
+        let payload_len = 59_956usize;
+        let total_len = ip_hlen + tcp_hlen + payload_len; // 60,000 B
+        let mut pkt = vec![0u8; total_len];
+        pkt[0] = 0x46;
+        write_be16(&mut pkt[2..4], total_len as u16);
+        write_be16(&mut pkt[4..6], 0xBEEF);
+        pkt[8] = 64;
+        pkt[9] = PROTO_TCP;
+        pkt[12..16].copy_from_slice(&[100, 64, 0, 1]);
+        pkt[16..20].copy_from_slice(&[100, 64, 0, 2]);
+        pkt[20..24].copy_from_slice(&[1, 1, 1, 0]);
+        let ip_csum = !checksum(&pkt[..ip_hlen], 0);
+        write_be16(&mut pkt[10..12], ip_csum);
+
+        write_be16(&mut pkt[ip_hlen..ip_hlen + 2], 44_321);
+        write_be16(&mut pkt[ip_hlen + 2..ip_hlen + 4], 443);
+        pkt[ip_hlen + 4..ip_hlen + 8].copy_from_slice(&10_000u32.to_be_bytes());
+        pkt[ip_hlen + 12] = 0x50;
+        pkt[ip_hlen + 13] = TCP_ACK | TCP_PSH;
+        write_be16(&mut pkt[ip_hlen + 14..ip_hlen + 16], 65_535);
+        for (idx, b) in pkt[ip_hlen + tcp_hlen..].iter_mut().enumerate() {
+            *b = (idx.wrapping_mul(31) ^ 0x5A) as u8;
+        }
+        let psum = fold_checksum(pseudo_header_no_fold(
+            PROTO_TCP,
+            &pkt[12..16],
+            &pkt[16..20],
+            (tcp_hlen + payload_len) as u16,
+        ));
+        write_be16(&mut pkt[ip_hlen + 16..ip_hlen + 18], psum);
+
+        let hdr = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+            hdr_len: (ip_hlen + tcp_hlen) as u16,
+            gso_size: 1400,
+            csum_start: ip_hlen as u16,
+            csum_offset: 16,
+        };
+        let mut raw_a = vec![0u8; VIRTIO_NET_HDR_LEN];
+        hdr.encode(&mut raw_a).unwrap();
+        raw_a.extend_from_slice(&pkt);
+        let mut raw_b = raw_a.clone();
+
+        let expected_segs = payload_len.div_ceil(1400);
+        let mut slice_out = vec![vec![0u8; 1600]; expected_segs];
+        let mut sizes = vec![0usize; expected_segs];
+        let n_slice = handle_virtio_read(&mut raw_a, &mut slice_out, &mut sizes, 0).unwrap();
+        assert_eq!(n_slice, expected_segs);
+
+        let mut raw_slots: Vec<BytesMut> = (0..expected_segs)
+            .map(|_| BytesMut::with_capacity(1664))
+            .collect();
+        let mut pkt_out: Vec<PacketMut> = Vec::new();
+        let n_pkt =
+            handle_virtio_read_packets(&mut raw_b, &mut raw_slots, 1600, 32, 32, &mut pkt_out)
+                .unwrap();
+        assert_eq!(n_pkt, expected_segs);
+
+        for i in 0..expected_segs {
+            let seg = pkt_out[i].as_ref();
+            assert_eq!(seg, &slice_out[i][..sizes[i]]);
+            assert_eq!(!checksum(&seg[..ip_hlen], 0), 0, "segment {i} IPv4 csum");
+            assert!(
+                transport_checksum_valid(seg, ip_hlen, PROTO_TCP, false),
+                "segment {i} TCP csum"
+            );
+        }
+
+        // Mismatched `csum_start != ihl` (`ihl = 20`, `csum_start = 24`) must be rejected.
+        let mut bad = raw_a;
+        bad[VIRTIO_NET_HDR_LEN] = 0x45;
+        let mut bad_out = Vec::new();
+        let mut bad_slots: Vec<BytesMut> = (0..expected_segs)
+            .map(|_| BytesMut::with_capacity(1664))
+            .collect();
+        let err =
+            handle_virtio_read_packets(&mut bad, &mut bad_slots, 1600, 32, 32, &mut bad_out)
+                .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn single_segment_gso_frame_succeeds_with_empty_raw_slots() {
+        let mut pkt = build_ipv4_tcp_seg(1234, TCP_ACK | TCP_PSH, &[0xAB; 500]);
+        let psum = fold_checksum(pseudo_header_no_fold(
+            PROTO_TCP,
+            &pkt[12..16],
+            &pkt[16..20],
+            (TCP_MIN_LEN + 500) as u16,
+        ));
+        write_be16(&mut pkt[36..38], psum);
+        let mut raw = vec![0u8; VIRTIO_NET_HDR_LEN];
+        VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+            hdr_len: 40,
+            gso_size: 1460,
+            csum_start: 20,
+            csum_offset: 16,
+        }
+        .encode(&mut raw)
+        .unwrap();
+        raw.extend_from_slice(&pkt);
+
+        let mut empty_slots: Vec<BytesMut> = Vec::new();
+        let mut pkt_out: Vec<PacketMut> = Vec::new();
+        let n = handle_virtio_read_packets(&mut raw, &mut empty_slots, 1600, 32, 32, &mut pkt_out)
+            .unwrap();
+        assert_eq!(n, 1);
+        let seg = pkt_out[0].as_ref();
+        assert_eq!(!checksum(&seg[..20], 0), 0);
+        assert!(transport_checksum_valid(seg, 20, PROTO_TCP, false));
     }
 }
