@@ -185,10 +185,13 @@ fn run_ci_gate() {
     }
 
     // 2. 64-packet x 1280B parallel AEAD batch + 32-packet x 64B ACK batch (`max_allocs = 0`).
-    for &(case, size, batch_sz, base_rounds) in &[
+        for &(case, size, batch_sz, base_rounds) in &[
         ("tunnel_batch64_1280", 1280usize, 64usize, 1_500usize),
         ("tunnel_batch32_64_ack", 64usize, 32usize, 3_000usize),
     ] {
+        // Let any background `CryptoPool` helper threads finish their 55us warm-hold spin and
+        // complete one-time OS `Condvar` park TLS initialization before resetting global counters.
+        std::thread::sleep(std::time::Duration::from_millis(2));
         let rounds = ((base_rounds as f64 * scale).round() as usize).max(50);
         let total_pkts = rounds * batch_sz;
         let now = Instant::now();
