@@ -2996,3 +2996,276 @@ fn route_approvals_are_remapped_when_reload_reallocates_dynamic_node_id() {
         "remapped route approval must apply to reallocated dynamic node 3"
     );
 }
+
+#[test]
+fn encoded_keep_alive_frame_reuses_static_allocation_for_raw_and_zstd() {
+    let raw1 = super::wire::encoded_keep_alive_frame(false);
+    let raw2 = super::wire::encoded_keep_alive_frame(false);
+    assert_eq!(
+        raw1.as_ptr(),
+        raw2.as_ptr(),
+        "raw KeepAlive frame must share one process-wide OnceLock Bytes allocation"
+    );
+    let raw_len = u32::from_le_bytes(raw1[..4].try_into().unwrap()) as usize;
+    assert_eq!(raw_len, raw1.len() - 4);
+
+    let zstd1 = super::wire::encoded_keep_alive_frame(true);
+    let zstd2 = super::wire::encoded_keep_alive_frame(true);
+    assert_eq!(
+        zstd1.as_ptr(),
+        zstd2.as_ptr(),
+        "zstd KeepAlive frame must share one process-wide OnceLock Bytes allocation"
+    );
+    let zstd_len = u32::from_le_bytes(zstd1[..4].try_into().unwrap()) as usize;
+    assert_eq!(zstd_len, zstd1.len() - 4);
+
+    let mut dec = ts_control::NetmapFrameDecoder::default();
+    let up_raw = dec
+        .state_update(&raw1[4..])
+        .expect("decode raw KeepAlive frame");
+    assert!(up_raw.keep_alive);
+    assert!(up_raw.peer_update.is_none());
+
+    let up_zstd = dec
+        .state_update(&zstd1[4..])
+        .expect("decode zstd KeepAlive frame");
+    assert!(up_zstd.keep_alive);
+    assert!(up_zstd.peer_update.is_none());
+}
+
+#[test]
+fn map_stream_emits_compact_peers_changed_delta_and_decodes_cleanly_in_ts_control() {
+    let secret = "kctl-incremental-delta-secret";
+    let sha = sha256_hex(secret);
+    let nodes: Vec<NodeState> = (0..5).map(|_| NodeState::generate()).collect();
+    let dyn_node = NodeState::generate();
+    let manifest_str = format!(
+        r#"{{
+  "domain": "delta.example.net",
+  "ipv4_pool": "100.64.0.0/24",
+  "users": [{{"id": 1, "login_name": "ops@example.com"}}],
+  "tagOwners": {{"tag:mesh": ["ops@example.com"]}},
+  "nodes": [
+    {{"id": 1, "name": "node-1", "node_key": "{}", "machine_key": "{}", "ipv4": "100.64.0.1", "tags": ["tag:mesh"]}},
+    {{"id": 2, "name": "node-2", "node_key": "{}", "machine_key": "{}", "ipv4": "100.64.0.2", "tags": ["tag:mesh"]}},
+    {{"id": 3, "name": "node-3", "node_key": "{}", "machine_key": "{}", "ipv4": "100.64.0.3", "tags": ["tag:mesh"]}},
+    {{"id": 4, "name": "node-4", "node_key": "{}", "machine_key": "{}", "ipv4": "100.64.0.4", "tags": ["tag:mesh"]}},
+    {{"id": 5, "name": "node-5", "node_key": "{}", "machine_key": "{}", "ipv4": "100.64.0.5", "tags": ["tag:mesh"]}}
+  ],
+  "bootstrap_keys": [{{
+    "key_sha256": "{sha}",
+    "tags": ["tag:mesh"],
+    "ephemeral": false,
+    "reusable": true
+  }}],
+  "acls": [{{"src": ["*"], "dst": ["*:*"]}}]
+}}"#,
+        nodes[0].node_keys.public,
+        nodes[0].machine_keys.public,
+        nodes[1].node_keys.public,
+        nodes[1].machine_keys.public,
+        nodes[2].node_keys.public,
+        nodes[2].machine_keys.public,
+        nodes[3].node_keys.public,
+        nodes[3].machine_keys.public,
+        nodes[4].node_keys.public,
+        nodes[4].machine_keys.public,
+    );
+    let manifest = TailnetManifest::parse_and_validate(&manifest_str).unwrap();
+    let state = super::state::ControlState::new(manifest, None).unwrap();
+
+    let (session, _ping_rx, mut rev_rx) = state
+        .open_map_session(
+            nodes[0].machine_keys.public,
+            &super::wire::WireMapRequest {
+                node_key: Some(nodes[0].node_keys.public),
+                stream: true,
+                ..Default::default()
+            },
+        )
+        .expect("open map session for node-1");
+
+    let mut cursor = super::state::MapStreamCursor::new();
+    let mut decoder = ts_control::NetmapFrameDecoder::default();
+
+    // 1. Opening frame: full snapshot carrying Node, Peers (4 peers), DERPMap, DNSConfig, PacketFilter.
+    let rev0 = *rev_rx.borrow_and_update();
+    let init_resp = state
+        .build_map_stream_update(&session, rev0, &mut cursor)
+        .expect("recipient authorized")
+        .expect("initial snapshot frame");
+    assert_eq!(init_resp.peers.as_ref().map(Vec::len), Some(4));
+    assert!(init_resp.peers_changed.is_none());
+    assert!(init_resp.node.is_some());
+    assert!(init_resp.packet_filter.is_some());
+    assert!(init_resp.derp_map.is_some());
+    assert!(init_resp.dns_config.is_some());
+
+    // 2. Single-peer endpoint update on node-3 -> compact PeersChanged delta without policy fields!
+    let ep3: SocketAddr = "203.0.113.33:41641".parse().unwrap();
+    state
+        .apply_map_update(
+            nodes[2].machine_keys.public,
+            &super::wire::WireMapRequest {
+                node_key: Some(nodes[2].node_keys.public),
+                endpoints: vec![ep3],
+                ..Default::default()
+            },
+        )
+        .expect("update node-3 endpoints");
+    let rev1 = *rev_rx.borrow_and_update();
+    assert!(rev1 > rev0);
+    let delta1 = state
+        .build_map_stream_update(&session, rev1, &mut cursor)
+        .expect("recipient authorized")
+        .expect("delta frame for node-3 endpoint update");
+    assert!(delta1.peers.is_none());
+    assert!(delta1.node.is_none(), "recipient node-1 did not change");
+    assert!(delta1.packet_filter.is_none());
+    assert!(delta1.derp_map.is_none());
+    assert!(delta1.dns_config.is_none());
+    assert!(delta1.domain.is_none());
+    assert!(delta1.user_profiles.is_empty());
+    assert!(delta1.health.is_none());
+    let changed1 = delta1.peers_changed.as_ref().expect("PeersChanged present");
+    assert_eq!(changed1.len(), 1);
+    assert_eq!(changed1[0].id, 3);
+    assert_eq!(changed1[0].endpoints, vec![ep3]);
+
+    let delta1_json = serde_json::to_string(&delta1).unwrap();
+    for omitted_key in [
+        "\"Peers\"",
+        "\"PacketFilter\"",
+        "\"DERPMap\"",
+        "\"DNSConfig\"",
+        "\"UserProfiles\"",
+        "\"Domain\"",
+        "\"Health\"",
+        "\"Node\"",
+    ] {
+        assert!(
+            !delta1_json.contains(omitted_key),
+            "incremental delta JSON must omit {omitted_key}: {delta1_json}"
+        );
+    }
+    let delta1_wire = super::wire::encode_map_frame(&delta1, true).unwrap();
+    let decoded1 = decoder
+        .state_update(&delta1_wire[4..])
+        .expect("ts_control must decode compact zstd PeersChanged delta");
+    assert!(!decoded1.keep_alive);
+    assert!(decoded1.packetfilter.is_none());
+    assert!(decoded1.derp.is_none());
+    assert!(decoded1.dns_config.is_none());
+    assert!(decoded1.node.is_none());
+    match decoded1.peer_update {
+        Some(PeerUpdate::Delta { upsert, remove }) => {
+            assert!(remove.is_empty());
+            assert_eq!(upsert.len(), 1);
+            assert_eq!(upsert[0].id, 3);
+        }
+        other => panic!("expected PeerUpdate::Delta for node 3, got {other:?}"),
+    }
+
+    // 3. Coalesced updates on node-4 THEN node-2 -> PeersChanged sorted in ascending Node::id [2, 4].
+    state
+        .apply_map_update(
+            nodes[3].machine_keys.public,
+            &super::wire::WireMapRequest {
+                node_key: Some(nodes[3].node_keys.public),
+                endpoints: vec!["203.0.113.44:41641".parse().unwrap()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    state
+        .apply_map_update(
+            nodes[1].machine_keys.public,
+            &super::wire::WireMapRequest {
+                node_key: Some(nodes[1].node_keys.public),
+                endpoints: vec!["203.0.113.22:41641".parse().unwrap()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let rev2 = *rev_rx.borrow_and_update();
+    let delta2 = state
+        .build_map_stream_update(&session, rev2, &mut cursor)
+        .unwrap()
+        .expect("coalesced delta frame");
+    let ids2: Vec<i64> = delta2
+        .peers_changed
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|n| n.id)
+        .collect();
+    assert_eq!(
+        ids2,
+        vec![2, 4],
+        "PeersChanged must be sorted in ascending Node::id order"
+    );
+
+    // 4. Recipient's own endpoint update -> delta carries `Node: Some(...)` without `Peers` or `PacketFilter`.
+    let ep1: SocketAddr = "203.0.113.11:41641".parse().unwrap();
+    state
+        .apply_map_update(
+            nodes[0].machine_keys.public,
+            &super::wire::WireMapRequest {
+                node_key: Some(nodes[0].node_keys.public),
+                endpoints: vec![ep1],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let rev3 = *rev_rx.borrow_and_update();
+    let self_delta = state
+        .build_map_stream_update(&session, rev3, &mut cursor)
+        .unwrap()
+        .expect("self-node delta");
+    assert!(self_delta.peers.is_none());
+    assert!(self_delta.peers_changed.is_none());
+    assert!(self_delta.packet_filter.is_none());
+    assert_eq!(self_delta.node.as_ref().unwrap().endpoints, vec![ep1]);
+
+    // 5. Dynamic node registration & expiry mutate `PacketFilter` SrcIPs -> `policy_rev` advances
+    //    and delivers a refreshed `PacketFilter` (and `PeersRemoved` when expired).
+    let (reg_dyn, _) = state.handle_register(
+        dyn_node.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            node_key: Some(dyn_node.node_keys.public),
+            auth: Some(super::wire::WireRegisterAuth {
+                auth_key: secret.to_string(),
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(reg_dyn.machine_authorized);
+    let rev4 = *rev_rx.borrow_and_update();
+    let full_after_join = state
+        .build_map_stream_update(&session, rev4, &mut cursor)
+        .unwrap()
+        .expect("policy refresh after dynamic peer join");
+    assert!(
+        full_after_join.packet_filter.is_some(),
+        "dynamic peer join alters SrcIPs so PacketFilter must be resent"
+    );
+    assert_eq!(full_after_join.peers.as_ref().map(Vec::len), Some(5));
+
+    // Expire dynamic node -> `PacketFilter` refreshed AND `PeersRemoved` lists dynamic node ID 6.
+    let (exp_dyn, _) = state.handle_register(
+        dyn_node.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            node_key: Some(dyn_node.node_keys.public),
+            expiry: Some(chrono::Utc::now() - chrono::Duration::seconds(10)),
+            ..Default::default()
+        },
+    );
+    assert!(exp_dyn.node_key_expired);
+    let rev5 = *rev_rx.borrow_and_update();
+    let full_after_exp = state
+        .build_map_stream_update(&session, rev5, &mut cursor)
+        .unwrap()
+        .expect("policy refresh after dynamic peer expiry");
+    assert!(full_after_exp.packet_filter.is_some());
+    assert_eq!(full_after_exp.peers_removed, Some(vec![6]));
+}

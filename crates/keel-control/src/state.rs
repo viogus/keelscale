@@ -26,23 +26,23 @@ use super::{
     policy::CompiledTailnetPolicy,
     state_helpers::{
         FastMapOutcome, FastRegisterOutcome, InnerState, MAX_REGISTER_AUTH_KEY_BYTES, NodeRecord,
-        allocate_dynamic_ipv4, allocate_dynamic_ipv6, allocate_next_node_id,
+        allocate_dynamic_ipv4, allocate_next_node_id, allocate_dynamic_ipv6,
         apply_hostinfo_to_record, assert_invariants_inner, bootstrap_key_allows_node_key,
         bootstrap_principal_matches_record, build_map_response_checked_inner,
-        build_persisted_state, build_persisted_state_with_override, bump_revision,
-        bump_revision_for_node, check_dyn_active_quotas, check_dyn_active_quotas_excluding_stale,
-        check_or_select_bk_retained_eviction, clear_ha_probe_state, commit_cand_onto_live,
-        commit_map_fields_onto_live, disco_key_cofactor_conflicts, evict_stream_signal,
-        filter_advertised_routes_for_record, handle_node_online_transition,
-        has_active_authorized_machine_for_tier_inner, has_active_authorized_machine_inner,
-        match_bootstrap_key_digest, node_key_cofactor_conflicts,
-        reap_and_sync_unstreamed_ephemerals, recompute_and_bump_isolated, recompute_derived,
-        record_ha_pong_inner, remaining_dyn_route_budget, remaining_dyn_route_budget_excl2,
-        resolve_wire_user, restore_persisted_dynamic_nodes, select_expired_dyn_eviction,
-        sha256_auth_secret, tick_ha_probes_inner, try_apply_map_update_fast,
-        try_open_map_session_fast, try_register_existing_fast, unique_node_name,
-        update_record_from_map_req, validate_bootstrap_key_usable, validate_static_tofu_bootstrap,
-        verify_machine_key,
+        build_map_stream_update_inner, build_persisted_state, build_persisted_state_with_override,
+        bump_revision, bump_revision_for_node, check_dyn_active_quotas,
+        check_dyn_active_quotas_excluding_stale, check_or_select_bk_retained_eviction,
+        clear_ha_probe_state, commit_cand_onto_live, commit_map_fields_onto_live,
+        disco_key_cofactor_conflicts, evict_stream_signal, filter_advertised_routes_for_record,
+        handle_node_online_transition, has_active_authorized_machine_for_tier_inner,
+        has_active_authorized_machine_inner, match_bootstrap_key_digest,
+        node_key_cofactor_conflicts, reap_and_sync_unstreamed_ephemerals,
+        recompute_and_bump_isolated, recompute_derived, record_ha_pong_inner,
+        remaining_dyn_route_budget, remaining_dyn_route_budget_excl2, resolve_wire_user,
+        restore_persisted_dynamic_nodes, select_expired_dyn_eviction, sha256_auth_secret,
+        tick_ha_probes_inner, try_apply_map_update_fast, try_open_map_session_fast,
+        try_register_existing_fast, unique_node_name, update_record_from_map_req,
+        validate_bootstrap_key_usable, validate_static_tofu_bootstrap, verify_machine_key,
     },
     wire::{
         WireHostInfo, WireMapRequest, WireMapResponse, WireRegisterRequest, WireRegisterResponse,
@@ -90,6 +90,37 @@ pub struct ControlState {
     pub(super) pending_reloads: std::sync::atomic::AtomicUsize,
     pub(super) reload_done: Notify,
     rng: SystemRandom,
+}
+
+/// Per-stream revision and peer-visibility cursor enabling incremental `PeersChanged` /
+/// `PeersRemoved` delta streaming when `policy_rev` is unchanged.
+#[derive(Debug, Clone, Default)]
+pub struct MapStreamCursor {
+    pub(crate) sent_initial: bool,
+    pub(crate) last_observed_rev: u64,
+    pub(crate) last_policy_rev: u64,
+    pub(crate) prev_peers: BTreeSet<i64>,
+}
+
+impl MapStreamCursor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn last_observed_rev(&self) -> u64 {
+        self.last_observed_rev
+    }
+
+    pub fn visible_peers(&self) -> &BTreeSet<i64> {
+        &self.prev_peers
+    }
+
+    /// Rewind `last_observed_rev` without cloning `prev_peers` (used by `benches/ci_gate.rs` to
+    /// measure steady-state delta synthesis deterministically).
+    #[doc(hidden)]
+    pub fn rewind_observed_rev_for_bench(&mut self, rev: u64) {
+        self.last_observed_rev = rev;
+    }
 }
 
 /// RAII guard for an active `/machine/map` (`Stream: true`) session; decrements `active_streams`
@@ -217,6 +248,7 @@ impl ControlState {
                 active_stream_ids: BTreeSet::new(),
                 persist_in_flight: false,
                 expired: false,
+                node_rev: 1,
             };
             used_v4.insert(rec.ipv4);
             if let Some(v6) = rec.ipv6 {
@@ -269,9 +301,12 @@ impl ControlState {
                 .map(|ps| ps.consumed_bootstrap_digests.clone())
                 .unwrap_or_default(),
             next_stream_id: 1,
+            policy_dirty: false,
+            policy_rev: 1,
             revision: 1,
         };
         recompute_derived(&mut inner)?;
+        inner.policy_dirty = false;
 
         if let (Some(path), Some(old_ps)) = (state_path.as_deref(), loaded_state.as_ref()) {
             let reconciled = build_persisted_state(&inner);
@@ -1689,6 +1724,7 @@ impl ControlState {
             active_stream_ids: BTreeSet::new(),
             persist_in_flight: false,
             expired: false,
+            node_rev: 1,
         };
         if let Some(hi) = req.hostinfo {
             let manifest = Arc::clone(&guard.manifest);
@@ -2395,6 +2431,24 @@ impl ControlState {
             session.node_id,
             visible_peers,
         )
+    }
+
+    /// Build either a full `WireMapResponse` snapshot (on the initial frame or after a `policy_rev`
+    /// change) or a compact incremental `PeersChanged` / `PeersRemoved` delta for a live
+    /// `/machine/map` stream.
+    ///
+    /// Returns `Err(())` when the session's node was removed, re-ID'd, expired, or had its
+    /// `MachinePublicKey` rotated; returns `Ok(None)` when no visible peer or self field changed.
+    #[allow(clippy::result_unit_err)]
+    pub fn build_map_stream_update(
+        &self,
+        session: &MapSessionGuard,
+        cur_rev: u64,
+        cursor: &mut MapStreamCursor,
+    ) -> Result<Option<WireMapResponse>, ()> {
+        let guard = self.lock_inner();
+        let _ = cur_rev;
+        build_map_stream_update_inner(&guard, session.node_id, (session.node_key, session.client_machine_key), cursor)
     }
 
     /// Build a `WireMapResponse` for a live `/machine/map` stream, returning `None` immediately if

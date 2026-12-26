@@ -197,6 +197,7 @@ pub(crate) struct NodeRecord {
     pub(crate) active_stream_ids: BTreeSet<u64>,
     pub(crate) persist_in_flight: bool,
     pub(crate) expired: bool,
+    pub(crate) node_rev: u64,
 }
 
 impl NodeRecord {
@@ -294,6 +295,8 @@ pub(crate) struct InnerState {
     pub(crate) recent_single_node_revs: [(u64, i64); 32],
     pub(crate) consumed_bootstrap_digests: BTreeSet<String>,
     pub(crate) next_stream_id: u64,
+    pub(crate) policy_dirty: bool,
+    pub(crate) policy_rev: u64,
     pub(crate) revision: u64,
 }
 
@@ -1302,6 +1305,7 @@ pub(crate) fn recompute_derived(inner: &mut InnerState) -> Result<(), String> {
         .collect();
     inner.compiled_policy = compile_policy(&inner.manifest, &policy_nodes)?;
     elect_primary_routes(inner);
+    inner.policy_dirty = true;
     Ok(())
 }
 
@@ -2074,9 +2078,20 @@ pub(crate) fn bump_revision_for_node(
     single_node_id: Option<i64>,
 ) {
     inner.revision = inner.revision.wrapping_add(1).max(1);
+    if single_node_id.is_none() || inner.policy_dirty {
+        inner.policy_rev = inner.revision;
+        inner.policy_dirty = false;
+    }
     if let Some(nid) = single_node_id {
         let slot = (inner.revision as usize) & 31;
         inner.recent_single_node_revs[slot] = (inner.revision, nid);
+        if let Some(rec) = inner.nodes.get_mut(&nid) {
+            rec.node_rev = inner.revision;
+        }
+    } else {
+        for rec in inner.nodes.values_mut() {
+            rec.node_rev = inner.revision;
+        }
     }
     rev_tx.send_replace(inner.revision);
 }
@@ -2294,7 +2309,7 @@ pub(crate) fn has_active_authorized_machine_for_tier_inner(
 }
 
 pub(crate) use super::state_ha::{
-    build_map_response_checked_inner, can_accept_ha_pong_inner, record_ha_pong_inner,
-    sync_reaped_ephemerals, tick_ha_probes_inner,
+    build_map_response_checked_inner, build_map_stream_update_inner, can_accept_ha_pong_inner,
+    record_ha_pong_inner, sync_reaped_ephemerals, tick_ha_probes_inner,
 };
 pub(crate) use super::state_restore::{assert_invariants_inner, restore_persisted_dynamic_nodes};

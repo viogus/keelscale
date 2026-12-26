@@ -122,6 +122,109 @@ pub(crate) fn build_map_response_checked_inner(
     })
 }
 
+pub(crate) fn build_map_stream_update_inner(
+    guard: &InnerState,
+    recipient_id: i64,
+    expected_identity: (NodePublicKey, MachinePublicKey),
+    cursor: &mut super::state::MapStreamCursor,
+) -> Result<Option<super::wire::WireMapResponse>, ()> {
+    let me = guard.nodes.get(&recipient_id).ok_or(())?;
+    if me.expired
+        || me.node_key != expected_identity.0
+        || me.effective_machine_key() != Some(expected_identity.1)
+    {
+        return Err(());
+    }
+
+    if !cursor.sent_initial || guard.policy_rev != cursor.last_policy_rev {
+        let resp = build_map_response_checked_inner(
+            guard,
+            recipient_id,
+            Some(expected_identity),
+            &mut cursor.prev_peers,
+        )
+        .ok_or(())?;
+        cursor.sent_initial = true;
+        cursor.last_policy_rev = guard.policy_rev;
+        cursor.last_observed_rev = guard.revision;
+        return Ok(Some(resp));
+    }
+
+    let prev_rev = cursor.last_observed_rev;
+    cursor.last_observed_rev = guard.revision;
+
+    let self_node = (me.node_rev > prev_rev).then(|| build_wire_node(guard, me, true));
+    let mut peers_changed = Vec::new();
+    let mut visible_count = 0usize;
+    let mut membership_changed = false;
+
+    if let Some(node_policy) = guard.compiled_policy.per_node.get(&recipient_id) {
+        for &pid in &node_policy.visible_peer_ids {
+            if pid == recipient_id {
+                continue;
+            }
+            if let Some(peer_rec) = guard.nodes.get(&pid)
+                && !peer_rec.expired
+            {
+                visible_count += 1;
+                let was_visible = cursor.prev_peers.contains(&pid);
+                if !was_visible {
+                    membership_changed = true;
+                }
+                if !was_visible || peer_rec.node_rev > prev_rev {
+                    peers_changed.push(build_wire_node(guard, peer_rec, false));
+                }
+            }
+        }
+    }
+
+    let peers_removed = if !membership_changed && visible_count == cursor.prev_peers.len() {
+        None
+    } else {
+        let mut current_visible = BTreeSet::new();
+        if let Some(node_policy) = guard.compiled_policy.per_node.get(&recipient_id) {
+            for &pid in &node_policy.visible_peer_ids {
+                if pid != recipient_id
+                    && guard.nodes.get(&pid).is_some_and(|r| !r.expired)
+                {
+                    current_visible.insert(pid);
+                }
+            }
+        }
+        let removed: Vec<i64> = cursor
+            .prev_peers
+            .difference(&current_visible)
+            .copied()
+            .collect();
+        cursor.prev_peers = current_visible;
+        (!removed.is_empty()).then_some(removed)
+    };
+
+    let peers_changed = (!peers_changed.is_empty()).then_some(peers_changed);
+
+    if self_node.is_none() && peers_changed.is_none() && peers_removed.is_none() {
+        return Ok(None);
+    }
+
+    Ok(Some(super::wire::WireMapResponse {
+        keep_alive: None,
+        ping_request: None,
+        node: self_node,
+        derp_map: None,
+        peers: None,
+        peers_changed,
+        peers_removed,
+        online_change: BTreeMap::new(),
+        peer_seen_change: BTreeMap::new(),
+        dns_config: None,
+        domain: None,
+        packet_filter: None,
+        user_profiles: Vec::new(),
+        control_time: None,
+        health: None,
+    }))
+}
+
 pub(crate) fn tick_ha_probes_inner(
     guard: &mut InnerState,
     rev_tx: &watch::Sender<u64>,

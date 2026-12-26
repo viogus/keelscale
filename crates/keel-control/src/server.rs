@@ -1264,9 +1264,7 @@ struct MapStreamCtx {
     keepalive: tokio::time::Interval,
     want_keepalive: bool,
     compress_zstd: bool,
-    sent_initial: bool,
-    last_observed_rev: u64,
-    prev_peers: BTreeSet<i64>,
+    cursor: crate::state::MapStreamCursor,
     pending_frame: Bytes,
     drain_progress: Arc<std::sync::atomic::AtomicU64>,
     drain_active: Arc<std::sync::atomic::AtomicBool>,
@@ -1364,9 +1362,7 @@ fn build_map_stream_body(
             keepalive,
             want_keepalive,
             compress_zstd,
-            sent_initial: false,
-            last_observed_rev: 0,
-            prev_peers: BTreeSet::new(),
+            cursor: crate::state::MapStreamCursor::new(),
             pending_frame: Bytes::new(),
             drain_progress,
             drain_active,
@@ -1385,12 +1381,12 @@ fn build_map_stream_body(
             return Some((Ok::<_, Infallible>(Frame::data(chunk)), (ctx, done_guard)));
         }
 
-        if !ctx.sent_initial {
-            ctx.sent_initial = true;
-            ctx.last_observed_rev = *ctx.rev_rx.borrow_and_update();
+        if !ctx.cursor.sent_initial {
+            let cur_rev = *ctx.rev_rx.borrow_and_update();
             let resp = ctx
                 .state
-                .build_map_response_for_session(&ctx.guard, &mut ctx.prev_peers)?;
+                .build_map_stream_update(&ctx.guard, cur_rev, &mut ctx.cursor)
+                .ok()??;
             ctx.pending_frame = encode_map_frame_async(resp, ctx.compress_zstd).await.ok()?;
             let chunk = chunk_frame(
                 &mut ctx.pending_frame,
@@ -1421,20 +1417,24 @@ fn build_map_stream_body(
                     if changed.is_err() {
                         return None;
                     }
-                    let prev_rev = ctx.last_observed_rev;
+                    let prev_rev = ctx.cursor.last_observed_rev();
                     let cur_rev = *ctx.rev_rx.borrow_and_update();
-                    ctx.last_observed_rev = cur_rev;
                     if ctx.state.can_skip_single_node_rev(
                         prev_rev,
                         cur_rev,
                         &ctx.guard,
-                        &ctx.prev_peers,
+                        ctx.cursor.visible_peers(),
                     ) {
+                        ctx.cursor.last_observed_rev = cur_rev;
                         continue;
                     }
-                    let resp = ctx
+                    let Some(resp) = ctx
                         .state
-                        .build_map_response_for_session(&ctx.guard, &mut ctx.prev_peers)?;
+                        .build_map_stream_update(&ctx.guard, cur_rev, &mut ctx.cursor)
+                        .ok()?
+                    else {
+                        continue;
+                    };
                     ctx.pending_frame = encode_map_frame_async(resp, ctx.compress_zstd).await.ok()?;
                     let chunk = chunk_frame(&mut ctx.pending_frame, &ctx.drain_active, &ctx.drain_progress);
                     return Some((Ok(Frame::data(chunk)), (ctx, done_guard)));
@@ -1450,8 +1450,10 @@ fn build_map_stream_body(
                     return Some((Ok(Frame::data(chunk)), (ctx, done_guard)));
                 }
                 _ = ctx.keepalive.tick(), if ctx.want_keepalive => {
-                    let resp = WireMapResponse::keep_alive_frame();
-                    ctx.pending_frame = encode_map_frame(&resp, ctx.compress_zstd).ok()?;
+                    ctx.pending_frame = crate::wire::encoded_keep_alive_frame(ctx.compress_zstd);
+                    if ctx.pending_frame.is_empty() {
+                        return None;
+                    }
                     let chunk = chunk_frame(&mut ctx.pending_frame, &ctx.drain_active, &ctx.drain_progress);
                     return Some((Ok(Frame::data(chunk)), (ctx, done_guard)));
                 }

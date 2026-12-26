@@ -653,3 +653,27 @@ pub fn encode_map_frame(resp: &WireMapResponse, compress_zstd: bool) -> Result<B
     out.extend_from_slice(&payload);
     Ok(Bytes::from(out))
 }
+
+/// Return a pre-encoded, length-prefixed TS2021 `KeepAlive` frame (`raw` or level-1 `zstd`),
+/// initialized once per process so periodic `/machine/map` heartbeats perform zero JSON
+/// serialization, zstd compression, or heap allocation.
+pub fn encoded_keep_alive_frame(compress_zstd: bool) -> Bytes {
+    static RAW_KEEPALIVE: std::sync::OnceLock<Bytes> = std::sync::OnceLock::new();
+    static ZSTD_KEEPALIVE: std::sync::OnceLock<Bytes> = std::sync::OnceLock::new();
+
+    if compress_zstd {
+        ZSTD_KEEPALIVE
+            .get_or_init(|| {
+                encode_map_frame(&WireMapResponse::keep_alive_frame(), true)
+                    .unwrap_or_else(|_| Bytes::new())
+            })
+            .clone()
+    } else {
+        RAW_KEEPALIVE
+            .get_or_init(|| {
+                encode_map_frame(&WireMapResponse::keep_alive_frame(), false)
+                    .unwrap_or_else(|_| Bytes::new())
+            })
+            .clone()
+    }
+}

@@ -164,6 +164,7 @@ pub(crate) fn restore_persisted_dynamic_nodes(
             active_stream_ids: BTreeSet::new(),
             persist_in_flight: false,
             expired: pd.expired,
+            node_rev: 1,
         };
         if rec.expired {
             rec.has_reported_hostinfo = false;

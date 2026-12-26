@@ -16,6 +16,10 @@ path = "src/lib.rs"
 name = "keel-control"
 path = "src/main.rs"
 
+[[bench]]
+name = "ci_gate"
+harness = false
+
 [dependencies]
 ts_control.workspace = true
 ts_keys.workspace = true

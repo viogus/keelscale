@@ -160,6 +160,7 @@ impl ControlState {
                     .unwrap_or_default(),
                 persist_in_flight: false,
                 expired: false,
+                node_rev: 1,
             };
             used_v4.insert(rec.ipv4);
             if let Some(v6) = rec.ipv6 {
