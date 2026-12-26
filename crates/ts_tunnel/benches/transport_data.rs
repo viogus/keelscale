@@ -149,6 +149,29 @@ fn run_ci_gate() {
         .max(0.05);
     let check_alloc = std::env::var("KEEL_BENCH_SKIP_ALLOC_ASSERT").as_deref() != Ok("1");
 
+    // Pre-initialize all `CryptoPool` helper lanes (up to 4 lanes / 128-pkt dispatch) and wait
+    // past the 55us warm-hold so every spawned worker thread finishes one-time OS thread-startup
+    // and `Condvar` park TLS allocations before steady-state global allocation counting begins.
+    {
+        let now = Instant::now();
+        let id = messages::SessionId::from(99);
+        let send = session::TransmitSession::new([9u8; 32].into(), id, now);
+        let mut recv = session::ReceiveSession::new([9u8; 32].into(), id, now);
+        let mut warm: Vec<PacketMut> = (0..128)
+            .map(|_| {
+                let mut p = PacketMut::with_capacity(64 + 1280 + 64);
+                p.extend_from_slice(&[0u8; 32]);
+                p.truncate_front(32);
+                p.extend_from_slice(&[0x11u8; 1280]);
+                p
+            })
+            .collect();
+        assert_eq!(send.encrypt_slice(&mut warm), 128);
+        warm = recv.decrypt(warm);
+        assert_eq!(warm.len(), 128);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
     // 1. Single-packet 1280B session seal + open (`max_allocs = 0`).
     {
         let ops = ((80_000.0 * scale).round() as usize).max(200);
