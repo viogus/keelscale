@@ -1150,9 +1150,10 @@ mod tests {
         let mut recv = ReceiveSession::new(key.into(), id, now);
 
         let pool = CryptoPool::get();
+        let payload_len = if cfg!(miri) { 128 } else { 1408 };
         let mut pkts: Vec<PacketMut> = (0..64u32)
             .map(|i| {
-                let mut p = vec![0x45u8; 1408];
+                let mut p = vec![0x45u8; payload_len];
                 p[4..8].copy_from_slice(&i.to_be_bytes());
                 PacketMut::from(p)
             })
@@ -1257,9 +1258,10 @@ mod tests {
         let mut recv = ReceiveSession::new(key.into(), id, now);
 
         // 192 packets (> INLINE_STATES = 128) with mid-batch corrupt tag and intra-batch duplicate.
+        let payload_len = if cfg!(miri) { 64 } else { 1280 };
         let mut batch1: Vec<PacketMut> = (0..192u32)
             .map(|i| {
-                let mut p = vec![0x45u8; 1280];
+                let mut p = vec![0x45u8; payload_len];
                 p[4..8].copy_from_slice(&i.to_be_bytes());
                 PacketMut::from(p)
             })
@@ -1288,7 +1290,7 @@ mod tests {
 
             // Second 192-packet batch reuses the exact same `scratch_states` backing buffer.
             let mut batch2: Vec<PacketMut> = (0..192)
-                .map(|_| PacketMut::from(vec![0x45; 1280]))
+                .map(|_| PacketMut::from(vec![0x45; payload_len]))
                 .collect();
             assert_eq!(send.encrypt_slice(&mut batch2), 192);
             let work2 = batch_effective_work(&batch2);

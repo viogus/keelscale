@@ -78,6 +78,7 @@ fn bare_endpoint_state() -> EndpointState {
         recv_slot_states: Vec::new(),
         multi_peer_parallel_sends: 0,
         multi_session_parallel_recvs: 0,
+        single_bucket_parallel_recvs: 0,
     }
 }
 
@@ -3949,6 +3950,7 @@ fn bare_miri_endpoint(seed: u8) -> Endpoint {
             recv_slot_states: Vec::new(),
             multi_peer_parallel_sends: 0,
             multi_session_parallel_recvs: 0,
+            single_bucket_parallel_recvs: 0,
         },
         peers: HashMap::new(),
     }
@@ -3995,7 +3997,17 @@ fn seed_direct_session_pair_for_miri(
     pid: PeerId,
     seed: u8,
 ) {
-    let now = Instant::now();
+    seed_direct_session_pair_at_for_miri(gw, peer_ep, pid, seed, Instant::now());
+}
+
+#[cfg(miri)]
+fn seed_direct_session_pair_at_for_miri(
+    gw: &mut Endpoint,
+    peer_ep: &mut Endpoint,
+    pid: PeerId,
+    seed: u8,
+    now: Instant,
+) {
     let k_gw_to_p: chacha20poly1305::Key = [seed ^ 0xA5; 32].into();
     let k_p_to_gw: chacha20poly1305::Key = [seed ^ 0x5A; 32].into();
     let sid_on_p = peer_ep.state.ids.allocate_session(pid);
@@ -4297,6 +4309,7 @@ fn multipeer_send_parallelizes_active_peers_and_preserves_queued_expired_and_cla
 fn multisession_recv_parallelizes_and_rejects_duplicates_and_cross_peer_auth_origin() {
     let n_peers: usize = if cfg!(miri) { 4 } else { 16 };
     let payload_len: usize = if cfg!(miri) { 672 } else { 1280 };
+    let base_now = Instant::now();
 
     #[cfg(miri)]
     let mut gw = bare_miri_endpoint(0x55);
@@ -4312,7 +4325,13 @@ fn multisession_recv_parallelizes_and_rejects_duplicates_and_cross_peer_auth_ori
         #[cfg(miri)]
         let mut p_ep = {
             let mut ep = bare_miri_endpoint((idx as u8) ^ 0x70);
-            seed_direct_session_pair_for_miri(&mut gw, &mut ep, pid, (idx as u8) ^ 0x3C);
+            seed_direct_session_pair_at_for_miri(
+                &mut gw,
+                &mut ep,
+                pid,
+                (idx as u8) ^ 0x3C,
+                base_now,
+            );
             ep
         };
         #[cfg(not(miri))]
@@ -4343,7 +4362,7 @@ fn multisession_recv_parallelizes_and_rejects_duplicates_and_cross_peer_auth_ori
             let old = p_ep.send_single(pid, vec![PacketMut::from(&[0xEEu8; 64][..])]);
             assert_eq!(old.len(), 1);
             replay_frames.push(old[0].clone());
-            let seeded = gw.recv(old);
+            let seeded = gw.recv_from_origin_at(None, false, old, base_now);
             assert_eq!(seeded.to_local.get(&pid).map(Vec::len), Some(1));
         }
         peer_eps.push(p_ep);
@@ -4396,7 +4415,8 @@ fn multisession_recv_parallelizes_and_rejects_duplicates_and_cross_peer_auth_ori
         }
     }
 
-    let mut rx = gw.recv_from_origin(None, false, mixed_batch);
+    let recv_now = base_now + StdDuration::from_secs(1);
+    let mut rx = gw.recv_from_origin_at(None, false, mixed_batch, recv_now);
     if crate::parallel_aead::CryptoPool::get().is_some() {
         assert_eq!(
             gw.multi_session_parallel_recv_count(),
@@ -4437,7 +4457,7 @@ fn multisession_recv_parallelizes_and_rejects_duplicates_and_cross_peer_auth_ori
         spoofed_batch.extend(enc);
     }
 
-    let mut spoof_rx = gw.recv_from_origin(Some(PeerId(1)), true, spoofed_batch);
+    let mut spoof_rx = gw.recv_from_origin_at(Some(PeerId(1)), true, spoofed_batch, recv_now);
     assert_eq!(
         spoof_rx.to_local.len(),
         1,
@@ -4449,7 +4469,8 @@ fn multisession_recv_parallelizes_and_rejects_duplicates_and_cross_peer_auth_ori
         assert_eq!(pkt.as_ref(), make_payload(0, k, 2).as_slice());
     }
 
-    let mut followup_rx = gw.recv_from_origin(None, false, saved_legit_other_peers);
+    let mut followup_rx =
+        gw.recv_from_origin_at(None, false, saved_legit_other_peers, recv_now);
     assert_eq!(followup_rx.to_local.len(), n_peers - 1);
     for peer_idx in 1..n_peers {
         let pid = PeerId(peer_idx as u32 + 1);
@@ -4543,4 +4564,129 @@ fn multisession_recv_across_responder_and_initiator_rekey_preserves_per_session_
             .expect("in-flight S_A packet must decrypt across initiator rekey");
         assert_eq!(delivered, vec![pad16(b"in-flight-sa")]);
     }
+}
+
+#[test]
+fn multisession_recv_at_deterministic_clock_ignores_wall_clock_drift_and_gates_single_bucket_replay_flood()
+{
+    let t0 = Instant::now();
+    let gw_key = NodeKeyPair::new();
+    let mut gw = Endpoint::new(gw_key.clone());
+
+    let mut make_peer = |pid: PeerId, seed: u8| -> Endpoint {
+        let p_key = NodeKeyPair::new();
+        let psk = crate::Psk::from([seed; 32]);
+        let mut ep = Endpoint::new(p_key.clone());
+        gw.upsert_peer(
+            pid,
+            PeerConfig {
+                key: p_key.public,
+                psk: psk.clone(),
+                persistent_keepalive_interval: None,
+            },
+        );
+        ep.upsert_peer(
+            pid,
+            PeerConfig {
+                key: gw_key.public,
+                psk,
+                persistent_keepalive_interval: None,
+            },
+        );
+        complete_test_handshake(&mut gw, &mut ep, pid);
+        ep
+    };
+
+    let mut p1 = make_peer(PeerId(1), 0x11);
+    let mut p2 = make_peer(PeerId(2), 0x22);
+
+    // 1. Deterministic `recv_from_origin_at`: valid within 180s (`t0 + 5s`), expired past 180s
+    //    (`t0 + 200s`), AND if evaluated back at `t0 + 10s` on a second peer it remains live
+    //    purely based on the injected `Instant`.
+    let p1_enc = p1.send_single(PeerId(1), vec![PacketMut::from(&[0x41u8; 64][..])]);
+    let p2_enc = p2.send_single(PeerId(2), vec![PacketMut::from(&[0x42u8; 64][..])]);
+    let mut spoofed = Vec::with_capacity(2);
+    spoofed.extend(p1_enc);
+    spoofed.extend(p2_enc.iter().cloned());
+
+    let mut ok_rx = gw.recv_from_origin_at(
+        Some(PeerId(1)),
+        true,
+        spoofed,
+        t0 + StdDuration::from_secs(5),
+    );
+    assert_eq!(ok_rx.to_local.len(), 1);
+    assert_eq!(ok_rx.to_local.remove(&PeerId(1)).unwrap().len(), 1);
+
+    // Evaluating `PeerId(2)` at `t0 + 200s` (> REJECT_AFTER_TIME_RECV = 180s) rejects as expired...
+    let expired_rx = gw.recv_from_origin_at(
+        Some(PeerId(2)),
+        true,
+        p2_enc.clone(),
+        t0 + StdDuration::from_secs(200),
+    );
+    assert!(
+        expired_rx.to_local.is_empty(),
+        "receive session past REJECT_AFTER_TIME_RECV at injected Instant must reject"
+    );
+    // ...while evaluating `PeerId(2)` back at `t0 + 10s` succeeds without having been torn down!
+    let mut live_rx = gw.recv_from_origin_at(
+        Some(PeerId(2)),
+        true,
+        p2_enc,
+        t0 + StdDuration::from_secs(10),
+    );
+    assert_eq!(live_rx.to_local.remove(&PeerId(2)).unwrap().len(), 1);
+
+    // 2. Single-active-bucket `CryptoPool` fallback must gate on precheck-passing `candidate_count`,
+    //    not raw `pkt_count`: 18 already-seen replays + 2 fresh 1280B frames (`pkt_count = 20 >= 12`,
+    //    `candidate_count = 2 < 12`) combined with an unknown-SessionId frame to enter
+    //    `dispatch_multi_session_packets` must NOT trigger `single_bucket_parallel_recv_count()`.
+    let replay_seed = p1
+        .send_single(PeerId(1), vec![PacketMut::from(&[0x55u8; 1280][..])])
+        .pop()
+        .unwrap();
+    let seeded = gw.recv_from_origin_at(
+        None,
+        false,
+        vec![replay_seed.clone()],
+        t0 + StdDuration::from_secs(12),
+    );
+    assert_eq!(seeded.to_local.get(&PeerId(1)).map(Vec::len), Some(1));
+
+    let fresh_two = p1.send_single(
+        PeerId(1),
+        vec![
+            PacketMut::from(&[0x66u8; 1280][..]),
+            PacketMut::from(&[0x77u8; 1280][..]),
+        ],
+    );
+
+    // Craft an unknown receiver_id transport frame so `session_buckets.len() == 2` (1 Skip + 1 Active).
+    let mut bogus_sid_frame = replay_seed.clone();
+    bogus_sid_frame.as_mut()[4..8].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+
+    let mut flood_batch = Vec::with_capacity(21);
+    flood_batch.push(bogus_sid_frame);
+    for _ in 0..18 {
+        flood_batch.push(replay_seed.clone());
+    }
+    flood_batch.extend(fresh_two);
+
+    let before_single_par = gw.single_bucket_parallel_recv_count();
+    let mut flood_rx = gw.recv_from_origin_at(
+        None,
+        false,
+        flood_batch,
+        t0 + StdDuration::from_secs(15),
+    );
+    assert_eq!(
+        gw.single_bucket_parallel_recv_count(),
+        before_single_par,
+        "18 replays + 2 valid candidates (candidate_count=2 < 12) must not wake CryptoPool"
+    );
+    let delivered = flood_rx.to_local.remove(&PeerId(1)).expect("2 fresh frames");
+    assert_eq!(delivered.len(), 2);
+    assert_eq!(delivered[0].as_ref(), &[0x66u8; 1280][..]);
+    assert_eq!(delivered[1].as_ref(), &[0x77u8; 1280][..]);
 }

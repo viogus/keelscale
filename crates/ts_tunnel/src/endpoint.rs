@@ -1296,6 +1296,8 @@ enum RecvBucketPlan {
         target_peer_id: PeerId,
         state_offset: usize,
         pkt_count: usize,
+        candidate_count: usize,
+        candidate_bytes: usize,
     },
 }
 
@@ -1354,6 +1356,8 @@ struct EndpointState {
     multi_peer_parallel_sends: usize,
     #[cfg(test)]
     multi_session_parallel_recvs: usize,
+    #[cfg(test)]
+    single_bucket_parallel_recvs: usize,
 }
 
 impl EndpointState {
@@ -1491,6 +1495,8 @@ impl Endpoint {
                 multi_peer_parallel_sends: 0,
                 #[cfg(test)]
                 multi_session_parallel_recvs: 0,
+                #[cfg(test)]
+                single_bucket_parallel_recvs: 0,
             },
             peers: HashMap::new(),
         }
@@ -2157,6 +2163,17 @@ impl Endpoint {
         packets: impl IntoIterator<Item = PacketMut>,
         ret: &mut RecvResult,
     ) {
+        self.recv_from_origin_into_at(from, authenticated_origin, packets, Instant::now(), ret);
+    }
+
+    pub(crate) fn recv_from_origin_into_at(
+        &mut self,
+        from: Option<PeerId>,
+        authenticated_origin: bool,
+        packets: impl IntoIterator<Item = PacketMut>,
+        now: Instant,
+        ret: &mut RecvResult,
+    ) {
         let mut handshakes: Vec<PacketMut> = Vec::new();
         let mut session_buckets = core::mem::take(&mut self.state.recv_session_buckets);
         session_buckets.clear();
@@ -2217,6 +2234,7 @@ impl Endpoint {
                 authenticated_origin,
                 packet,
                 digest,
+                now,
                 &mut handshakes_processed,
                 MAX_HANDSHAKES_PER_RECV_BATCH,
                 &mut cookie_replies_sent,
@@ -2234,6 +2252,7 @@ impl Endpoint {
                         session_id,
                         from,
                         authenticated_origin,
+                        now,
                         &mut handshakes_processed,
                         MAX_HANDSHAKES_PER_RECV_BATCH,
                         &mut cookie_replies_sent,
@@ -2249,6 +2268,7 @@ impl Endpoint {
                     &mut session_buckets,
                     from,
                     authenticated_origin,
+                    now,
                     &mut handshakes_processed,
                     MAX_HANDSHAKES_PER_RECV_BATCH,
                     &mut cookie_replies_sent,
@@ -2272,13 +2292,13 @@ impl Endpoint {
         buckets: &mut [(SessionId, Vec<PacketMut>)],
         from: Option<PeerId>,
         authenticated_origin: bool,
+        now: Instant,
         handshakes_processed: &mut usize,
         max_handshakes: usize,
         cookie_replies_sent: &mut usize,
         max_cookie_replies: usize,
         out: &mut RecvResult,
     ) {
-        let now = Instant::now();
         let mut plans = core::mem::take(&mut self.state.recv_bucket_plans);
         plans.clear();
         let mut slot_states = core::mem::take(&mut self.state.recv_slot_states);
@@ -2380,6 +2400,7 @@ impl Endpoint {
                     from,
                     authenticated_origin,
                     direct_udp_src,
+                    now,
                     handshakes_processed,
                     max_handshakes,
                     cookie_replies_sent,
@@ -2418,20 +2439,26 @@ impl Endpoint {
 
             let state_offset = slot_states.len();
             let pkt_count = packets.len();
+            let mut bucket_candidates = 0usize;
+            let mut bucket_work = 0usize;
             active_sessions += 1;
             for pkt in packets.iter_mut() {
                 let st = recv_sess.precheck_slot(pkt);
                 if st.is_candidate() {
-                    candidate_pkts += 1;
-                    candidate_work = candidate_work
-                        .saturating_add(AEAD_FIXED_OVERHEAD_BYTES.saturating_add(pkt.len()));
+                    bucket_candidates += 1;
+                    let w = AEAD_FIXED_OVERHEAD_BYTES.saturating_add(pkt.len());
+                    bucket_work = bucket_work.saturating_add(w);
                 }
                 slot_states.push(st);
             }
+            candidate_pkts = candidate_pkts.saturating_add(bucket_candidates);
+            candidate_work = candidate_work.saturating_add(bucket_work);
             plans.push(RecvBucketPlan::Active {
                 target_peer_id,
                 state_offset,
                 pkt_count,
+                candidate_count: bucket_candidates,
+                candidate_bytes: bucket_work,
             });
         }
 
@@ -2532,6 +2559,8 @@ impl Endpoint {
                 let RecvBucketPlan::Active {
                     target_peer_id,
                     pkt_count,
+                    candidate_count,
+                    candidate_bytes,
                     ..
                 } = *plan
                 else {
@@ -2547,21 +2576,23 @@ impl Endpoint {
                     bucket_states.fill(PackedSlotState::REJECT);
                     continue;
                 };
-                if pkt_count >= PARALLEL_AEAD_THRESHOLD
+                if candidate_count >= PARALLEL_AEAD_THRESHOLD
                     && let Some(pool) = CryptoPool::get()
+                    && pool.should_parallelize(candidate_count, candidate_bytes)
                 {
-                    let work = batch_effective_work(packets);
-                    if pool.should_parallelize(pkt_count, work) {
-                        pool.for_each_zip_mut_bytes(
-                            packets,
-                            bucket_states,
-                            work,
-                            |_, pkt, st| {
-                                recv_sess.open_slot(st, pkt);
-                            },
-                        );
-                        continue;
+                    #[cfg(test)]
+                    {
+                        self.state.single_bucket_parallel_recvs += 1;
                     }
+                    pool.for_each_zip_mut_bytes(
+                        packets,
+                        bucket_states,
+                        candidate_bytes,
+                        |_, pkt, st| {
+                            recv_sess.open_slot(st, pkt);
+                        },
+                    );
+                    continue;
                 }
                 for (pkt, st) in packets.iter_mut().zip(bucket_states.iter_mut()) {
                     recv_sess.open_slot(st, pkt);
@@ -2593,6 +2624,7 @@ impl Endpoint {
                     target_peer_id,
                     state_offset,
                     pkt_count,
+                    ..
                 } => {
                     let bucket_states = &slot_states[state_offset..state_offset + pkt_count];
                     let Some(peer) = self.peers.get_mut(&target_peer_id) else {
@@ -2642,6 +2674,7 @@ impl Endpoint {
         session_id: SessionId,
         from: Option<PeerId>,
         authenticated_origin: bool,
+        now: Instant,
         handshakes_processed: &mut usize,
         max_handshakes: usize,
         cookie_replies_sent: &mut usize,
@@ -2719,6 +2752,7 @@ impl Endpoint {
                 from,
                 authenticated_origin,
                 direct_udp_src,
+                now,
                 handshakes_processed,
                 max_handshakes,
                 cookie_replies_sent,
@@ -2732,7 +2766,7 @@ impl Endpoint {
             tracing::trace!(n_dropped = pre_len - post_len, "dropped packets");
         }
         if let Some(peer) = self.peers.get_mut(&target_peer_id) {
-            peer.recv_transport_data(&mut self.state, session_id, packets, out);
+            peer.recv_transport_data_at(&mut self.state, session_id, packets, now, out);
         }
     }
 
@@ -2743,6 +2777,7 @@ impl Endpoint {
         from: Option<PeerId>,
         authenticated_origin: bool,
         direct_udp_src: Option<(core::net::SocketAddr, Option<core::net::IpAddr>)>,
+        now: Instant,
         handshakes_processed: &mut usize,
         max_handshakes: usize,
         cookie_replies_sent: &mut usize,
@@ -2782,7 +2817,6 @@ impl Endpoint {
         if *handshakes_processed >= max_handshakes {
             return;
         }
-        let now = Instant::now();
         // Query read-only `under_load` first and only record arrivals admitted past pre-DH
         // cookie/token gates (`[H-05]`).
         let under_load = self.state.loads[usize::from(authenticated_origin)].under_load(now);
@@ -2918,6 +2952,7 @@ impl Endpoint {
         authenticated_origin: bool,
         packet: PacketMut,
         init_digest: [u8; 16],
+        now: Instant,
         handshakes_processed: &mut usize,
         max_handshakes: usize,
         cookie_replies_sent: &mut usize,
@@ -2937,7 +2972,6 @@ impl Endpoint {
         if *handshakes_processed >= max_handshakes {
             return false;
         }
-        let now = Instant::now();
         // Query read-only `under_load` first and only record arrivals admitted past pre-DH
         // cookie/token gates (`[H-05]`).
         let under_load = self.state.loads[usize::from(authenticated_origin)].under_load(now);
@@ -3249,6 +3283,24 @@ impl Endpoint {
     #[cfg(test)]
     pub(crate) fn multi_session_parallel_recv_count(&self) -> usize {
         self.state.multi_session_parallel_recvs
+    }
+
+    #[cfg(test)]
+    pub(crate) fn single_bucket_parallel_recv_count(&self) -> usize {
+        self.state.single_bucket_parallel_recvs
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recv_from_origin_at(
+        &mut self,
+        from: Option<PeerId>,
+        authenticated_origin: bool,
+        packets: impl IntoIterator<Item = PacketMut>,
+        now: Instant,
+    ) -> RecvResult {
+        let mut ret = RecvResult::default();
+        self.recv_from_origin_into_at(from, authenticated_origin, packets, now, &mut ret);
+        ret
     }
 
     #[cfg(test)]
