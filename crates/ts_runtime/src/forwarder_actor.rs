@@ -102,7 +102,7 @@ impl RealDialer for ForwarderDialer {
 ///
 /// Polls the `JoinSet` owning every shard's `Netstack`, downlink pump, `Forwarder`, and the single
 /// uplink dispatcher. If **any** child task terminates or panics while `!shutting_down`, the
-/// supervisor immediately calls [`stop_self_async`] on `ForwarderActor` so `RunningForwarder` drops
+/// supervisor immediately calls `actor.kill()` on `ForwarderActor` so `RunningForwarder` drops
 /// (reclaiming `SharedPortBudget`) and `SecurityGuard` tears down forwarding fail-closed.
 struct SupervisedTasks {
     shutting_down: Arc<AtomicBool>,
