@@ -656,12 +656,16 @@ mod sys_linux {
             pair[1].iov_len = p.len();
         }
 
+        // Derive the outer base pointer once before building `hdrs` so `IndexMut` never reborrows
+        // `iovs` and invalidates pointers stored in earlier `hdrs[0..i].msg_hdr.msg_iov`.
+        let iovs_ptr = iovs.as_mut_ptr();
         let mut hdrs: [libc::mmsghdr; MAX_BATCH] = core::array::from_fn(|i| {
             // SAFETY: zeroed `mmsghdr` avoids platform private padding fields in `msghdr`.
             let mut h: libc::mmsghdr = unsafe { core::mem::zeroed() };
             h.msg_hdr.msg_name = raw_dst.as_ptr().cast_mut().cast();
             h.msg_hdr.msg_namelen = raw_dst.len() as _;
-            h.msg_hdr.msg_iov = iovs[i].as_mut_ptr();
+            // SAFETY: `i < MAX_BATCH` (`iovs.len()`), derived from the single outer `iovs_ptr`.
+            h.msg_hdr.msg_iov = unsafe { iovs_ptr.add(i) }.cast::<libc::iovec>();
             h.msg_hdr.msg_iovlen = 2 as _;
             h
         });
@@ -866,6 +870,36 @@ mod gso_run_tests {
         assert_eq!(cnt * 1600, 64_000);
         assert_eq!(cnt, 40);
     }
+
+    #[test]
+    fn next_prefixed_gso_run_accounts_for_geneve_header_and_tail() {
+        // 50 x 1280 B WireGuard payloads + 8 B Geneve prefix => capped at 44 segments, stride 1288.
+        let pkts_50: Vec<Vec<u8>> = (0..50).map(|_| vec![0x42u8; 1280]).collect();
+        assert_eq!(next_prefixed_gso_run(8, &pkts_50), Some((44, 1288)));
+
+        // Single-segment wire ceiling: 8 + 1592 == 1600 is allowed, 8 + 1593 == 1601 is rejected.
+        let boundary_ok = [vec![0u8; 1592], vec![0u8; 1592]];
+        assert_eq!(next_prefixed_gso_run(8, &boundary_ok), Some((2, 1600)));
+        let boundary_over = [vec![0u8; 1593], vec![0u8; 1593]];
+        assert_eq!(next_prefixed_gso_run(8, &boundary_over), None);
+
+        // Total wire payload ceiling (64_000 B): 40 * (1592 + 8) = 64_000 B => capped at 40 (< 44).
+        let cap_by_bytes: Vec<Vec<u8>> = (0..44).map(|_| vec![0x11u8; 1592]).collect();
+        assert_eq!(next_prefixed_gso_run(8, &cap_by_bytes), Some((40, 1600)));
+
+        // Trailing shorter segment is included as the final segment; run stops before a subsequent packet.
+        let with_tail = [
+            vec![0xAAu8; 1200],
+            vec![0xBBu8; 1200],
+            vec![0xCCu8; 500],
+            vec![0xDDu8; 1200],
+        ];
+        assert_eq!(next_prefixed_gso_run(8, &with_tail), Some((3, 1208)));
+
+        // Empty payload slice must never enter GSO even when prefix_len > 0.
+        let empty_payload = [Vec::<u8>::new(), Vec::<u8>::new()];
+        assert_eq!(next_prefixed_gso_run(8, &empty_payload), None);
+    }
 }
 
 #[cfg(all(test, target_vendor = "apple"))]
@@ -923,36 +957,6 @@ mod tests {
             let n = rx.recv(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], want);
         }
-    }
-
-    #[test]
-    fn next_prefixed_gso_run_accounts_for_geneve_header_and_tail() {
-        // 50 x 1280 B WireGuard payloads + 8 B Geneve prefix => capped at 44 segments, stride 1288.
-        let pkts_50: Vec<Vec<u8>> = (0..50).map(|_| vec![0x42u8; 1280]).collect();
-        assert_eq!(next_prefixed_gso_run(8, &pkts_50), Some((44, 1288)));
-
-        // Single-segment wire ceiling: 8 + 1592 == 1600 is allowed, 8 + 1593 == 1601 is rejected.
-        let boundary_ok = [vec![0u8; 1592], vec![0u8; 1592]];
-        assert_eq!(next_prefixed_gso_run(8, &boundary_ok), Some((2, 1600)));
-        let boundary_over = [vec![0u8; 1593], vec![0u8; 1593]];
-        assert_eq!(next_prefixed_gso_run(8, &boundary_over), None);
-
-        // Total wire payload ceiling (64_000 B): 40 * (1592 + 8) = 64_000 B => capped at 40 (< 44).
-        let cap_by_bytes: Vec<Vec<u8>> = (0..44).map(|_| vec![0x11u8; 1592]).collect();
-        assert_eq!(next_prefixed_gso_run(8, &cap_by_bytes), Some((40, 1600)));
-
-        // Trailing shorter segment is included as the final segment; run stops before a subsequent packet.
-        let with_tail = [
-            vec![0xAAu8; 1200],
-            vec![0xBBu8; 1200],
-            vec![0xCCu8; 500],
-            vec![0xDDu8; 1200],
-        ];
-        assert_eq!(next_prefixed_gso_run(8, &with_tail), Some((3, 1208)));
-
-        // Empty payload slice must never enter GSO even when prefix_len > 0.
-        let empty_payload = [Vec::<u8>::new(), Vec::<u8>::new()];
-        assert_eq!(next_prefixed_gso_run(8, &empty_payload), None);
     }
 }
 
@@ -1139,8 +1143,15 @@ mod linux_tests {
         .await;
         assert_eq!(sent, 41);
         assert!(!gso_disabled);
+        assert!(
+            UDP_GSO_USABLE.load(Ordering::Relaxed),
+            "UDP_GSO_USABLE must remain active on Linux 6.8 loopback"
+        );
 
-        let mut receiver = crate::receive_batch::Receiver::with_gro(gro_enabled);
+        let mut receiver = crate::receive_batch::Receiver::with_gro_and_max_datagram(
+            gro_enabled,
+            4096,
+        );
         let mut got = Vec::new();
         while got.len() < pkts.len() {
             let batch =
@@ -1158,6 +1169,81 @@ mod linux_tests {
                 pkts[i].as_slice(),
                 "prefixed packet {i} mismatch"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn send_prefixed_to_batch_einval_retries_via_sendmmsg_without_packet_loss() {
+        use std::os::fd::AsRawFd;
+
+        let s = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .unwrap();
+        s.set_nonblocking(true).unwrap();
+        s.bind(&SocketAddr::from(([0, 0, 0, 0], 0)).into()).unwrap();
+        // Enabling `SO_NO_CHECK` on an IPv4 UDP socket causes Linux `udp_sendmsg` with
+        // `UDP_SEGMENT` (`CHECKSUM_PARTIAL` required) to fail with `EINVAL` while plain `sendmmsg`
+        // succeeds — deterministically exercising our `probe_einval_via_mmsg` zero-loss retry!
+        let yes: libc::c_int = 1;
+        // SAFETY: valid integer option pointer and size on an open IPv4 UDP fd.
+        let rc = unsafe {
+            libc::setsockopt(
+                s.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_NO_CHECK,
+                (&raw const yes).cast(),
+                core::mem::size_of_val(&yes) as _,
+            )
+        };
+        assert_eq!(rc, 0, "setsockopt SO_NO_CHECK failed");
+        let tx = UdpSocket::from_std(s.into()).unwrap();
+        let bound_addr = tx.local_addr().unwrap();
+
+        let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        crate::sock::tune_socket_buffers(&rx);
+        crate::sock::tune_socket_buffers(&tx);
+        let dst = rx.local_addr().unwrap();
+
+        let geneve_hdr = [0x00, 0x00, 0x7A, 0x12, 0x01, 0x02, 0x03, 0x00];
+        let pkts: Vec<Vec<u8>> = (0..10u32)
+            .map(|i| {
+                let mut v = vec![0x3Cu8; 600];
+                v[..4].copy_from_slice(&i.to_le_bytes());
+                v
+            })
+            .collect();
+
+        let (sent, path_gso_disabled) = send_prefixed_to_batch(
+            &tx,
+            &geneve_hdr,
+            &pkts,
+            dst,
+            bound_addr,
+            true,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .await;
+        assert_eq!(sent, pkts.len(), "fallback must deliver 100% of burst");
+        assert!(
+            path_gso_disabled,
+            "path_gso_disabled must latch when UDP_SEGMENT fails with EINVAL and sendmmsg succeeds"
+        );
+        assert!(
+            UDP_GSO_USABLE.load(Ordering::Relaxed),
+            "socket/path EINVAL must not disable global UDP_GSO_USABLE"
+        );
+
+        let mut buf = [0u8; 2048];
+        for (i, want) in pkts.iter().enumerate() {
+            let (n, _) = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv_from(&mut buf))
+                .await
+                .expect("fallback packet missing")
+                .unwrap();
+            assert_eq!(&buf[..8], &geneve_hdr[..]);
+            assert_eq!(&buf[8..n], want.as_slice(), "fallback packet {i} mismatch");
         }
     }
 }

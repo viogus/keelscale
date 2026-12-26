@@ -140,6 +140,14 @@ pub(crate) fn enabled() -> bool {
 /// Threshold (bytes) below which received datagrams are copied into small tight buffers rather
 /// than taking a full MTU-sized pooled buffer (avoids wasting 1664 B pool slots on tiny ACKs).
 pub(crate) const INPLACE_COPY_THRESHOLD: usize = 256;
+/// Maximum segments accepted from a single `UDP_GRO` super-packet (`128`, matching `MAX_DEMUX_BATCH`
+/// and `UdpRelayServer`'s `MAX_BATCH_PKTS`), bounding per-slot `Datagram` fan-out against synthetic
+/// tiny-stride (`gro_stride = 1`) envelope explosions while accommodating 128-segment bursts.
+pub(crate) const MAX_GRO_SEGMENTS_PER_SLOT: usize = 128;
+/// Minimum `UDP_GRO` stride routed to `DEFAULT_BUF_CAP` (`1664 B`) pool slots (`<= 2x` overhead);
+/// smaller strides (`257..=320 B` via `SMALL_POOL`, `321..=831 B` via tight unique allocations)
+/// never deplete or 6x-amplify the global MTU buffer pool.
+const GRO_POOL_MIN_STRIDE: usize = ts_packet::pool::DEFAULT_BUF_CAP / 2;
 
 /// Copy a received datagram slice (optionally coalesced via `UDP_GRO`) into `out`, keeping any
 /// caller-owned receive buffer resident and avoiding both tiny-stride pool amplification and
@@ -176,24 +184,57 @@ pub(crate) fn push_received_slice_bounded(
     if let Some(stride) = gro_stride.map(usize::from).filter(|&s| s > 0)
         && len > stride
     {
-        if stride > max_dgram_len {
+        let n_segs = (len - 1) / stride + 1;
+        if stride > max_dgram_len || n_segs > MAX_GRO_SEGMENTS_PER_SLOT {
             return;
         }
         if stride <= INPLACE_COPY_THRESHOLD {
             // Tiny coalesced segments (e.g. unauthenticated small-stride UDP_GRO): copy into ONE
             // tight buffer and slice tightly so we never amplify tiny datagrams into 1664 B pool
             // allocations or bloat `scratch_bufs`.
+            out.reserve(n_segs);
             let tight = BytesMut::from(raw);
             split_datagram_bytes(tight, gro_stride, from, local_ip, out);
             return;
         }
-        // Copy each normal-stride GRO segment into an independent pooled buffer (single lock per
-        // datagram) so 64 KiB receive slabs are never detached or pinned downstream.
-        let n_segs = (len - 1) / stride + 1;
+        out.reserve(n_segs);
+        if stride <= ts_packet::pool::SMALL_BUF_CAP {
+            scratch_bufs.clear();
+            ts_packet::pool::acquire_small_raw_batch(scratch_bufs, n_segs);
+            let mut off = 0usize;
+            for mut buf in scratch_bufs.drain(..) {
+                let end = (off + stride).min(len);
+                buf.extend_from_slice(&raw[off..end]);
+                out.push(Datagram::new(
+                    ts_packet::PacketMut::from_bytes_mut(buf),
+                    from,
+                    local_ip,
+                ));
+                off = end;
+            }
+            if scratch_bufs.capacity() > 64 {
+                scratch_bufs.shrink_to(64);
+            }
+            return;
+        }
+        if !(GRO_POOL_MIN_STRIDE..=ts_packet::pool::DEFAULT_BUF_CAP).contains(&stride) {
+            let mut off = 0usize;
+            while off < len {
+                let end = (off + stride).min(len);
+                out.push(Datagram::new(
+                    ts_packet::PacketMut::from(&raw[off..end]),
+                    from,
+                    local_ip,
+                ));
+                off = end;
+            }
+            return;
+        }
+        // Copy each normal-stride GRO segment (`832..=1664 B`) into an independent pooled buffer
+        // (single lock per batch) so 64 KiB receive slabs are never detached or pinned downstream.
         scratch_bufs.clear();
         ts_packet::pool::acquire_raw_batch(scratch_bufs, n_segs, stride);
         let mut off = 0usize;
-        out.reserve(n_segs);
         for mut buf in scratch_bufs.drain(..) {
             let end = (off + stride).min(len);
             buf.extend_from_slice(&raw[off..end]);
@@ -338,7 +379,7 @@ impl Receiver {
     }
 
     pub(crate) fn with_gro(gro: bool) -> Self {
-        let slot_len = if gro { GRO_BUFFER_LEN } else { BUFFER_LEN };
+        let slot_len = Self::slot_len_for(gro, usize::MAX);
         Self::with_gro_slot_and_max(gro, slot_len, usize::MAX)
     }
 
@@ -350,12 +391,19 @@ impl Receiver {
         allow(dead_code)
     )]
     pub(crate) fn with_gro_and_max_datagram(gro: bool, max_dgram_len: usize) -> Self {
-        let slot_len = if gro {
-            GRO_BUFFER_LEN
-        } else {
-            max_dgram_len.saturating_add(1).min(GRO_BUFFER_LEN)
-        };
+        let slot_len = Self::slot_len_for(gro, max_dgram_len);
         Self::with_gro_slot_and_max(gro, slot_len, max_dgram_len)
+    }
+
+    #[inline]
+    fn slot_len_for(gro: bool, max_dgram_len: usize) -> usize {
+        if gro {
+            GRO_BUFFER_LEN
+        } else if max_dgram_len < usize::MAX {
+            max_dgram_len.saturating_add(1).min(GRO_BUFFER_LEN)
+        } else {
+            BUFFER_LEN
+        }
     }
 
     #[cfg_attr(
@@ -400,20 +448,19 @@ impl Receiver {
             return;
         }
         self.gro = gro;
+        let slot_len = Self::slot_len_for(gro, self.max_dgram_len);
         #[cfg(any(target_vendor = "apple", target_os = "linux"))]
         {
-            let slot_len = if gro { GRO_BUFFER_LEN } else { BUFFER_LEN };
             let batch_cap = if gro { GRO_MAX_BATCH } else { MAX_BATCH };
             self.slot_len = slot_len;
-            self.buffers = (0..batch_cap)
-                .map(|_| BytesMut::with_capacity(slot_len))
-                .collect();
-        }
-        if !self.fallback_buf.is_empty() {
-            let need = if gro { GRO_BUFFER_LEN } else { BUFFER_LEN };
-            if self.fallback_buf.len() < need {
-                self.fallback_buf.resize(need, 0);
+            if self.kernel {
+                self.buffers = (0..batch_cap)
+                    .map(|_| BytesMut::with_capacity(slot_len))
+                    .collect();
             }
+        }
+        if !self.fallback_buf.is_empty() && self.fallback_buf.len() < slot_len {
+            self.fallback_buf.resize(slot_len, 0);
         }
     }
 
@@ -430,38 +477,41 @@ impl Receiver {
         }
         #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
         {
-            let cap = if self.max_dgram_len < usize::MAX {
-                self.max_dgram_len.saturating_add(1).min(GRO_BUFFER_LEN)
-            } else {
-                BUFFER_LEN
-            };
+            let cap = Self::slot_len_for(false, self.max_dgram_len);
             if self.fallback_buf.len() < cap {
                 self.fallback_buf.resize(cap, 0);
             }
             let dgram = match remote {
                 Some(r) => {
-                    let (n, info, truncated) =
-                        crate::pktinfo::recv_connected_cmsg(socket, &mut self.fallback_buf).await?;
-                    if n > self.max_dgram_len {
+                    let (n, info, cmsg_truncated, payload_truncated) =
+                        crate::pktinfo::recv_connected_cmsg_flags(socket, &mut self.fallback_buf)
+                            .await?;
+                    if (self.max_dgram_len < usize::MAX && payload_truncated)
+                        || n > self.max_dgram_len
+                    {
                         return Ok(Vec::new());
                     }
                     Datagram::new_with_trunc(
                         ts_packet::PacketMut::from(&self.fallback_buf[..n]),
                         r,
                         info.local_ip,
-                        truncated,
+                        cmsg_truncated,
                     )
                 }
                 None => {
-                    let (n, peer, info) =
-                        crate::pktinfo::recv_from_info(socket, &mut self.fallback_buf).await?;
-                    if n > self.max_dgram_len {
+                    let (n, peer, info, cmsg_truncated, payload_truncated) =
+                        crate::pktinfo::recv_from_info_flags(socket, &mut self.fallback_buf)
+                            .await?;
+                    if (self.max_dgram_len < usize::MAX && payload_truncated)
+                        || n > self.max_dgram_len
+                    {
                         return Ok(Vec::new());
                     }
-                    Datagram::new(
+                    Datagram::new_with_trunc(
                         ts_packet::PacketMut::from(&self.fallback_buf[..n]),
                         peer,
                         info.local_ip,
+                        cmsg_truncated,
                     )
                 }
             };
@@ -509,6 +559,7 @@ impl Receiver {
                     ) =>
                 {
                     self.kernel = false;
+                    self.buffers = Vec::new();
                     if metrics_enabled() {
                         FALLBACKS.fetch_add(1, Ordering::Relaxed);
                     }
@@ -565,6 +616,7 @@ impl Receiver {
                     ) =>
                 {
                     self.kernel = false;
+                    self.buffers = Vec::new();
                     if metrics_enabled() {
                         FALLBACKS.fetch_add(1, Ordering::Relaxed);
                     }
@@ -604,16 +656,24 @@ mod sys {
         remote: Option<SocketAddr>,
         out: &mut Vec<Datagram>,
     ) -> io::Result<()> {
-        let (n, from, info, cmsg_truncated) = match remote {
+        let (n, from, info, cmsg_truncated, payload_truncated) = match remote {
             Some(r) => {
-                let (n, info, trunc) = crate::pktinfo::try_recv_connected_cmsg(socket, buffer)?;
-                (n, r, info, trunc)
+                let (n, info, c_trunc, p_trunc) =
+                    crate::pktinfo::try_recv_connected_cmsg_flags(socket, buffer)?;
+                (n, r, info, c_trunc, p_trunc)
             }
             None => {
-                let (n, peer, info) = crate::pktinfo::try_recv_from_info(socket, buffer)?;
-                (n, peer, info, false)
+                let (n, peer, info, c_trunc, p_trunc) =
+                    crate::pktinfo::try_recv_from_info_flags(socket, buffer)?;
+                (n, peer, info, c_trunc, p_trunc)
             }
         };
+        if payload_truncated && metrics_enabled() {
+            TRUNCATED.fetch_add(1, Ordering::Relaxed);
+        }
+        if max_dgram_len < usize::MAX && payload_truncated {
+            return Ok(());
+        }
         let before = out.len();
         push_received_slice_bounded(
             &buffer[..n],
@@ -685,7 +745,8 @@ mod sys {
             if let Some(stride) = meta.gro_stride.map(usize::from).filter(|&s| s > 0)
                 && meta.len > stride
             {
-                stride <= max_dgram_len
+                let n_segs = (meta.len - 1) / stride + 1;
+                stride <= max_dgram_len && n_segs <= MAX_GRO_SEGMENTS_PER_SLOT
             } else {
                 meta.len <= max_dgram_len
             }
@@ -705,7 +766,10 @@ mod sys {
             {
                 let n_segs = (len - 1) / stride + 1;
                 total_dgrams += n_segs;
-                if stride > INPLACE_COPY_THRESHOLD && stride <= ts_packet::pool::DEFAULT_BUF_CAP {
+                if stride > INPLACE_COPY_THRESHOLD && stride <= ts_packet::pool::SMALL_BUF_CAP {
+                    total_small_pooled += n_segs;
+                } else if (GRO_POOL_MIN_STRIDE..=ts_packet::pool::DEFAULT_BUF_CAP).contains(&stride)
+                {
                     total_pooled += n_segs;
                     max_pooled_len = max_pooled_len.max(stride);
                 }
@@ -755,7 +819,28 @@ mod sys {
                             d.cmsg_truncated = true;
                         }
                     }
-                } else if stride <= ts_packet::pool::DEFAULT_BUF_CAP {
+                } else if stride <= ts_packet::pool::SMALL_BUF_CAP {
+                    let mut off = 0usize;
+                    while off < len {
+                        let end = (off + stride).min(len);
+                        let mut buf = if small_cursor < scratch_bufs.len() {
+                            let b = core::mem::take(&mut scratch_bufs[small_cursor]);
+                            small_cursor += 1;
+                            b
+                        } else {
+                            BytesMut::with_capacity(ts_packet::pool::SMALL_BUF_CAP)
+                        };
+                        buf.extend_from_slice(&raw[off..end]);
+                        out.push(Datagram::new_with_trunc(
+                            ts_packet::PacketMut::from_bytes_mut(buf),
+                            meta.from,
+                            meta.local_ip,
+                            meta.cmsg_truncated,
+                        ));
+                        off = end;
+                    }
+                } else if (GRO_POOL_MIN_STRIDE..=ts_packet::pool::DEFAULT_BUF_CAP).contains(&stride)
+                {
                     let mut off = 0usize;
                     while off < len {
                         let end = (off + stride).min(len);
@@ -910,6 +995,9 @@ mod sys {
             let payload_truncated = flags & libc::MSG_TRUNC != 0;
             if metrics && payload_truncated {
                 TRUNCATED.fetch_add(1, Ordering::Relaxed);
+            }
+            if max_dgram_len < usize::MAX && payload_truncated {
+                continue;
             }
             let (from, local_ip, gro_stride, cmsg_truncated) = {
                 let cmsg_truncated = flags & libc::MSG_CTRUNC != 0;
@@ -1071,6 +1159,9 @@ mod sys {
             let payload_truncated = flags & libc::MSG_TRUNC != 0;
             if metrics && payload_truncated {
                 TRUNCATED.fetch_add(1, Ordering::Relaxed);
+            }
+            if max_dgram_len < usize::MAX && payload_truncated {
+                continue;
             }
             let from = match remote {
                 Some(r) => r,
@@ -1675,5 +1766,145 @@ mod tests {
             assert!(d.data.iter().all(|&b| b == i as u8));
         }
         ts_packet::pool::recycle_batch(out.into_iter().map(|d| d.data));
+    }
+
+    #[test]
+    fn materialize_batch_caps_max_gro_segments_and_avoids_257b_pool_amplification() {
+        let mut receiver = Receiver::with_gro_and_max_datagram(true, 4096);
+        let peer_bad: SocketAddr = "198.51.100.50:41641".parse().unwrap();
+        let peer_ok: SocketAddr = "198.51.100.51:41641".parse().unwrap();
+
+        // Slot 0: gro_stride = 1 across 65_536 B (65_536 segments > MAX_GRO_SEGMENTS_PER_SLOT = 128) -> drop!
+        receiver.buffers[0].clear();
+        receiver.buffers[0].extend_from_slice(&vec![0xAA; 65_536]);
+
+        // Slot 1: 129 x 100 B (129 segments > MAX_GRO_SEGMENTS_PER_SLOT = 128) -> drop!
+        receiver.buffers[1].clear();
+        receiver.buffers[1].extend_from_slice(&vec![0xBB; 129 * 100]);
+
+        // Slot 2: 64 x 257 B (just above INPLACE_COPY_THRESHOLD = 256, <= SMALL_BUF_CAP = 320) ->
+        // must use SMALL_POOL (<= 320 B capacity), NEVER 1664 B DEFAULT_BUF_CAP (6.47x amplification)!
+        receiver.buffers[2].clear();
+        for i in 0..64u8 {
+            receiver.buffers[2].extend_from_slice(&vec![i; 257]);
+        }
+
+        // Slot 3: 16 x 500 B (< GRO_POOL_MIN_STRIDE = 832) -> must NOT allocate 1664 B pool buffers!
+        receiver.buffers[3].clear();
+        for i in 0..16u8 {
+            receiver.buffers[3].extend_from_slice(&vec![0x80 + i; 500]);
+        }
+
+        let metas = [
+            Some(ParsedMeta {
+                len: 65_536,
+                from: peer_bad,
+                local_ip: None,
+                gro_stride: Some(1),
+                cmsg_truncated: false,
+                payload_truncated: false,
+            }),
+            Some(ParsedMeta {
+                len: 129 * 100,
+                from: peer_bad,
+                local_ip: None,
+                gro_stride: Some(100),
+                cmsg_truncated: false,
+                payload_truncated: false,
+            }),
+            Some(ParsedMeta {
+                len: 64 * 257,
+                from: peer_ok,
+                local_ip: None,
+                gro_stride: Some(257),
+                cmsg_truncated: false,
+                payload_truncated: false,
+            }),
+            Some(ParsedMeta {
+                len: 16 * 500,
+                from: peer_ok,
+                local_ip: None,
+                gro_stride: Some(500),
+                cmsg_truncated: false,
+                payload_truncated: false,
+            }),
+        ];
+
+        let mut out = Vec::new();
+        let Receiver {
+            buffers,
+            scratch_bufs,
+            max_dgram_len,
+            ..
+        } = &mut receiver;
+        sys::materialize_batch_bounded(buffers, &metas, *max_dgram_len, scratch_bufs, &mut out);
+
+        assert_eq!(out.len(), 64 + 16, "65_536-seg and 129-seg slots must be dropped");
+        for (i, d) in out.iter().enumerate().take(64) {
+            assert_eq!(d.data.len(), 257);
+            assert!(
+                d.data.capacity() <= ts_packet::pool::SMALL_MAX_RECYCLE_CAP,
+                "257 B GRO segment must not allocate 1664 B DEFAULT_BUF_CAP buffer (got cap {})",
+                d.data.capacity()
+            );
+            assert!(d.data.iter().all(|&b| b == i as u8));
+        }
+        for i in 0..16usize {
+            let d = &out[64 + i];
+            assert_eq!(d.data.len(), 500);
+            assert!(
+                d.data.capacity() < ts_packet::pool::DEFAULT_BUF_CAP,
+                "500 B GRO segment must not allocate 1664 B DEFAULT_BUF_CAP buffer (got cap {})",
+                d.data.capacity()
+            );
+            assert!(d.data.iter().all(|&b| b == 0x80 + i as u8));
+        }
+        ts_packet::pool::recycle_batch(out.into_iter().map(|d| d.data));
+    }
+
+    #[tokio::test]
+    async fn single_into_fallback_drops_oversized_and_releases_batch_buffers_and_set_gro_respects_max() {
+        let mut r_toggle = Receiver::with_gro_and_max_datagram(true, 4096);
+        assert_eq!(r_toggle.slot_len, GRO_BUFFER_LEN);
+        r_toggle.set_gro(false);
+        assert_eq!(
+            r_toggle.slot_len,
+            4097,
+            "set_gro(false) must preserve max_dgram_len + 1 rather than shrinking to 1600"
+        );
+
+        let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        crate::sock::tune_socket_buffers(&rx);
+        let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        crate::sock::tune_socket_buffers(&tx);
+        let dst = rx.local_addr().unwrap();
+
+        // Send a 5000 B oversized datagram (> 4096) followed by a valid 512 B datagram.
+        tx.send_to(&vec![0xFEu8; 5000], dst).await.unwrap();
+        tx.send_to(&vec![0x42u8; 512], dst).await.unwrap();
+
+        let mut receiver = Receiver::with_gro_and_max_datagram(false, 4096);
+        let first = rx
+            .async_io(Interest::READABLE, || {
+                receiver.try_recv_with(&rx, None, |_, _, _, _| {
+                    Err(io::Error::from_raw_os_error(libc::ENOSYS))
+                })
+            })
+            .await
+            .unwrap();
+        assert!(!receiver.kernel);
+        assert!(
+            receiver.buffers.is_empty(),
+            "batch slot buffers must be released once kernel batching is disabled"
+        );
+        assert!(
+            first.is_empty(),
+            "oversized 5000 B datagram on single_into fallback must be dropped"
+        );
+
+        let second = receiver.recv(&rx, None).await.unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].data.len(), 512);
+        assert!(second[0].data.iter().all(|&b| b == 0x42));
     }
 }

@@ -2008,3 +2008,70 @@ fn bound_peer_gso_disabled_persists_across_same_addr_rebind_and_resets_on_new_ad
     slot.set_bound_peer(addr2, None, 3);
     assert_eq!(slot.bound_target_with_gso(), Some((addr2, None, true)));
 }
+
+#[test]
+fn should_enable_udp_gro_requires_batched_receiver_enabled() {
+    assert!(!UdpRelayServerInner::should_enable_udp_gro(false));
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[tokio::test]
+async fn relay_server_batch_splits_oversized_64_run_and_invalidates_after_control_frame() {
+    let _guard = crate::sock::tests::counter_test_guard().await;
+    let (srv, sock_a, sock_b, a_pub, b_pub) = establish_loopback_relay_pair().await;
+
+    let (_, vni) = sock_a.relay_path(&b_pub).expect("active relay path");
+    let from_a = sock_a.local_addr().unwrap();
+
+    let make_wg_wire = |seq: u32, payload_len: usize| -> ts_packet::PacketMut {
+        let mut inner = vec![0u8; payload_len];
+        inner[0..4].copy_from_slice(&4u32.to_le_bytes());
+        inner[8..12].copy_from_slice(&seq.to_be_bytes());
+        let wire = disco::geneve_encap_wireguard(vni, &inner);
+        ts_packet::PacketMut::from(wire.as_slice())
+    };
+
+    // Build 70 valid packets + an interleaved control-bit disco garbage frame + 5 more valid packets
+    // in ONE `rx_batch` (> 64 packets so `fwd_pkts` chunk-flushes at 64 without exceeding
+    // MAX_POOLED_PACKET_VEC_CAPACITY, and control frame invalidates caches mid-batch).
+    let mut rx_batch = Vec::with_capacity(76);
+    for seq in 0..70u32 {
+        rx_batch.push(crate::receive_batch::Datagram::new(
+            make_wg_wire(seq, 400),
+            from_a,
+            None,
+        ));
+    }
+    let bogus_ctrl = disco::geneve_encap_disco(vni, true, &[0x99; 80]);
+    rx_batch.push(crate::receive_batch::Datagram::new(
+        ts_packet::PacketMut::from(bogus_ctrl.as_slice()),
+        from_a,
+        None,
+    ));
+    for seq in 70..75u32 {
+        rx_batch.push(crate::receive_batch::Datagram::new(
+            make_wg_wire(seq, 400),
+            from_a,
+            None,
+        ));
+    }
+
+    srv.inner.handle_datagram_batch(&mut rx_batch).await;
+
+    let mut got = Vec::with_capacity(75);
+    let mut batch = Vec::new();
+    while got.len() < 75 {
+        tokio::time::timeout(Duration::from_secs(2), sock_b.recv_data_batch_into(&mut batch))
+            .await
+            .expect("expected 75 forwarded frames across chunk + control flush")
+            .unwrap();
+        got.append(&mut batch);
+    }
+    assert_eq!(got.len(), 75);
+    for (idx, pkt) in got.iter().enumerate() {
+        assert_eq!(pkt.from_disco, a_pub);
+        assert_eq!(&pkt.data.as_ref()[8..12], &(idx as u32).to_be_bytes());
+    }
+
+    srv.shutdown().await;
+}

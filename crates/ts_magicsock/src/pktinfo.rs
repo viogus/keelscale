@@ -402,12 +402,13 @@ pub(crate) unsafe fn parse_cmsg(hdr: &libc::msghdr) -> Option<IpAddr> {
     unsafe { parse_cmsg_info(hdr) }.local_ip
 }
 
-/// Nonblocking single-datagram `recvmsg` returning `(bytes_read, remote_from, cmsg_info)`.
+/// Nonblocking single-datagram `recvmsg` returning
+/// `(bytes_read, remote_from, cmsg_info, cmsg_truncated, payload_truncated)`.
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
-pub(crate) fn try_recv_from_info(
+pub(crate) fn try_recv_from_info_flags(
     sock: &UdpSocket,
     buf: &mut [u8],
-) -> io::Result<(usize, SocketAddr, CmsgInfo)> {
+) -> io::Result<(usize, SocketAddr, CmsgInfo, bool, bool)> {
     use std::os::fd::AsRawFd;
 
     // SAFETY: zero-initialized output storage for kernel `recvmsg`.
@@ -431,10 +432,28 @@ pub(crate) fn try_recv_from_info(
     if n < 0 {
         return Err(io::Error::last_os_error());
     }
+    let cmsg_truncated = (hdr.msg_flags & libc::MSG_CTRUNC) != 0;
+    let payload_truncated = (hdr.msg_flags & libc::MSG_TRUNC) != 0;
     let peer = sockaddr_to_socket_addr(from, hdr.msg_namelen)?;
     // SAFETY: `hdr` was just filled by `recvmsg` using `cmsg_buf`.
     let info = unsafe { parse_cmsg_info(&hdr) };
-    Ok(((n as usize).min(buf.len()), peer, info))
+    Ok((
+        (n as usize).min(buf.len()),
+        peer,
+        info,
+        cmsg_truncated,
+        payload_truncated,
+    ))
+}
+
+/// Nonblocking single-datagram `recvmsg` returning `(bytes_read, remote_from, cmsg_info)`.
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
+pub(crate) fn try_recv_from_info(
+    sock: &UdpSocket,
+    buf: &mut [u8],
+) -> io::Result<(usize, SocketAddr, CmsgInfo)> {
+    let (n, peer, info, _, _) = try_recv_from_info_flags(sock, buf)?;
+    Ok((n, peer, info))
 }
 
 /// Nonblocking single-datagram `recvmsg` returning `(bytes_read, remote_from, optional_local_ip)`.
@@ -448,15 +467,16 @@ pub(crate) fn try_recv_from(
     Ok((n, peer, info.local_ip))
 }
 
-/// Async single-datagram receive returning `(len, from, cmsg_info)` via `recvmsg`.
-pub(crate) async fn recv_from_info(
+/// Async single-datagram receive returning
+/// `(len, from, cmsg_info, cmsg_truncated, payload_truncated)` via `recvmsg`.
+pub(crate) async fn recv_from_info_flags(
     sock: &UdpSocket,
     buf: &mut [u8],
-) -> io::Result<(usize, SocketAddr, CmsgInfo)> {
+) -> io::Result<(usize, SocketAddr, CmsgInfo, bool, bool)> {
     #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
     {
         sock.async_io(tokio::io::Interest::READABLE, || {
-            try_recv_from_info(sock, buf)
+            try_recv_from_info_flags(sock, buf)
         })
         .await
     }
@@ -467,11 +487,23 @@ pub(crate) async fn recv_from_info(
             n,
             crate::sock::canonical_socket_addr(from),
             CmsgInfo::default(),
+            false,
+            false,
         ))
     }
 }
 
+/// Async single-datagram receive returning `(len, from, cmsg_info)` via `recvmsg`.
+pub(crate) async fn recv_from_info(
+    sock: &UdpSocket,
+    buf: &mut [u8],
+) -> io::Result<(usize, SocketAddr, CmsgInfo)> {
+    let (n, from, info, _, _) = recv_from_info_flags(sock, buf).await?;
+    Ok((n, from, info))
+}
+
 /// Async single-datagram receive extracting `(len, from, local_ip)` via `recvmsg`.
+#[allow(dead_code)]
 pub(crate) async fn recv_from(
     sock: &UdpSocket,
     buf: &mut [u8],
@@ -480,14 +512,12 @@ pub(crate) async fn recv_from(
     Ok((n, from, info.local_ip))
 }
 
-/// Async single-datagram receive on a `connect()`ed socket extracting `(len, local_ip)` without
-/// requiring the kernel to populate `msg_name`, falling back to `local_addr()` when no cmsg
-/// Synchronous non-blocking connected-socket receive returning `(bytes, cmsg_info, cmsg_truncated)`
-/// without requiring the kernel to populate `msg_name`.
-pub(crate) fn try_recv_connected_cmsg(
+/// Synchronous non-blocking connected-socket receive returning
+/// `(bytes, cmsg_info, cmsg_truncated, payload_truncated)` without requiring `msg_name`.
+pub(crate) fn try_recv_connected_cmsg_flags(
     sock: &UdpSocket,
     buf: &mut [u8],
-) -> io::Result<(usize, CmsgInfo, bool)> {
+) -> io::Result<(usize, CmsgInfo, bool, bool)> {
     #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
     {
         use std::os::fd::AsRawFd;
@@ -507,29 +537,57 @@ pub(crate) fn try_recv_connected_cmsg(
         if n < 0 {
             return Err(io::Error::last_os_error());
         }
-        let truncated = (hdr.msg_flags & libc::MSG_CTRUNC) != 0;
+        let cmsg_truncated = (hdr.msg_flags & libc::MSG_CTRUNC) != 0;
+        let payload_truncated = (hdr.msg_flags & libc::MSG_TRUNC) != 0;
         // SAFETY: `hdr` was just filled by `recvmsg` using `cmsg_buf`.
         let info = unsafe { parse_cmsg_info(&hdr) };
-        Ok(((n as usize).min(buf.len()), info, truncated))
+        Ok((
+            (n as usize).min(buf.len()),
+            info,
+            cmsg_truncated,
+            payload_truncated,
+        ))
     }
     #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd")))]
     {
         let n = sock.try_recv(buf)?;
-        Ok((n.min(buf.len()), CmsgInfo::default(), false))
+        Ok((n.min(buf.len()), CmsgInfo::default(), false, false))
     }
+}
+
+/// Synchronous non-blocking connected-socket receive returning `(bytes, cmsg_info, cmsg_truncated)`
+/// without requiring the kernel to populate `msg_name`.
+#[allow(dead_code)]
+pub(crate) fn try_recv_connected_cmsg(
+    sock: &UdpSocket,
+    buf: &mut [u8],
+) -> io::Result<(usize, CmsgInfo, bool)> {
+    let (n, info, cmsg_truncated, _) = try_recv_connected_cmsg_flags(sock, buf)?;
+    Ok((n, info, cmsg_truncated))
+}
+
+/// Async connected-socket receive returning `(bytes, cmsg_info, cmsg_truncated, payload_truncated)`
+/// without requiring `msg_name`.
+#[cfg_attr(any(target_vendor = "apple", target_os = "linux"), allow(dead_code))]
+pub(crate) async fn recv_connected_cmsg_flags(
+    sock: &UdpSocket,
+    buf: &mut [u8],
+) -> io::Result<(usize, CmsgInfo, bool, bool)> {
+    sock.async_io(tokio::io::Interest::READABLE, || {
+        try_recv_connected_cmsg_flags(sock, buf)
+    })
+    .await
 }
 
 /// Async connected-socket receive returning `(bytes, cmsg_info, cmsg_truncated)` without requiring
 /// `msg_name`.
-#[cfg_attr(any(target_vendor = "apple", target_os = "linux"), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) async fn recv_connected_cmsg(
     sock: &UdpSocket,
     buf: &mut [u8],
 ) -> io::Result<(usize, CmsgInfo, bool)> {
-    sock.async_io(tokio::io::Interest::READABLE, || {
-        try_recv_connected_cmsg(sock, buf)
-    })
-    .await
+    let (n, info, cmsg_truncated, _) = recv_connected_cmsg_flags(sock, buf).await?;
+    Ok((n, info, cmsg_truncated))
 }
 
 /// Receive on a connected socket while preserving packet-info `local_ip` without requiring
