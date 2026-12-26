@@ -21,6 +21,7 @@ use smoltcp::{
     wire::{HardwareAddress, IpAddress},
 };
 
+pub(crate) mod buf_pool;
 mod command;
 mod config;
 pub mod experiment;

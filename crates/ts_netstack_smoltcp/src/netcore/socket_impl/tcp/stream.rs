@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use smoltcp::socket::tcp;
 
 use crate::netcore::{
@@ -153,7 +153,8 @@ impl Netstack {
                 let result = if let TcpStreamCommand::RecvCoalesced { max_len } = cmd {
                     // One command drains the ready RX snapshot across ring wrap. No extra
                     // runtime round trip and no wait for a future segment to fill the buffer.
-                    let mut out = BytesMut::with_capacity(sock.recv_queue().min(max_len));
+                    let want = sock.recv_queue().min(max_len);
+                    let (mut out, tag) = crate::netcore::buf_pool::acquire_pooled_bytes_mut(want);
                     loop {
                         let result = sock.recv(|buf| {
                             let n = buf.len().min(max_len - out.len());
@@ -162,10 +163,15 @@ impl Netstack {
                         });
                         match result {
                             Ok(n) if n == 0 || out.len() == max_len || sock.recv_queue() == 0 => {
-                                break Ok(out.freeze());
+                                break Ok(crate::netcore::buf_pool::freeze_pooled_bytes_mut(
+                                    out, tag,
+                                ));
                             }
                             Ok(_) => {}
-                            Err(e) => break Err(e),
+                            Err(e) => {
+                                drop(crate::netcore::buf_pool::freeze_pooled_bytes_mut(out, tag));
+                                break Err(e);
+                            }
                         }
                     }
                 } else {
@@ -179,7 +185,7 @@ impl Netstack {
                             len = len.min(max_len);
                         }
 
-                        (len, Bytes::copy_from_slice(&buf[..len]))
+                        (len, crate::netcore::buf_pool::copy_to_pooled_bytes(&buf[..len]))
                     })
                 };
                 match result {

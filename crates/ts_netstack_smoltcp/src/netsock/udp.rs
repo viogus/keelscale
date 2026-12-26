@@ -60,7 +60,7 @@ impl UdpSocket {
         self.request_blocking(udp::Command::Send {
             endpoint,
             local: None,
-            buf: Bytes::copy_from_slice(data),
+            buf: crate::netcore::buf_pool::copy_to_pooled_bytes(data),
         })?
         .to_ok()
     }
@@ -74,7 +74,7 @@ impl UdpSocket {
         self.pooled_request(udp::Command::Send {
             endpoint,
             local: None,
-            buf: Bytes::copy_from_slice(data),
+            buf: crate::netcore::buf_pool::copy_to_pooled_bytes(data),
         })
         .await?
         .to_ok()
@@ -93,7 +93,7 @@ impl UdpSocket {
         self.request_blocking(udp::Command::Send {
             endpoint,
             local: Some(local),
-            buf: Bytes::copy_from_slice(data),
+            buf: crate::netcore::buf_pool::copy_to_pooled_bytes(data),
         })?
         .to_ok()
     }
@@ -111,7 +111,7 @@ impl UdpSocket {
         self.pooled_request(udp::Command::Send {
             endpoint,
             local: Some(local),
-            buf: Bytes::copy_from_slice(data),
+            buf: crate::netcore::buf_pool::copy_to_pooled_bytes(data),
         })
         .await?
         .to_ok()

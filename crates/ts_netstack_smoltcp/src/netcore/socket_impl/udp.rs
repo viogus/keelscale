@@ -1,7 +1,6 @@
 use alloc::vec;
 use core::net::SocketAddr;
 
-use bytes::Bytes;
 use smoltcp::{
     socket::udp,
     wire::{IpListenEndpoint, IpVersion},
@@ -147,7 +146,7 @@ impl crate::netcore::Netstack {
                         UdpResponse::RecvFrom {
                             remote: SocketAddr::new(meta.endpoint.addr.into(), meta.endpoint.port),
                             local: SocketAddr::new(local_addr.into(), local_port),
-                            buf: Bytes::copy_from_slice(&b[..len]),
+                            buf: crate::netcore::buf_pool::copy_to_pooled_bytes(&b[..len]),
                             truncated,
                         }
                         .into()

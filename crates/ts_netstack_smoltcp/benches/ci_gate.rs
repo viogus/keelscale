@@ -93,9 +93,9 @@ async fn main() -> common::Result<()> {
         let ns_per_op = start.elapsed().as_secs_f64() * 1e9 / (ops as f64);
         let allocs = ALLOCATIONS.load(Ordering::Relaxed);
         let bytes = ALLOC_BYTES.load(Ordering::Relaxed);
-        // Lock-free `ReplyPool` keeps steady-state UDP ping-pong at ~7 allocs/op (vs ~18 allocs/op
-        // pre-`ReplyPool`). Enforce <= 10 allocs/op hard ceiling plus relative A/B comparison.
-        let max_allocs = (ops * 10) as isize;
+        // Lock-free `ReplyPool` + pooled transient `Bytes::from_owner` buffers keep steady-state
+        // UDP ping-pong well below 5 allocs/op (vs ~18 allocs/op pre-`ReplyPool`).
+        let max_allocs = (ops * 5) as isize;
         println!(
             "BENCH_METRIC case=netstack_udp_roundtrip ns_per_op={ns_per_op:.2} ops={ops} allocs={allocs} alloc_bytes={bytes} max_allocs={max_allocs}"
         );

@@ -128,7 +128,7 @@ impl TcpStream {
     /// bytes actually sent.
     pub fn send_blocking(&self, b: &[u8]) -> Result<usize, crate::netcore::Error> {
         let resp = self.request_blocking(tcp::stream::Command::Send {
-            buf: Bytes::copy_from_slice(b),
+            buf: crate::netcore::buf_pool::copy_to_pooled_bytes(b),
         })?;
 
         self._send(resp)
@@ -327,7 +327,7 @@ impl TcpStream {
         loop {
             match self.write_op.as_mut() {
                 None => {
-                    let b = Bytes::copy_from_slice(buf);
+                    let b = crate::netcore::buf_pool::copy_to_pooled_bytes(buf);
                     let slot = self.write_slot.take().unwrap_or_default();
                     match slot.start_in_flight(
                         &self.sender,
@@ -405,7 +405,7 @@ impl std::io::Write for TcpStream {
     }
 
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
-        let mut buf = Bytes::copy_from_slice(buf);
+        let mut buf = crate::netcore::buf_pool::copy_to_pooled_bytes(buf);
 
         while !buf.is_empty() {
             let resp = self.request_blocking(tcp::stream::Command::Send { buf: buf.clone() })?;

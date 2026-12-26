@@ -12,7 +12,7 @@ use crate::netcore::{
         time::Instant,
     },
 };
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures_util::task::AtomicWaker;
 
 /// Bidirectional pipe carrying byte buffer payloads.
@@ -163,29 +163,9 @@ fn release(budget: &Option<Arc<ByteBudget>>, len: usize) {
     }
 }
 
-/// Align small and MTU-sized pipe allocations with `ts_packet::pool` bucket capacities (`320` /
-/// `1664`) so production `NetstackActor` / `ForwarderActor` packets reserve space for WireGuard
-/// tags without reallocation and recycle cleanly into the packet pool.
-#[inline]
-const fn pipe_alloc_cap(len: usize) -> usize {
-    if len <= 256 {
-        320
-    } else if len <= 1600 {
-        1664
-    } else {
-        len
-    }
-}
-
 #[inline]
 fn copy_into_pipe_bytes(buf: &[u8]) -> Bytes {
-    if buf.len() > 1600 {
-        Bytes::copy_from_slice(buf)
-    } else {
-        let mut b = BytesMut::with_capacity(pipe_alloc_cap(buf.len()));
-        b.extend_from_slice(buf);
-        b.freeze()
-    }
+    crate::netcore::buf_pool::copy_to_pooled_bytes(buf)
 }
 
 impl WakingPipe {
@@ -497,22 +477,19 @@ impl smoltcp::phy::TxToken for &mut WakingPipeSender {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut b = if len > 1600 {
-            BytesMut::zeroed(len)
-        } else {
-            let mut b = BytesMut::with_capacity(pipe_alloc_cap(len));
-            b.resize(len, 0);
-            b
-        };
+        let (mut b, tag) = crate::netcore::buf_pool::acquire_pooled_bytes_mut(len);
+        b.resize(len, 0);
 
         let ret = f(&mut b);
         if let Some(budget) = &self.budget
             && !budget.try_charge(len)
         {
             tracing::trace!(len, "egress pipe full; tail-dropping frame");
+            drop(crate::netcore::buf_pool::freeze_pooled_bytes_mut(b, tag));
             return ret;
         }
-        if self.tx.send(b.freeze()).is_err() {
+        let frozen = crate::netcore::buf_pool::freeze_pooled_bytes_mut(b, tag);
+        if self.tx.send(frozen).is_err() {
             release(&self.budget, len);
             tracing::warn!("remote end of dropped on send");
         }
