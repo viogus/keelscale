@@ -50,3 +50,8 @@ workspace = true
 name = "access"
 harness = false
 required-features = ["bart", "serde-state", "std"]
+
+[[bench]]
+name = "ci_gate"
+harness = false
+required-features = ["bart", "serde-state", "std"]

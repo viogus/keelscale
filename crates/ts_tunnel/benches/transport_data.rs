@@ -14,6 +14,7 @@ use std::{
 
 struct CountingAllocator;
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
@@ -22,6 +23,7 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
         // SAFETY: caller provided a valid allocation layout.
         unsafe { System.alloc(layout) }
     }
@@ -31,6 +33,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(size, Ordering::Relaxed);
         // SAFETY: caller provided valid reallocation arguments.
         unsafe { System.realloc(ptr, layout, size) }
     }
@@ -138,7 +141,107 @@ fn run_batch_sweep(backend: &str) {
     }
 }
 
+fn run_ci_gate() {
+    let scale = std::env::var("KEEL_BENCH_SCALE")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(1.0)
+        .max(0.05);
+    let check_alloc = std::env::var("KEEL_BENCH_SKIP_ALLOC_ASSERT").as_deref() != Ok("1");
+
+    // 1. Single-packet 1280B session seal + open (`max_allocs = 0`).
+    {
+        let ops = ((80_000.0 * scale).round() as usize).max(200);
+        let now = Instant::now();
+        let id = messages::SessionId::from(1);
+        let send = session::TransmitSession::new([7u8; 32].into(), id, now);
+        let mut recv = session::ReceiveSession::new([7u8; 32].into(), id, now);
+        let mut pkt = PacketMut::with_capacity(ops * 16 + 1280 + 64);
+        pkt.extend_from_slice(&[0x42; 1280]);
+        let mut batch = vec![pkt];
+        send.encrypt(&mut batch);
+        batch = recv.decrypt(batch);
+        assert_eq!(batch.len(), 1);
+
+        ALLOCATIONS.store(0, Ordering::Relaxed);
+        ALLOC_BYTES.store(0, Ordering::Relaxed);
+        let start = Instant::now();
+        for _ in 0..ops {
+            batch[0].truncate(1280);
+            send.encrypt(black_box(&mut batch));
+            batch = recv.decrypt(black_box(batch));
+            debug_assert_eq!(batch.len(), 1);
+            black_box(&batch);
+        }
+        let ns_per_op = start.elapsed().as_secs_f64() * 1e9 / (ops as f64);
+        let allocs = ALLOCATIONS.load(Ordering::Relaxed);
+        let bytes = ALLOC_BYTES.load(Ordering::Relaxed);
+        println!(
+            "BENCH_METRIC case=tunnel_single_1280 ns_per_op={ns_per_op:.2} ops={ops} allocs={allocs} alloc_bytes={bytes} max_allocs=0"
+        );
+        if check_alloc {
+            assert_eq!(allocs, 0, "tunnel_single_1280 must remain zero-alloc");
+        }
+    }
+
+    // 2. 64-packet x 1280B parallel AEAD batch + 32-packet x 64B ACK batch (`max_allocs = 0`).
+    for &(case, size, batch_sz, base_rounds) in &[
+        ("tunnel_batch64_1280", 1280usize, 64usize, 1_500usize),
+        ("tunnel_batch32_64_ack", 64usize, 32usize, 3_000usize),
+    ] {
+        let rounds = ((base_rounds as f64 * scale).round() as usize).max(50);
+        let total_pkts = rounds * batch_sz;
+        let now = Instant::now();
+        let id = messages::SessionId::from(1);
+        let send = session::TransmitSession::new([7u8; 32].into(), id, now);
+        let mut recv = session::ReceiveSession::new([7u8; 32].into(), id, now);
+        let make_pkt = || {
+            let mut p = PacketMut::with_capacity(64 + size + 64);
+            p.extend_from_slice(&[0u8; 32]);
+            p.truncate_front(32);
+            p.extend_from_slice(&vec![0x42u8; size]);
+            p
+        };
+        let mut batch: Vec<PacketMut> = (0..batch_sz).map(|_| make_pkt()).collect();
+        for _ in 0..2 {
+            for p in &mut batch {
+                p.truncate(size);
+            }
+            assert_eq!(send.encrypt_slice(black_box(&mut batch)), batch_sz);
+            batch = recv.decrypt(black_box(batch));
+            assert_eq!(batch.len(), batch_sz);
+        }
+
+        ALLOCATIONS.store(0, Ordering::Relaxed);
+        ALLOC_BYTES.store(0, Ordering::Relaxed);
+        let start = Instant::now();
+        for _ in 0..rounds {
+            for p in &mut batch {
+                p.truncate(size);
+            }
+            let sealed = send.encrypt_slice(black_box(&mut batch));
+            debug_assert_eq!(sealed, batch_sz);
+            batch = recv.decrypt(black_box(batch));
+            debug_assert_eq!(batch.len(), batch_sz);
+            black_box(&batch);
+        }
+        let ns_per_op = start.elapsed().as_secs_f64() * 1e9 / (total_pkts as f64);
+        let allocs = ALLOCATIONS.load(Ordering::Relaxed);
+        let bytes = ALLOC_BYTES.load(Ordering::Relaxed);
+        println!(
+            "BENCH_METRIC case={case} ns_per_op={ns_per_op:.2} ops={total_pkts} allocs={allocs} alloc_bytes={bytes} max_allocs=0"
+        );
+        if check_alloc {
+            assert_eq!(allocs, 0, "{case} must remain zero-alloc");
+        }
+    }
+}
+
 fn main() {
+    if std::env::args().any(|a| a == "--ci-gate") {
+        run_ci_gate();
+        return;
+    }
     let backend = if cfg!(feature = "ring-aead") {
         "ring"
     } else {

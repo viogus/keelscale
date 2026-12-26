@@ -46,3 +46,8 @@ tracing-test.workspace = true
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "ci_gate"
+harness = false
+required-features = ["async_tokio"]

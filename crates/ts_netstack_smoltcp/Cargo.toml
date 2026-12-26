@@ -118,6 +118,11 @@ name = "throughput_tcp"
 required-features = ["tokio"]
 harness = false
 
+[[bench]]
+name = "ci_gate"
+required-features = ["tokio"]
+harness = false
+
 [[test]]
 name = "wrong_ip_version"
 required-features = ["tokio"]

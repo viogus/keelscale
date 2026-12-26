@@ -51,3 +51,8 @@ workspace = true
 [[test]]
 name = "tun_integration"
 required-features = ["tun"]
+
+[[bench]]
+name = "offload"
+harness = false
+required-features = ["tun"]

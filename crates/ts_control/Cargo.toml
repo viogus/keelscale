@@ -97,6 +97,11 @@ name = "netmap_decode"
 harness = false
 required-features = ["async_tokio"]
 
+[[bench]]
+name = "ci_gate"
+harness = false
+required-features = ["async_tokio"]
+
 [features]
 default = ["async_tokio"]
 async_tokio = ["tokio/fs", "tokio/time", "dep:tokio-stream", "dep:rand"]
