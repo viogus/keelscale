@@ -291,24 +291,18 @@ impl SessionState {
     }
 
     fn get_recv_at(&mut self, id: SessionId, now: Instant) -> Option<&mut ReceiveSession> {
-        let slot = self.active_recv_slot_at(id, now)?;
-        self.recv_mut(slot)
-    }
-
-    #[inline]
-    fn active_recv_slot_at(&self, id: SessionId, now: Instant) -> Option<ActiveRecvSlot> {
         match self {
             SessionState::None(_) => None,
             SessionState::Active {
                 recv, recv_prev, ..
             } => {
                 if recv.id() == id && !recv.expired(now) {
-                    Some(ActiveRecvSlot::Current)
-                } else if let Some(recv_prev) = recv_prev.as_ref()
+                    Some(recv)
+                } else if let Some(recv_prev) = recv_prev.as_mut()
                     && recv_prev.id() == id
                     && !recv_prev.expired(now)
                 {
-                    Some(ActiveRecvSlot::Prev)
+                    Some(recv_prev)
                 } else {
                     None
                 }
@@ -317,22 +311,23 @@ impl SessionState {
     }
 
     #[inline]
-    fn recv_ref(&self, slot: ActiveRecvSlot) -> Option<&ReceiveSession> {
-        match (self, slot) {
-            (SessionState::Active { recv, .. }, ActiveRecvSlot::Current) => Some(recv),
-            (SessionState::Active { recv_prev, .. }, ActiveRecvSlot::Prev) => recv_prev.as_deref(),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    fn recv_mut(&mut self, slot: ActiveRecvSlot) -> Option<&mut ReceiveSession> {
-        match (self, slot) {
-            (SessionState::Active { recv, .. }, ActiveRecvSlot::Current) => Some(recv),
-            (SessionState::Active { recv_prev, .. }, ActiveRecvSlot::Prev) => {
-                recv_prev.as_deref_mut()
+    fn get_recv_ref_at(&self, id: SessionId, now: Instant) -> Option<&ReceiveSession> {
+        match self {
+            SessionState::None(_) => None,
+            SessionState::Active {
+                recv, recv_prev, ..
+            } => {
+                if recv.id() == id && !recv.expired(now) {
+                    Some(recv)
+                } else if let Some(recv_prev) = recv_prev.as_ref()
+                    && recv_prev.id() == id
+                    && !recv_prev.expired(now)
+                {
+                    Some(recv_prev)
+                } else {
+                    None
+                }
             }
-            _ => None,
         }
     }
 
@@ -1291,12 +1286,6 @@ struct SendBatchJob {
     count: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ActiveRecvSlot {
-    Current,
-    Prev,
-}
-
 #[derive(Clone, Copy)]
 enum RecvBucketPlan {
     Skip,
@@ -1305,7 +1294,6 @@ enum RecvBucketPlan {
     },
     Active {
         target_peer_id: PeerId,
-        slot: ActiveRecvSlot,
         state_offset: usize,
         pkt_count: usize,
     },
@@ -2300,19 +2288,19 @@ impl Endpoint {
         let mut candidate_pkts = 0usize;
         let mut candidate_work = 0usize;
 
-        // Phase A (sequential): origin/control filtering, handshake-response handling, and
-        // read-only ReplayWindow precheck across all active sessions.
+        // Phase A1 (sequential across all buckets): origin/control filtering, CookieReply, and
+        // HandshakeResponse processing BEFORE transport session precheck so any mid-batch
+        // HandshakeResponse activates its new session (and rotates/evicts older sessions) cleanly
+        // ahead of Phase A2.
         for (session_id, packets) in buckets.iter_mut() {
             let Some(&target_peer_id) = self.state.ids.get_by_session_id(session_id) else {
                 tracing::debug!(?session_id, "session not found");
                 ts_packet::pool::recycle_batch(packets.drain(..));
-                plans.push(RecvBucketPlan::Skip);
                 continue;
             };
             if !self.peers.contains_key(&target_peer_id) {
                 tracing::warn!(?target_peer_id, "no peer found");
                 ts_packet::pool::recycle_batch(packets.drain(..));
-                plans.push(RecvBucketPlan::Skip);
                 continue;
             };
 
@@ -2404,22 +2392,27 @@ impl Endpoint {
             if post_len != pre_len {
                 tracing::trace!(n_dropped = pre_len - post_len, "dropped packets");
             }
+        }
+
+        // Phase A2 (sequential): resolve ReceiveSession by exact `SessionId` and pre-check
+        // ReplayWindow without mutating it.
+        for (session_id, packets) in buckets.iter_mut() {
             if packets.is_empty() {
                 plans.push(RecvBucketPlan::Skip);
                 continue;
             }
-
+            let Some(&target_peer_id) = self.state.ids.get_by_session_id(session_id) else {
+                ts_packet::pool::recycle_batch(packets.drain(..));
+                plans.push(RecvBucketPlan::Skip);
+                continue;
+            };
             let Some(peer) = self.peers.get(&target_peer_id) else {
                 ts_packet::pool::recycle_batch(packets.drain(..));
                 plans.push(RecvBucketPlan::Skip);
                 continue;
             };
-            let Some(slot) = peer.session.active_recv_slot_at(*session_id, now) else {
+            let Some(recv_sess) = peer.session.get_recv_ref_at(*session_id, now) else {
                 plans.push(RecvBucketPlan::NeedsConfirm { target_peer_id });
-                continue;
-            };
-            let Some(recv_sess) = peer.session.recv_ref(slot) else {
-                plans.push(RecvBucketPlan::Skip);
                 continue;
             };
 
@@ -2437,13 +2430,13 @@ impl Endpoint {
             }
             plans.push(RecvBucketPlan::Active {
                 target_peer_id,
-                slot,
                 state_offset,
                 pkt_count,
             });
         }
 
-        // Phase B (parallel): stateless AEAD open across all active sessions in one CryptoPool pass.
+        // Phase B (parallel): stateless AEAD open across all active sessions in one CryptoPool pass,
+        // resolving each session strictly by `SessionId`.
         if active_sessions >= 2
             && candidate_pkts >= PARALLEL_AEAD_THRESHOLD
             && let Some(pool) = CryptoPool::get()
@@ -2461,10 +2454,9 @@ impl Endpoint {
                 )>; INLINE_PARALLEL_ITEMS] = [const { None }; INLINE_PARALLEL_ITEMS];
                 let mut item_count = 0usize;
                 let mut rem_states = slot_states.as_mut_slice();
-                for ((_, packets), plan) in buckets.iter_mut().zip(plans.iter()) {
+                for ((session_id, packets), plan) in buckets.iter_mut().zip(plans.iter()) {
                     let RecvBucketPlan::Active {
                         target_peer_id,
-                        slot,
                         pkt_count,
                         ..
                     } = *plan
@@ -2476,8 +2468,9 @@ impl Endpoint {
                     let Some(recv_sess) = self
                         .peers
                         .get(&target_peer_id)
-                        .and_then(|p| p.session.recv_ref(slot))
+                        .and_then(|p| p.session.get_recv_ref_at(*session_id, now))
                     else {
+                        bucket_states.fill(PackedSlotState::REJECT);
                         continue;
                     };
                     for (pkt, st) in packets.iter_mut().zip(bucket_states.iter_mut()) {
@@ -2500,10 +2493,9 @@ impl Endpoint {
                 let mut heap_items: Vec<(&ReceiveSession, &mut PackedSlotState, &mut PacketMut)> =
                     Vec::with_capacity(candidate_pkts);
                 let mut rem_states = slot_states.as_mut_slice();
-                for ((_, packets), plan) in buckets.iter_mut().zip(plans.iter()) {
+                for ((session_id, packets), plan) in buckets.iter_mut().zip(plans.iter()) {
                     let RecvBucketPlan::Active {
                         target_peer_id,
-                        slot,
                         pkt_count,
                         ..
                     } = *plan
@@ -2515,8 +2507,9 @@ impl Endpoint {
                     let Some(recv_sess) = self
                         .peers
                         .get(&target_peer_id)
-                        .and_then(|p| p.session.recv_ref(slot))
+                        .and_then(|p| p.session.get_recv_ref_at(*session_id, now))
                     else {
+                        bucket_states.fill(PackedSlotState::REJECT);
                         continue;
                     };
                     for (pkt, st) in packets.iter_mut().zip(bucket_states.iter_mut()) {
@@ -2535,10 +2528,9 @@ impl Endpoint {
             }
         } else if candidate_pkts > 0 {
             let mut rem_states = slot_states.as_mut_slice();
-            for ((_, packets), plan) in buckets.iter_mut().zip(plans.iter()) {
+            for ((session_id, packets), plan) in buckets.iter_mut().zip(plans.iter()) {
                 let RecvBucketPlan::Active {
                     target_peer_id,
-                    slot,
                     pkt_count,
                     ..
                 } = *plan
@@ -2550,8 +2542,9 @@ impl Endpoint {
                 let Some(recv_sess) = self
                     .peers
                     .get(&target_peer_id)
-                    .and_then(|p| p.session.recv_ref(slot))
+                    .and_then(|p| p.session.get_recv_ref_at(*session_id, now))
                 else {
+                    bucket_states.fill(PackedSlotState::REJECT);
                     continue;
                 };
                 if pkt_count >= PARALLEL_AEAD_THRESHOLD
@@ -2576,8 +2569,9 @@ impl Endpoint {
             }
         }
 
-        // Phase C (sequential): commit ReplayWindow in wire order (rejecting intra-batch duplicate
-        // nonces), compact plaintexts, update timers, and deliver per peer.
+        // Phase C (sequential): commit ReplayWindow in wire order strictly by `SessionId` (so an
+        // earlier `NeedsConfirm` bucket rotating `recv -> recv_prev` still commits the tail
+        // active bucket to its own `ReceiveSession`!), compact plaintexts, and deliver per peer.
         for ((session_id, packets), plan) in buckets.iter_mut().zip(plans.iter()) {
             match *plan {
                 RecvBucketPlan::Skip => {}
@@ -2597,7 +2591,6 @@ impl Endpoint {
                 }
                 RecvBucketPlan::Active {
                     target_peer_id,
-                    slot,
                     state_offset,
                     pkt_count,
                 } => {
@@ -2607,7 +2600,7 @@ impl Endpoint {
                         continue;
                     };
                     let mut write = 0usize;
-                    if let Some(recv_sess) = peer.session.recv_mut(slot) {
+                    if let Some(recv_sess) = peer.session.get_recv_at(*session_id, now) {
                         for (read, &st) in bucket_states.iter().enumerate() {
                             if recv_sess.accept_opened(st) {
                                 if write != read {

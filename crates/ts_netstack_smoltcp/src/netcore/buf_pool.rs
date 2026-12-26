@@ -302,4 +302,24 @@ mod tests {
             "oversized > 64 KiB buffer must bypass Bulk pool without retaining oversized slab"
         );
     }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn docs_match_buf_pool_shard_and_tier_constants() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let changelog = std::fs::read_to_string(root.join("CHANGELOG.md")).expect("CHANGELOG.md");
+        let arch =
+            std::fs::read_to_string(root.join("docs/ARCHITECTURE.md")).expect("ARCHITECTURE.md");
+        assert_eq!(PoolTier::Small.capacity(), 320);
+        assert_eq!(PoolTier::Mtu.capacity(), 2048);
+        assert_eq!(PoolTier::Bulk.capacity(), 65_536);
+        assert!(
+            changelog.contains("8-way sharded 3-tier (`320 B` / `2,048 B` / `65,536 B`)"),
+            "CHANGELOG.md must match buf_pool SHARDS=8 and 320/2048/65536 tiers"
+        );
+        assert!(
+            arch.contains("8-way sharded `320 B` / `2,048 B` / `65,536 B`"),
+            "docs/ARCHITECTURE.md must match buf_pool SHARDS=8 and 320/2048/65536 tiers"
+        );
+    }
 }

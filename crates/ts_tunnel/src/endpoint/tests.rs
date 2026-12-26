@@ -4460,3 +4460,87 @@ fn multisession_recv_parallelizes_and_rejects_duplicates_and_cross_peer_auth_ori
         }
     }
 }
+
+#[test]
+fn multisession_recv_across_responder_and_initiator_rekey_preserves_per_session_keys_and_replay_windows()
+{
+    let pid = PeerId(1);
+
+    // 1. Responder rekey: `[NeedsConfirm(S_B, nonce=0), Active(S_A, nonce=50_000)]` in one batch
+    //    must commit `50_000` to `S_A` (`recv_prev`) after `S_B` activates, leaving `S_B`'s fresh
+    //    ReplayWindow ready to accept `nonce = 1`.
+    {
+        let (mut initiator, mut responder, _, _) = establish_session(None, b"seed");
+        {
+            let p_init = initiator.peers.get_mut(&pid).unwrap();
+            let SessionState::Active { send, .. } = &mut p_init.session else {
+                panic!("initiator must have active S_A");
+            };
+            send.set_nonce_for_test(50_000);
+        }
+        let pkt_sa_50000 = initiator
+            .send_single(pid, vec![PacketMut::from(&b"tail-on-sa"[..])])
+            .pop()
+            .unwrap();
+
+        // Start rekey S_B from initiator -> responder installs tentative S_B while S_A stays Current.
+        let mut init_out = SendResult::default();
+        initiator
+            .peers
+            .get_mut(&pid)
+            .unwrap()
+            .start_handshake(&mut initiator.state, &mut init_out, false);
+        let init_sb = init_out.to_peers.remove(&pid).unwrap();
+        let resp_sb = responder.recv(init_sb).to_peers.remove(&pid).unwrap();
+        // Initiator finishes S_B (emits confirmation keepalive at nonce 0 on S_B).
+        let pkt_sb_0 = initiator.recv(resp_sb).to_peers.remove(&pid).unwrap().pop().unwrap();
+        let pkt_sb_1 = initiator
+            .send_single(pid, vec![PacketMut::from(&b"post-rekey-sb-1"[..])])
+            .pop()
+            .unwrap();
+
+        // Reordered multi-session arrival on responder: S_B(nonce=0) followed by S_A(nonce=50_000).
+        let mut batch_rx = responder.recv_from_origin(None, false, vec![pkt_sb_0, pkt_sa_50000]);
+        let delivered = batch_rx.to_local.remove(&pid).expect("tail-on-sa delivered");
+        assert!(
+            delivered
+                .iter()
+                .any(|p| p.as_ref() == pad16(b"tail-on-sa").as_ref()),
+            "tail S_A packet must decrypt and deliver"
+        );
+
+        // Next packet on S_B (nonce=1) MUST be accepted (not blackholed by S_A's 50_000 counter).
+        let mut next_rx = responder.recv_from_origin(None, false, vec![pkt_sb_1]);
+        let next_plain = next_rx
+            .to_local
+            .remove(&pid)
+            .expect("S_B nonce=1 must not be rejected by corrupted ReplayWindow");
+        assert_eq!(next_plain, vec![pad16(b"post-rekey-sb-1")]);
+    }
+
+    // 2. Initiator rekey: `[Active(S_A, data), HandshakeResponse(S_B)]` in one batch must still
+    //    decrypt `S_A`'s in-flight packet under `S_A` (`recv_prev`) after `S_B` rotates into `recv`.
+    {
+        let (mut a_ep, mut b_ep, _, _) = establish_session(None, b"seed2");
+        let in_flight_sa = b_ep
+            .send_single(pid, vec![PacketMut::from(&b"in-flight-sa"[..])])
+            .pop()
+            .unwrap();
+
+        let mut init_out = SendResult::default();
+        a_ep.peers
+            .get_mut(&pid)
+            .unwrap()
+            .start_handshake(&mut a_ep.state, &mut init_out, false);
+        let init_sb = init_out.to_peers.remove(&pid).unwrap();
+        let resp_sb = b_ep.recv(init_sb).to_peers.remove(&pid).unwrap().pop().unwrap();
+
+        let mut rx = a_ep.recv_from_origin(None, false, vec![in_flight_sa, resp_sb]);
+        assert_eq!(rx.sessions_established, vec![pid]);
+        let delivered = rx
+            .to_local
+            .remove(&pid)
+            .expect("in-flight S_A packet must decrypt across initiator rekey");
+        assert_eq!(delivered, vec![pad16(b"in-flight-sa")]);
+    }
+}
