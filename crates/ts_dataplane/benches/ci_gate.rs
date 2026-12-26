@@ -207,8 +207,21 @@ fn main() {
 
         let raw_reply = build_ipv4_udp_packet(a_ip, b_ip, 9000, 50_000, 512);
 
-        // Pre-warm `ts_packet::pool` and Tokio's `COOP_YIELD_TURNS` (64-turn) yield queue so
-        // steady-state measurement excludes one-time reactor/pool initialization.
+        // Pre-warm `ts_packet::pool`, all 4 `CryptoPool` worker lanes (via one 128-pkt batch),
+        // and Tokio's `COOP_YIELD_TURNS` (64-turn) yield queue, then let `CryptoPool` workers
+        // finish their 55us warm-hold spin and one-time OS `Condvar` park TLS init.
+        {
+            let batch128 = make_pooled_batch(&raw_reply, 128);
+            ov_a_tx.try_send(batch128).expect("warm128 overlay send");
+            dp_a.step().await;
+            let (_peer, wire128) = ur_a_rx.try_recv().expect("warm128 underlay out");
+            assert_eq!(wire128.len(), 128);
+            ur_b_tx.try_send((peer_a, wire128)).expect("warm128 underlay in");
+            dp_b.step().await;
+            let delivered128 = ov_b_rx.try_recv().expect("warm128 overlay delivered");
+            assert_eq!(delivered128.len(), 128);
+            ts_packet::pool::recycle_packet_vec(delivered128);
+        }
         for _ in 0..70 {
             let batch = make_pooled_batch(&raw_reply, batch_sz);
             ov_a_tx.try_send(batch).expect("warm overlay send");
@@ -221,6 +234,7 @@ fn main() {
             assert_eq!(delivered.len(), batch_sz);
             ts_packet::pool::recycle_packet_vec(delivered);
         }
+        std::thread::sleep(std::time::Duration::from_millis(2));
 
         let mut out_ns_total = 0.0f64;
         let mut out_allocs_total = 0usize;
