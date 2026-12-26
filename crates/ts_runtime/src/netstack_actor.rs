@@ -48,8 +48,10 @@ pub(crate) const INGRESS_QUEUE_PACKETS: usize = 4096;
 /// Most packets a netstack egress pump hands the dataplane at once.
 pub(crate) const EGRESS_BATCH: usize = 64;
 
-/// A packet the netstack emitted, as a [`PacketMut`]: zero-copy when the pipe's buffer is uniquely
-/// owned (it always is: the pipe copies each packet in), a copy otherwise.
+/// Convert a netstack-emitted [`bytes::Bytes`] into a [`PacketMut`]: uniquely-owned
+/// `BytesMut`-frozen buffers convert zero-copy via `try_into_mut()`, while `buf_pool`-backed
+/// `KIND_ARC` buffers copy into a pooled [`PacketMut`] with headroom so the netstack slab returns
+/// immediately to `buf_pool`.
 pub(crate) fn into_packet(buf: bytes::Bytes) -> PacketMut {
     match buf.try_into_mut() {
         Ok(owned) => owned.into(),

@@ -903,8 +903,8 @@ impl DataPlane {
             }
         };
 
-        write_fast_to_underlay(&core, to_peers);
-        write_fast_to_overlay(&core, to_local);
+        write_fast_to_underlay(&mut core, to_peers);
+        write_fast_to_overlay(&mut core, to_local);
 
         let active_slice = outbound_active_peers.as_slice();
         if !active_slice.is_empty()
@@ -1013,10 +1013,20 @@ fn send_one_overlay(slf: &CoreState, id: OverlayTransportId, packets: Vec<Packet
 }
 
 #[inline]
-fn write_fast_to_overlay(slf: &CoreState, out: FastOverlayIn) {
+fn write_fast_to_overlay(slf: &mut CoreState, out: FastOverlayIn) {
     match out {
         FastOverlayIn::Empty => {}
         FastOverlayIn::Single(id, packets) => send_one_overlay(slf, id, packets),
+        FastOverlayIn::BatchVec(mut batches) => {
+            for (id, packets) in batches.drain(..) {
+                send_one_overlay(slf, id, packets);
+            }
+            if batches.capacity() <= 256
+                && slf.sync.or_loopback_scratch.capacity() < batches.capacity()
+            {
+                slf.sync.or_loopback_scratch = batches;
+            }
+        }
         FastOverlayIn::Many(map) => {
             for (id, packets) in map {
                 send_one_overlay(slf, id, packets);
@@ -1052,11 +1062,20 @@ fn send_one_underlay(
 }
 
 #[inline]
-fn write_fast_to_underlay(slf: &CoreState, out: FastUnderlayOut) {
+fn write_fast_to_underlay(slf: &mut CoreState, out: FastUnderlayOut) {
     match out {
         FastUnderlayOut::Empty => {}
         FastUnderlayOut::Single((tid, peer_id), packets) => {
             send_one_underlay(slf, tid, peer_id, packets);
+        }
+        FastUnderlayOut::BatchVec(mut batches) => {
+            for ((tid, peer_id), packets) in batches.drain(..) {
+                send_one_underlay(slf, tid, peer_id, packets);
+            }
+            if batches.capacity() <= 256 && slf.sync.ur_out_scratch.capacity() < batches.capacity()
+            {
+                slf.sync.ur_out_scratch = batches;
+            }
         }
         FastUnderlayOut::Many(map) => {
             for ((tid, peer_id), packets) in map {

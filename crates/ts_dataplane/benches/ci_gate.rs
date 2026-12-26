@@ -297,5 +297,224 @@ fn main() {
                 "dp_inbound_batch64 steady-state allocs {in_allocs_total} exceeded timer ceiling 4"
             );
         }
+
+        // Multi-peer outbound benchmark: 64-packet batch interleaved across 16 active WireGuard
+        // peers (4 packets/peer) routed over 2 underlay transports.
+        const MULTI_PEERS: usize = 16;
+        let mp_self_key = NodeKeyPair::new();
+        let mp_self_pub = mp_self_key.public;
+        let mp_self_ip = Ipv4Addr::new(100, 64, 1, 250);
+        let dp_mp = DataPlane::new(mp_self_key);
+        let (ov_mp_id, ov_mp_tx, mut ov_mp_rx) = dp_mp.new_overlay_transport().await;
+        let (ur_mp0_id, mut ur_mp0_rx, ur_mp0_tx) = dp_mp.new_underlay_transport().await;
+        let (ur_mp1_id, mut ur_mp1_rx, ur_mp1_tx) = dp_mp.new_underlay_transport().await;
+
+        let mut peer_dps = Vec::with_capacity(MULTI_PEERS);
+        let mut peer_ips = Vec::with_capacity(MULTI_PEERS);
+        let mut peer_ids = Vec::with_capacity(MULTI_PEERS);
+        let self_id_on_peer = PeerId(900);
+
+        {
+            let mut imp = dp_mp.inner().await;
+            imp.set_packet_filter(Arc::new(ts_packetfilter::BTreeFilter::default()));
+            imp.local_flow_self_addrs = vec![IpAddr::V4(mp_self_ip)];
+            let mut out_tbl = ts_bart::Table::default();
+            let mut in_tbl = ts_bart::Table::default();
+            in_tbl.insert(
+                ipnet::IpNet::from(IpAddr::V4(mp_self_ip)),
+                ts_router::overlay::inbound::RouteAction::ToOverlay(ov_mp_id),
+            );
+            let mut src_in = ts_bart::Table::default();
+
+            for idx in 0..MULTI_PEERS {
+                let p_id = PeerId(101 + idx as u32);
+                let p_ip = Ipv4Addr::new(100, 64, 1, (idx + 1) as u8);
+                let p_key = NodeKeyPair::new();
+                let p_pub = p_key.public;
+                imp.wireguard.upsert_peer(
+                    ts_tunnel::PeerId(p_id.0),
+                    PeerConfig {
+                        key: p_pub,
+                        psk: [0u8; 32].into(),
+                        persistent_keepalive_interval: None,
+                    },
+                );
+                out_tbl.insert(
+                    ipnet::IpNet::from(IpAddr::V4(p_ip)),
+                    ts_router::overlay::outbound::RouteAction::Wireguard(p_id),
+                );
+                src_in.insert(ipnet::IpNet::from(IpAddr::V4(p_ip)), Some(p_id));
+                let ur_tid = if idx < MULTI_PEERS / 2 {
+                    ur_mp0_id
+                } else {
+                    ur_mp1_id
+                };
+                imp.ur_out.table.insert(p_id, ur_tid);
+
+                peer_ids.push(p_id);
+                peer_ips.push(p_ip);
+                peer_dps.push((p_id, p_ip, DataPlane::new(p_key)));
+            }
+
+            drop(imp.or_out.swap(out_tbl));
+            drop(imp.or_in.swap(in_tbl));
+            imp.src_filter_in = Arc::new(src_in);
+        }
+
+        // Complete all 16 WireGuard handshakes so every peer has an active TransmitSession.
+        for (idx, &(p_id, p_ip, ref p_dp)) in peer_dps.iter().enumerate() {
+            let (ov_p_id, ov_p_tx, mut ov_p_rx) = p_dp.new_overlay_transport().await;
+            let (ur_p_id, mut ur_p_rx, ur_p_tx) = p_dp.new_underlay_transport().await;
+            {
+                let mut ip = p_dp.inner().await;
+                ip.set_packet_filter(Arc::new(ts_packetfilter::BTreeFilter::default()));
+                ip.wireguard.upsert_peer(
+                    ts_tunnel::PeerId(self_id_on_peer.0),
+                    PeerConfig {
+                        key: mp_self_pub,
+                        psk: [0u8; 32].into(),
+                        persistent_keepalive_interval: None,
+                    },
+                );
+                let mut out_tbl = ts_bart::Table::default();
+                out_tbl.insert(
+                    ipnet::IpNet::from(IpAddr::V4(mp_self_ip)),
+                    ts_router::overlay::outbound::RouteAction::Wireguard(self_id_on_peer),
+                );
+                drop(ip.or_out.swap(out_tbl));
+                let mut in_tbl = ts_bart::Table::default();
+                in_tbl.insert(
+                    ipnet::IpNet::from(IpAddr::V4(p_ip)),
+                    ts_router::overlay::inbound::RouteAction::ToOverlay(ov_p_id),
+                );
+                drop(ip.or_in.swap(in_tbl));
+                let mut src_in = ts_bart::Table::default();
+                src_in.insert(
+                    ipnet::IpNet::from(IpAddr::V4(mp_self_ip)),
+                    Some(self_id_on_peer),
+                );
+                ip.src_filter_in = Arc::new(src_in);
+                ip.ur_out.table.insert(self_id_on_peer, ur_p_id);
+            }
+
+            let seed = build_ipv4_udp_packet(p_ip, mp_self_ip, 51_000 + idx as u16, 9000, 64);
+            ov_p_tx
+                .try_send(make_pooled_batch(&seed, 1))
+                .expect("seed peer->mp");
+            p_dp.step().await;
+            let ur_mp_tx = if idx < MULTI_PEERS / 2 {
+                &ur_mp0_tx
+            } else {
+                &ur_mp1_tx
+            };
+            let ur_mp_rx = if idx < MULTI_PEERS / 2 {
+                &mut ur_mp0_rx
+            } else {
+                &mut ur_mp1_rx
+            };
+            while let Ok((_t, pkts)) = ur_p_rx.try_recv() {
+                ur_mp_tx.try_send((p_id, pkts)).expect("deliver to mp");
+                dp_mp.step().await;
+            }
+            while let Ok((_t, pkts)) = ur_mp_rx.try_recv() {
+                ur_p_tx
+                    .try_send((self_id_on_peer, pkts))
+                    .expect("deliver to peer");
+                p_dp.step().await;
+            }
+            while let Ok((_t, pkts)) = ur_p_rx.try_recv() {
+                ur_mp_tx
+                    .try_send((p_id, pkts))
+                    .expect("deliver confirm to mp");
+                dp_mp.step().await;
+            }
+            let reply_seed = build_ipv4_udp_packet(mp_self_ip, p_ip, 9000, 51_000 + idx as u16, 64);
+            ov_mp_tx
+                .try_send(make_pooled_batch(&reply_seed, 1))
+                .expect("confirm mp->peer");
+            dp_mp.step().await;
+            while let Ok((_t, pkts)) = ur_mp_rx.try_recv() {
+                ur_p_tx
+                    .try_send((self_id_on_peer, pkts))
+                    .expect("confirm deliver to peer");
+                p_dp.step().await;
+            }
+            while ov_p_rx.try_recv().is_ok() {}
+            while ov_mp_rx.try_recv().is_ok() {}
+        }
+
+        let raw_mp: Vec<Vec<u8>> = (0..MULTI_PEERS)
+            .map(|idx| {
+                build_ipv4_udp_packet(mp_self_ip, peer_ips[idx], 9000, 51_000 + idx as u16, 512)
+            })
+            .collect();
+
+        let drain_mp_underlay =
+            |rx0: &mut tokio::sync::mpsc::Receiver<(PeerId, Vec<PacketMut>)>,
+             rx1: &mut tokio::sync::mpsc::Receiver<(PeerId, Vec<PacketMut>)>| {
+                let mut count = 0usize;
+                let mut batches = 0usize;
+                while let Ok((_peer, wire)) = rx0.try_recv() {
+                    count += wire.len();
+                    batches += 1;
+                    ts_packet::pool::recycle_packet_vec(wire);
+                }
+                while let Ok((_peer, wire)) = rx1.try_recv() {
+                    count += wire.len();
+                    batches += 1;
+                    ts_packet::pool::recycle_packet_vec(wire);
+                }
+                (count, batches)
+            };
+
+        for _ in 0..70 {
+            let mut batch = ts_packet::pool::acquire_packet_vec(batch_sz);
+            for k in 0..batch_sz {
+                batch.push(ts_packet::pool::acquire_from_slice(&raw_mp[k % MULTI_PEERS]));
+            }
+            ov_mp_tx.try_send(batch).expect("warm mp overlay send");
+            dp_mp.step().await;
+            let (pkts, batches) = drain_mp_underlay(&mut ur_mp0_rx, &mut ur_mp1_rx);
+            assert_eq!(pkts, batch_sz);
+            assert_eq!(batches, MULTI_PEERS);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+
+        let mut mp_ns_total = 0.0f64;
+        let mut mp_allocs_total = 0usize;
+        let mut mp_bytes_total = 0usize;
+
+        for _ in 0..rounds {
+            let mut batch = ts_packet::pool::acquire_packet_vec(batch_sz);
+            for k in 0..batch_sz {
+                batch.push(ts_packet::pool::acquire_from_slice(&raw_mp[k % MULTI_PEERS]));
+            }
+            ov_mp_tx
+                .try_send(black_box(batch))
+                .expect("enqueue mp overlay");
+
+            ALLOCATIONS.store(0, Ordering::Relaxed);
+            ALLOC_BYTES.store(0, Ordering::Relaxed);
+            let t0 = Instant::now();
+            dp_mp.step().await;
+            mp_ns_total += t0.elapsed().as_secs_f64() * 1e9;
+            mp_allocs_total += ALLOCATIONS.load(Ordering::Relaxed);
+            mp_bytes_total += ALLOC_BYTES.load(Ordering::Relaxed);
+
+            let (pkts, batches) = drain_mp_underlay(&mut ur_mp0_rx, &mut ur_mp1_rx);
+            debug_assert_eq!(pkts, batch_sz);
+            debug_assert_eq!(batches, MULTI_PEERS);
+        }
+
+        let mp_ns_pkt = mp_ns_total / (total_pkts as f64);
+        println!(
+            "BENCH_METRIC case=dp_outbound_multipeer16_batch64 ns_per_op={mp_ns_pkt:.2} ops={total_pkts} allocs={mp_allocs_total} alloc_bytes={mp_bytes_total} max_allocs=4"
+        );
+        if check_alloc {
+            assert!(
+                mp_allocs_total <= 4,
+                "dp_outbound_multipeer16_batch64 steady-state allocs {mp_allocs_total} exceeded timer ceiling 4"
+            );
+        }
     });
 }

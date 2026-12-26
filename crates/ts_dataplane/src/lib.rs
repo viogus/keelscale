@@ -1860,6 +1860,12 @@ pub struct DataPlane {
     /// Reusable multi-peer WireGuard send scratch buffer avoiding intermediate `SendResult`
     /// `HashMap` allocations while parallelizing multi-peer encryption across `CryptoPool`.
     wg_send_scratch: Vec<(ts_tunnel::PeerId, Vec<PacketMut>)>,
+    /// Reusable overlay outbound WireGuard routing scratch buffer avoiding multi-peer `HashMap`s.
+    or_wg_scratch: Vec<(PeerId, Vec<PacketMut>)>,
+    /// Reusable overlay outbound loopback scratch buffer recycled from `write_fast_to_overlay`.
+    pub(crate) or_loopback_scratch: Vec<(OverlayTransportId, Vec<PacketMut>)>,
+    /// Reusable underlay outbound routing scratch buffer recycled from `write_fast_to_underlay`.
+    pub(crate) ur_out_scratch: Vec<((UnderlayTransportId, PeerId), Vec<PacketMut>)>,
 }
 
 /// Whether `packet` is a WireGuard handshake response: message type 2, a little-endian `u32`
@@ -1896,6 +1902,9 @@ impl DataPlane {
             peer_caps: Arc::new(HashMap::new()),
             local_flow_self_addrs: Vec::new(),
             wg_send_scratch: Vec::new(),
+            or_wg_scratch: Vec::new(),
+            or_loopback_scratch: Vec::new(),
+            ur_out_scratch: Vec::new(),
         }
     }
 
@@ -2043,15 +2052,19 @@ impl DataPlane {
         }
     }
 
-    /// Zero-`HashMap` single-peer outbound fast path used by the async dataplane loop.
+    /// Zero-`HashMap` single-peer and multi-peer outbound fast path used by the async dataplane loop.
     pub(crate) fn process_outbound_fast(
         &mut self,
         mut packets: Vec<PacketMut>,
     ) -> FastOutboundResult {
         self.filter_and_track_outbound(&mut packets);
 
-        match self.or_out.route_vec_fast(packets) {
-            or::outbound::FastResult::Empty => {
+        match self.or_out.route_vec_into(
+            packets,
+            &mut self.or_wg_scratch,
+            &mut self.or_loopback_scratch,
+        ) {
+            or::outbound::FastVecResult::Empty => {
                 self.sync_wg_next_event();
                 FastOutboundResult {
                     to_peers: FastUnderlayOut::Empty,
@@ -2059,7 +2072,7 @@ impl DataPlane {
                     active_peers: InlinePeers::Empty,
                 }
             }
-            or::outbound::FastResult::SingleWireguard(peer, pkts) => {
+            or::outbound::FastVecResult::SingleWireguard(peer, pkts) => {
                 let active_peers = if pkts.is_empty() {
                     InlinePeers::Empty
                 } else {
@@ -2082,41 +2095,58 @@ impl DataPlane {
                     active_peers,
                 }
             }
-            or::outbound::FastResult::General(or::outbound::Result {
-                to_wireguard,
-                loopback,
-            }) => {
-                let active_peers = InlinePeers::Many(
-                    to_wireguard
-                        .iter()
-                        .filter(|(_, pkts)| !pkts.is_empty())
-                        .map(|(peer, _)| *peer)
-                        .collect(),
-                );
-                self.wg_send_scratch.clear();
-                self.wg_send_scratch.extend(
-                    to_wireguard
-                        .into_iter()
-                        .map(|(k, v)| (ts_tunnel::PeerId(k.0), v)),
-                );
-                self.wireguard.send_batch(&mut self.wg_send_scratch);
-                let to_peers = FastUnderlayOut::Many(self.ur_out.route(
-                    self.wg_send_scratch.drain(..).filter_map(|(k, v)| {
-                        if v.is_empty() {
-                            ts_packet::pool::recycle_packet_vec(v);
-                            None
-                        } else {
-                            Some((PeerId(k.0), v))
-                        }
-                    }),
-                ));
-                if self.wg_send_scratch.capacity() > 256 {
-                    self.wg_send_scratch = Vec::new();
-                }
-                let loopback = if loopback.is_empty() {
-                    FastOverlayIn::Empty
+            or::outbound::FastVecResult::General => {
+                let active_peers = InlinePeers::from_wg_batches(&self.or_wg_scratch);
+                let to_peers = if self.or_wg_scratch.is_empty() {
+                    FastUnderlayOut::Empty
                 } else {
-                    FastOverlayIn::Many(loopback)
+                    self.wg_send_scratch.clear();
+                    self.wg_send_scratch.extend(
+                        self.or_wg_scratch
+                            .drain(..)
+                            .map(|(k, v)| (ts_tunnel::PeerId(k.0), v)),
+                    );
+                    if self.or_wg_scratch.capacity() > 256 {
+                        self.or_wg_scratch = Vec::new();
+                    }
+                    self.wireguard.send_batch(&mut self.wg_send_scratch);
+                    let mut ur_batch = core::mem::take(&mut self.ur_out_scratch);
+                    self.ur_out.route_into_vec(
+                        self.wg_send_scratch
+                            .drain(..)
+                            .map(|(k, v)| (PeerId(k.0), v)),
+                        &mut ur_batch,
+                    );
+                    if self.wg_send_scratch.capacity() > 256 {
+                        self.wg_send_scratch = Vec::new();
+                    }
+                    if ur_batch.is_empty() {
+                        if ur_batch.capacity() <= 256 {
+                            self.ur_out_scratch = ur_batch;
+                        }
+                        FastUnderlayOut::Empty
+                    } else if ur_batch.len() == 1
+                        && let Some((key, pkts)) = ur_batch.pop()
+                    {
+                        if ur_batch.capacity() <= 256 {
+                            self.ur_out_scratch = ur_batch;
+                        }
+                        FastUnderlayOut::Single(key, pkts)
+                    } else {
+                        FastUnderlayOut::BatchVec(ur_batch)
+                    }
+                };
+                let loopback = if self.or_loopback_scratch.is_empty() {
+                    FastOverlayIn::Empty
+                } else if self.or_loopback_scratch.len() == 1
+                    && let Some((id, pkts)) = self.or_loopback_scratch.pop()
+                {
+                    if self.or_loopback_scratch.capacity() > 256 {
+                        self.or_loopback_scratch = Vec::new();
+                    }
+                    FastOverlayIn::Single(id, pkts)
+                } else {
+                    FastOverlayIn::BatchVec(core::mem::take(&mut self.or_loopback_scratch))
                 };
                 self.sync_wg_next_event();
                 FastOutboundResult {
@@ -2215,11 +2245,13 @@ impl DataPlane {
         let to_local = match fast.to_local {
             FastOverlayIn::Empty => HashMap::new(),
             FastOverlayIn::Single(id, pkts) => HashMap::from([(id, pkts)]),
+            FastOverlayIn::BatchVec(batches) => batches.into_iter().collect(),
             FastOverlayIn::Many(map) => map,
         };
         let to_peers = match fast.to_peers {
             FastUnderlayOut::Empty => HashMap::new(),
             FastUnderlayOut::Single(key, pkts) => HashMap::from([(key, pkts)]),
+            FastUnderlayOut::BatchVec(batches) => batches.into_iter().collect(),
             FastUnderlayOut::Many(map) => map,
         };
         InboundResult {
@@ -2263,11 +2295,13 @@ impl DataPlane {
         let to_local = match fast.to_local {
             FastOverlayIn::Empty => HashMap::new(),
             FastOverlayIn::Single(id, pkts) => HashMap::from([(id, pkts)]),
+            FastOverlayIn::BatchVec(batches) => batches.into_iter().collect(),
             FastOverlayIn::Many(map) => map,
         };
         let to_peers = match fast.to_peers {
             FastUnderlayOut::Empty => HashMap::new(),
             FastUnderlayOut::Single(key, pkts) => HashMap::from([(key, pkts)]),
+            FastUnderlayOut::BatchVec(batches) => batches.into_iter().collect(),
             FastUnderlayOut::Many(map) => map,
         };
         InboundResult {
@@ -2650,27 +2684,69 @@ pub struct EventResult {
 pub(crate) enum FastUnderlayOut {
     Empty,
     Single((UnderlayTransportId, PeerId), Vec<PacketMut>),
+    BatchVec(Vec<((UnderlayTransportId, PeerId), Vec<PacketMut>)>),
     Many(HashMap<(UnderlayTransportId, PeerId), Vec<PacketMut>>),
 }
 
 pub(crate) enum FastOverlayIn {
     Empty,
     Single(OverlayTransportId, Vec<PacketMut>),
+    BatchVec(Vec<(OverlayTransportId, Vec<PacketMut>)>),
     Many(HashMap<OverlayTransportId, Vec<PacketMut>>),
 }
+
+pub(crate) const INLINE_PEERS_CAP: usize = 16;
 
 pub(crate) enum InlinePeers {
     Empty,
     One(PeerId),
+    Inline {
+        len: u8,
+        ids: [PeerId; INLINE_PEERS_CAP],
+    },
     Many(Vec<PeerId>),
 }
 
 impl InlinePeers {
     #[inline]
+    pub(crate) fn from_wg_batches(batches: &[(PeerId, Vec<PacketMut>)]) -> Self {
+        let mut ids = [PeerId(0); INLINE_PEERS_CAP];
+        let mut count = 0usize;
+        for (idx, (peer, pkts)) in batches.iter().enumerate() {
+            if pkts.is_empty() {
+                continue;
+            }
+            if count < INLINE_PEERS_CAP {
+                ids[count] = *peer;
+                count += 1;
+            } else {
+                let mut vec = Vec::with_capacity(batches.len());
+                vec.extend_from_slice(&ids);
+                vec.push(*peer);
+                for (rem_peer, rem_pkts) in &batches[(idx + 1)..] {
+                    if !rem_pkts.is_empty() {
+                        vec.push(*rem_peer);
+                    }
+                }
+                return Self::Many(vec);
+            }
+        }
+        match count {
+            0 => Self::Empty,
+            1 => Self::One(ids[0]),
+            n => Self::Inline {
+                len: n as u8,
+                ids,
+            },
+        }
+    }
+
+    #[inline]
     pub(crate) fn as_slice(&self) -> &[PeerId] {
         match self {
             Self::Empty => &[],
             Self::One(p) => core::slice::from_ref(p),
+            Self::Inline { len, ids } => &ids[..usize::from(*len)],
             Self::Many(v) => v.as_slice(),
         }
     }

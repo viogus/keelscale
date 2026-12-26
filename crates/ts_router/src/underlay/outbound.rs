@@ -41,6 +41,38 @@ impl Router {
 
         ret
     }
+
+    /// Assigns peer packet batches to their underlay transport directly into `out` without
+    /// allocating an intermediate `HashMap`.
+    ///
+    /// Duplicate `(UnderlayTransportId, PeerId)` batches are merged in FIFO order and empty or
+    /// unroutable batches are recycled back to `ts_packet::pool`.
+    pub fn route_into_vec(
+        &self,
+        batches: impl IntoIterator<Item = (PeerId, Vec<PacketMut>)>,
+        out: &mut Vec<((UnderlayTransportId, PeerId), Vec<PacketMut>)>,
+    ) {
+        for (_, v) in out.drain(..) {
+            recycle_packet_vec(v);
+        }
+        for (peer_id, mut packets) in batches {
+            if packets.is_empty() {
+                recycle_packet_vec(packets);
+                continue;
+            }
+            if let Some(&transport) = self.table.get(&peer_id) {
+                let key = (transport, peer_id);
+                if let Some((_, existing)) = out.iter_mut().find(|(k, _)| *k == key) {
+                    existing.append(&mut packets);
+                    recycle_packet_vec(packets);
+                } else {
+                    out.push((key, packets));
+                }
+            } else {
+                recycle_packet_vec(packets);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -96,5 +128,42 @@ mod tests {
         want.sort();
 
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn route_into_vec_merges_duplicate_peer_batches_and_drops_unroutable() {
+        let peer_a = PeerId(1);
+        let peer_b = PeerId(2);
+        let peer_c = PeerId(3);
+        let peer_unrouted = PeerId(4);
+        let transport_x: UnderlayTransportId = 5.into();
+        let transport_y: UnderlayTransportId = 6.into();
+
+        let mut router = Router::default();
+        router.table.insert(peer_a, transport_y);
+        router.table.insert(peer_b, transport_x);
+        router.table.insert(peer_c, transport_y);
+
+        let mut out = vec![((99.into(), PeerId(99)), vec![PacketMut::from(&b"stale"[..])])];
+        router.route_into_vec(
+            [
+                (peer_a, vec![b"a1".into()]),
+                (peer_b, Vec::new()),
+                (peer_c, vec![b"c1".into(), b"c2".into()]),
+                (peer_unrouted, vec![b"drop".into()]),
+                (peer_a, vec![b"a2".into()]),
+                (peer_b, vec![b"b1".into()]),
+            ],
+            &mut out,
+        );
+
+        assert_eq!(
+            out,
+            vec![
+                ((transport_y, peer_a), vec![b"a1".into(), b"a2".into()]),
+                ((transport_y, peer_c), vec![b"c1".into(), b"c2".into()]),
+                ((transport_x, peer_b), vec![b"b1".into()]),
+            ]
+        );
     }
 }
