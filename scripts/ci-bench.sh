@@ -5,8 +5,8 @@
 #   sh scripts/ci-bench.sh --smoke
 #     1. Compiles every `[[bench]]` target across the workspace (`--benches --no-run`) so
 #        benchmarks never bit-rot.
-#     2. Runs the 6 `ci_gate` hot-path suites on HEAD and enforces `allocs <= max_allocs`
-#        (hard zero-allocation gate on steady-state packet/crypto/ACL/GSO/GRO loops).
+#     2. Runs the 7 `ci_gate` hot-path suites on HEAD and enforces `allocs <= max_allocs`
+#        (hard zero-allocation gate on steady-state packet/crypto/ACL/GSO/GRO/keepalive loops).
 #
 #   sh scripts/ci-bench.sh --base <git-ref> [--rounds 7] [--max-regression-pct 15] [--overlay-missing]
 #     1. Compiles all `--benches --no-run` on HEAD and stages prebuilt `ci_gate` binaries for
@@ -94,7 +94,7 @@ trap cleanup EXIT INT TERM
 
 mkdir -p "$TMP_DIR/bin/head" "$TMP_DIR/bin/base" "$TMP_DIR/logs"
 
-SUITES="packetfilter tunnel dataplane transport netstack control"
+SUITES="packetfilter tunnel dataplane transport netstack control keel_control"
 
 suite_pkg() {
   case "$1" in
@@ -104,6 +104,7 @@ suite_pkg() {
     transport)    echo "keelscale_transport" ;;
     netstack)     echo "keelscale_netstack_smoltcp" ;;
     control)      echo "keelscale_control" ;;
+    keel_control) echo "keel-control" ;;
   esac
 }
 
@@ -115,6 +116,7 @@ suite_dir() {
     transport)    echo "crates/ts_transport" ;;
     netstack)     echo "crates/ts_netstack_smoltcp" ;;
     control)      echo "crates/ts_control" ;;
+    keel_control) echo "crates/keel-control" ;;
   esac
 }
 
@@ -134,6 +136,7 @@ suite_features() {
     transport)    echo "tun" ;;
     netstack)     echo "tokio" ;;
     control)      echo "" ;;
+    keel_control) echo "" ;;
   esac
 }
 
@@ -210,7 +213,7 @@ if [ "${KEEL_BENCH_SKIP_COMPILE:-0}" != "1" ]; then
   echo "::group::ci-bench compile all workspace benchmarks (--no-run)"
   (
     cd "$REPO_ROOT"
-    cargo bench --locked --no-run -p keelscale_bart -p keelscale_bitset -p keelscale_dataplane -p keelscale_control
+    cargo bench --locked --no-run -p keelscale_bart -p keelscale_bitset -p keelscale_dataplane -p keelscale_control -p keel-control
     cargo bench --locked --no-run -p keelscale_packetfilter --all-features
     cargo bench --locked --no-run -p keelscale_tunnel --features ring-aead
     cargo bench --locked --no-run -p keelscale_transport --features tun

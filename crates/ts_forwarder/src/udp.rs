@@ -596,8 +596,10 @@ mod tests {
             }
         });
 
-        let mut cfg = Config::default();
-        cfg.udp_message_count = 64;
+        let cfg = Config {
+            udp_message_count: 64,
+            ..Default::default()
+        };
         let (p1, p2) = WakingPipe::new(None);
         let dev1 = WakingPipeDev {
             pipe: p1,

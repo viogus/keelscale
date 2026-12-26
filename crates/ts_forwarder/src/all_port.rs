@@ -1194,9 +1194,11 @@ mod tests {
         let connect_task = tokio::spawn({
             let peer_ch = peer_ch.clone();
             async move {
-                let _ = peer_ch
-                    .tcp_connect(std::net::SocketAddr::from(([100, 64, 0, 1], 43001)), target)
-                    .await;
+                drop(
+                    peer_ch
+                        .tcp_connect(std::net::SocketAddr::from(([100, 64, 0, 1], 43001)), target)
+                        .await,
+                );
             }
         });
 

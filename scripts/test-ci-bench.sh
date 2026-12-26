@@ -183,7 +183,7 @@ echo "ok: Case 6 max_allocs=-1 relative allocation regression and netstack_udp_r
 # --- Case 7: Staged real HEAD binary with in-binary assert still produces ALLOC_FAIL summary ---
 STAGE_DIR="$TMP/staged-bins"
 mkdir -p "$STAGE_DIR/head" "$STAGE_DIR/base"
-for s in packetfilter tunnel dataplane transport netstack control; do
+for s in packetfilter tunnel dataplane transport netstack control keel_control; do
   cat >"$STAGE_DIR/base/$s" <<EOF
 #!/bin/sh
 [ "\${KEEL_BENCH_SKIP_ALLOC_ASSERT:-}" = "1" ] || exit 101
