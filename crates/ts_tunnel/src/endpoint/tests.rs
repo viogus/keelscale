@@ -3991,16 +3991,6 @@ fn make_bare_miri_peer(id: PeerId, seed: u8, sess: SessionState) -> Peer {
 }
 
 #[cfg(miri)]
-fn seed_direct_session_pair_for_miri(
-    gw: &mut Endpoint,
-    peer_ep: &mut Endpoint,
-    pid: PeerId,
-    seed: u8,
-) {
-    seed_direct_session_pair_at_for_miri(gw, peer_ep, pid, seed, Instant::now());
-}
-
-#[cfg(miri)]
 fn seed_direct_session_pair_at_for_miri(
     gw: &mut Endpoint,
     peer_ep: &mut Endpoint,
@@ -4048,7 +4038,8 @@ fn multipeer_send_parallelizes_active_peers_and_preserves_queued_expired_and_cla
     #[cfg(not(miri))]
     use crate::messages::Message;
 
-    let payload_len: usize = if cfg!(miri) { 672 } else { 1280 };
+    let payload_len: usize = if cfg!(miri) { 256 } else { 1280 };
+    let base_now = Instant::now();
 
     // Direct `encrypt_slice` check: clamped trailing packets past `REJECT_AFTER_MESSAGES` must be
     // zeroized and truncated in place rather than left as plaintext.
@@ -4095,7 +4086,13 @@ fn multipeer_send_parallelizes_active_peers_and_preserves_queued_expired_and_cla
                     make_bare_miri_peer(pid, idx as u8, SessionState::None(Queue::default())),
                 );
             } else {
-                seed_direct_session_pair_for_miri(&mut gw, &mut p_ep, pid, idx as u8 + 1);
+                seed_direct_session_pair_at_for_miri(
+                    &mut gw,
+                    &mut p_ep,
+                    pid,
+                    idx as u8 + 1,
+                    base_now,
+                );
             }
             peer_eps.push(p_ep);
         }
@@ -4139,17 +4136,17 @@ fn multipeer_send_parallelizes_active_peers_and_preserves_queued_expired_and_cla
         send.set_nonce_for_test(crate::session::REJECT_AFTER_MESSAGES - 2);
     }
 
-    // Refresh active peers' `created` to `now + 250s` and evaluate `send_at(now + 300s)` so ONLY
-    // `expired_pid` is past `REJECT_AFTER_TIME` regardless of monotonic clock origin or Miri speed.
-    let now = Instant::now();
-    let fresh_base = now + StdDuration::from_secs(250);
+    // Refresh active peers' `created` to `base_now + 250s` and evaluate `send_at(base_now + 300s)`
+    // so ONLY `expired_pid` is past `REJECT_AFTER_TIME` regardless of Miri execution speed.
+    let fresh_base = base_now + StdDuration::from_secs(250);
     for idx in 0..=clamped_idx {
         let p = gw.peers.get_mut(&PeerId(idx as u32 + 1)).unwrap();
         if let SessionState::Active { send, .. } = &mut p.session {
             send.set_created_for_test(fresh_base);
         }
     }
-    let send_now = now + StdDuration::from_secs(300);
+    let send_now = base_now + StdDuration::from_secs(300);
+    let peer_recv_now = base_now + StdDuration::from_secs(1);
 
     let make_payload = |peer_idx: usize, pkt_idx: usize| -> Vec<u8> {
         let mut v = vec![0u8; payload_len];
@@ -4210,7 +4207,7 @@ fn multipeer_send_parallelizes_active_peers_and_preserves_queued_expired_and_cla
                 .0;
             assert_eq!(u64::from(hdr.nonce), first_expected_nonce + k as u64);
         }
-        let mut rx = peer_ep.recv(frames);
+        let mut rx = peer_ep.recv_from_origin_at(None, false, frames, peer_recv_now);
         let plain = rx.to_local.remove(&pid).expect("decrypted plaintexts");
         assert_eq!(plain.len(), 4);
         for (k, p) in plain.iter().enumerate() {
@@ -4244,7 +4241,8 @@ fn multipeer_send_parallelizes_active_peers_and_preserves_queued_expired_and_cla
                 crate::session::REJECT_AFTER_MESSAGES - 2 + k as u64
             );
         }
-        let mut rx = peer_eps[clamped_idx].recv(frames);
+        let mut rx =
+            peer_eps[clamped_idx].recv_from_origin_at(None, false, frames, peer_recv_now);
         let plain = rx
             .to_local
             .remove(&clamped_pid)
@@ -4308,8 +4306,13 @@ fn multipeer_send_parallelizes_active_peers_and_preserves_queued_expired_and_cla
 #[test]
 fn multisession_recv_parallelizes_and_rejects_duplicates_and_cross_peer_auth_origin() {
     let n_peers: usize = if cfg!(miri) { 4 } else { 16 };
-    let payload_len: usize = if cfg!(miri) { 672 } else { 1280 };
-    let base_now = Instant::now();
+    let payload_len: usize = if cfg!(miri) { 256 } else { 1280 };
+    // Anchor `base_now` 217s behind real `Instant::now()` when uptime permits so any accidental
+    // wall-clock `Instant::now()` inside `send_single` / `recv` reproduces the >180s CI Miri stall
+    // deterministically in <50ms even on native targets.
+    let base_now = Instant::now()
+        .checked_sub(StdDuration::from_secs(217))
+        .unwrap_or_else(Instant::now);
 
     #[cfg(miri)]
     let mut gw = bare_miri_endpoint(0x55);
@@ -4356,10 +4359,15 @@ fn multisession_recv_parallelizes_and_rejects_duplicates_and_cross_peer_auth_ori
                 },
             );
             complete_test_handshake(&mut gw, &mut ep, pid);
+            if let SessionState::Active { send, .. } = &mut ep.peers.get_mut(&pid).unwrap().session
+            {
+                send.set_created_for_test(base_now);
+            }
             ep
         };
         if idx == 1 || idx == n_peers - 1 {
-            let old = p_ep.send_single(pid, vec![PacketMut::from(&[0xEEu8; 64][..])]);
+            let old =
+                p_ep.send_single_at(pid, vec![PacketMut::from(&[0xEEu8; 64][..])], base_now);
             assert_eq!(old.len(), 1);
             replay_frames.push(old[0].clone());
             let seeded = gw.recv_from_origin_at(None, false, old, base_now);
@@ -4388,7 +4396,7 @@ fn multisession_recv_parallelizes_and_rejects_duplicates_and_cross_peer_auth_ori
             let plain: Vec<PacketMut> = (0..4usize)
                 .map(|k| PacketMut::from(make_payload(peer_idx, k, 1).as_slice()))
                 .collect();
-            let enc = peer_ep.send_single(pid, plain);
+            let enc = peer_ep.send_single_at(pid, plain, base_now);
             assert_eq!(enc.len(), 4);
             enc
         })
@@ -4448,7 +4456,7 @@ fn multisession_recv_parallelizes_and_rejects_duplicates_and_cross_peer_auth_ori
         let plain: Vec<PacketMut> = (0..4usize)
             .map(|k| PacketMut::from(make_payload(peer_idx, k, 2).as_slice()))
             .collect();
-        let enc = peer_ep.send_single(pid, plain);
+        let enc = peer_ep.send_single_at(pid, plain, base_now);
         if peer_idx >= 1 {
             for p in &enc {
                 saved_legit_other_peers.push(p.clone());

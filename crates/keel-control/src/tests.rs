@@ -456,6 +456,13 @@ async fn ts2021_e2e_static_zero_reauth_bootstrap_sighup_reload_and_ha_failover()
         .await
         .expect("connect beta zero-reauth");
     let mut stream_b = core::pin::pin!(stream_b);
+    // Deterministically consume beta's initial full snapshot before alpha's dynamic MapRequests
+    // so follow-up updates arrive over the live stream (reproducing slower CI/ASan scheduling).
+    let init_b = tokio::time::timeout(Duration::from_secs(5), stream_b.next())
+        .await
+        .expect("beta initial netmap")
+        .expect("beta initial update");
+    assert!(matches!(init_b.peer_update, Some(PeerUpdate::Full(_))));
 
     let alpha_ep: SocketAddr = "198.51.100.10:41641".parse().unwrap();
     client_a
@@ -480,10 +487,13 @@ async fn ts2021_e2e_static_zero_reauth_bootstrap_sighup_reload_and_ha_failover()
     client_a.set_peer_relay(true).await;
 
     // Drain until beta sees alpha online with `peer_relay == true`, `100.64.0.1`, `alpha_ep`,
-    // `disco_key`, and `derp_region == 999`.
+    // `disco_key`, and `derp_region == 999` (delivered as incremental `PeersChanged` deltas now
+    // that beta's initial full snapshot has already been consumed).
     let saw_alpha = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(upd) = stream_b.next().await {
-            if let Some(PeerUpdate::Full(ref peers)) = upd.peer_update
+            if let Some(
+                PeerUpdate::Full(ref peers) | PeerUpdate::Delta { upsert: ref peers, .. },
+            ) = upd.peer_update
                 && let Some(pa) = peers.iter().find(|p| p.id == 1)
                 && pa.online == Some(true)
                 && pa.peer_relay

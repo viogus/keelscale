@@ -3312,6 +3312,25 @@ impl Endpoint {
     ) -> SendResult {
         self.send_at_inner(now, packets)
     }
+
+    #[cfg(test)]
+    pub(crate) fn send_single_at(
+        &mut self,
+        peer_id: PeerId,
+        packets: Vec<PacketMut>,
+        now: Instant,
+    ) -> Vec<PacketMut> {
+        let Some(peer) = self.peers.get_mut(&peer_id) else {
+            ts_packet::pool::recycle_packet_vec(packets);
+            return Vec::new();
+        };
+        let mut single = SinglePeerOut {
+            target: peer_id,
+            packets: Vec::new(),
+        };
+        peer.send_at(&mut self.state, now, packets, &mut single);
+        single.packets
+    }
 }
 
 fn insert_or_append_peer_vec(
