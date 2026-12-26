@@ -1239,6 +1239,7 @@ async fn post_7f7a06a_relay_bound_bad_aead_preserves_slot_and_uncontested_reserv
             addr: bound_addr,
             local_ip: None,
             generation: 1,
+            gso_disabled: false,
         });
     }
     let before_soft = {
@@ -1350,6 +1351,7 @@ async fn post_35f8b10_relay_exact_bound_port_and_aggregate_soft_unbound_reserve(
             addr: bound_addr,
             local_ip: None,
             generation: 1,
+            gso_disabled: false,
         });
         st.aggregate_soft_unbound_bucket.millitokens = 0;
         st.aggregate_soft_unbound_bucket.last_refill = now;
@@ -1870,4 +1872,139 @@ async fn bench_peer_relay_burst_throughput() {
     );
 
     srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn relay_server_gso_gro_forwards_mtu_44_packet_burst_with_tail_end_to_end() {
+    let _guard = crate::sock::tests::counter_test_guard().await;
+    let (srv, sock_a, sock_b, a_pub, b_pub) = establish_loopback_relay_pair().await;
+
+    let mut payloads: Vec<Vec<u8>> = (0..44u32)
+        .map(|i| {
+            let mut p = vec![0x04u8; 1312];
+            p[0..4].copy_from_slice(&4u32.to_le_bytes());
+            p[8..12].copy_from_slice(&i.to_be_bytes());
+            p
+        })
+        .collect();
+    let mut tail = vec![0x04u8; 320];
+    tail[0..4].copy_from_slice(&4u32.to_le_bytes());
+    tail[8..12].copy_from_slice(&44u32.to_be_bytes());
+    payloads.push(tail);
+
+    let total = payloads.len();
+    let recv_task = {
+        let s = Arc::clone(&sock_b);
+        tokio::spawn(async move {
+            let mut collected = Vec::with_capacity(total);
+            let mut batch = Vec::with_capacity(total);
+            while collected.len() < total {
+                s.recv_data_batch_into(&mut batch).await.unwrap();
+                collected.append(&mut batch);
+            }
+            collected
+        })
+    };
+
+    sock_a
+        .send_wireguard_batch(&b_pub, &payloads)
+        .await
+        .expect("45-packet GSO+tail peer-relay burst send");
+
+    let received = tokio::time::timeout(Duration::from_secs(3), recv_task)
+        .await
+        .expect("45-packet peer-relay recv timeout")
+        .unwrap();
+    assert_eq!(received.len(), total);
+    for (idx, pkt) in received.iter().enumerate() {
+        assert_eq!(pkt.from_disco, a_pub);
+        assert_eq!(pkt.data.as_ref(), payloads[idx].as_slice());
+    }
+
+    srv.shutdown().await;
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[tokio::test]
+async fn relay_server_batch_rejects_interleaved_forbidden_source_oversized_and_cmsg_truncated() {
+    let _guard = crate::sock::tests::counter_test_guard().await;
+    let (srv, sock_a, sock_b, a_pub, b_pub) = establish_loopback_relay_pair().await;
+
+    let (_, vni) = sock_a.relay_path(&b_pub).expect("active relay path");
+    let from_a = sock_a.local_addr().unwrap();
+    let forbidden_from: SocketAddr = "0.0.0.0:41641".parse().unwrap();
+
+    let make_wg_wire = |seq: u32, payload_len: usize| -> ts_packet::PacketMut {
+        let mut inner = vec![0u8; payload_len];
+        inner[0..4].copy_from_slice(&4u32.to_le_bytes());
+        inner[8..12].copy_from_slice(&seq.to_be_bytes());
+        let wire = disco::geneve_encap_wireguard(vni, &inner);
+        ts_packet::PacketMut::from(wire.as_slice())
+    };
+
+    let mut rx_batch = vec![
+        // 1. Valid bound client frame (#1) -> must forward.
+        crate::receive_batch::Datagram::new(make_wg_wire(1, 512), from_a, None),
+        // 2. Interleaved forbidden source address -> must NOT inherit cached `allowed = true`.
+        crate::receive_batch::Datagram::new(make_wg_wire(99, 512), forbidden_from, None),
+        // 3. Valid bound client address but `cmsg_truncated == true` -> must drop.
+        crate::receive_batch::Datagram::new_with_trunc(make_wg_wire(98, 512), from_a, None, true),
+        // 4. Valid bound client address but oversized (> RELAY_RECV_BUF = 4096) -> must drop.
+        crate::receive_batch::Datagram::new(make_wg_wire(97, 4500), from_a, None),
+        // 5. Valid bound client frame (#2) -> must re-validate and forward.
+        crate::receive_batch::Datagram::new(make_wg_wire(2, 512), from_a, None),
+    ];
+
+    srv.inner.handle_datagram_batch(&mut rx_batch).await;
+
+    let mut got = Vec::new();
+    let mut batch = Vec::new();
+    while got.len() < 2 {
+        tokio::time::timeout(Duration::from_secs(2), sock_b.recv_data_batch_into(&mut batch))
+            .await
+            .expect("expected 2 valid forwarded frames")
+            .unwrap();
+        got.append(&mut batch);
+    }
+    // Give a brief window to confirm none of the 3 rejected frames were forwarded after #2.
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            sock_b.recv_data_batch_into(&mut batch)
+        )
+        .await
+        .is_err(),
+        "forbidden, cmsg_truncated, and oversized frames must be dropped"
+    );
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].from_disco, a_pub);
+    assert_eq!(&got[0].data.as_ref()[8..12], &1u32.to_be_bytes());
+    assert_eq!(got[1].from_disco, a_pub);
+    assert_eq!(&got[1].data.as_ref()[8..12], &2u32.to_be_bytes());
+
+    srv.shutdown().await;
+}
+
+#[test]
+fn bound_peer_gso_disabled_persists_across_same_addr_rebind_and_resets_on_new_addr() {
+    let now = Instant::now();
+    let a = DiscoPrivateKey::random().public_key();
+    let b = DiscoPrivateKey::random().public_key();
+    let addr1: SocketAddr = "198.51.100.40:41641".parse().unwrap();
+    let addr2: SocketAddr = "198.51.100.41:41641".parse().unwrap();
+
+    let mut slot = ClientSlot::new(a, b, now);
+    slot.set_bound_peer(addr1, None, 1);
+    assert_eq!(slot.bound_target_with_gso(), Some((addr1, None, true)));
+
+    slot.set_bound_gso_disabled(addr1, true);
+    assert_eq!(slot.bound_target_with_gso(), Some((addr1, None, false)));
+
+    // Re-binding the SAME address with a newer generation keeps `gso_disabled = true`.
+    slot.set_bound_peer(addr1, None, 2);
+    assert_eq!(slot.bound_target_with_gso(), Some((addr1, None, false)));
+
+    // Re-binding a NEW address resets `gso_disabled = false` (`allow_gso = true`).
+    slot.set_bound_peer(addr2, None, 3);
+    assert_eq!(slot.bound_target_with_gso(), Some((addr2, None, true)));
 }

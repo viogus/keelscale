@@ -77,12 +77,15 @@ impl MagicSock {
             return Ok(());
         }
         let mut rest = pkts;
-        match self.select_udp_leg_for_send(peer, Self::clock_now()) {
-            Some(SelectedUdpLeg::Direct {
-                addr,
-                local_ip,
-                allow_gso,
-            }) if pkts.len() > 1 => {
+        match self.select_udp_leg_for_send_with_gso(peer, Self::clock_now()) {
+            Some((
+                SelectedUdpLeg::Direct {
+                    addr,
+                    local_ip,
+                    allow_gso,
+                },
+                _,
+            )) if pkts.len() > 1 => {
                 let connected = {
                     let mut c = lock(&self.connected);
                     if c.batched_io() {
@@ -170,7 +173,9 @@ impl MagicSock {
                     rest = &pkts[sent..];
                 }
             }
-            Some(SelectedUdpLeg::PeerRelay { addr, vni }) if crate::batch::unconnected_usable() => {
+            Some((SelectedUdpLeg::PeerRelay { addr, vni }, allow_gso))
+                if crate::batch::unconnected_usable() =>
+            {
                 #[cfg(test)]
                 let test_bypass =
                     lock(&self.relay_send_tap).is_some() || lock(&self.unreachable).contains(&addr);
@@ -189,15 +194,19 @@ impl MagicSock {
                         vni,
                     }
                     .encode();
-                    let sent = crate::batch::send_prefixed_to_batch(
+                    let (sent, gso_disabled) = crate::batch::send_prefixed_to_batch(
                         &sock,
                         &geneve_hdr,
                         pkts,
                         addr,
                         bound_addr,
+                        allow_gso,
                         &self.only_tcp_443,
                     )
                     .await;
+                    if gso_disabled {
+                        lock(&self.relay_paths).set_relay_gso_disabled(peer, vni, addr, true);
+                    }
                     if sent > 0 {
                         let m = crate::metrics::metrics();
                         m.send_peer_relay.add(sent as i64);

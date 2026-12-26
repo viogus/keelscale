@@ -184,6 +184,7 @@ struct ConfirmedRelay {
     addr: SocketAddr,
     latency: Duration,
     trust_until: Instant,
+    gso_disabled: bool,
 }
 
 /// One peer's relay endpoint and the handshake/liveness state for it.
@@ -375,10 +376,16 @@ impl RelayPath {
             // Otherwise this address becomes (or stays) the one in use: the first to answer, a
             // faster rival, or the same address re-confirming and refreshing its trust.
             _ => {
+                let preserve_gso_disabled = self.confirmed.is_some_and(|c| {
+                    crate::sock::canonical_socket_addr(c.addr)
+                        == crate::sock::canonical_socket_addr(to)
+                        && c.gso_disabled
+                });
                 self.confirmed = Some(ConfirmedRelay {
                     addr: to,
                     latency,
                     trust_until: now + TRUST_DURATION,
+                    gso_disabled: preserve_gso_disabled,
                 });
                 self.cached_bind_answer = None;
                 self.last_probe_timed_out = false;
@@ -395,6 +402,24 @@ impl RelayPath {
     pub(crate) fn usable(&self, now: Instant) -> Option<(SocketAddr, u32)> {
         let c = self.confirmed?;
         (c.trust_until > now).then_some((c.addr, self.endpoint.vni))
+    }
+
+    /// Whether `UDP_SEGMENT` (UDP GSO) has been disabled on the currently confirmed `addr`.
+    pub(crate) fn confirmed_gso_disabled(&self, addr: SocketAddr) -> bool {
+        let target = crate::sock::canonical_socket_addr(addr);
+        self.confirmed.is_some_and(|c| {
+            crate::sock::canonical_socket_addr(c.addr) == target && c.gso_disabled
+        })
+    }
+
+    /// Mark `UDP_SEGMENT` (UDP GSO) disabled or enabled on the confirmed `addr`.
+    pub(crate) fn set_confirmed_gso_disabled(&mut self, addr: SocketAddr, disabled: bool) {
+        let target = crate::sock::canonical_socket_addr(addr);
+        if let Some(ref mut c) = self.confirmed
+            && crate::sock::canonical_socket_addr(c.addr) == target
+        {
+            c.gso_disabled = disabled;
+        }
     }
 
     /// The last measured relayed round-trip latency, if the path is confirmed.
@@ -720,6 +745,38 @@ impl RelayPaths {
     /// Read-only access to all tracked relay slots for `peer`.
     pub(crate) fn slots(&self, peer: &DiscoPublicKey) -> &[RelayPath] {
         self.by_peer.get(peer).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether `UDP_SEGMENT` (UDP GSO) has been disabled for `(peer, vni, addr)`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_relay_gso_disabled(
+        &self,
+        peer: &DiscoPublicKey,
+        vni: u32,
+        addr: SocketAddr,
+    ) -> bool {
+        self.by_peer.get(peer).is_some_and(|slots| {
+            slots
+                .iter()
+                .any(|s| s.endpoint.vni == vni && s.confirmed_gso_disabled(addr))
+        })
+    }
+
+    /// Record whether `UDP_SEGMENT` (UDP GSO) failed on `(peer, vni, addr)`.
+    pub(crate) fn set_relay_gso_disabled(
+        &mut self,
+        peer: &DiscoPublicKey,
+        vni: u32,
+        addr: SocketAddr,
+        disabled: bool,
+    ) {
+        if let Some(slots) = self.by_peer.get_mut(peer) {
+            for slot in slots {
+                if slot.endpoint.vni == vni {
+                    slot.set_confirmed_gso_disabled(addr, disabled);
+                }
+            }
+        }
     }
 
     /// Exact slot lookup by composite `(peer, server_disco, vni)`.
@@ -1575,6 +1632,7 @@ mod tests {
                 addr: a,
                 latency: Duration::from_millis(100),
                 trust_until: t0 - Duration::from_secs(1),
+                gso_disabled: false,
             });
             slot.answered_addr = Some(b);
         }
@@ -2213,5 +2271,68 @@ mod tests {
         };
         assert!(!paths.insert_at(peer, ep_zero, 1, Instant::now()));
         assert!(!paths.insert_at(peer, ep_big, 1, Instant::now()));
+    }
+
+    #[test]
+    fn relay_path_gso_disabled_tracks_confirmed_addr_and_resets_on_addr_change() {
+        let mut paths = RelayPaths::default();
+        let t0 = Instant::now();
+        let peer = key(21);
+        let srv = key(22);
+        let addr_a: SocketAddr = "198.51.100.10:40000".parse().unwrap();
+        let addr_b: SocketAddr = "198.51.100.11:40000".parse().unwrap();
+        let ep = RelayServerEndpoint {
+            server_disco: srv,
+            vni: 777,
+            lamport_id: 1,
+            addr_ports: vec![addr_a, addr_b],
+            client_disco: [key(1), peer],
+            bind_lifetime: Duration::from_secs(30),
+            steady_state_lifetime: Duration::from_secs(300),
+        };
+        assert!(paths.insert_at(peer, ep, 1, t0));
+        {
+            let slot = paths.get_slot_mut(&peer, &srv, 777).unwrap();
+            slot.note_answered(addr_a);
+            assert!(slot.note_ping_sent([1u8; 12], addr_a, t0));
+            assert!(
+                slot.note_pong([1u8; 12], t0 + Duration::from_millis(30))
+                    .is_some()
+            );
+        }
+        assert!(!paths.is_relay_gso_disabled(&peer, 777, addr_a));
+
+        // Disable GSO on addr_a and verify a periodic pong refresh on addr_a preserves the flag.
+        paths.set_relay_gso_disabled(&peer, 777, addr_a, true);
+        assert!(paths.is_relay_gso_disabled(&peer, 777, addr_a));
+        {
+            let slot = paths.get_slot_mut(&peer, &srv, 777).unwrap();
+            assert!(slot.note_ping_sent([2u8; 12], addr_a, t0 + Duration::from_secs(1)));
+            assert!(
+                slot.note_pong(
+                    [2u8; 12],
+                    t0 + Duration::from_secs(1) + Duration::from_millis(25)
+                )
+                .is_some()
+            );
+        }
+        assert!(
+            paths.is_relay_gso_disabled(&peer, 777, addr_a),
+            "same-address pong refresh must preserve gso_disabled"
+        );
+
+        // Switching to faster rival addr_b resets gso_disabled back to false.
+        {
+            let slot = paths.get_slot_mut(&peer, &srv, 777).unwrap();
+            assert!(slot.note_ping_sent([3u8; 12], addr_b, t0 + Duration::from_secs(2)));
+            assert!(
+                slot.note_pong(
+                    [3u8; 12],
+                    t0 + Duration::from_secs(2) + Duration::from_millis(5)
+                )
+                .is_some()
+            );
+        }
+        assert!(!paths.is_relay_gso_disabled(&peer, 777, addr_b));
     }
 }

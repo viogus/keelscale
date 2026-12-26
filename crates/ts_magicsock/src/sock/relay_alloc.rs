@@ -424,6 +424,7 @@ impl MagicSock {
     /// `peer` as of `now`, updating anti-flap hysteresis state.
     pub fn select_udp_leg(&self, peer: &DiscoPublicKey, now: Instant) -> Option<SelectedUdpLeg> {
         self.select_udp_leg_inner(peer, now, false)
+            .map(|(leg, _)| leg)
     }
 
     /// Outbound WireGuard send variant of [`select_udp_leg`](Self::select_udp_leg): arms rapid
@@ -435,6 +436,17 @@ impl MagicSock {
         now: Instant,
     ) -> Option<SelectedUdpLeg> {
         self.select_udp_leg_inner(peer, now, true)
+            .map(|(leg, _)| leg)
+    }
+
+    /// Variant of [`select_udp_leg_for_send`](Self::select_udp_leg_for_send) also returning
+    /// `relay_allow_gso` from the same `relay_paths` lock acquisition (`0` extra locks).
+    pub(super) fn select_udp_leg_for_send_with_gso(
+        &self,
+        peer: &DiscoPublicKey,
+        now: Instant,
+    ) -> Option<(SelectedUdpLeg, bool)> {
+        self.select_udp_leg_inner(peer, now, true)
     }
 
     fn select_udp_leg_inner(
@@ -442,7 +454,7 @@ impl MagicSock {
         peer: &DiscoPublicKey,
         now: Instant,
         mark_tx: bool,
-    ) -> Option<SelectedUdpLeg> {
+    ) -> Option<(SelectedUdpLeg, bool)> {
         let policy = self.path_policy();
         if self.only_tcp_443() {
             return None;
@@ -470,12 +482,13 @@ impl MagicSock {
                 None
             };
 
-        let relay_snap: Option<(SocketAddr, u32, ProbeQuality)> = {
+        let relay_snap: Option<(SocketAddr, u32, bool, ProbeQuality)> = {
             let mut relay = lock(&self.relay_paths);
             relay.select_best_usable(peer, now).and_then(|rp| {
                 let (addr, vni) = rp.usable(now)?;
+                let allow_gso = !rp.confirmed_gso_disabled(addr);
                 let quality = rp.usable_quality(now).unwrap_or_default();
-                Some((addr, vni, quality))
+                Some((addr, vni, allow_gso, quality))
             })
         };
 
@@ -489,7 +502,7 @@ impl MagicSock {
             policy,
             relay_cost_override,
             direct_snap.map(|(_, _, _, q)| q),
-            relay_snap.map(|(_, _, q)| q),
+            relay_snap.map(|(_, _, _, q)| q),
             prev,
         );
         match chosen {
@@ -514,15 +527,18 @@ impl MagicSock {
                         self.fast_failover_notify.notify_one();
                     }
                 }
-                Some(SelectedUdpLeg::Direct {
-                    addr,
-                    local_ip,
-                    allow_gso,
-                })
+                Some((
+                    SelectedUdpLeg::Direct {
+                        addr,
+                        local_ip,
+                        allow_gso,
+                    },
+                    true,
+                ))
             }
             ActiveUdpLeg::PeerRelay => {
-                let (addr, vni, _) = relay_snap?;
-                Some(SelectedUdpLeg::PeerRelay { addr, vni })
+                let (addr, vni, allow_gso, _) = relay_snap?;
+                Some((SelectedUdpLeg::PeerRelay { addr, vni }, allow_gso))
             }
         }
     }

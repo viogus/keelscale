@@ -34,16 +34,31 @@ static UDP_GSO_USABLE: AtomicBool = AtomicBool::new(true);
 /// `0 < last_len <= gso_size`, keeping total payload within `MAX_UDP_GSO_PAYLOAD`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn next_gso_run<P: AsRef<[u8]>>(pkts: &[P]) -> Option<(usize, u16)> {
+    next_prefixed_gso_run(0, pkts)
+}
+
+/// Variant of [`next_gso_run`] accounting for a fixed `prefix_len` byte header (e.g. 8-byte Geneve
+/// header) prepended via scatter-gather `iovec` onto every UDP segment in the GSO super-packet.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn next_prefixed_gso_run<P: AsRef<[u8]>>(
+    prefix_len: usize,
+    pkts: &[P],
+) -> Option<(usize, u16)> {
     if pkts.len() < 2 {
         return None;
     }
     let s0 = pkts[0].as_ref().len();
     let s1 = pkts[1].as_ref().len();
-    if s0 == 0 || s0 > MAX_SINGLE_WG_PACKET || s1 == 0 || s1 > s0 {
+    if s0 == 0 || s1 == 0 || s1 > s0 {
+        return None;
+    }
+    let w0 = prefix_len.checked_add(s0)?;
+    let w1 = prefix_len.checked_add(s1)?;
+    if w0 > MAX_SINGLE_WG_PACKET {
         return None;
     }
     let mut count = 2usize;
-    let mut total = s0 + s1;
+    let mut total = w0.checked_add(w1)?;
     if total > MAX_UDP_GSO_PAYLOAD {
         return None;
     }
@@ -53,11 +68,17 @@ pub(crate) fn next_gso_run<P: AsRef<[u8]>>(pkts: &[P]) -> Option<(usize, u16)> {
                 break;
             }
             let next_len = pkt.as_ref().len();
-            if next_len == 0 || total + next_len > MAX_UDP_GSO_PAYLOAD {
+            if next_len == 0 {
+                break;
+            }
+            let Some(next_wire) = prefix_len.checked_add(next_len) else {
+                break;
+            };
+            if total.saturating_add(next_wire) > MAX_UDP_GSO_PAYLOAD {
                 break;
             }
             if next_len == s0 {
-                total += next_len;
+                total += next_wire;
                 count += 1;
             } else if next_len < s0 {
                 count += 1;
@@ -67,17 +88,22 @@ pub(crate) fn next_gso_run<P: AsRef<[u8]>>(pkts: &[P]) -> Option<(usize, u16)> {
             }
         }
     }
-    Some((count, s0 as u16))
+    Some((count, w0 as u16))
 }
 
 #[cfg(target_os = "linux")]
 fn plain_prefix_len<P: AsRef<[u8]>>(pkts: &[P], try_gso: bool) -> usize {
+    plain_prefixed_len(0, pkts, try_gso)
+}
+
+#[cfg(target_os = "linux")]
+fn plain_prefixed_len<P: AsRef<[u8]>>(prefix_len: usize, pkts: &[P], try_gso: bool) -> usize {
     let limit = pkts.len().min(MAX_BATCH);
     if !try_gso {
         return limit;
     }
     for i in 1..limit {
-        if next_gso_run(&pkts[i..]).is_some() {
+        if next_prefixed_gso_run(prefix_len, &pkts[i..]).is_some() {
             return i;
         }
     }
@@ -275,9 +301,11 @@ pub(crate) async fn send_to_from_batch<P: AsRef<[u8]>>(
 }
 
 /// Send `pkts` to `dst` on the shared unconnected Linux socket with a fixed wire `prefix` (e.g.
-/// the 8-byte Geneve WireGuard header) prepended via 2-element scatter-gather `iovec` + `sendmmsg`
-/// — zero heap allocations, zero userspace payload copies, and up to [`MAX_BATCH`] packets per
-/// syscall.
+/// the 8-byte Geneve WireGuard header) prepended via zero-copy scatter-gather `iovec`:
+/// - Uses `2N-iovec` `sendmsg` + `UDP_SEGMENT` (`gso_size = prefix.len() + pkt_len`) when
+///   `allow_gso` is true and equal-length runs appear,
+/// - Transparently retries and falls back to `2-iovec` `sendmmsg` on path/kernel GSO errors,
+///   returning `(sent, path_gso_disabled)`.
 #[cfg(target_os = "linux")]
 pub(crate) async fn send_prefixed_to_batch<P: AsRef<[u8]>>(
     sock: &UdpSocket,
@@ -285,16 +313,84 @@ pub(crate) async fn send_prefixed_to_batch<P: AsRef<[u8]>>(
     pkts: &[P],
     dst: SocketAddr,
     bound_addr: SocketAddr,
+    allow_gso: bool,
     abort: &std::sync::atomic::AtomicBool,
-) -> usize {
+) -> (usize, bool) {
     let dst = crate::sock::canonical_socket_addr(dst);
     let wire_dst = crate::pktinfo::map_dst_for_socket(dst, bound_addr.is_ipv6());
+    let gso_allowed = allow_gso && crate::pktinfo::udp_gso_allowed();
     let mut sent = 0usize;
+    let mut probe_einval_via_mmsg = false;
+    let mut batch_use_gso = true;
+    let mut path_gso_disabled = false;
+
     while sent < pkts.len() {
         if abort.load(Ordering::Acquire) {
-            return sent;
+            return (sent, path_gso_disabled);
         }
-        let rest = &pkts[sent..pkts.len().min(sent + MAX_BATCH)];
+        let rest = &pkts[sent..];
+        let use_gso = gso_allowed
+            && batch_use_gso
+            && !probe_einval_via_mmsg
+            && UDP_GSO_USABLE.load(Ordering::Relaxed);
+        if use_gso && let Some((run_len, gso_size)) = next_prefixed_gso_run(prefix.len(), rest) {
+            let chunk = &rest[..run_len];
+            match sock
+                .async_io(Interest::WRITABLE, || {
+                    if abort.load(Ordering::Acquire) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionAborted,
+                            "only_tcp_443 active",
+                        ));
+                    }
+                    sys_linux::send_prefixed_gso_chunk(sock, prefix, chunk, wire_dst, gso_size)
+                })
+                .await
+            {
+                Ok(()) => {
+                    sent += run_len;
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
+                    return (sent, path_gso_disabled);
+                }
+                Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                    probe_einval_via_mmsg = true;
+                    continue;
+                }
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EIO | libc::EMSGSIZE | libc::EOPNOTSUPP)
+                    ) =>
+                {
+                    tracing::debug!(
+                        %dst,
+                        error = %e,
+                        "magicsock: path-level prefixed UDP_SEGMENT unavailable; disabling GSO for relay path"
+                    );
+                    batch_use_gso = false;
+                    path_gso_disabled = true;
+                    continue;
+                }
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOPROTOOPT | libc::ENOSYS)) => {
+                    tracing::info!(
+                        %dst,
+                        error = %e,
+                        "magicsock: UDP_SEGMENT unsupported by kernel; falling back to sendmmsg"
+                    );
+                    UDP_GSO_USABLE.store(false, Ordering::Relaxed);
+                    continue;
+                }
+                Err(e) => {
+                    tracing::trace!(%dst, error = %e, "magicsock: prefixed UDP_SEGMENT send failed");
+                    return (sent, path_gso_disabled);
+                }
+            }
+        }
+
+        let plain_len = plain_prefixed_len(prefix.len(), rest, use_gso);
+        let chunk = &rest[..plain_len];
         match sock
             .async_io(Interest::WRITABLE, || {
                 if abort.load(Ordering::Acquire) {
@@ -303,13 +399,26 @@ pub(crate) async fn send_prefixed_to_batch<P: AsRef<[u8]>>(
                         "only_tcp_443 active",
                     ));
                 }
-                sys_linux::send_prefixed_chunk(sock, prefix, rest, wire_dst)
+                sys_linux::send_prefixed_chunk(sock, prefix, chunk, wire_dst)
             })
             .await
         {
-            Ok(n) if n > 0 => sent += n,
-            Ok(_) => return sent,
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => return sent,
+            Ok(n) if n > 0 => {
+                if probe_einval_via_mmsg {
+                    tracing::debug!(
+                        %dst,
+                        "magicsock: prefixed UDP_SEGMENT returned EINVAL while sendmmsg succeeded; disabling GSO for relay path"
+                    );
+                    batch_use_gso = false;
+                    path_gso_disabled = true;
+                    probe_einval_via_mmsg = false;
+                }
+                sent += n;
+            }
+            Ok(_) => return (sent, path_gso_disabled),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
+                return (sent, path_gso_disabled);
+            }
             Err(e) => {
                 if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) {
                     tracing::warn!(error = %e, "magicsock: sendmmsg unusable; batching disabled");
@@ -317,11 +426,11 @@ pub(crate) async fn send_prefixed_to_batch<P: AsRef<[u8]>>(
                 } else {
                     tracing::trace!(%dst, error = %e, "magicsock: prefixed sendmmsg batch failed");
                 }
-                return sent;
+                return (sent, path_gso_disabled);
             }
         }
     }
-    sent
+    (sent, path_gso_disabled)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -332,9 +441,10 @@ pub(crate) async fn send_prefixed_to_batch<P: AsRef<[u8]>>(
     _pkts: &[P],
     _dst: SocketAddr,
     _bound_addr: SocketAddr,
+    _allow_gso: bool,
     _abort: &std::sync::atomic::AtomicBool,
-) -> usize {
-    0
+) -> (usize, bool) {
+    (0, false)
 }
 
 #[cfg(target_os = "linux")]
@@ -383,6 +493,64 @@ mod sys_linux {
         for _ in 0..3 {
             // SAFETY: `hdr`, `iovs[..n]`, `raw_dst`, `cmsg_buf`, and every slice in `pkts[..n]`
             // outlive this synchronous nonblocking call.
+            let r = unsafe { libc::sendmsg(sock.as_raw_fd(), &raw const hdr, libc::MSG_DONTWAIT) };
+            if r >= 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINTR) {
+                return Err(err);
+            }
+        }
+        Err(std::io::Error::from_raw_os_error(libc::EINTR))
+    }
+
+    pub(super) fn send_prefixed_gso_chunk<P: AsRef<[u8]>>(
+        sock: &UdpSocket,
+        prefix: &[u8],
+        pkts: &[P],
+        wire_dst: SocketAddr,
+        gso_size: u16,
+    ) -> std::io::Result<()> {
+        let n = pkts.len().min(MAX_UDP_GSO_SEGMENTS);
+        if n == 0 {
+            return Ok(());
+        }
+        let raw_dst: socket2::SockAddr = wire_dst.into();
+        let prefix_iov = libc::iovec {
+            iov_base: prefix.as_ptr().cast_mut().cast(),
+            iov_len: prefix.len(),
+        };
+        let mut iovs: [[libc::iovec; 2]; MAX_UDP_GSO_SEGMENTS] = [[
+            prefix_iov,
+            libc::iovec {
+                iov_base: core::ptr::null_mut(),
+                iov_len: 0,
+            },
+        ]; MAX_UDP_GSO_SEGMENTS];
+        for (pair, p) in iovs[..n].iter_mut().zip(&pkts[..n]) {
+            let p = p.as_ref();
+            pair[1].iov_base = p.as_ptr().cast_mut().cast();
+            pair[1].iov_len = p.len();
+        }
+        let mut cmsg_buf = crate::pktinfo::AlignedCmsgBuf::default();
+        let controllen = crate::pktinfo::encode_tx_cmsgs(&mut cmsg_buf, None, Some(gso_size));
+        // SAFETY: zeroed `msghdr` avoids platform private padding fields on musl.
+        let mut hdr: libc::msghdr = unsafe { core::mem::zeroed() };
+        hdr.msg_name = raw_dst.as_ptr().cast_mut().cast();
+        hdr.msg_namelen = raw_dst.len() as _;
+        // `[[libc::iovec; 2]; N]` has identical contiguous layout to `[libc::iovec; 2 * N]` and
+        // `2 * MAX_UDP_GSO_SEGMENTS == 88 <= UIO_MAXIOV (1024)`.
+        hdr.msg_iov = iovs.as_mut_ptr().cast::<libc::iovec>();
+        hdr.msg_iovlen = (n * 2) as _;
+        if controllen > 0 {
+            hdr.msg_control = cmsg_buf.buf.as_mut_ptr().cast();
+            hdr.msg_controllen = controllen as _;
+        }
+
+        for _ in 0..3 {
+            // SAFETY: `hdr`, `iovs[..n]`, `prefix`, `raw_dst`, `cmsg_buf`, and every slice in
+            // `pkts[..n]` outlive this synchronous nonblocking call.
             let r = unsafe { libc::sendmsg(sock.as_raw_fd(), &raw const hdr, libc::MSG_DONTWAIT) };
             if r >= 0 {
                 return Ok(());
@@ -756,6 +924,36 @@ mod tests {
             assert_eq!(&buf[..n], want);
         }
     }
+
+    #[test]
+    fn next_prefixed_gso_run_accounts_for_geneve_header_and_tail() {
+        // 50 x 1280 B WireGuard payloads + 8 B Geneve prefix => capped at 44 segments, stride 1288.
+        let pkts_50: Vec<Vec<u8>> = (0..50).map(|_| vec![0x42u8; 1280]).collect();
+        assert_eq!(next_prefixed_gso_run(8, &pkts_50), Some((44, 1288)));
+
+        // Single-segment wire ceiling: 8 + 1592 == 1600 is allowed, 8 + 1593 == 1601 is rejected.
+        let boundary_ok = [vec![0u8; 1592], vec![0u8; 1592]];
+        assert_eq!(next_prefixed_gso_run(8, &boundary_ok), Some((2, 1600)));
+        let boundary_over = [vec![0u8; 1593], vec![0u8; 1593]];
+        assert_eq!(next_prefixed_gso_run(8, &boundary_over), None);
+
+        // Total wire payload ceiling (64_000 B): 40 * (1592 + 8) = 64_000 B => capped at 40 (< 44).
+        let cap_by_bytes: Vec<Vec<u8>> = (0..44).map(|_| vec![0x11u8; 1592]).collect();
+        assert_eq!(next_prefixed_gso_run(8, &cap_by_bytes), Some((40, 1600)));
+
+        // Trailing shorter segment is included as the final segment; run stops before a subsequent packet.
+        let with_tail = [
+            vec![0xAAu8; 1200],
+            vec![0xBBu8; 1200],
+            vec![0xCCu8; 500],
+            vec![0xDDu8; 1200],
+        ];
+        assert_eq!(next_prefixed_gso_run(8, &with_tail), Some((3, 1208)));
+
+        // Empty payload slice must never enter GSO even when prefix_len > 0.
+        let empty_payload = [Vec::<u8>::new(), Vec::<u8>::new()];
+        assert_eq!(next_prefixed_gso_run(8, &empty_payload), None);
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -889,6 +1087,76 @@ mod linux_tests {
                 dgram.data.as_ref(),
                 pkts[i].as_slice(),
                 "packet {i} mismatch"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prefixed_udp_gro_and_gso_loopback_roundtrip() {
+        let s = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .unwrap();
+        s.set_nonblocking(true).unwrap();
+        s.bind(&SocketAddr::from(([0, 0, 0, 0], 0)).into()).unwrap();
+        let tx = UdpSocket::from_std(s.into()).unwrap();
+        let bound_addr = tx.local_addr().unwrap();
+
+        let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        crate::sock::tune_socket_buffers(&rx);
+        crate::sock::tune_socket_buffers(&tx);
+        let gro_enabled = crate::pktinfo::enable_udp_gro(&rx);
+        let dst = rx.local_addr().unwrap();
+
+        let geneve_hdr = ts_packet::geneve::GeneveHeader {
+            control: false,
+            protocol: ts_packet::geneve::GENEVE_PROTOCOL_WIREGUARD,
+            vni: 0x00AB_CDEF,
+        }
+        .encode();
+        let mut pkts: Vec<Vec<u8>> = (0..40u32)
+            .map(|i| {
+                let mut v = vec![0x5Au8; 1280];
+                v[..4].copy_from_slice(&i.to_le_bytes());
+                v
+            })
+            .collect();
+        let mut tail = vec![0xC3u8; 320];
+        tail[..4].copy_from_slice(&40u32.to_le_bytes());
+        pkts.push(tail);
+
+        let (sent, gso_disabled) = send_prefixed_to_batch(
+            &tx,
+            &geneve_hdr,
+            &pkts,
+            dst,
+            bound_addr,
+            true,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .await;
+        assert_eq!(sent, 41);
+        assert!(!gso_disabled);
+
+        let mut receiver = crate::receive_batch::Receiver::with_gro(gro_enabled);
+        let mut got = Vec::new();
+        while got.len() < pkts.len() {
+            let batch =
+                tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv(&rx, None))
+                    .await
+                    .expect("prefixed UDP_GRO/GSO roundtrip timed out")
+                    .unwrap();
+            got.extend(batch);
+        }
+        assert_eq!(got.len(), pkts.len());
+        for (i, dgram) in got.iter().enumerate() {
+            assert_eq!(&dgram.data.as_ref()[..8], &geneve_hdr[..]);
+            assert_eq!(
+                &dgram.data.as_ref()[8..],
+                pkts[i].as_slice(),
+                "prefixed packet {i} mismatch"
             );
         }
     }
