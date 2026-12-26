@@ -1,6 +1,11 @@
 use core::net::IpAddr;
 
-use crate::netcore::{Error, HasChannel, Netstack, Response, command::stack_control};
+use bytes::Bytes;
+
+use crate::netcore::{
+    ChannelClosedError, Error, HasChannel, MAX_INJECTED_INGRESS, Netstack, Response,
+    command::stack_control,
+};
 
 /// Extension methods for control channels ([`HasChannel`]) supporting ergonomic operations
 /// around [`stack_control::Command`]s.
@@ -61,6 +66,26 @@ pub trait NetstackControl: HasChannel {
                 .to_ok()
         }
     }
+
+    /// Enqueue a raw IP packet for immediate ingress replay without awaiting a reply.
+    fn inject_ingress_nonblocking(&self, packet: Bytes) -> Result<(), ChannelClosedError> {
+        self.request_nonblocking(None, stack_control::Command::InjectIngress { packet })
+    }
+
+    /// Enqueue a raw IP packet for immediate ingress replay.
+    fn inject_ingress(&self, packet: Bytes) -> impl Future<Output = Result<(), Error>> + Send {
+        let channel = self.command_channel();
+
+        async move {
+            crate::netcore::request(
+                channel,
+                None,
+                stack_control::Command::InjectIngress { packet },
+            )
+            .await?
+            .to_ok()
+        }
+    }
 }
 
 impl<T> NetstackControl for T where T: HasChannel {}
@@ -86,6 +111,38 @@ impl Netstack {
                 tracing::debug!(enabled, "set any-IP acceptance");
                 Response::Ok
             }
+            stack_control::Command::InjectIngress { packet } => {
+                if self.injected_ingress.len() < MAX_INJECTED_INGRESS {
+                    self.injected_ingress.push_back(packet);
+                } else {
+                    tracing::trace!(
+                        cap = MAX_INJECTED_INGRESS,
+                        "injected_ingress queue full; tail-dropping replayed frame"
+                    );
+                }
+                Response::Ok
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use smoltcp::time::Instant;
+
+    use crate::netcore::{Config, HasChannel, MAX_INJECTED_INGRESS, Netstack, NetstackControl};
+
+    #[test]
+    fn injected_ingress_queue_caps_at_max_injected_ingress() {
+        let mut stack = Netstack::new(Config::default(), Instant::ZERO);
+        let ch = stack.command_channel();
+        let pkt = Bytes::from_static(&[0x45, 0x00, 0x00, 0x14]);
+        for _ in 0..(MAX_INJECTED_INGRESS + 64) {
+            ch.inject_ingress_nonblocking(pkt.clone())
+                .expect("channel open");
+        }
+        stack.process_cmds();
+        assert_eq!(stack.injected_ingress_len(), MAX_INJECTED_INGRESS);
     }
 }

@@ -10,6 +10,7 @@ extern crate std;
 
 use core::{borrow::Borrow, time::Duration};
 
+pub use bytes;
 pub mod netcore;
 #[deny(unsafe_code)]
 pub mod netsock;

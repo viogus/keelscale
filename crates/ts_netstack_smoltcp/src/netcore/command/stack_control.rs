@@ -3,6 +3,8 @@
 use alloc::vec::Vec;
 use core::net::IpAddr;
 
+use bytes::Bytes;
+
 use crate::netcore::command;
 
 /// Mutate the network stack's configuration.
@@ -33,6 +35,13 @@ pub enum Command {
     SetAnyIp {
         /// Whether any-IP acceptance is enabled.
         enabled: bool,
+    },
+
+    /// Re-inject a raw IP packet into the netstack's ingress queue (bounded at
+    /// [`MAX_INJECTED_INGRESS`](crate::netcore::MAX_INJECTED_INGRESS)).
+    InjectIngress {
+        /// Raw IPv4/IPv6 packet bytes to feed into `poll_ingress_single`.
+        packet: Bytes,
     },
 }
 

@@ -54,6 +54,56 @@ pub use wake_device::AsyncWakeDevice;
 /// a single async executor turn or starving pending `drain_tcp_closes` reclamation.
 pub const DEFAULT_INGRESS_BUDGET: usize = 128;
 
+/// Maximum raw IP packets queued via [`stack_control::Command::InjectIngress`] awaiting ingress poll.
+pub const MAX_INJECTED_INGRESS: usize = 256;
+
+struct InjectedRxToken(bytes::Bytes);
+
+impl smoltcp::phy::RxToken for InjectedRxToken {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        f(&self.0)
+    }
+}
+
+struct InjectedSingleDevice<'a, D> {
+    injected: &'a mut VecDeque<bytes::Bytes>,
+    inner: &'a mut D,
+}
+
+impl<D: smoltcp::phy::Device> smoltcp::phy::Device for InjectedSingleDevice<'_, D> {
+    type RxToken<'t>
+        = InjectedRxToken
+    where
+        Self: 't;
+    type TxToken<'t>
+        = D::TxToken<'t>
+    where
+        Self: 't;
+
+    fn receive(
+        &mut self,
+        timestamp: smoltcp::time::Instant,
+    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        if self.injected.is_empty() {
+            return None;
+        }
+        let tx = self.inner.transmit(timestamp)?;
+        let pkt = self.injected.pop_front()?;
+        Some((InjectedRxToken(pkt), tx))
+    }
+
+    fn transmit(&mut self, timestamp: smoltcp::time::Instant) -> Option<Self::TxToken<'_>> {
+        self.inner.transmit(timestamp)
+    }
+
+    fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
+        self.inner.capabilities()
+    }
+}
+
 /// Threshold of queued aborted/closed TCP sockets in `pending_tcp_closes` that triggers an
 /// immediate mid-ingress `reap_closed_pending_tcp` pass during SYN floods.
 const PENDING_CLOSE_MID_POLL_REAP_THRESHOLD: usize = 64;
@@ -148,6 +198,9 @@ pub struct Netstack {
     /// Set when a command may have queued outbound frames (`Send`, `Connect`, `Close`,
     /// `ShutdownWrite`); cleared once an egress pass runs.
     egress_dirty: bool,
+    /// Bounded FIFO of raw IP packets re-injected for immediate ingress processing (e.g. cold
+    /// all-port SYN / initial UDP packets after an on-demand listener finishes binding).
+    injected_ingress: VecDeque<bytes::Bytes>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -235,7 +288,13 @@ impl Netstack {
             pending_ack: VecDeque::new(),
             waiters_dirty: false,
             egress_dirty: false,
+            injected_ingress: VecDeque::new(),
         }
+    }
+
+    /// Number of raw IP packets currently queued for injected ingress processing.
+    pub fn injected_ingress_len(&self) -> usize {
+        self.injected_ingress.len()
     }
 
     /// Add a socket to the set, stamping it with a fresh generation.
@@ -960,6 +1019,29 @@ impl Netstack {
             let span_ingress = tracing::trace_span!("ingress");
 
             span_ingress.in_scope(|| {
+                while !self.injected_ingress.is_empty() {
+                    let mut inj_dev = InjectedSingleDevice {
+                        injected: &mut self.injected_ingress,
+                        inner: dev,
+                    };
+                    match self
+                        .iface
+                        .poll_ingress_single(now, &mut inj_dev, &mut self.socket_set)
+                    {
+                        PollIngressSingleResult::None => break,
+                        PollIngressSingleResult::PacketProcessed => {}
+                        PollIngressSingleResult::SocketStateChanged => {
+                            changed = true;
+                            changed_this_iter = true;
+                            self.pump_tcp_accept();
+                            if self.pending_tcp_closes.len()
+                                >= PENDING_CLOSE_MID_POLL_REAP_THRESHOLD
+                            {
+                                self.reap_closed_pending_tcp();
+                            }
+                        }
+                    }
+                }
                 loop {
                     match self
                         .iface
@@ -1070,6 +1152,44 @@ impl Netstack {
                 break;
             }
             remaining -= 1;
+            if !self.injected_ingress.is_empty() {
+                match dev.as_mut().poll_tx(cx) {
+                    Poll::Ready(()) => {
+                        polled_successfully = true;
+                    }
+                    Poll::Pending => {
+                        if polled_successfully {
+                            break;
+                        }
+                        return Poll::Pending;
+                    }
+                }
+                let mut inj_dev = InjectedSingleDevice {
+                    injected: &mut self.injected_ingress,
+                    inner: dev.as_mut().get_mut(),
+                };
+                match self
+                    .iface
+                    .poll_ingress_single(now, &mut inj_dev, &mut self.socket_set)
+                {
+                    PollIngressSingleResult::None => break,
+                    PollIngressSingleResult::PacketProcessed => {
+                        processed = true;
+                    }
+                    PollIngressSingleResult::SocketStateChanged => {
+                        processed = true;
+                        changed = true;
+                        if !self.tcp_listeners.is_empty() {
+                            self.pump_tcp_accept();
+                        }
+                        if self.pending_tcp_closes.len() >= PENDING_CLOSE_MID_POLL_REAP_THRESHOLD {
+                            self.reap_closed_pending_tcp();
+                        }
+                        tracing::trace!("socket state changed from injected ingress");
+                    }
+                }
+                continue;
+            }
             match dev.as_mut().poll_rx(cx) {
                 Poll::Ready(()) => {
                     polled_successfully = true;

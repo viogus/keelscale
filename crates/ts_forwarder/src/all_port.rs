@@ -40,7 +40,7 @@ use tokio::sync::Semaphore;
 use ts_netstack_smoltcp::{
     CreateSocket,
     netcore::{
-        Channel,
+        Channel, NetstackControl as _,
         smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket, UdpPacket},
     },
 };
@@ -94,6 +94,9 @@ const MAX_GLOBAL_TCP_SPLICES: usize = 2048;
 /// the whole global budget.
 const MAX_GLOBAL_UDP_FLOWS: usize = 2048;
 
+/// Maximum initial packets buffered per newly discovered port while its on-demand listener binds.
+const MAX_PRE_READY_REPLAY_PKTS: usize = 4;
+
 /// Bookkeeping for one on-demand per-port listener owned by an all-port manager.
 struct PortEntry {
     /// Monotonic generation tag distinguishing this listener from a later replacement on the same
@@ -106,6 +109,9 @@ struct PortEntry {
     /// Monotonic count of completed TCP accepts or validated UDP packets (`[M-11]`).
     activity_count: Arc<core::sync::atomic::AtomicU64>,
     last_activity_count: u64,
+    /// Initial packets captured before the listener finished registering in `Netstack`, replayed
+    /// once via `inject_ingress_nonblocking` when `ready` fires and set to `None` thereafter.
+    pending_replay: Option<Vec<ts_netstack_smoltcp::bytes::Bytes>>,
     /// Aborts the listener task on eviction / manager drop.
     handle: tokio::task::AbortHandle,
     /// Last time an accepted flow (TCP) or packet (UDP) kept this port active.
@@ -143,6 +149,8 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
     // it exits so the manager removes it from the active set without ever evicting a newer
     // generation spawned after an idle reap.
     let (exit_tx, mut exit_rx) = tokio::sync::mpsc::channel::<(u16, u64)>(MAX_PORTS * 4);
+    let (ready_notify_tx, mut ready_notify_rx) =
+        tokio::sync::mpsc::channel::<(u16, u64)>(MAX_PORTS * 4);
     let mut ports: HashMap<u16, PortEntry> = HashMap::new();
     let mut src_counts: HashMap<core::net::Ipv4Addr, usize> = HashMap::new();
     let mut next_gen: u64 = 0;
@@ -151,13 +159,30 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
 
     loop {
         tokio::select! {
+            biased;
+            Some((port, generation)) = ready_notify_rx.recv() => {
+                if let Some(entry) = ports.get_mut(&port)
+                    && entry.generation == generation
+                    && let Some(queued) = entry.pending_replay.take()
+                {
+                    for pkt in queued {
+                        let _ = channel.inject_ingress_nonblocking(pkt);
+                    }
+                }
+            }
             packet = raw.recv_bytes() => {
                 let packet = packet?;
                 let Some((src_ip, port)) = syn_src_and_dst_port(&packet) else {
                     continue;
                 };
-                if ports.contains_key(&port) {
-                    // Do NOT refresh idle timer on bare SYNs (`[M-10]`).
+                if let Some(existing) = ports.get_mut(&port) {
+                    // While the listener is still binding, hold up to 4 initial SYNs for replay;
+                    // once `pending_replay` is `None`, never re-queue or refresh idle TTL (`[M-10]`).
+                    if let Some(buf) = existing.pending_replay.as_mut()
+                        && buf.len() < MAX_PRE_READY_REPLAY_PKTS
+                    {
+                        buf.push(packet);
+                    }
                     continue;
                 }
                 if ports.len() >= MAX_PORTS {
@@ -172,10 +197,11 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                 tracing::debug!(%port, "all-port: starting tcp listener on demand");
                 next_gen = next_gen.wrapping_add(1);
                 let generation = next_gen;
-                let channel = channel.clone();
+                let task_channel = channel.clone();
                 let routes = routes.clone();
                 let dialer = dialer.clone();
                 let exit_tx = exit_tx.clone();
+                let ready_notify = ready_notify_tx.clone();
                 let global_inflight = global_inflight.clone();
                 let port_inflight = port_semaphores
                     .entry(port)
@@ -187,9 +213,36 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                 let activity_count = Arc::new(core::sync::atomic::AtomicU64::new(0));
                 let task_activity = Arc::clone(&activity_count);
                 let handle = tokio::spawn(async move {
-                    if let Err(e) =
-                        run_tcp_port(channel, port, routes, dialer, Some(global_inflight), Some(port_inflight), Some(per_src), None, Some(task_live), Some(task_activity)).await
-                    {
+                    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+                    let run_fut = run_tcp_port(
+                        task_channel,
+                        port,
+                        routes,
+                        dialer,
+                        Some(global_inflight),
+                        Some(port_inflight),
+                        Some(per_src),
+                        Some(ready_tx),
+                        Some(task_live),
+                        Some(task_activity),
+                    );
+                    tokio::pin!(run_fut);
+                    tokio::select! {
+                        biased;
+                        res = &mut run_fut => {
+                            if let Err(e) = res {
+                                tracing::warn!(%port, error = %e, "all-port tcp listener exited");
+                            }
+                            let _ = exit_tx.try_send((port, generation));
+                            return;
+                        }
+                        ok = ready_rx => {
+                            if ok.is_ok() {
+                                let _ = ready_notify.try_send((port, generation));
+                            }
+                        }
+                    }
+                    if let Err(e) = run_fut.await {
                         // Listener bind/accept error: free the port so a retransmit re-triggers it.
                         tracing::warn!(%port, error = %e, "all-port tcp listener exited");
                     }
@@ -205,6 +258,7 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                         live_flows,
                         activity_count,
                         last_activity_count: 0,
+                        pending_replay: Some(vec![packet]),
                         handle,
                         last: Instant::now(),
                     },
@@ -280,6 +334,8 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
     let global_flows = Arc::new(Semaphore::new(MAX_GLOBAL_UDP_FLOWS));
 
     let (exit_tx, mut exit_rx) = tokio::sync::mpsc::channel::<(u16, u64)>(MAX_PORTS * 4);
+    let (ready_notify_tx, mut ready_notify_rx) =
+        tokio::sync::mpsc::channel::<(u16, u64)>(MAX_PORTS * 4);
     let mut ports: HashMap<u16, PortEntry> = HashMap::new();
     let mut src_counts: HashMap<core::net::Ipv4Addr, usize> = HashMap::new();
     let mut next_gen: u64 = 0;
@@ -288,13 +344,30 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
 
     loop {
         tokio::select! {
+            biased;
+            Some((port, generation)) = ready_notify_rx.recv() => {
+                if let Some(entry) = ports.get_mut(&port)
+                    && entry.generation == generation
+                    && let Some(queued) = entry.pending_replay.take()
+                {
+                    for pkt in queued {
+                        let _ = channel.inject_ingress_nonblocking(pkt);
+                    }
+                }
+            }
             packet = raw.recv_bytes() => {
                 let packet = packet?;
                 let Some((src_ip, port)) = udp_src_and_dst_port(&packet) else {
                     continue;
                 };
-                if ports.contains_key(&port) {
-                    // Never refresh UDP idle TTL from raw unvalidated packets (`[M-11]`).
+                if let Some(existing) = ports.get_mut(&port) {
+                    // Never refresh UDP idle TTL from raw unvalidated packets (`[M-11]`); only
+                    // buffer up to 4 initial packets before `udp_bind` signals ready.
+                    if let Some(buf) = existing.pending_replay.as_mut()
+                        && buf.len() < MAX_PRE_READY_REPLAY_PKTS
+                    {
+                        buf.push(packet);
+                    }
                     continue;
                 }
                 if ports.len() >= MAX_UDP_PORTS {
@@ -309,10 +382,11 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                 tracing::debug!(%port, "all-port: binding udp relay on demand");
                 next_gen = next_gen.wrapping_add(1);
                 let generation = next_gen;
-                let channel = channel.clone();
+                let task_channel = channel.clone();
                 let routes = routes.clone();
                 let dialer = dialer.clone();
                 let exit_tx = exit_tx.clone();
+                let ready_notify = ready_notify_tx.clone();
                 let global_flows = global_flows.clone();
                 let per_src = per_src_flows.clone();
                 let live_flows = Arc::new(AtomicUsize::new(0));
@@ -320,9 +394,35 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                 let activity_count = Arc::new(core::sync::atomic::AtomicU64::new(0));
                 let task_activity = Arc::clone(&activity_count);
                 let handle = tokio::spawn(async move {
-                    if let Err(e) =
-                        run_udp_port(channel, port, routes, dialer, Some(global_flows), Some(per_src), None, Some(task_live), Some(task_activity)).await
-                    {
+                    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+                    let run_fut = run_udp_port(
+                        task_channel,
+                        port,
+                        routes,
+                        dialer,
+                        Some(global_flows),
+                        Some(per_src),
+                        Some(ready_tx),
+                        Some(task_live),
+                        Some(task_activity),
+                    );
+                    tokio::pin!(run_fut);
+                    tokio::select! {
+                        biased;
+                        res = &mut run_fut => {
+                            if let Err(e) = res {
+                                tracing::warn!(%port, error = %e, "all-port udp relay exited");
+                            }
+                            let _ = exit_tx.try_send((port, generation));
+                            return;
+                        }
+                        ok = ready_rx => {
+                            if ok.is_ok() {
+                                let _ = ready_notify.try_send((port, generation));
+                            }
+                        }
+                    }
+                    if let Err(e) = run_fut.await {
                         // Relay bind error: free the port so a later datagram re-triggers it.
                         tracing::warn!(%port, error = %e, "all-port udp relay exited");
                     }
@@ -338,6 +438,7 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                         live_flows,
                         activity_count,
                         last_activity_count: 0,
+                        pending_replay: Some(vec![packet]),
                         handle,
                         last: Instant::now(),
                     },
@@ -880,5 +981,126 @@ mod tests {
             admit(&port, &global).is_none(),
             "per-port cap still bounds the port when global is None"
         );
+    }
+
+    async fn spawn_piped_test_pair() -> (Channel, Channel) {
+        use ts_netstack_smoltcp::{
+            HasChannel, Netstack, WakingPipe, WakingPipeDev,
+            netcore::{Config, NetstackControl, smoltcp},
+        };
+
+        let config = Config::default();
+        let (p1, p2) = WakingPipe::new(None);
+        let dev1 = WakingPipeDev {
+            pipe: p1,
+            mtu: 1500,
+            medium: smoltcp::phy::Medium::Ip,
+        };
+        let dev2 = WakingPipeDev {
+            pipe: p2,
+            mtu: 1500,
+            medium: smoltcp::phy::Medium::Ip,
+        };
+
+        let mut peer_stack = Netstack::new(dev1, config.clone());
+        let mut fwd_stack = Netstack::new(dev2, config);
+        let peer_ch = peer_stack.command_channel();
+        let fwd_ch = fwd_stack.command_channel();
+
+        tokio::spawn(async move { peer_stack.run_tokio().await });
+        tokio::spawn(async move { fwd_stack.run_tokio().await });
+
+        peer_ch
+            .set_ips([std::net::IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 1))])
+            .await
+            .expect("set peer ip");
+        fwd_ch.set_any_ip(true).await.expect("set any_ip");
+        (peer_ch, fwd_ch)
+    }
+
+    #[tokio::test]
+    async fn cold_port_tcp_connect_completes_without_syn_retransmit_delay() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind echo");
+        let echo_addr = listener.local_addr().expect("local_addr");
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = s.read(&mut buf).await {
+                    drop(s.write_all(&buf[..n]).await);
+                }
+            }
+        });
+
+        let (peer_ch, fwd_ch) = spawn_piped_test_pair().await;
+        let routes = RouteTable::new(["127.0.0.0/8".parse().expect("cidr")]);
+        let fwd = crate::Forwarder::all_ports(fwd_ch, routes, crate::DirectDialer);
+        tokio::spawn(async move {
+            let _ = fwd.run().await;
+        });
+        // Let the raw SYN observer finish opening on `fwd_stack`.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let start = Instant::now();
+        let peer_local = std::net::SocketAddr::from(([100, 64, 0, 1], 41001));
+        let mut stream = tokio::time::timeout(
+            Duration::from_millis(200),
+            peer_ch.tcp_connect(peer_local, echo_addr),
+        )
+        .await
+        .expect("cold-port TCP connect must complete via SYN replay without 1s RTO wait")
+        .expect("tcp_connect");
+        let connect_elapsed = start.elapsed();
+        assert!(
+            connect_elapsed < Duration::from_millis(200),
+            "expected zero-retransmit cold-port connect < 200ms, took {connect_elapsed:?}"
+        );
+
+        stream.write_all(b"ping-replay").await.expect("write");
+        let mut out = [0u8; 11];
+        stream.read_exact(&mut out).await.expect("read");
+        assert_eq!(&out, b"ping-replay");
+    }
+
+    #[tokio::test]
+    async fn cold_port_single_udp_datagram_delivers_first_packet_without_retry() {
+        let udp_echo = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind udp echo");
+        let echo_addr = udp_echo.local_addr().expect("local_addr");
+        tokio::spawn(async move {
+            let mut buf = [0u8; 128];
+            if let Ok((n, from)) = udp_echo.recv_from(&mut buf).await {
+                drop(udp_echo.send_to(&buf[..n], from).await);
+            }
+        });
+
+        let (peer_ch, fwd_ch) = spawn_piped_test_pair().await;
+        let routes = RouteTable::new(["127.0.0.0/8".parse().expect("cidr")]);
+        let fwd = crate::Forwarder::all_ports(fwd_ch, routes, crate::DirectDialer);
+        tokio::spawn(async move {
+            let _ = fwd.run().await;
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let sock = peer_ch
+            .udp_bind(std::net::SocketAddr::from(([100, 64, 0, 1], 41002)))
+            .await
+            .expect("udp_bind");
+        // Send ONLY ONE UDP datagram to the cold port — no retry loop!
+        sock.send_to(echo_addr, b"first-udp-pkt")
+            .await
+            .expect("send_to");
+
+        let mut rx = [0u8; 64];
+        let (from, n) = tokio::time::timeout(Duration::from_millis(250), sock.recv_from(&mut rx))
+            .await
+            .expect("first cold-port UDP datagram must be replayed and echoed without drop")
+            .expect("recv_from");
+        assert_eq!(from, echo_addr);
+        assert_eq!(&rx[..n], b"first-udp-pkt");
     }
 }
