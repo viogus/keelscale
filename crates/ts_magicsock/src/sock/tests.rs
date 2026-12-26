@@ -10854,3 +10854,43 @@ async fn active_blackhole_fails_over_subsecond_to_warm_relay_and_derp_while_unid
 
     a_pump.abort();
 }
+
+#[tokio::test]
+async fn rebind_notifies_path_confirmed_when_active_direct_or_relay_invalidated() {
+    let fx = LanFixture::new().await;
+    let peer = fx.peer_disco.public_key();
+    let lan: SocketAddr = "192.168.50.1:41392".parse().unwrap();
+    let ping = disco::seal_ping(
+        &fx.peer_disco,
+        fx.peer_node,
+        &fx.node_disco,
+        disco::random_tx_id(),
+    )
+    .unwrap();
+    fx.receive(&ping, lan).await;
+    fx.pong(lan, lan).await;
+    assert_eq!(fx.node.best_addr(&peer), Some(lan));
+
+    fx.node
+        .has_unanswered_direct_tx
+        .store(true, std::sync::atomic::Ordering::Release);
+    let path_notify = fx.node.path_confirmed_notify();
+    let notified = tokio::spawn(async move {
+        path_notify.notified().await;
+    });
+    tokio::task::yield_now().await;
+
+    fx.node.rebind().await.unwrap();
+
+    assert_eq!(fx.node.best_addr(&peer), None);
+    assert!(
+        !fx.node
+            .has_unanswered_direct_tx
+            .load(std::sync::atomic::Ordering::Acquire),
+        "rebind must clear has_unanswered_direct_tx alongside invalidated direct paths"
+    );
+    tokio::time::timeout(Duration::from_millis(50), notified)
+        .await
+        .expect("rebind must wake path_confirmed_notify when active UDP paths are invalidated")
+        .unwrap();
+}

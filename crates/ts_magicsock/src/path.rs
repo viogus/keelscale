@@ -823,12 +823,17 @@ impl PeerPaths {
             .and_then(|q| q.ewma_rtt())
             .or_else(|| self.candidates.get(&best).and_then(|c| c.latency))
             .unwrap_or(Duration::from_millis(25));
+        let min_rtt_window = rtt
+            .min(PING_TIMEOUT)
+            .saturating_add(Duration::from_millis(100));
         let suspect_silence = rtt
             .saturating_mul(4)
-            .clamp(FAST_FAILOVER_SUSPECT_MIN, FAST_FAILOVER_SUSPECT_MAX);
+            .clamp(FAST_FAILOVER_SUSPECT_MIN, FAST_FAILOVER_SUSPECT_MAX)
+            .max(min_rtt_window);
         let probe_spacing = rtt
             .saturating_mul(3)
-            .clamp(FAST_FAILOVER_PROBE_MIN, FAST_FAILOVER_PROBE_MAX);
+            .clamp(FAST_FAILOVER_PROBE_MIN, FAST_FAILOVER_PROBE_MAX)
+            .max(min_rtt_window);
 
         if self.fast_probes_sent == 0 {
             let elapsed = now.saturating_duration_since(tx_since);
@@ -1185,7 +1190,8 @@ impl PeerPaths {
     /// The peer fails closed back to DERP (best `None`) until a candidate re-confirms over the new
     /// socket. Mirrors Go magicsock's `resetEndpointStates` on rebind (clears best-addr, keeps
     /// candidates), the in-flight probes are also cleared since they were sent from the old socket.
-    pub fn invalidate_best(&mut self) {
+    pub fn invalidate_best(&mut self) -> bool {
+        let had_active = self.best.is_some() || self.was_trusted_on_last_tick;
         self.best = None;
         self.best_source_verified = false;
         self.trust_until = None;
@@ -1199,6 +1205,7 @@ impl PeerPaths {
             cand.local_ip = None;
             cand.gso_disabled = false;
         }
+        had_active
     }
 
     /// Invalidate the *disco path* for this peer after its active disco key changed, **keeping the

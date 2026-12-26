@@ -1193,11 +1193,13 @@ impl RelayPaths {
     /// Clear all relay slots and `(addr, VNI)` attributions after the underlay socket rebinds to a
     /// new network/NAT mapping so server-side VNI bindings are freshly established from the new
     /// socket address.
-    pub(crate) fn clear_on_rebind(&mut self) {
+    pub(crate) fn clear_on_rebind(&mut self) -> bool {
+        let had_any = !self.had_usable_peers.is_empty() || !self.by_peer.is_empty();
         self.by_peer.clear();
         self.by_addr_vni.clear();
         self.incumbent_slot.clear();
         self.had_usable_peers.clear();
+        had_any
     }
 
     /// Record that `peer` currently holds a confirmed, usable relay leg.

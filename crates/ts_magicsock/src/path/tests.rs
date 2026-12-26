@@ -1824,3 +1824,66 @@ fn fast_failover_stays_inert_when_idle_or_bidirectional_or_silent_disco() {
         FastFailoverAction::Idle
     );
 }
+
+#[test]
+fn fast_failover_respects_high_rtt_satellite_links_without_false_loss() {
+    for rtt_ms in [800u64, 1600u64] {
+        let sat: SocketAddr = "203.0.113.199:41641".parse().unwrap();
+        let mut p = PeerPaths::default();
+        p.add_netmap_candidates([sat]);
+        let start = Instant::now();
+        let rtt = Duration::from_millis(rtt_ms);
+
+        // Confirm healthy 0%-loss high-RTT satellite link.
+        p.note_ping_sent(tx(1), sat, start);
+        p.note_pong(tx(1), sat, start + rtt);
+        assert_eq!(p.best_quality(start + rtt).unwrap().loss_pct(), 0);
+
+        let t0 = start + rtt + Duration::from_millis(200);
+        assert!(p.note_direct_tx(t0));
+
+        // Must NOT fire Probe #1 before `rtt + 100ms` (`suspect_silence >= rtt + 100ms`).
+        assert!(
+            matches!(
+                p.step_fast_failover(t0 + Duration::from_millis(600)),
+                FastFailoverAction::Wait(_)
+            ),
+            "rtt={rtt_ms}ms: must wait at least rtt+100ms before first fast probe"
+        );
+
+        let t_p1 = t0 + rtt + Duration::from_millis(100);
+        match p.step_fast_failover(t_p1) {
+            FastFailoverAction::Probe {
+                best,
+                next_wait,
+                became_degraded,
+            } => {
+                assert_eq!(best, sat);
+                assert!(
+                    next_wait >= rtt + Duration::from_millis(100),
+                    "rtt={rtt_ms}ms: probe_spacing ({next_wait:?}) must exceed 1*RTT"
+                );
+                assert!(!became_degraded);
+            }
+            other => panic!("rtt={rtt_ms}ms: expected Probe #1 at rtt+100ms, got {other:?}"),
+        }
+        p.note_fast_probe_sent(tx(2), sat, t_p1);
+
+        // While Pong #1 is still physically in flight (`t_p1 + rtt - 50ms`), step_fast_failover
+        // must wait without recording fabricated packet loss or expiring trust.
+        let mid_flight = t_p1 + rtt - Duration::from_millis(50);
+        assert!(
+            matches!(p.step_fast_failover(mid_flight), FastFailoverAction::Wait(_)),
+            "rtt={rtt_ms}ms: must not time out probe while Pong is still in flight"
+        );
+        assert_eq!(p.best_quality(mid_flight).unwrap().loss_pct(), 0);
+        assert_eq!(p.best_addr(mid_flight), Some(sat));
+
+        // Pong arrives at `t_p1 + rtt`: cancels cleanly with 0% loss and keeps direct path alive.
+        let t_pong = t_p1 + rtt;
+        p.note_pong(tx(2), sat, t_pong);
+        assert!(!p.has_unanswered_direct_tx());
+        assert_eq!(p.best_quality(t_pong).unwrap().loss_pct(), 0);
+        assert_eq!(p.best_addr(t_pong), Some(sat));
+    }
+}

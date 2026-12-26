@@ -1022,15 +1022,28 @@ impl MagicSock {
         lock(&self.reflexive).clear();
         *lock(&self.portmapped) = None;
         *lock(&self.cached_dynamic_relay_ips) = None;
-        {
+        let had_direct = {
             let mut paths = lock(&self.paths);
-            paths.invalidate_all_best();
+            let had = paths.invalidate_all_best();
             self.has_pending_udp_rx.store(false, Ordering::Release);
-        }
+            self.has_unanswered_direct_tx.store(false, Ordering::Release);
+            had
+        };
         lock(&self.stun_in_flight).clear();
-        lock(&self.relay_paths).clear_on_rebind();
-        lock(&self.active_udp_legs).clear();
+        let had_relay = lock(&self.relay_paths).clear_on_rebind();
+        let had_selected_leg = {
+            let mut legs = lock(&self.active_udp_legs);
+            let non_empty = !legs.is_empty();
+            legs.clear();
+            non_empty
+        };
         self.refresh_cached_self_ips_from_ifaces(None, &[]);
+        if had_direct || had_relay || had_selected_leg {
+            self.path_confirmed_notify.notify_one();
+        }
+        if had_relay {
+            self.relay_standby_notify.notify_one();
+        }
     }
 
     /// Wait until `old`, just taken out of the channel by [`rebind`](Self::rebind), is the last

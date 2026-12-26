@@ -250,11 +250,15 @@ impl PathTable {
         }
     }
 
-    pub(super) fn invalidate_all_best(&mut self) {
+    pub(super) fn invalidate_all_best(&mut self) -> bool {
+        let mut had_any = false;
         for pp in self.by_active.values_mut() {
-            pp.invalidate_best();
+            if pp.invalidate_best() {
+                had_any = true;
+            }
         }
         self.pending_udp_rx_count = 0;
+        had_any
     }
 
     pub(super) fn set_all_heartbeat_disabled(&mut self, disabled: bool) {
