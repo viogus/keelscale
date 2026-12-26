@@ -100,6 +100,7 @@ pub struct Multiderp {
     regions: HashMap<RegionId, DerpRegion>,
     current_home_derp: Option<RegionId>,
     peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>,
+    peer_db_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Observed DERP routes: the region we last *received* a frame from each peer on. Mirrors Go
     /// magicsock's `c.derpRoute` (`wgengine/magicsock/derp.go`), whose doc says it lets a node
     /// "learn the DERP home upon getting the first connection … help nodes from a slow or
@@ -186,6 +187,7 @@ impl Multiderp {
         let (disco_tx, mut disco_rx) = mpsc::channel::<(NodePublicKey, Vec<u8>)>(8);
 
         let peer_db = self.peer_db.clone();
+        let peer_db_epoch = self.peer_db_epoch.clone();
         let direct_sock = self.direct_sock.clone();
         let observed_routes = self.observed_routes.clone();
         let task_env = self.env.clone();
@@ -220,6 +222,7 @@ impl Multiderp {
                         &mut region_rx,
                         &mut disco_rx,
                         &peer_db,
+                        &peer_db_epoch,
                         &direct_sock,
                         &observed_routes,
                         &mut connected_at,
@@ -914,39 +917,167 @@ fn record_observed_route(
 /// `None` means the peer is not in the current netmap snapshot, which is exactly Go's zero
 /// `derpNodeSrc`: an unnameable sender. There is nobody to bind its call-me-maybes to and nobody
 /// to address a pong to, so its batch skips the magicsock entirely.
+#[cfg(test)]
 fn node_key_for_peer(peer_db: &RwLock<Option<Arc<PeerDb>>>, id: PeerId) -> Option<NodePublicKey> {
-    ts_transport::PeerLookup::<PeerId, NodePublicKey>::lookup_key(&PeerDbLookup(peer_db), id)
+    let epoch = std::sync::atomic::AtomicU64::new(1);
+    ts_transport::PeerLookup::<PeerId, NodePublicKey>::lookup_key(
+        &CachedPeerDbLookup::new(peer_db, &epoch),
+        id,
+    )
 }
 
-struct PeerDbLookup<'a>(&'a RwLock<Option<Arc<PeerDb>>>);
+const PEER_LOOKUP_CACHE_SLOTS: usize = 8;
 
-impl ts_transport::PeerLookup<PeerId, NodePublicKey> for PeerDbLookup<'_> {
+struct PeerLookupCacheState {
+    epoch: u64,
+    next: usize,
+    entries: [Option<(PeerId, NodePublicKey)>; PEER_LOOKUP_CACHE_SLOTS],
+}
+
+struct CachedPeerDbLookup<'a> {
+    peer_db: &'a RwLock<Option<Arc<PeerDb>>>,
+    epoch: &'a std::sync::atomic::AtomicU64,
+    cache: StdMutex<PeerLookupCacheState>,
+    #[cfg(test)]
+    hits: std::sync::atomic::AtomicUsize,
+}
+
+impl<'a> CachedPeerDbLookup<'a> {
+    fn new(
+        peer_db: &'a RwLock<Option<Arc<PeerDb>>>,
+        epoch: &'a std::sync::atomic::AtomicU64,
+    ) -> Self {
+        Self {
+            peer_db,
+            epoch,
+            cache: StdMutex::new(PeerLookupCacheState {
+                epoch: 0,
+                next: 0,
+                entries: [None; PEER_LOOKUP_CACHE_SLOTS],
+            }),
+            #[cfg(test)]
+            hits: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    fn cache_hits(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn record_hit(&self, db_epoch: u64, id: PeerId, key: NodePublicKey) {
+        let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.epoch != db_epoch {
+            guard.entries = [None; PEER_LOOKUP_CACHE_SLOTS];
+            guard.next = 0;
+            guard.epoch = db_epoch;
+        }
+        if !guard
+            .entries
+            .iter()
+            .flatten()
+            .any(|(eid, ekey)| *eid == id && *ekey == key)
+        {
+            let slot = guard.next;
+            guard.entries[slot] = Some((id, key));
+            guard.next = (slot + 1) % PEER_LOOKUP_CACHE_SLOTS;
+        }
+    }
+
+    fn sync_epoch(&self, db_epoch: u64) {
+        let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.epoch != db_epoch {
+            guard.entries = [None; PEER_LOOKUP_CACHE_SLOTS];
+            guard.next = 0;
+            guard.epoch = db_epoch;
+        }
+    }
+}
+
+impl ts_transport::PeerLookup<PeerId, NodePublicKey> for CachedPeerDbLookup<'_> {
     fn lookup_key(&self, id: PeerId) -> Option<NodePublicKey> {
-        let db = poisoned_read(self.0);
-        let db = db.as_ref()?;
-
-        let (_, node) = db.get(&id)?;
-        if node.expired || node.unsigned_peer_api_only || !db.is_tunnel_peer_owner(id) {
-            return None;
+        let cur_epoch = self.epoch.load(std::sync::atomic::Ordering::Acquire);
+        {
+            let guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.epoch == cur_epoch {
+                for (eid, ekey) in guard.entries.iter().flatten() {
+                    if *eid == id {
+                        #[cfg(test)]
+                        self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return Some(*ekey);
+                    }
+                }
+            }
         }
-        Some(node.node_key)
+
+        let (resolved, db_epoch) = {
+            let db = poisoned_read(self.peer_db);
+            let db_epoch = self.epoch.load(std::sync::atomic::Ordering::Acquire);
+            let res = db.as_ref().and_then(|db| {
+                let (_, node) = db.get(&id)?;
+                if node.expired || node.unsigned_peer_api_only || !db.is_tunnel_peer_owner(id) {
+                    return None;
+                }
+                Some(node.node_key)
+            });
+            (res, db_epoch)
+        };
+        if let Some(key) = resolved {
+            self.record_hit(db_epoch, id, key);
+        } else {
+            self.sync_epoch(db_epoch);
+        }
+        resolved
     }
 }
 
-impl ts_transport::PeerLookup<NodePublicKey, PeerId> for PeerDbLookup<'_> {
+impl ts_transport::PeerLookup<NodePublicKey, PeerId> for CachedPeerDbLookup<'_> {
     fn lookup_key(&self, key: NodePublicKey) -> Option<PeerId> {
-        let db = poisoned_read(self.0);
-        let db = db.as_ref()?;
-
-        let (id, node) = db.get(&key)?;
-        if node.expired || node.unsigned_peer_api_only || !db.is_tunnel_peer_owner(id) {
-            return None;
+        let cur_epoch = self.epoch.load(std::sync::atomic::Ordering::Acquire);
+        {
+            let guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.epoch == cur_epoch {
+                for (eid, ekey) in guard.entries.iter().flatten() {
+                    if *ekey == key {
+                        #[cfg(test)]
+                        self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return Some(*eid);
+                    }
+                }
+            }
         }
 
-        Some(id)
+        let (resolved, db_epoch) = {
+            let db = poisoned_read(self.peer_db);
+            let db_epoch = self.epoch.load(std::sync::atomic::Ordering::Acquire);
+            let res = db.as_ref().and_then(|db| {
+                let (id, node) = db.get(&key)?;
+                if node.expired || node.unsigned_peer_api_only || !db.is_tunnel_peer_owner(id) {
+                    return None;
+                }
+                Some(id)
+            });
+            (res, db_epoch)
+        };
+        if let Some(id) = resolved {
+            self.record_hit(db_epoch, id, key);
+        } else {
+            self.sync_epoch(db_epoch);
+        }
+        resolved
     }
 }
 
+impl<From, To> ts_transport::PeerLookup<From, To> for &CachedPeerDbLookup<'_>
+where
+    for<'a> CachedPeerDbLookup<'a>: ts_transport::PeerLookup<From, To>,
+{
+    fn lookup_key(&self, from: From) -> Option<To> {
+        (**self).lookup_key(from)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 #[tracing::instrument(skip_all, fields(region_id = %id), name = "derp runner")]
 async fn run_derp_once(
     id: RegionId,
@@ -959,6 +1090,7 @@ async fn run_derp_once(
     region_rx: &mut watch::Receiver<Arc<DerpRegion>>,
     disco_rx: &mut mpsc::Receiver<(NodePublicKey, Vec<u8>)>,
     peer_db: &RwLock<Option<Arc<PeerDb>>>,
+    peer_db_epoch: &std::sync::atomic::AtomicU64,
     direct_sock: &RwLock<Option<Arc<MagicSock>>>,
     observed_routes: &RwLock<HashMap<PeerId, RegionId>>,
     connected_at: &mut Option<Instant>,
@@ -1025,7 +1157,8 @@ async fn run_derp_once(
     *connected_at = Some(Instant::now());
     let client = Arc::new(client);
     let mut pong_rx = client.take_pong_rx();
-    let transport = client.clone().with_key_lookup(PeerDbLookup(peer_db));
+    let peer_lookup = CachedPeerDbLookup::new(peer_db, peer_db_epoch);
+    let transport = client.clone().with_key_lookup(&peer_lookup);
 
     if let Some(pending) = pending {
         tracing::trace!("sending queued packet");
@@ -1109,7 +1242,11 @@ async fn run_derp_once(
                     // zero `derpNodeSrc`: there is nobody to answer or to learn from, so the
                     // batch skips the magicsock entirely, as it does when no direct socket is
                     // installed, and nothing is sent back.
-                    let derp_node_src = node_key_for_peer(peer_db, peer_id);
+                    let derp_node_src =
+                        ts_transport::PeerLookup::<PeerId, NodePublicKey>::lookup_key(
+                            &peer_lookup,
+                            peer_id,
+                        );
 
                     let RelayedDemux { data, replies } = match derp_node_src {
                         Some(node_key) => {
@@ -1206,9 +1343,35 @@ async fn run_derp_once(
                     return Ok(());
                 };
 
-                tracing::trace!(parent: &span, peer = %from_net.0, packets = from_net.1.len(), "packets to derp server");
+                const MAX_OUTBOUND_BATCHES: usize = 32;
+                let mut outbound_batches = Vec::with_capacity(4);
+                let mut total_pkts = from_net.1.len();
+                outbound_batches.push(from_net);
+                while total_pkts < ts_derp::MAX_WRITE_COALESCE_FRAMES
+                    && outbound_batches.len() < MAX_OUTBOUND_BATCHES
+                {
+                    let Ok((next_peer, mut next_pkts)) = from_dataplane.try_recv() else {
+                        break;
+                    };
+                    total_pkts = total_pkts.saturating_add(next_pkts.len());
+                    if let Some((last_peer, last_pkts)) = outbound_batches.last_mut()
+                        && *last_peer == next_peer
+                    {
+                        last_pkts.append(&mut next_pkts);
+                        ts_packet::pool::recycle_packet_vec(next_pkts);
+                    } else {
+                        outbound_batches.push((next_peer, next_pkts));
+                    }
+                }
 
-                tokio::time::timeout(DERP_WRITE_TIMEOUT, transport.send([from_net]))
+                tracing::trace!(
+                    parent: &span,
+                    batches = outbound_batches.len(),
+                    packets = total_pkts,
+                    "packets to derp server"
+                );
+
+                tokio::time::timeout(DERP_WRITE_TIMEOUT, transport.send(outbound_batches))
                     .await
                     .map_err(|_| ts_derp::Error::IoFailure(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
@@ -1400,6 +1563,7 @@ impl Actor for Multiderp {
             env,
             dataplane,
             peer_db: Default::default(),
+            peer_db_epoch: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             direct_sock: Default::default(),
             stun_dns_cache: Default::default(),
             observed_routes: Default::default(),
@@ -1476,6 +1640,8 @@ impl Message<Arc<PeerState>> for Multiderp {
         {
             let mut db = poisoned_write(&self.peer_db);
             *db = Some(msg.peers.clone());
+            self.peer_db_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         poisoned_write(&self.observed_routes).retain(|peer_id, _| {
             msg.peers.get(peer_id).is_some_and(|(id, node)| {

@@ -788,3 +788,53 @@ fn post_644bda6_stale_observed_region_falls_back_to_live_home() {
         Some(rid(7))
     );
 }
+
+#[test]
+fn cached_peer_db_lookup_hits_without_stale_leak_across_epoch_bump() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let node_key = ts_keys::NodePrivateKey::random().public_key();
+    let mut db1 = PeerDb::default();
+    let id = db1.upsert(&relay_peer(node_key));
+    let peer_db: RwLock<Option<Arc<PeerDb>>> = RwLock::new(Some(Arc::new(db1)));
+    let epoch = AtomicU64::new(1);
+    let lookup = CachedPeerDbLookup::new(&peer_db, &epoch);
+
+    assert_eq!(
+        ts_transport::PeerLookup::<PeerId, NodePublicKey>::lookup_key(&lookup, id),
+        Some(node_key)
+    );
+    assert_eq!(lookup.cache_hits(), 0);
+    // Repeat lookups in both directions hit the 8-slot cache without re-querying PeerDb maps.
+    assert_eq!(
+        ts_transport::PeerLookup::<PeerId, NodePublicKey>::lookup_key(&lookup, id),
+        Some(node_key)
+    );
+    assert_eq!(
+        ts_transport::PeerLookup::<NodePublicKey, PeerId>::lookup_key(&lookup, node_key),
+        Some(id)
+    );
+    assert_eq!(lookup.cache_hits(), 2);
+
+    // Swap PeerDb to mark the peer expired and advance `peer_db_epoch` (mirroring Multiderp::handle).
+    let mut expired_node = relay_peer(node_key);
+    expired_node.expired = true;
+    let mut db2 = PeerDb::default();
+    let _ = db2.upsert(&expired_node);
+    {
+        let mut w = poisoned_write(&peer_db);
+        *w = Some(Arc::new(db2));
+        epoch.fetch_add(1, Ordering::Release);
+    }
+
+    assert_eq!(
+        ts_transport::PeerLookup::<PeerId, NodePublicKey>::lookup_key(&lookup, id),
+        None,
+        "epoch bump must immediately invalidate cached PeerId -> NodePublicKey mapping"
+    );
+    assert_eq!(
+        ts_transport::PeerLookup::<NodePublicKey, PeerId>::lookup_key(&lookup, node_key),
+        None,
+        "epoch bump must immediately invalidate cached NodePublicKey -> PeerId mapping"
+    );
+}

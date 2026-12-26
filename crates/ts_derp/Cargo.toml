@@ -19,7 +19,7 @@ name = "ts_derp"
 # Our crates.
 ts_http_util.workspace = true
 ts_keys.workspace = true
-ts_packet.workspace = true
+ts_packet = { workspace = true, features = ["std"] }
 ts_transport.workspace = true
 
 # Unconditionally required dependencies.

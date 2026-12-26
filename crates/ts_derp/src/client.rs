@@ -1,7 +1,7 @@
 use core::fmt;
 
 use crypto_box::aead::{Aead, AeadCore, AeadMutInPlace, OsRng};
-use futures::{SinkExt, StreamExt};
+use futures::{SinkExt, Stream as _, StreamExt};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf},
     sync::Mutex,
@@ -31,6 +31,13 @@ use crate::{
 };
 
 type DefaultIo = DerpStream;
+
+/// Max outbound DERP frames encoded into `FramedWrite` before forcing an intermediate `flush()`.
+pub const MAX_WRITE_COALESCE_FRAMES: usize = 32;
+/// Max outbound wire bytes queued in `FramedWrite` before forcing an intermediate `flush()`.
+pub const MAX_WRITE_COALESCE_BYTES: usize = 16 * 1024;
+/// Max already-buffered inbound DERP frames drained under one `read_conn` lock wakeup.
+pub const MAX_READ_BATCH_FRAMES: usize = 32;
 
 /// Upgraded DERP transport stream, downcasting `hyper::upgrade::Upgraded` to the concrete
 /// [`ts_http_util::tls::TlsStream<tokio::net::TcpStream>`] when possible so framed DERP reads
@@ -394,6 +401,71 @@ where
             .await
     }
 
+    /// Send a batch of data packets grouped by destination `NodePublicKey`, coalescing up to
+    /// [`MAX_WRITE_COALESCE_FRAMES`] frames (`<=` [`MAX_WRITE_COALESCE_BYTES`]) per TLS/socket
+    /// `flush()` while honoring any server-advertised token-bucket send rate limit.
+    pub async fn send_batch<I, P>(&self, batches: I) -> Result<(), Error>
+    where
+        I: IntoIterator<Item = (NodePublicKey, P)>,
+        P: IntoIterator,
+        P::Item: AsRef<[u8]>,
+    {
+        let mut wr_guard = None;
+        let mut queued_frames = 0usize;
+        let mut queued_bytes = 0usize;
+        let mut cached_now: Option<Instant> = None;
+
+        for (node_key, pkts) in batches {
+            let send_hdr = frame::SendPacket { dest: node_key };
+            for pkt in pkts {
+                let msg = pkt.as_ref();
+                let wire_len = crate::rate_limit::send_packet_wire_len(msg.len());
+                let allowed = {
+                    let mut limiter = self
+                        .rate_limiter
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match limiter.as_mut() {
+                        Some(lim) => {
+                            let now = *cached_now.get_or_insert_with(Instant::now);
+                            lim.allow_n(now, wire_len)
+                        }
+                        None => true,
+                    }
+                };
+                if !allowed {
+                    tracing::trace!(%node_key, wire_len, "derp send over rate limit, dropping packet");
+                    continue;
+                }
+
+                let wr = match wr_guard.as_mut() {
+                    Some(g) => g,
+                    None => wr_guard.insert(self.write_conn.lock().await),
+                };
+                let raw = RawFrame::from_body(&send_hdr, msg.len())?;
+                futures::SinkExt::<(RawFrame<'_>, &[u8])>::feed(&mut **wr, (raw, msg)).await?;
+                queued_frames += 1;
+                queued_bytes = queued_bytes.saturating_add(wire_len);
+                if queued_frames >= MAX_WRITE_COALESCE_FRAMES
+                    || queued_bytes >= MAX_WRITE_COALESCE_BYTES
+                {
+                    futures::SinkExt::<(RawFrame<'_>, &[u8])>::flush(&mut **wr).await?;
+                    queued_frames = 0;
+                    queued_bytes = 0;
+                    cached_now = None;
+                }
+            }
+        }
+
+        if queued_frames > 0
+            && let Some(wr) = wr_guard.as_mut()
+        {
+            futures::SinkExt::<(RawFrame<'_>, &[u8])>::flush(&mut **wr).await?;
+        }
+
+        Ok(())
+    }
+
     /// Send a frame to the derp server.
     pub async fn send_frame(
         &self,
@@ -418,14 +490,145 @@ where
         Ok(())
     }
 
+    fn handle_decoded_frame(&self, frame: RawFrame<'_>) -> Option<(NodePublicKey, PacketMut)> {
+        self.rx_seq.fetch_add(1, Ordering::Release);
+        self.rx_notify.notify_waiters();
+
+        match frame.header.typ {
+            #[allow(deprecated)]
+            FrameType::KeepAlive => {
+                // `rx_seq` was incremented above so liveness watchers already see progress.
+                tracing::trace!("received KeepAlive frame");
+                None
+            }
+            FrameType::Ping => {
+                let Some((&ping, _)) = frame.as_type::<Ping>() else {
+                    tracing::warn!("ping frame was not ping");
+                    return None;
+                };
+
+                tracing::trace!(payload = ?ping.payload, "ping");
+                // Queue non-blockingly so cancelling `recv_one` / `recv_batch` in `tokio::select!`
+                // can never drop a server `Pong` mid-write.
+                if let Err(err) = self.pong_tx.try_send(ping.payload) {
+                    tracing::debug!(
+                        ?err,
+                        "pong reply queue full; dropping duplicate ping reply"
+                    );
+                }
+                None
+            }
+            FrameType::Pong => {
+                tracing::trace!("received Pong");
+                None
+            }
+            FrameType::PeerGone => {
+                // Wire body: a 32-byte peer key, optionally followed by a 1-byte reason code.
+                const KEY_LEN: usize = 32;
+                let body = frame.raw_body;
+                let Some(key_bytes) = body.first_chunk::<KEY_LEN>() else {
+                    tracing::warn!(len = body.len(), "dropping short derp peer-gone frame");
+                    return None;
+                };
+                let key = NodePublicKey::from(*key_bytes);
+                let reason = body
+                    .get(KEY_LEN)
+                    .map(|&b| PeerGoneReason::from(b))
+                    .unwrap_or(PeerGoneReason::Disconnected);
+
+                tracing::debug!(
+                    peer = %key,
+                    %reason,
+                    "peer gone from derp server"
+                );
+                None
+            }
+            FrameType::Health => {
+                let problem: String = frame
+                    .as_type::<Health>()
+                    .map(|(_health, payload)| {
+                        String::from_utf8_lossy(payload)
+                            .chars()
+                            .map(|c| {
+                                if matches!(c, '\r' | '\n' | '\t') {
+                                    ' '
+                                } else {
+                                    c
+                                }
+                            })
+                            .filter(|&c| {
+                                !c.is_control()
+                                    && !matches!(
+                                        c,
+                                        '\u{200b}'..='\u{200f}'
+                                            | '\u{202a}'..='\u{202e}'
+                                            | '\u{2066}'..='\u{2069}'
+                                            | '\u{061c}'
+                                            | '\u{feff}'
+                                    )
+                            })
+                            .take(512)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if problem.is_empty() {
+                    tracing::debug!("derp server reports connection healthy again");
+                } else {
+                    let now = Instant::now();
+                    let should_warn = {
+                        let mut last = self
+                            .last_health_warn
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let ok = last.is_none_or(|prev| {
+                            now.saturating_duration_since(prev)
+                                >= core::time::Duration::from_secs(10)
+                        });
+                        if ok {
+                            *last = Some(now);
+                        }
+                        ok
+                    };
+                    if should_warn {
+                        tracing::warn!(%problem, "derp server reports connection health problem");
+                    } else {
+                        tracing::debug!(%problem, "derp server reports repeated connection health problem");
+                    }
+                }
+                None
+            }
+            FrameType::Restarting => {
+                match frame.as_type::<Restarting>() {
+                    Some((restarting, _rest)) => tracing::info!(
+                        reconnect_in_ms = restarting.reconnect.get(),
+                        try_for_ms = restarting.total.get(),
+                        "derp server is restarting"
+                    ),
+                    None => tracing::warn!("dropping short derp server-restarting frame"),
+                }
+                None
+            }
+            FrameType::RecvPacket => {
+                let Some((recv, payload)) = frame.as_type::<frame::RecvPacket>() else {
+                    tracing::warn!("dropping short derp recv-packet frame");
+                    return None;
+                };
+
+                Some((
+                    recv.src,
+                    ts_packet::pool::acquire_with_headroom_from_slice(0, payload, 0),
+                ))
+            }
+            t => {
+                tracing::debug!(frame_type = ?t, "ignoring unhandled derp frame type");
+                None
+            }
+        }
+    }
+
     /// Waits for a single data packet from a peer to arrive via this DERP server and returns it.
     /// DERP control messages (KeepAlive, Ping, etc) are handled inline and are not returned.
     pub async fn recv_one(&self) -> Result<(NodePublicKey, PacketMut), Error> {
-        // DERP exchanges control messages (KeepAlives, Pings, etc) in-band with data messages
-        // (SendPacket, RecvPacket, etc). The caller only cares about the payloads of data
-        // messages, so we recv_one_raw() in a loop to handle any control messages while waiting
-        // for data messages.
-
         loop {
             let frame = {
                 let mut r = self.read_conn.lock().await;
@@ -433,164 +636,66 @@ where
                     std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "derp stream ended")
                 })??
             };
-            let frame = frame.get();
-            self.rx_seq.fetch_add(1, Ordering::Release);
-            self.rx_notify.notify_waiters();
+            if let Some(pkt) = self.handle_decoded_frame(frame.get()) {
+                return Ok(pkt);
+            }
+        }
+    }
 
-            match frame.header.typ {
-                #[allow(deprecated)]
-                FrameType::KeepAlive => {
-                    // `rx_seq` was incremented above so liveness watchers already see progress.
-                    tracing::trace!("received KeepAlive frame");
-                }
-                FrameType::Ping => {
-                    let Some((&ping, _)) = frame.as_type::<Ping>() else {
-                        tracing::warn!("ping frame was not ping");
-                        continue;
-                    };
+    async fn recv_raw_batches(&self) -> Vec<Result<(NodePublicKey, Vec<PacketMut>), Error>> {
+        let mut r = self.read_conn.lock().await;
+        let mut batches: Vec<Result<(NodePublicKey, Vec<PacketMut>), Error>> = Vec::new();
+        let mut frames_drained = 0usize;
 
-                    tracing::trace!(payload = ?ping.payload, "ping");
-                    // Queue non-blockingly so cancelling `recv_one` in `tokio::select!` can never
-                    // drop a server `Pong` mid-write. If no consumer drained `pong_rx`, fall back
-                    // after taking the fast path only when `pong_tx` still has capacity.
-                    if let Err(err) = self.pong_tx.try_send(ping.payload) {
-                        tracing::debug!(
-                            ?err,
-                            "pong reply queue full; dropping duplicate ping reply"
-                        );
+        core::future::poll_fn(|cx| loop {
+            if !batches.is_empty() && frames_drained >= MAX_READ_BATCH_FRAMES {
+                return core::task::Poll::Ready(core::mem::take(&mut batches));
+            }
+            match core::pin::Pin::new(&mut *r).poll_next(cx) {
+                core::task::Poll::Pending => {
+                    if batches.is_empty() {
+                        return core::task::Poll::Pending;
                     }
+                    return core::task::Poll::Ready(core::mem::take(&mut batches));
                 }
-                FrameType::Pong => {
-                    tracing::trace!("received Pong");
+                core::task::Poll::Ready(None) => {
+                    if batches.is_empty() {
+                        batches.push(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "derp stream ended",
+                        )
+                        .into()));
+                    }
+                    return core::task::Poll::Ready(core::mem::take(&mut batches));
                 }
-                FrameType::PeerGone => {
-                    // Wire body: a 32-byte peer key, optionally followed by a 1-byte reason code.
-                    // The reason byte is a later protocol addition, so a 32-byte (reason-less) body
-                    // is valid and the reason defaults to `Disconnected` — exactly as Go's
-                    // `derp_client` does: `if n < KeyLen { continue }`, then
-                    // `reason := PeerGoneReasonDisconnected; if n > KeyLen { reason = ..b[KeyLen] }`.
-                    // KeyLen is 32, NOT 33 — an earlier revision wrongly required the full 33-byte
-                    // `PeerGone` struct via `as_type`, silently dropping a legitimate 32-byte
-                    // (reason-less) PeerGone. A body shorter than the 32-byte key is server junk:
-                    // drop it and keep reading rather than panicking and unwinding the DERP region
-                    // task (severing the relay for DERP-only peers).
-                    const KEY_LEN: usize = 32;
-                    let body = frame.raw_body;
-                    let Some(key_bytes) = body.first_chunk::<KEY_LEN>() else {
-                        tracing::warn!(len = body.len(), "dropping short derp peer-gone frame");
-                        continue;
-                    };
-                    let key = NodePublicKey::from(*key_bytes);
-                    // Reason byte is optional and parsed totally (any byte maps to a
-                    // `PeerGoneReason`, never an error), so an unknown/future reason code never
-                    // tears down the loop — Go casts the byte unvalidated.
-                    let reason = body
-                        .get(KEY_LEN)
-                        .map(|&b| PeerGoneReason::from(b))
-                        .unwrap_or(PeerGoneReason::Disconnected);
-
-                    tracing::debug!(
-                        peer = %key,
-                        %reason,
-                        "peer gone from derp server"
-                    );
+                core::task::Poll::Ready(Some(Err(e))) => {
+                    batches.push(Err(e.into()));
+                    return core::task::Poll::Ready(core::mem::take(&mut batches));
                 }
-                FrameType::Health => {
-                    // The server reports a connection-health problem; the whole trailing payload is
-                    // a UTF-8 problem string (empty = healthy again). Informational, NOT a teardown
-                    // signal — Go's client returns it as a `HealthMessage` and the engine forwards it
-                    // to a health tracker, never disconnecting. Log it and keep reading.
-                    let problem: String = frame
-                        .as_type::<Health>()
-                        .map(|(_health, payload)| {
-                            String::from_utf8_lossy(payload)
-                                .chars()
-                                .map(|c| {
-                                    if matches!(c, '\r' | '\n' | '\t') {
-                                        ' '
-                                    } else {
-                                        c
-                                    }
-                                })
-                                .filter(|&c| {
-                                    !c.is_control()
-                                        && !matches!(
-                                            c,
-                                            '\u{200b}'..='\u{200f}'
-                                                | '\u{202a}'..='\u{202e}'
-                                                | '\u{2066}'..='\u{2069}'
-                                                | '\u{061c}'
-                                                | '\u{feff}'
-                                        )
-                                })
-                                .take(512)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if problem.is_empty() {
-                        tracing::debug!("derp server reports connection healthy again");
-                    } else {
-                        let now = Instant::now();
-                        let should_warn = {
-                            let mut last = self
-                                .last_health_warn
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let ok = last.is_none_or(|prev| {
-                                now.saturating_duration_since(prev)
-                                    >= core::time::Duration::from_secs(10)
-                            });
-                            if ok {
-                                *last = Some(now);
-                            }
-                            ok
-                        };
-                        if should_warn {
-                            tracing::warn!(%problem, "derp server reports connection health problem");
+                core::task::Poll::Ready(Some(Ok(owned))) => {
+                    frames_drained += 1;
+                    if let Some((src, pkt)) = self.handle_decoded_frame(owned.get()) {
+                        if let Some(Ok((last_src, pkts))) = batches.last_mut()
+                            && *last_src == src
+                        {
+                            pkts.push(pkt);
                         } else {
-                            tracing::debug!(%problem, "derp server reports repeated connection health problem");
+                            let mut v = ts_packet::pool::acquire_packet_vec(8);
+                            v.push(pkt);
+                            batches.push(Ok((src, v)));
                         }
                     }
                 }
-                FrameType::Restarting => {
-                    // The server announces it is restarting, advising when / how long to reconnect
-                    // (two big-endian u32 millisecond durations). Advisory only — Go's own clients
-                    // parse but don't act on the timings, relying on the normal reconnect-with-backoff
-                    // path once the connection drops; we do the same (log and keep reading — the loop
-                    // ends naturally when the server closes the connection, then the caller reconnects
-                    // with backoff). A short (<8-byte) frame is tolerated, not fatal.
-                    match frame.as_type::<Restarting>() {
-                        Some((restarting, _rest)) => tracing::info!(
-                            reconnect_in_ms = restarting.reconnect.get(),
-                            try_for_ms = restarting.total.get(),
-                            "derp server is restarting"
-                        ),
-                        None => tracing::warn!("dropping short derp server-restarting frame"),
-                    }
-                }
-                FrameType::RecvPacket => {
-                    // Server-originated, length-capped but with no minimum, so a body shorter than
-                    // the 32-byte source `NodePublicKey` makes `as_type` return `None`. A raw
-                    // `.unwrap()` would panic and unwind the DERP region task; instead drop the
-                    // short packet and keep reading, mirroring Go's `if n < keyLen { logf; continue }`.
-                    let Some((recv, payload)) = frame.as_type::<frame::RecvPacket>() else {
-                        tracing::warn!("dropping short derp recv-packet frame");
-                        continue;
-                    };
-
-                    return Ok((recv.src, payload.into()));
-                }
-                t => {
-                    // A known-but-not-yet-handled server frame type is SKIPPED, never fatal — like
-                    // Go's DERP client (`recvTimeout` has a `default: continue`). Treating it as an
-                    // error (the old behavior) tore down and reconnected the connection on benign
-                    // control frames the server legitimately sends, flapping the home-DERP relay that
-                    // DERP-only peers depend on. (Truly unknown wire `u8` frame types are skipped
-                    // earlier in `frame::Codec::decode` up to `MAX_RECV_FRAME_SIZE`.)
-                    tracing::debug!(frame_type = ?t, "ignoring unhandled derp frame type");
-                }
             }
-        }
+        })
+        .await
+    }
+
+    /// Wait for at least one data packet and non-blockingly drain up to [`MAX_READ_BATCH_FRAMES`]
+    /// already-buffered frames under one `read_conn` lock acquisition, coalescing consecutive
+    /// packets from the same source `NodePublicKey` into pooled [`PacketMut`] batches.
+    pub async fn recv_batch(&self) -> Result<Vec<(NodePublicKey, Vec<PacketMut>)>, Error> {
+        self.recv_raw_batches().await.into_iter().collect()
     }
 }
 
@@ -693,17 +798,11 @@ where
         &self,
         packet_batch: impl BatchSendIter<Self::PeerKey>,
     ) -> Result<(), Self::Error> {
-        for (key, pkt) in packet_batch.batch_iter() {
-            for pkt in pkt {
-                self.send_one(key, pkt.as_ref()).await?;
-            }
-        }
-
-        Ok(())
+        self.send_batch(packet_batch.batch_iter()).await
     }
 
     async fn recv(&self) -> impl BatchRecvIter<Self::PeerKey, Error = Self::Error> {
-        [self.recv_one().await.map(|(k, pkt)| (k, [pkt]))]
+        self.recv_raw_batches().await
     }
 }
 
@@ -1199,5 +1298,238 @@ mod tests {
             &client_kp.private.to_bytes(),
             &client_kp.public.to_bytes(),
         ));
+    }
+
+    struct FlushCountingIo<Io> {
+        inner: Io,
+        flushes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl<Io: AsyncRead + Unpin> AsyncRead for FlushCountingIo<Io> {
+        fn poll_read(
+            mut self: core::pin::Pin<&mut Self>,
+            cx: &mut core::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> core::task::Poll<std::io::Result<()>> {
+            core::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<Io: AsyncWrite + Unpin> AsyncWrite for FlushCountingIo<Io> {
+        fn poll_write(
+            mut self: core::pin::Pin<&mut Self>,
+            cx: &mut core::task::Context<'_>,
+            buf: &[u8],
+        ) -> core::task::Poll<std::io::Result<usize>> {
+            core::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: core::pin::Pin<&mut Self>,
+            cx: &mut core::task::Context<'_>,
+        ) -> core::task::Poll<std::io::Result<()>> {
+            let res = core::pin::Pin::new(&mut self.inner).poll_flush(cx);
+            if matches!(res, core::task::Poll::Ready(Ok(()))) {
+                self.flushes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            res
+        }
+
+        fn poll_shutdown(
+            mut self: core::pin::Pin<&mut Self>,
+            cx: &mut core::task::Context<'_>,
+        ) -> core::task::Poll<std::io::Result<()>> {
+            core::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn send_batch_coalesces_writes_into_bounded_flushes_and_enforces_rate_limiter() {
+        use crate::rate_limit::{RateLimiter, send_packet_wire_len};
+
+        let flushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (client_raw, server_io) = tokio::io::duplex(256 * 1024);
+        let client_io = FlushCountingIo {
+            inner: client_raw,
+            flushes: Arc::clone(&flushes),
+        };
+        let (read_conn, write_conn) = tokio::io::split(client_io);
+        let (pong_tx, pong_rx) = tokio::sync::mpsc::channel(16);
+        let client = Client {
+            read_conn: Mutex::new(FramedRead::new(read_conn, frame::Codec)),
+            write_conn: Mutex::new(FramedWrite::new(write_conn, frame::Codec)),
+            rate_limiter: std::sync::Mutex::new(None),
+            rx_seq: Arc::new(AtomicU64::new(0)),
+            rx_notify: Arc::new(tokio::sync::Notify::new()),
+            pong_tx,
+            pong_rx: std::sync::Mutex::new(Some(pong_rx)),
+            last_health_warn: std::sync::Mutex::new(None),
+        };
+
+        let peer_a = NodePublicKey::from([0x11u8; 32]);
+        let peer_b = NodePublicKey::from([0x22u8; 32]);
+
+        // 1. 20 x 256 B frames (< MAX_WRITE_COALESCE_FRAMES=32 and < MAX_WRITE_COALESCE_BYTES=16 KiB)
+        //    across 2 peers via UnderlayTransport::send -> exactly 1 flush!
+        let batch_a: Vec<PacketMut> = (0..10u8)
+            .map(|i| PacketMut::from(vec![i; 256].as_slice()))
+            .collect();
+        let batch_b: Vec<PacketMut> = (10..20u8)
+            .map(|i| PacketMut::from(vec![i; 256].as_slice()))
+            .collect();
+        UnderlayTransport::send(&client, [(peer_a, batch_a), (peer_b, batch_b)])
+            .await
+            .expect("UnderlayTransport::send");
+        assert_eq!(
+            flushes.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "20 small frames must coalesce into a single flush"
+        );
+
+        // 2. 40 x 64 B frames (> MAX_WRITE_COALESCE_FRAMES=32) -> splits into 2 flushes (32 + 8).
+        flushes.store(0, std::sync::atomic::Ordering::Relaxed);
+        let forty: Vec<Vec<u8>> = (0..40u8).map(|i| vec![0x80 | i; 64]).collect();
+        client
+            .send_batch([(peer_a, forty)])
+            .await
+            .expect("send_batch 40");
+        assert_eq!(
+            flushes.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "40 frames must flush at 32 and at batch end (2 flushes total)"
+        );
+
+        // 3. Rate-limiter drops excess frames without flushing an empty write buffer.
+        flushes.store(0, std::sync::atomic::Ordering::Relaxed);
+        let one_wire = send_packet_wire_len(32);
+        *client.rate_limiter.lock().unwrap() = Some(RateLimiter::new(1, one_wire));
+        client
+            .send_batch([(peer_b, vec![vec![0xCCu8; 32], vec![0xDDu8; 32]])])
+            .await
+            .expect("rate-limited batch");
+        assert_eq!(flushes.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        // Next batch is completely rate-limited -> 0 frames admitted -> 0 flushes!
+        flushes.store(0, std::sync::atomic::Ordering::Relaxed);
+        client
+            .send_batch([(peer_b, vec![vec![0xEEu8; 32]])])
+            .await
+            .expect("fully dropped batch");
+        assert_eq!(
+            flushes.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "a batch where every packet is rate-limited must perform 0 flushes"
+        );
+
+        drop(client);
+        let mut server_rd = FramedRead::new(server_io, frame::Codec);
+        let mut decoded_count = 0usize;
+        while let Some(frame) = server_rd.next().await {
+            let f = frame.expect("decode server frame");
+            assert!(f.get().as_type::<frame::SendPacket>().is_some());
+            decoded_count += 1;
+        }
+        assert_eq!(decoded_count, 20 + 40 + 1);
+    }
+
+    #[tokio::test]
+    async fn recv_batch_drains_ready_frames_handles_interleaved_ping_and_preserves_data_before_error()
+    {
+        let (client_io, mut server_io) = tokio::io::duplex(128 * 1024);
+        let (read_conn, write_conn) = tokio::io::split(client_io);
+        let (pong_tx, pong_rx) = tokio::sync::mpsc::channel(16);
+        let client = Client {
+            read_conn: Mutex::new(FramedRead::new(read_conn, frame::Codec)),
+            write_conn: Mutex::new(FramedWrite::new(write_conn, frame::Codec)),
+            rate_limiter: std::sync::Mutex::new(None),
+            rx_seq: Arc::new(AtomicU64::new(0)),
+            rx_notify: Arc::new(tokio::sync::Notify::new()),
+            pong_tx,
+            pong_rx: std::sync::Mutex::new(Some(pong_rx)),
+            last_health_warn: std::sync::Mutex::new(None),
+        };
+        let mut pong_rx = client.take_pong_rx().expect("pong_rx");
+
+        let peer_a = NodePublicKey::from([0xA1u8; 32]);
+        let peer_b = NodePublicKey::from([0xB2u8; 32]);
+        let make_recv_body = |src: NodePublicKey, msg: &[u8]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(32 + msg.len());
+            v.extend_from_slice(&src.to_bytes());
+            v.extend_from_slice(msg);
+            v
+        };
+
+        let ping_payload = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0];
+        {
+            let mut enc = FramedWrite::new(&mut server_io, frame::Codec);
+            for (typ, body) in [
+                (FrameType::RecvPacket, make_recv_body(peer_a, b"pkt-1")),
+                (FrameType::Ping, ping_payload.to_vec()),
+                (FrameType::RecvPacket, make_recv_body(peer_a, b"pkt-2")),
+                (FrameType::RecvPacket, make_recv_body(peer_b, b"pkt-3")),
+            ] {
+                let header = Header::new(typ, body.len() as u32).unwrap();
+                let raw = RawFrame {
+                    header,
+                    raw_body: &[],
+                };
+                futures::SinkExt::<(RawFrame, &[u8])>::feed(&mut enc, (raw, body.as_slice()))
+                    .await
+                    .unwrap();
+            }
+            futures::SinkExt::<(RawFrame, &[u8])>::flush(&mut enc)
+                .await
+                .unwrap();
+        }
+
+        let got = client.recv_batch().await.expect("recv_batch");
+        assert_eq!(got.len(), 2, "consecutive peer_a frames must coalesce");
+        assert_eq!(got[0].0, peer_a);
+        assert_eq!(got[0].1.len(), 2);
+        assert_eq!(got[0].1[0].as_ref(), b"pkt-1");
+        assert_eq!(got[0].1[1].as_ref(), b"pkt-2");
+        assert_eq!(got[1].0, peer_b);
+        assert_eq!(got[1].1.len(), 1);
+        assert_eq!(got[1].1[0].as_ref(), b"pkt-3");
+        assert_eq!(client.rx_seq(), 4);
+        assert_eq!(pong_rx.try_recv().expect("queued pong"), ping_payload);
+
+        // Now write 1 valid RecvPacket followed immediately by a malformed oversized RecvPacket
+        // header (> MAX_PACKET_SIZE = 64 KiB, rejected on 5-byte header by Codec::decode).
+        let body4 = make_recv_body(peer_a, b"pkt-4-before-err");
+        server_io
+            .write_all(&[FrameType::RecvPacket as u8])
+            .await
+            .unwrap();
+        server_io
+            .write_all(&(body4.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        server_io.write_all(&body4).await.unwrap();
+        // Malformed oversized RecvPacket header (100_000 > 65_536).
+        server_io
+            .write_all(&[FrameType::RecvPacket as u8])
+            .await
+            .unwrap();
+        server_io.write_all(&100_000u32.to_be_bytes()).await.unwrap();
+        server_io.flush().await.unwrap();
+
+        let items: Vec<Result<(NodePublicKey, Vec<PacketMut>), Error>> =
+            UnderlayTransport::recv(&client)
+                .await
+                .batch_iter()
+                .map(|r| r.map(|(k, pkts)| (k, pkts.into_iter().collect())))
+                .collect();
+        assert_eq!(
+            items.len(),
+            2,
+            "valid data before malformed frame must be yielded ahead of terminal Err"
+        );
+        let (ok_src, ok_pkts) = items[0].as_ref().expect("first item Ok");
+        assert_eq!(*ok_src, peer_a);
+        assert_eq!(ok_pkts.len(), 1);
+        assert_eq!(ok_pkts[0].as_ref(), b"pkt-4-before-err");
+        assert!(items[1].is_err(), "second item must surface Codec decode Err");
     }
 }

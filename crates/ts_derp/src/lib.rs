@@ -16,7 +16,10 @@ mod error;
 pub mod frame;
 pub mod rate_limit;
 
-pub use client::{Client, DefaultClient, DerpStream, connect};
+pub use client::{
+    Client, DefaultClient, DerpStream, MAX_READ_BATCH_FRAMES, MAX_WRITE_COALESCE_BYTES,
+    MAX_WRITE_COALESCE_FRAMES, connect,
+};
 pub use error::Error;
 
 /// A 24-byte nonce for the NaCl `crypto_box` (`SalsaBox` = X25519 + XSalsa20-Poly1305) used to
