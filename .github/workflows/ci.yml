@@ -7,7 +7,7 @@ on:
   pull_request:
     branches: [main]
   schedule:
-    # Weekly supply-chain advisory (`cargo-deny`) & 20x deeper 14-target libFuzzer soak (Mondays 03:17 UTC).
+    # Weekly supply-chain advisory (`cargo-deny`) & 20x deeper 18-target libFuzzer soak (Mondays 03:17 UTC).
     - cron: '17 3 * * 1'
   workflow_dispatch:
 

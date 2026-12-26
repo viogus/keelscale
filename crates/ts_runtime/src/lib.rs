@@ -24,7 +24,6 @@ pub mod actor;
 /// Quality and cost-aware automatic exit-node selection (`--exit-node=auto`).
 pub mod auto_exit;
 
-/// Pcap stream framer for debug packet capture (`CapturePcap`).
 pub mod capture;
 /// Control runner.
 pub mod control_runner;
@@ -44,14 +43,10 @@ mod dns_over_tcp;
 mod dns_wire;
 mod env;
 mod error;
-/// Exit-node suggestion algorithm (the classic DERP-region-latency path, Go
-/// `suggestExitNodeUsingDERP`) and its result/error types.
 pub mod exit_node_suggest;
 /// Fallback TCP handler registry (`tsnet.Server.RegisterFallbackTCPHandler` parity).
 pub mod fallback_tcp;
 mod forwarder_actor;
-/// Unified IPN notification bus ([`Notify`] / [`watch_ipn_bus`](Runtime::watch_ipn_bus)), mirroring
-/// Go `ipn` `LocalBackend.WatchNotifications` / the `WatchIPNBus` LocalAPI.
 pub mod ipn_bus;
 mod magic_dns;
 pub use direct::{PeerPathReport, RelayCandidateRankReport};
@@ -72,7 +67,6 @@ mod portmap;
 mod route_updater;
 mod security;
 mod src_filter;
-/// Netmap status snapshot, WhoIs, and watcher types.
 pub mod status;
 #[cfg(feature = "tun")]
 mod tun_actor;

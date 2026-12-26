@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_disco_protocol"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "aead",
  "crypto_box",
@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_keys"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "crypto_box",
  "thiserror",
@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_packet"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "bytes",
  "crypto_box",

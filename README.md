@@ -11,7 +11,7 @@ Pure-Rust Tailscale / Headscale-compatible node daemon (`keelscaled`), CLI (`kee
   - Includes [scripts/keelscale-switch.sh](scripts/keelscale-switch.sh) for clean migration and rollback alongside Go `tailscaled`, plus `keel migrate-state` for read-only Go `tailscaled.state` key/preference import.
 - **Userspace WireGuard Data Plane & Low-Memory Architecture**:
   - Tiered release profile (`lto = "fat"`, cold CLI/control/TLS/HTTP crates `opt-level = "z"`, hot packet/crypto crates `opt-level = 3`, musl `.eh_frame` stripping via [scripts/linker/discard-eh-frame.ld](scripts/linker/discard-eh-frame.ld)), single-threaded CLI runtime, `512 KiB` daemon worker stacks, `PR_SET_THP_DISABLE`, and lazy dual `smoltcp` netstack initialization.
-  - Pure-Rust/asm `ring::aead` paired with a lock-free `SeqCst` spin-wait multi-core AEAD worker pool (`crates/ts_tunnel`), Linux `IFF_VNET_HDR` TUN GSO/GRO offload, bounded LIFO packet pooling (`crates/ts_packet`), `128`-packet batching in `crates/ts_dataplane`, Linux `UDP_GRO`/`UDP_SEGMENT` + `recvmmsg`/`sendmmsg` batching with sticky `IP_PKTINFO`/`IPV6_PKTINFO` source selection (`crates/ts_magicsock`), and pure-Tokio actors (`crates/ts_runtime`).
+  - Pure-Rust/asm `ring::aead` paired with a work-aware warm/cold lock-free multi-core AEAD worker pool (`crates/ts_tunnel`), Linux `IFF_VNET_HDR` TUN GSO/GRO offload (`crates/ts_transport`), two-tier MTU/ACK + batch-container LIFO packet pooling (`crates/ts_packet`), exact-hash + bounded-wildcard indexed `BartFilter` (`crates/ts_packetfilter`), intrusive slab LRU flow tracking & `128`-packet batching (`crates/ts_dataplane`), zero-alloc pooled `smoltcp` command replies (`crates/ts_netstack_smoltcp`), Linux `UDP_GRO`/`UDP_SEGMENT` + scatter-gather `recvmmsg`/`sendmmsg` batching (`crates/ts_magicsock`), and pure-Tokio actors (`crates/ts_runtime`).
 - **Direct NAT Traversal, Built-in Geneve UDP Peer Relay & Private DERP (`keel-derper`)**:
   - Dual-slot `inactive_disco` probing, TSMP hot switchover, rolling 8-probe EWMA RTT + packet-loss + cost smart path selection (`--path-policy <auto|direct-first|relay-preferred|relay-only>`, `--relay-cost <permille|auto>`), and Tier-1 private DERP preference (`region_id >= 900` prioritized ahead of public regions when healthy, with automatic failover/failback).
   - Built-in Geneve UDP Peer Relay server (`--relay-server-port`, `--relay-server-static-endpoints`, `--allow-private-relay-addrs`, compatible with Headscale `tailscale.com/cap/relay` ACL grants): 3-way Disco `0x04`→`0x05`→`0x06` Geneve challenge-response bind + zero-re-encryption UDP forwarding (`0x7A11` Disco, `0x7A12` WireGuard) with dual-stack sticky `IP_PKTINFO`/`IP_SENDSRCADDR`/`IPV6_PKTINFO` replies.
@@ -54,6 +54,7 @@ keelscale/
 │   ├── linker/                 # Linker script for musl .eh_frame stripping
 │   ├── control/                # Atomic DERP allowlist & TLS cert receivers (`derp-recv-authorized-keys`, `derp-recv-cert`)
 │   ├── ci-asan.sh              # AddressSanitizer test runner for FFI/syscall crates
+│   ├── ci-bench.sh             # Interleaved A/B & zero-allocation hot-path benchmark regression gate
 │   ├── ci-fuzz.sh              # libFuzzer + ASan runner for 18 fuzz targets
 │   ├── ci-miri.sh              # Miri UB/data-race runner for pure-Rust `unsafe` crates
 │   ├── fleet.env.example       # Template for external fleet inventory (`scripts/fleet.env` or `private/fleet.env`)
@@ -119,7 +120,7 @@ KEELSCALED_BIN=target/x86_64-unknown-linux-musl/release/keelscaled \
 sh scripts/package-openwrt.sh \
   --bin target/aarch64-unknown-linux-musl/release/keelscaled \
   --arch aarch64_cortex-a53 \
-  --version 0.9.4 \
+  --version 0.9.5 \
   --release 1 \
   --out-dir dist
 ```
