@@ -71,10 +71,23 @@ impl UdpSocket {
         endpoint: SocketAddr,
         data: &[u8],
     ) -> Result<(), crate::netcore::Error> {
+        self.send_to_bytes(
+            endpoint,
+            crate::netcore::buf_pool::copy_to_pooled_bytes(data),
+        )
+        .await
+    }
+
+    /// Send an already-allocated [`Bytes`] payload to `endpoint` without re-copying.
+    pub async fn send_to_bytes(
+        &self,
+        endpoint: SocketAddr,
+        buf: Bytes,
+    ) -> Result<(), crate::netcore::Error> {
         self.pooled_request(udp::Command::Send {
             endpoint,
             local: None,
-            buf: crate::netcore::buf_pool::copy_to_pooled_bytes(data),
+            buf,
         })
         .await?
         .to_ok()
@@ -108,10 +121,26 @@ impl UdpSocket {
         local: core::net::IpAddr,
         data: &[u8],
     ) -> Result<(), crate::netcore::Error> {
+        self.send_to_from_bytes(
+            endpoint,
+            local,
+            crate::netcore::buf_pool::copy_to_pooled_bytes(data),
+        )
+        .await
+    }
+
+    /// Send an already-allocated [`Bytes`] payload to `endpoint`, spoofing the source address as
+    /// `local` without an intermediate copy.
+    pub async fn send_to_from_bytes(
+        &self,
+        endpoint: SocketAddr,
+        local: core::net::IpAddr,
+        buf: Bytes,
+    ) -> Result<(), crate::netcore::Error> {
         self.pooled_request(udp::Command::Send {
             endpoint,
             local: Some(local),
-            buf: crate::netcore::buf_pool::copy_to_pooled_bytes(data),
+            buf,
         })
         .await?
         .to_ok()

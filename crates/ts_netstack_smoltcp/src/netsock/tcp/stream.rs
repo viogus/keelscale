@@ -141,7 +141,7 @@ impl TcpStream {
     pub async fn send(&self, b: &[u8]) -> Result<usize, crate::netcore::Error> {
         let resp = self
             .request(tcp::stream::Command::Send {
-                buf: Bytes::copy_from_slice(b),
+                buf: crate::netcore::buf_pool::copy_to_pooled_bytes(b),
             })
             .await?;
 

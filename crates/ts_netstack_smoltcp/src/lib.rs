@@ -16,7 +16,7 @@ pub mod netcore;
 pub mod netsock;
 
 use netcore::{Channel, smoltcp};
-pub use netcore::{HasChannel, Netstack as CoreStack};
+pub use netcore::{HasChannel, Netstack as CoreStack, buf_pool::copy_to_pooled_bytes};
 #[cfg(feature = "tokio")]
 pub use netsock::ping;
 pub use netsock::{CreateSocket, PingError};

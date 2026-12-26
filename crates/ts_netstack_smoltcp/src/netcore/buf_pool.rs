@@ -201,7 +201,7 @@ mod std_pool {
 
 /// Copy `src` into a pooled [`Bytes`] buffer (zero heap allocations on steady-state pool hits).
 #[inline]
-pub(crate) fn copy_to_pooled_bytes(src: &[u8]) -> Bytes {
+pub fn copy_to_pooled_bytes(src: &[u8]) -> Bytes {
     if src.is_empty() {
         return Bytes::new();
     }

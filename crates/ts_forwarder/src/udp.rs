@@ -427,6 +427,8 @@ fn spawn_reply_pump(
     now_ms: impl Fn() -> u64 + Send + 'static,
 ) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
+        const MAX_REPLY_BURST: usize = 16;
+
         let live_guard = LiveFlowGuard {
             replied: replied.clone(),
             live,
@@ -438,45 +440,71 @@ fn spawn_reply_pump(
                 let _ = evict_tx.try_send((key, flow_gen));
                 return;
             }
-            let pkt = match real.try_io(tokio::io::Interest::READABLE, || {
-                // Lazy per-worker-thread 64 KiB scratch buffer inside synchronous `try_io`:
-                // - 0 B allocated on threads that never run UDP forwarding;
-                // - 0 B held per idle UDP flow across `.await`;
-                // - 0 B stack frame on Tokio worker threads;
-                // - 0 B heap alloc/memset on Tokio's post-burst edge-triggered `WouldBlock` poll.
-                thread_local! {
-                    static UDP_RECV_SCRATCH: core::cell::RefCell<Vec<u8>> =
-                        const { core::cell::RefCell::new(Vec::new()) };
-                }
-                UDP_RECV_SCRATCH.with_borrow_mut(|scratch| {
-                    if scratch.len() < MAX_DATAGRAM {
-                        scratch.resize(MAX_DATAGRAM, 0);
+
+            let mut batch: [Option<ts_netstack_smoltcp::bytes::Bytes>; MAX_REPLY_BURST] =
+                [const { None }; MAX_REPLY_BURST];
+            let mut count = 0usize;
+            let mut fatal_err: Option<std::io::Error> = None;
+
+            while count < MAX_REPLY_BURST {
+                match real.try_io(tokio::io::Interest::READABLE, || {
+                    // Lazy per-worker-thread 64 KiB scratch buffer inside synchronous `try_io`:
+                    // - 0 B allocated on threads that never run UDP forwarding;
+                    // - 0 B held per idle UDP flow across `.await`;
+                    // - 0 B stack frame on Tokio worker threads;
+                    // - copies directly into `ts_netstack_smoltcp`'s sharded `buf_pool` (0 heap
+                    //   allocations on steady-state pool hits) and clears Tokio's READABLE bit
+                    //   as soon as `try_recv` hits `WouldBlock`.
+                    thread_local! {
+                        static UDP_RECV_SCRATCH: core::cell::RefCell<Vec<u8>> =
+                            const { core::cell::RefCell::new(Vec::new()) };
                     }
-                    let n = real.try_recv(scratch)?;
-                    Ok(scratch[..n].to_vec())
-                })
-            }) {
-                Ok(pkt) => pkt,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    tracing::debug!(%peer, error = %e, "udp reply recv failed");
-                    evicted.store(true, Ordering::Release);
-                    let _ = evict_tx.try_send((key, flow_gen));
-                    return;
+                    UDP_RECV_SCRATCH.with_borrow_mut(|scratch| {
+                        if scratch.len() < MAX_DATAGRAM {
+                            scratch.resize(MAX_DATAGRAM, 0);
+                        }
+                        let n = real.try_recv(scratch)?;
+                        Ok(ts_netstack_smoltcp::copy_to_pooled_bytes(&scratch[..n]))
+                    })
+                }) {
+                    Ok(pkt) => {
+                        batch[count] = Some(pkt);
+                        count += 1;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        fatal_err = Some(e);
+                        break;
+                    }
                 }
-            };
-            if !live_guard.replied.swap(true, Ordering::AcqRel)
-                && let Some(ref l) = live_guard.live
-            {
-                l.fetch_add(1, Ordering::Relaxed);
             }
-            last.store(now_ms(), Ordering::Relaxed);
-            if let Some(ref pkts) = forwarded_packets {
-                pkts.fetch_add(1, Ordering::Relaxed);
+
+            if count > 0 {
+                if !live_guard.replied.swap(true, Ordering::AcqRel)
+                    && let Some(ref l) = live_guard.live
+                {
+                    l.fetch_add(1, Ordering::Relaxed);
+                }
+                last.store(now_ms(), Ordering::Relaxed);
+                if let Some(ref pkts) = forwarded_packets {
+                    pkts.fetch_add(count as u64, Ordering::Relaxed);
+                }
+                for slot in &mut batch[..count] {
+                    if let Some(pkt) = slot.take() {
+                        let pkt_len = pkt.len();
+                        if let Err(e) = overlay.send_to_from_bytes(peer, spoof_src, pkt).await {
+                            tracing::debug!(%peer, %spoof_src, len = pkt_len, error = %e, "udp reply dropped");
+                        }
+                    }
+                }
             }
-            if let Err(e) = overlay.send_to_from(peer, spoof_src, &pkt).await {
-                tracing::debug!(%peer, %spoof_src, len = pkt.len(), error = %e, "udp reply dropped");
+
+            if let Some(e) = fatal_err {
+                tracing::debug!(%peer, error = %e, "udp reply recv failed");
+                evicted.store(true, Ordering::Release);
+                let _ = evict_tx.try_send((key, flow_gen));
+                return;
             }
         }
     })
@@ -537,5 +565,113 @@ mod tests {
             0,
             "aborting reply pump must run LiveFlowGuard::drop and decrement live count once"
         );
+    }
+
+    #[tokio::test]
+    async fn udp_reply_pump_drains_burst_of_datagrams_with_spoofed_source_in_order() {
+        use ts_netstack_smoltcp::{
+            HasChannel, Netstack, WakingPipe, WakingPipeDev,
+            netcore::{Config, NetstackControl, smoltcp},
+        };
+
+        // Direct check on the new pooled Bytes API surface used by `spawn_reply_pump`.
+        let pooled = ts_netstack_smoltcp::copy_to_pooled_bytes(b"burst-probe");
+        assert_eq!(&pooled[..], b"burst-probe");
+
+        let backend = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind backend udp");
+        let backend_addr = backend.local_addr().expect("backend local_addr");
+
+        tokio::spawn(async move {
+            let mut req = [0u8; 64];
+            let (n, from) = backend.recv_from(&mut req).await.expect("recv trigger");
+            assert_eq!(&req[..n], b"open-flow");
+            // Burst 24 reply datagrams back-to-back (> MAX_REPLY_BURST = 16) without sleeping.
+            for idx in 0u8..24 {
+                let mut reply = [0u8; 32];
+                reply[0] = idx;
+                reply[1..].fill(idx ^ 0xA5);
+                backend.send_to(&reply, from).await.expect("send burst reply");
+            }
+        });
+
+        let mut cfg = Config::default();
+        cfg.udp_message_count = 64;
+        let (p1, p2) = WakingPipe::new(None);
+        let dev1 = WakingPipeDev {
+            pipe: p1,
+            mtu: 1500,
+            medium: smoltcp::phy::Medium::Ip,
+        };
+        let dev2 = WakingPipeDev {
+            pipe: p2,
+            mtu: 1500,
+            medium: smoltcp::phy::Medium::Ip,
+        };
+        let mut peer_stack = Netstack::new(dev1, cfg.clone());
+        let mut fwd_stack = Netstack::new(dev2, cfg);
+        let peer_ch = peer_stack.command_channel();
+        let fwd_ch = fwd_stack.command_channel();
+        tokio::spawn(async move { peer_stack.run_tokio().await });
+        tokio::spawn(async move { fwd_stack.run_tokio().await });
+        peer_ch
+            .set_ips([IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 1))])
+            .await
+            .expect("set peer ip");
+        fwd_ch.set_any_ip(true).await.expect("set any_ip");
+
+        let (_routes_tx, routes_rx) =
+            tokio::sync::watch::channel(RouteTable::new(["127.0.0.0/8".parse().expect("cidr")]));
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let live = Arc::new(AtomicUsize::new(0));
+        let forwarded = Arc::new(AtomicU64::new(0));
+        let fwd_task_ch = fwd_ch.clone();
+        let live_cl = Arc::clone(&live);
+        let forwarded_cl = Arc::clone(&forwarded);
+        tokio::spawn(async move {
+            let _ = run_udp_port(
+                fwd_task_ch,
+                backend_addr.port(),
+                routes_rx,
+                Arc::new(crate::DirectDialer),
+                None,
+                None,
+                Some(ready_tx),
+                Some(live_cl),
+                Some(forwarded_cl),
+            )
+            .await;
+        });
+        ready_rx.await.expect("udp forwarder ready");
+
+        let peer_sock = peer_ch
+            .udp_bind(SocketAddr::from(([100, 64, 0, 1], 42001)))
+            .await
+            .expect("udp_bind");
+        // Exercise `send_to_bytes` on the client side to trigger the flow.
+        peer_sock
+            .send_to_bytes(
+                backend_addr,
+                ts_netstack_smoltcp::copy_to_pooled_bytes(b"open-flow"),
+            )
+            .await
+            .expect("send_to_bytes");
+
+        for expected_idx in 0u8..24 {
+            let (from, payload) = tokio::time::timeout(
+                Duration::from_millis(500),
+                peer_sock.recv_from_bytes(),
+            )
+            .await
+            .expect("burst reply must arrive without drop")
+            .expect("recv_from_bytes");
+            assert_eq!(from, backend_addr, "reply source must be spoofed as dst");
+            assert_eq!(payload.len(), 32);
+            assert_eq!(payload[0], expected_idx);
+            assert!(payload[1..].iter().all(|&b| b == (expected_idx ^ 0xA5)));
+        }
+        assert_eq!(forwarded.load(Ordering::Relaxed), 24);
+        assert_eq!(live.load(Ordering::Relaxed), 1);
     }
 }

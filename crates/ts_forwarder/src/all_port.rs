@@ -134,6 +134,27 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
     dialer: Arc<D>,
     per_src_flows: Arc<crate::port_gate::PerSrcFlowLimiter>,
 ) -> Result<(), ts_netstack_smoltcp::netcore::Error> {
+    run_tcp_all_ports_with_timeouts(
+        channel,
+        routes,
+        dialer,
+        per_src_flows,
+        UDP_UNVALIDATED_PORT_IDLE,
+        UDP_PORT_REAP_INTERVAL,
+        None,
+    )
+    .await
+}
+
+async fn run_tcp_all_ports_with_timeouts<D: RealDialer>(
+    channel: Channel,
+    routes: tokio::sync::watch::Receiver<RouteTable>,
+    dialer: Arc<D>,
+    per_src_flows: Arc<crate::port_gate::PerSrcFlowLimiter>,
+    unvalidated_port_idle: Duration,
+    reap_interval: Duration,
+    active_ports_gauge: Option<Arc<AtomicUsize>>,
+) -> Result<(), ts_netstack_smoltcp::netcore::Error> {
     // The raw observer both suppresses the unmatched-SYN RST and reveals each SYN's dst port.
     let raw = channel.raw_open(true, IpProtocol::Tcp).await?;
     tracing::debug!("tcp all-port manager listening (raw SYN observer)");
@@ -154,7 +175,7 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
     let mut ports: HashMap<u16, PortEntry> = HashMap::new();
     let mut src_counts: HashMap<core::net::Ipv4Addr, usize> = HashMap::new();
     let mut next_gen: u64 = 0;
-    let mut reap = tokio::time::interval(UDP_PORT_REAP_INTERVAL);
+    let mut reap = tokio::time::interval(reap_interval);
     reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
@@ -263,16 +284,23 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                         last: Instant::now(),
                     },
                 );
+                if let Some(ref g) = active_ports_gauge {
+                    g.store(ports.len(), Ordering::Relaxed);
+                }
             }
             Some((port, generation)) = exit_rx.recv() => {
                 // Remove only if the exiting task matches the currently installed generation (#2).
                 if ports.get(&port).is_some_and(|e| e.generation == generation)
                     && let Some(removed) = ports.remove(&port)
-                    && let Some(cnt) = src_counts.get_mut(&removed.owner_src)
                 {
-                    *cnt = cnt.saturating_sub(1);
-                    if *cnt == 0 {
-                        src_counts.remove(&removed.owner_src);
+                    if let Some(cnt) = src_counts.get_mut(&removed.owner_src) {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            src_counts.remove(&removed.owner_src);
+                        }
+                    }
+                    if let Some(ref g) = active_ports_gauge {
+                        g.store(ports.len(), Ordering::Relaxed);
                     }
                 }
             }
@@ -291,7 +319,7 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                     let idle_limit = if e.last_activity_count > 0 {
                         PORT_IDLE
                     } else {
-                        UDP_UNVALIDATED_PORT_IDLE
+                        unvalidated_port_idle
                     };
                     let keep = e.last.elapsed() < idle_limit;
                     if !keep && let Some(cnt) = src_counts.get_mut(&e.owner_src) {
@@ -302,6 +330,9 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                     }
                     keep
                 });
+                if let Some(ref g) = active_ports_gauge {
+                    g.store(ports.len(), Ordering::Relaxed);
+                }
                 port_semaphores.retain(|port, sem| {
                     ports.contains_key(port)
                         || sem.available_permits() < crate::tcp::MAX_INFLIGHT_SPLICES
@@ -1102,5 +1133,99 @@ mod tests {
             .expect("recv_from");
         assert_eq!(from, echo_addr);
         assert_eq!(&rx[..n], b"first-udp-pkt");
+    }
+
+    #[tokio::test]
+    async fn failed_dial_replayed_syn_keeps_zero_activity_and_reaps_idle_port() {
+        struct RefusingDialer {
+            tcp_dials: Arc<AtomicUsize>,
+        }
+
+        impl RealDialer for RefusingDialer {
+            async fn dial_tcp(
+                &self,
+                _class: crate::FlowClass,
+                _dst: std::net::SocketAddr,
+            ) -> Result<tokio::net::TcpStream, crate::DialError> {
+                self.tcp_dials.fetch_add(1, Ordering::Relaxed);
+                Err(crate::DialError::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "synthetic backend refused",
+                )))
+            }
+
+            async fn dial_udp(
+                &self,
+                _class: crate::FlowClass,
+                _dst: std::net::SocketAddr,
+            ) -> Result<crate::DialedUdp, crate::DialError> {
+                Err(crate::DialError::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "unused",
+                )))
+            }
+        }
+
+        let (peer_ch, fwd_ch) = spawn_piped_test_pair().await;
+        let (_routes_tx, routes_rx) =
+            tokio::sync::watch::channel(RouteTable::new(["127.0.0.0/8".parse().expect("cidr")]));
+        let tcp_dials = Arc::new(AtomicUsize::new(0));
+        let active_ports = Arc::new(AtomicUsize::new(0));
+        let dialer = Arc::new(RefusingDialer {
+            tcp_dials: Arc::clone(&tcp_dials),
+        });
+        let active_ports_cl = Arc::clone(&active_ports);
+        tokio::spawn(async move {
+            let _ = run_tcp_all_ports_with_timeouts(
+                fwd_ch,
+                routes_rx,
+                dialer,
+                Arc::new(crate::port_gate::PerSrcFlowLimiter::new(64)),
+                Duration::from_millis(80),
+                Duration::from_millis(25),
+                Some(active_ports_cl),
+            )
+            .await;
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // Cold-port connect triggers raw SYN capture -> 1 listener spawn -> 1 SYN replay -> 1 failed dial.
+        let target: std::net::SocketAddr = "127.0.0.1:45123".parse().unwrap();
+        let connect_task = tokio::spawn({
+            let peer_ch = peer_ch.clone();
+            async move {
+                let _ = peer_ch
+                    .tcp_connect(std::net::SocketAddr::from(([100, 64, 0, 1], 43001)), target)
+                    .await;
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while tcp_dials.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        connect_task.abort();
+        assert_eq!(
+            tcp_dials.load(Ordering::Relaxed),
+            1,
+            "held cold-port SYN must replay once into the single on-demand listener"
+        );
+        assert_eq!(
+            active_ports.load(Ordering::Relaxed),
+            1,
+            "replayed SYN must not spawn a duplicate listener"
+        );
+
+        // Because `dial_tcp` failed, `activity_count` stayed 0, so the port uses `unvalidated_idle`
+        // (80ms) rather than `PORT_IDLE` (120s) and reaps back to 0 active listeners promptly.
+        let reap_deadline = Instant::now() + Duration::from_millis(400);
+        while active_ports.load(Ordering::Relaxed) != 0 && Instant::now() < reap_deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(
+            active_ports.load(Ordering::Relaxed),
+            0,
+            "failed-dial port with activity_count == 0 must reap after unvalidated_idle"
+        );
     }
 }
