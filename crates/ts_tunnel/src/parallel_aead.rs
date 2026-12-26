@@ -473,6 +473,16 @@ impl CryptoPool {
         self.for_each_mut_inner(slice, Some(total_bytes), f);
     }
 
+    /// Execute `f(index, &mut items[index])` across worker lanes scaled by `effective_work`.
+    #[inline]
+    pub(crate) fn for_each_mut_with_work<T, F>(&self, items: &mut [T], effective_work: usize, f: F)
+    where
+        T: Send,
+        F: Fn(usize, &mut T) + Sync,
+    {
+        self.for_each_mut_bytes(items, effective_work, f);
+    }
+
     fn for_each_mut_inner<T, F>(&self, slice: &mut [T], byte_hint: Option<usize>, f: F)
     where
         T: Send,

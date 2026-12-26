@@ -1857,6 +1857,9 @@ pub struct DataPlane {
     /// Local host addresses (self IPs + `100.100.100.100` + `service_vips`) for `FlowCache`
     /// self-origin classification without altering wire TSMP advertisements (`[M-12]`).
     pub local_flow_self_addrs: Vec<std::net::IpAddr>,
+    /// Reusable multi-peer WireGuard send scratch buffer avoiding intermediate `SendResult`
+    /// `HashMap` allocations while parallelizing multi-peer encryption across `CryptoPool`.
+    wg_send_scratch: Vec<(ts_tunnel::PeerId, Vec<PacketMut>)>,
 }
 
 /// Whether `packet` is a WireGuard handshake response: message type 2, a little-endian `u32`
@@ -1892,6 +1895,7 @@ impl DataPlane {
             acl_drop_log: Arc::new(AclDropLog::new()),
             peer_caps: Arc::new(HashMap::new()),
             local_flow_self_addrs: Vec::new(),
+            wg_send_scratch: Vec::new(),
         }
     }
 
@@ -2008,17 +2012,27 @@ impl DataPlane {
             .map(|(peer, _)| *peer)
             .collect();
 
-        let ts_tunnel::SendResult {
-            to_peers: encrypted,
-        } = self.wireguard.send(
+        self.wg_send_scratch.clear();
+        self.wg_send_scratch.extend(
             to_wireguard
                 .into_iter()
                 .map(|(k, v)| (ts_tunnel::PeerId(k.0), v)),
         );
+        self.wireguard.send_batch(&mut self.wg_send_scratch);
 
         let to_peers = self
             .ur_out
-            .route(encrypted.into_iter().map(|(k, v)| (PeerId(k.0), v)));
+            .route(self.wg_send_scratch.drain(..).filter_map(|(k, v)| {
+                if v.is_empty() {
+                    ts_packet::pool::recycle_packet_vec(v);
+                    None
+                } else {
+                    Some((PeerId(k.0), v))
+                }
+            }));
+        if self.wg_send_scratch.capacity() > 256 {
+            self.wg_send_scratch = Vec::new();
+        }
 
         self.sync_wg_next_event();
 
@@ -2079,17 +2093,26 @@ impl DataPlane {
                         .map(|(peer, _)| *peer)
                         .collect(),
                 );
-                let ts_tunnel::SendResult {
-                    to_peers: encrypted,
-                } = self.wireguard.send(
+                self.wg_send_scratch.clear();
+                self.wg_send_scratch.extend(
                     to_wireguard
                         .into_iter()
                         .map(|(k, v)| (ts_tunnel::PeerId(k.0), v)),
                 );
-                let to_peers = FastUnderlayOut::Many(
-                    self.ur_out
-                        .route(encrypted.into_iter().map(|(k, v)| (PeerId(k.0), v))),
-                );
+                self.wireguard.send_batch(&mut self.wg_send_scratch);
+                let to_peers = FastUnderlayOut::Many(self.ur_out.route(
+                    self.wg_send_scratch.drain(..).filter_map(|(k, v)| {
+                        if v.is_empty() {
+                            ts_packet::pool::recycle_packet_vec(v);
+                            None
+                        } else {
+                            Some((PeerId(k.0), v))
+                        }
+                    }),
+                ));
+                if self.wg_send_scratch.capacity() > 256 {
+                    self.wg_send_scratch = Vec::new();
+                }
                 let loopback = if loopback.is_empty() {
                     FastOverlayIn::Empty
                 } else {

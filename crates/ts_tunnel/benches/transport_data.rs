@@ -268,6 +268,228 @@ fn run_ci_gate() {
             assert_eq!(allocs, 0, "{case} must remain zero-alloc");
         }
     }
+
+    // 3. Dataplane-paced (35 us simulated syscall turn) 16 peers x 4 x 1280B full `Endpoint`
+    //    multi-peer outbound seal + multi-session inbound open (`max_allocs = 0`).
+    //
+    //    Note: `LegacyEndpointBenchExt` provides fallback trait methods via `Endpoint::send` and
+    //    `Endpoint::recv_from_origin` so `scripts/ci-bench.sh --base v0.9.4 --overlay-missing`
+    //    compiles cleanly against historical baselines lacking inherent `send_batch` /
+    //    `recv_from_origin_into`, while Rust's inherent-method priority selects the zero-alloc
+    //    inherent methods automatically on `HEAD`.
+    {
+        use ts_tunnel::{Endpoint, NodeKeyPair, PeerConfig, PeerId, Psk, RecvResult};
+
+        #[allow(dead_code)]
+        trait LegacyEndpointBenchExt {
+            fn send_batch(&mut self, batches: &mut [(PeerId, Vec<PacketMut>)]);
+            fn recv_from_origin_into(
+                &mut self,
+                from: Option<PeerId>,
+                authenticated_origin: bool,
+                packets: impl IntoIterator<Item = PacketMut>,
+                out: &mut RecvResult,
+            );
+        }
+
+        impl LegacyEndpointBenchExt for Endpoint {
+            fn send_batch(&mut self, batches: &mut [(PeerId, Vec<PacketMut>)]) {
+                let input: Vec<(PeerId, Vec<PacketMut>)> = batches
+                    .iter_mut()
+                    .map(|(pid, pkts)| (*pid, core::mem::take(pkts)))
+                    .collect();
+                let mut sent = self.send(input);
+                for (pid, pkts) in batches.iter_mut() {
+                    if let Some(out) = sent.to_peers.remove(pid) {
+                        *pkts = out;
+                    }
+                }
+            }
+
+            fn recv_from_origin_into(
+                &mut self,
+                from: Option<PeerId>,
+                authenticated_origin: bool,
+                packets: impl IntoIterator<Item = PacketMut>,
+                out: &mut RecvResult,
+            ) {
+                let got = self.recv_from_origin(from, authenticated_origin, packets);
+                for (pid, mut pkts) in got.to_local {
+                    out.to_local.entry(pid).or_default().append(&mut pkts);
+                }
+            }
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let rounds = ((160.0 * scale).round() as usize).max(32);
+        let peers_n = 16usize;
+        let per_peer = 4usize;
+        let batch_sz = peers_n * per_peer;
+        let total_pkts = rounds * batch_sz;
+
+        let gw_key = NodeKeyPair::new();
+        let mut gw = Endpoint::new(gw_key.clone());
+        let mut spokes: Vec<Endpoint> = Vec::with_capacity(peers_n);
+
+        for i in 0..peers_n {
+            let pid = PeerId(i as u32 + 1);
+            let s_key = NodeKeyPair::new();
+            let psk = Psk::from([(i as u8) + 1; 32]);
+            let mut spoke = Endpoint::new(s_key.clone());
+            gw.upsert_peer(
+                pid,
+                PeerConfig {
+                    key: s_key.public,
+                    psk: psk.clone(),
+                    persistent_keepalive_interval: None,
+                },
+            );
+            spoke.upsert_peer(
+                pid,
+                PeerConfig {
+                    key: gw_key.public,
+                    psk,
+                    persistent_keepalive_interval: None,
+                },
+            );
+            let init = gw
+                .send([(pid, vec![PacketMut::from(&b"hs"[..])])])
+                .to_peers
+                .remove(&pid)
+                .unwrap();
+            let resp = spoke.recv(init).to_peers.remove(&pid).unwrap();
+            let confirm = gw.recv(resp).to_peers.remove(&pid).unwrap();
+            let delivered = spoke.recv(confirm).to_local.remove(&pid).unwrap();
+            assert_eq!(delivered.len(), 1);
+            spokes.push(spoke);
+        }
+
+        let make_pkt = |fill: u8| {
+            let mut p = PacketMut::with_capacity(64 + 1280 + 64);
+            p.extend_from_slice(&[0u8; 32]);
+            p.truncate_front(32);
+            p.extend_from_slice(&[fill; 1280]);
+            p
+        };
+
+        // Pre-warm `gw` timers, `CryptoPool` workers inside `ts_tunnel`, `rx_out.to_local`
+        // per-peer `Vec<PacketMut>` slots, and `PACKET_VEC_POOL` containers before counting.
+        let mut rx_out = RecvResult::default();
+        for _ in 0..2 {
+            let mut warm_tx: Vec<(PeerId, Vec<PacketMut>)> = (0..peers_n)
+                .map(|i| {
+                    (
+                        PeerId(i as u32 + 1),
+                        (0..8).map(|_| make_pkt(0x33)).collect(),
+                    )
+                })
+                .collect();
+            gw.send_batch(&mut warm_tx);
+            for ((_, frames), (i, spoke)) in warm_tx.into_iter().zip(spokes.iter_mut().enumerate())
+            {
+                let pid = PeerId(i as u32 + 1);
+                let mut rx = spoke.recv(frames);
+                assert_eq!(rx.to_local.remove(&pid).map(|v| v.len()), Some(8));
+            }
+            let mut warm_rx = Vec::with_capacity(peers_n * 8);
+            let mut spoke_batches: Vec<Vec<PacketMut>> = spokes
+                .iter_mut()
+                .enumerate()
+                .map(|(i, spoke)| {
+                    let pid = PeerId(i as u32 + 1);
+                    spoke
+                        .send([(pid, (0..8).map(|_| make_pkt(0x44)).collect())])
+                        .to_peers
+                        .remove(&pid)
+                        .unwrap()
+                })
+                .collect();
+            for _ in 0..8 {
+                for sb in &mut spoke_batches {
+                    warm_rx.push(sb.pop().unwrap());
+                }
+            }
+            gw.recv_from_origin_into(None, false, warm_rx, &mut rx_out);
+            assert_eq!(rx_out.to_local.len(), peers_n);
+            for pkts in rx_out.to_local.values_mut() {
+                pkts.clear();
+            }
+        }
+
+        let mut presealed_rx: Vec<Vec<PacketMut>> = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let mut per_spoke: Vec<Vec<PacketMut>> = spokes
+                .iter_mut()
+                .enumerate()
+                .map(|(i, spoke)| {
+                    let pid = PeerId(i as u32 + 1);
+                    spoke
+                        .send([(pid, (0..per_peer).map(|_| make_pkt(0x55)).collect())])
+                        .to_peers
+                        .remove(&pid)
+                        .unwrap()
+                })
+                .collect();
+            let mut interleaved = Vec::with_capacity(batch_sz);
+            for _ in 0..per_peer {
+                for sb in &mut per_spoke {
+                    interleaved.push(sb.pop().unwrap());
+                }
+            }
+            presealed_rx.push(interleaved);
+        }
+        let mut tx_batches: Vec<(PeerId, Vec<PacketMut>)> = (0..peers_n)
+            .map(|i| {
+                (
+                    PeerId(i as u32 + 1),
+                    (0..per_peer).map(|_| make_pkt(0x66)).collect(),
+                )
+            })
+            .collect();
+        let mut sink_pkts: Vec<PacketMut> = Vec::with_capacity(total_pkts);
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        ALLOCATIONS.store(0, Ordering::Relaxed);
+        ALLOC_BYTES.store(0, Ordering::Relaxed);
+        let mut crypto_ns = 0.0f64;
+        for rx_round in &mut presealed_rx {
+            let gap_start = Instant::now();
+            while gap_start.elapsed().as_nanos() < 35_000 {
+                core::hint::spin_loop();
+            }
+            let t0 = Instant::now();
+            gw.send_batch(black_box(&mut tx_batches));
+            gw.recv_from_origin_into(None, false, black_box(rx_round.drain(..)), &mut rx_out);
+            crypto_ns += t0.elapsed().as_secs_f64() * 1e9;
+            for (_, pkts) in &mut tx_batches {
+                debug_assert_eq!(pkts.len(), per_peer);
+                for p in pkts {
+                    p.truncate_front(16);
+                    p.truncate(1280);
+                }
+            }
+            debug_assert_eq!(rx_out.to_local.len(), peers_n);
+            for pkts in rx_out.to_local.values_mut() {
+                sink_pkts.append(pkts);
+            }
+        }
+        let ns_per_op = crypto_ns / (total_pkts as f64);
+        let allocs = ALLOCATIONS.load(Ordering::Relaxed);
+        let bytes = ALLOC_BYTES.load(Ordering::Relaxed);
+        assert_eq!(sink_pkts.len(), total_pkts);
+        // Verify end-to-end outbound ciphertext authenticity on all 16 spokes outside the counter.
+        gw.send_batch(&mut tx_batches);
+        for ((pid, frames), spoke) in tx_batches.into_iter().zip(spokes.iter_mut()) {
+            let mut rx = spoke.recv(frames);
+            assert_eq!(rx.to_local.remove(&pid).map(|v| v.len()), Some(per_peer));
+        }
+        println!(
+            "BENCH_METRIC case=tunnel_multipeer16x4_1280 ns_per_op={ns_per_op:.2} ops={total_pkts} allocs={allocs} alloc_bytes={bytes} max_allocs=0"
+        );
+        if check_alloc {
+            assert_eq!(allocs, 0, "tunnel_multipeer16x4_1280 must remain zero-alloc");
+        }
+    }
 }
 
 fn main() {

@@ -2,6 +2,7 @@ use core::time::Duration;
 use std::{
     cmp::min,
     collections::{HashMap, VecDeque, vec_deque},
+    sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
 
@@ -9,9 +10,10 @@ use crate::scheduler::{Handle, Scheduler, TimeRange};
 use ts_keys::{NodeKeyPair, NodePublicKey};
 use ts_packet::PacketMut;
 use zerocopy::IntoBytes;
+use zeroize::Zeroize;
 
 mod load;
-use self::load::{HandshakeLoad, OriginPreDhBuckets, SessionBuckets, cookie_binding, refill_mt};
+use self::load::{HandshakeLoad, OriginPreDhBuckets, cookie_binding, refill_mt};
 use crate::{
     config::{PeerConfig, PeerId},
     handshake::{
@@ -20,7 +22,10 @@ use crate::{
     },
     macs::{CookieGenerator, MACReceiver, MACSender},
     messages::{HandshakeResponse, Message, SessionId},
-    session::{ReceiveSession, TransmitSession},
+    parallel_aead::{AEAD_FIXED_OVERHEAD_BYTES, CryptoPool, PARALLEL_AEAD_THRESHOLD},
+    session::{
+        PackedSlotState, ReceiveSession, TransmitSession, batch_effective_work, compact_sealed,
+    },
     time::{TAI64N, TAI64NClock},
 };
 
@@ -53,6 +58,18 @@ impl Queue {
         self.0.drain(..drop_queued);
         packets
             .into_iter()
+            .skip(drop_incoming)
+            .for_each(|packet| self.0.push_back(packet));
+    }
+
+    fn append_drain(&mut self, packets: &mut Vec<PacketMut>) {
+        let new_packets = min(packets.len(), MAX_QUEUED_PER_PEER);
+        let drop_incoming = packets.len() - new_packets;
+        let keep_queued = MAX_QUEUED_PER_PEER - new_packets;
+        let drop_queued = self.0.len().saturating_sub(keep_queued);
+        self.0.drain(..drop_queued);
+        packets
+            .drain(..)
             .skip(drop_incoming)
             .for_each(|packet| self.0.push_back(packet));
     }
@@ -232,7 +249,16 @@ impl SessionState {
     fn encrypt_or_queue(
         &mut self,
         endpoint: &mut EndpointState,
+        packets: Vec<PacketMut>,
+    ) -> Option<Vec<PacketMut>> {
+        self.encrypt_or_queue_at(endpoint, packets, Instant::now())
+    }
+
+    fn encrypt_or_queue_at(
+        &mut self,
+        endpoint: &mut EndpointState,
         mut packets: Vec<PacketMut>,
+        now: Instant,
     ) -> Option<Vec<PacketMut>> {
         match self {
             SessionState::None(queue) => {
@@ -240,7 +266,7 @@ impl SessionState {
                 None
             }
             SessionState::Active { send, .. } => {
-                if send.expired(Instant::now()) {
+                if send.expired(now) {
                     // The transmit session has expired. Due to the semantics of session rotation,
                     // if the transmit session has expired, both receive sessions have also expired,
                     // so this tears the whole session down. Route the teardown through
@@ -265,18 +291,24 @@ impl SessionState {
     }
 
     fn get_recv_at(&mut self, id: SessionId, now: Instant) -> Option<&mut ReceiveSession> {
+        let slot = self.active_recv_slot_at(id, now)?;
+        self.recv_mut(slot)
+    }
+
+    #[inline]
+    fn active_recv_slot_at(&self, id: SessionId, now: Instant) -> Option<ActiveRecvSlot> {
         match self {
             SessionState::None(_) => None,
             SessionState::Active {
                 recv, recv_prev, ..
             } => {
                 if recv.id() == id && !recv.expired(now) {
-                    Some(recv)
-                } else if let Some(recv_prev) = recv_prev.as_mut()
+                    Some(ActiveRecvSlot::Current)
+                } else if let Some(recv_prev) = recv_prev.as_ref()
                     && recv_prev.id() == id
                     && !recv_prev.expired(now)
                 {
-                    Some(recv_prev)
+                    Some(ActiveRecvSlot::Prev)
                 } else {
                     None
                 }
@@ -284,13 +316,37 @@ impl SessionState {
         }
     }
 
+    #[inline]
+    fn recv_ref(&self, slot: ActiveRecvSlot) -> Option<&ReceiveSession> {
+        match (self, slot) {
+            (SessionState::Active { recv, .. }, ActiveRecvSlot::Current) => Some(recv),
+            (SessionState::Active { recv_prev, .. }, ActiveRecvSlot::Prev) => recv_prev.as_deref(),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn recv_mut(&mut self, slot: ActiveRecvSlot) -> Option<&mut ReceiveSession> {
+        match (self, slot) {
+            (SessionState::Active { recv, .. }, ActiveRecvSlot::Current) => Some(recv),
+            (SessionState::Active { recv_prev, .. }, ActiveRecvSlot::Prev) => {
+                recv_prev.as_deref_mut()
+            }
+            _ => None,
+        }
+    }
+
     /// Report whether the transmit side of the session is stale and in need of key rotation.
     ///
     /// Returns true if no session exists.
     fn needs_rotation(&self) -> bool {
+        self.needs_rotation_at(Instant::now())
+    }
+
+    fn needs_rotation_at(&self, now: Instant) -> bool {
         match self {
             SessionState::None(_) => true,
-            SessionState::Active { send, .. } => send.stale(Instant::now()),
+            SessionState::Active { send, .. } => send.stale(now),
         }
     }
 }
@@ -664,7 +720,17 @@ impl Peer {
         packets: Vec<PacketMut>,
         out: &mut impl QueueToPeer,
     ) {
-        if let Some(packets) = self.session.encrypt_or_queue(endpoint, packets) {
+        self.send_at(endpoint, Instant::now(), packets, out);
+    }
+
+    fn send_at(
+        &mut self,
+        endpoint: &mut EndpointState,
+        now: Instant,
+        packets: Vec<PacketMut>,
+        out: &mut impl QueueToPeer,
+    ) {
+        if let Some(packets) = self.session.encrypt_or_queue_at(endpoint, packets, now) {
             tracing::trace!("enqueueing packets to peer");
             // Outgoing authenticated traffic resets the persistent-keepalive timer: we only need to
             // emit a persistent keepalive once the tunnel has gone silent for a full interval. It
@@ -684,7 +750,7 @@ impl Peer {
             return;
         }
 
-        if !self.session.needs_rotation() {
+        if !self.session.needs_rotation_at(now) {
             tracing::trace!("session does not need rotation");
             return;
         }
@@ -806,6 +872,40 @@ impl Peer {
         self.recv_transport_data_at(endpoint, session_id, packets, Instant::now(), out);
     }
 
+    fn finish_authenticated_transport_recv(
+        &mut self,
+        endpoint: &mut EndpointState,
+        packets: Vec<PacketMut>,
+        now: Instant,
+        out: &mut impl RecvSink,
+    ) {
+        // Any authenticated packet (data OR keepalive — both decrypt non-empty here, a
+        // keepalive's empty *payload* still arrives as a verified, header-stripped packet)
+        // proves the peer is reachable on this path, so cancel the "stopped hearing back"
+        // re-initiate timer (Go `timersAnyAuthenticatedPacketReceived`).
+        self.cancel_new_handshake();
+        // Distinguish *data* packets from keepalives: only a real data packet arms the
+        // reactive keepalive (`device/receive.go` skips `len==0` before `timersDataReceived`).
+        let data_received = packets.iter().any(|p| !p.as_ref().is_empty());
+
+        // CROSS-CRATE INVARIANT: a delivered buffer may carry trailing AEAD zero-padding;
+        // consumers bound the real packet by the inner IP header's total-length field.
+        for p in &packets {
+            out.note_authenticated_peer(self.id, p.direct_udp_src());
+        }
+        out.push_to_local_vec(self.id, packets);
+
+        if data_received {
+            self.schedule_keepalive(&mut endpoint.scheduler);
+        }
+
+        // Receive-triggered rekey (Go `keepKeyFreshReceiving`), gated on any authenticated
+        // packet when we initiated the keypair and no handshake is already in flight.
+        if !self.handshake.is_active() && self.session.keep_key_fresh_receiving(now) {
+            self.start_handshake(endpoint, out, false);
+        }
+    }
+
     fn recv_transport_data_at(
         &mut self,
         endpoint: &mut EndpointState,
@@ -820,48 +920,7 @@ impl Peer {
                 ts_packet::pool::recycle_packet_vec(packets);
                 return;
             }
-            if !packets.is_empty() {
-                // Any authenticated packet (data OR keepalive — both decrypt non-empty here, a
-                // keepalive's empty *payload* still arrives as a verified, header-stripped packet)
-                // proves the peer is reachable on this path, so cancel the "stopped hearing back"
-                // re-initiate timer (Go `timersAnyAuthenticatedPacketReceived`).
-                self.cancel_new_handshake();
-                // A keepalive decrypts to an empty payload but is still retained here (AEAD verified,
-                // header+tag stripped). Distinguish *data* packets from keepalives: only a real data
-                // packet arms the reactive keepalive, mirroring wireguard-go's `dataPacketReceived`
-                // gate (`device/receive.go` skips a `len==0` packet via `continue` before
-                // `timersDataReceived`, which is what arms `sendKeepalive`). Without this, a received
-                // keepalive would arm a keepalive in reply, and two peers settle into a perpetual
-                // ~1-packet-per-`KEEPALIVE_TIMEOUT` idle ping-pong that real WireGuard lets go silent.
-                let data_received = packets.iter().any(|p| !p.as_ref().is_empty());
-
-                // CROSS-CRATE INVARIANT: a delivered buffer may carry trailing AEAD zero-padding (the
-                // send side rounds each plaintext up to `PADDING_MULTIPLE` before sealing; the receiver
-                // does NOT trim it). A consumer of these `to_local` buffers MUST bound the real packet
-                // by the inner IP header's total-length field, never by `buf.len()` — reading the
-                // buffer length as the packet length would mis-parse padded fork-to-fork traffic.
-                // Today's consumers honor this (smoltcp reads the IP total-length; the fallback-TCP /
-                // src-addr paths use fixed header offsets), so the trailing pad is inert.
-                for p in &packets {
-                    out.note_authenticated_peer(self.id, p.direct_udp_src());
-                }
-                out.push_to_local_vec(self.id, packets);
-
-                if data_received {
-                    self.schedule_keepalive(&mut endpoint.scheduler);
-                }
-
-                // Receive-triggered rekey (Go `keepKeyFreshReceiving`): a packet authenticated on
-                // this keypair — a keepalive counts, since it proves the peer is live on this keypair
-                // — so this is gated on any authenticated packet, NOT on `data_received`. If we
-                // initiated the session and it is past the receive rekey threshold, enqueue a fresh
-                // handshake (unless one is already in flight) so the keys refresh before they
-                // hard-expire at REJECT_AFTER_TIME, keeping a mostly-inbound, send-idle session alive.
-                if !self.handshake.is_active() && self.session.keep_key_fresh_receiving(now) {
-                    // Receive-triggered rekey is a fresh handshake (resets the give-up counter).
-                    self.start_handshake(endpoint, out, false);
-                }
-            }
+            self.finish_authenticated_transport_recv(endpoint, packets, now, out);
             return;
         }
 
@@ -1224,6 +1283,39 @@ impl Peer {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SendBatchJob {
+    peer_id: PeerId,
+    batch_idx: usize,
+    start_nonce: u64,
+    count: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveRecvSlot {
+    Current,
+    Prev,
+}
+
+#[derive(Clone, Copy)]
+enum RecvBucketPlan {
+    Skip,
+    NeedsConfirm {
+        target_peer_id: PeerId,
+    },
+    Active {
+        target_peer_id: PeerId,
+        slot: ActiveRecvSlot,
+        state_offset: usize,
+        pkt_count: usize,
+    },
+}
+
+const INLINE_PARALLEL_ITEMS: usize = 256;
+const MAX_RETAINED_BATCH_JOBS: usize = 256;
+const MAX_RETAINED_SESSION_BUCKETS: usize = 128;
+const MAX_RETAINED_RECV_STATES: usize = 1024;
+
 /// A WireGuard endpoint capable of communicating with multiple remote peers.
 pub struct Endpoint {
     state: EndpointState,
@@ -1266,6 +1358,14 @@ struct EndpointState {
     ids: IdMap,
     timestamps: TAI64NClock,
     scheduler: Scheduler<Event>,
+    send_jobs: Vec<SendBatchJob>,
+    recv_session_buckets: Vec<(SessionId, Vec<PacketMut>)>,
+    recv_bucket_plans: Vec<RecvBucketPlan>,
+    recv_slot_states: Vec<PackedSlotState>,
+    #[cfg(test)]
+    multi_peer_parallel_sends: usize,
+    #[cfg(test)]
+    multi_session_parallel_recvs: usize,
 }
 
 impl EndpointState {
@@ -1395,6 +1495,14 @@ impl Endpoint {
                 ids: Default::default(),
                 timestamps: Default::default(),
                 scheduler: Default::default(),
+                send_jobs: Vec::new(),
+                recv_session_buckets: Vec::new(),
+                recv_bucket_plans: Vec::new(),
+                recv_slot_states: Vec::new(),
+                #[cfg(test)]
+                multi_peer_parallel_sends: 0,
+                #[cfg(test)]
+                multi_session_parallel_recvs: 0,
             },
             peers: HashMap::new(),
         }
@@ -1583,23 +1691,279 @@ impl Endpoint {
         &mut self,
         packets: impl IntoIterator<Item = (PeerId, Vec<PacketMut>)>,
     ) -> SendResult {
+        self.send_at_inner(Instant::now(), packets)
+    }
+
+    fn send_at_inner(
+        &mut self,
+        now: Instant,
+        packets: impl IntoIterator<Item = (PeerId, Vec<PacketMut>)>,
+    ) -> SendResult {
+        let mut batches: Vec<(PeerId, Vec<PacketMut>)> = packets.into_iter().collect();
+        if batches.len() <= 1 {
+            let mut ret = SendResult::default();
+            if let Some((peer_id, pkts)) = batches.pop() {
+                if let Some(peer) = self.peers.get_mut(&peer_id) {
+                    peer.send_at(&mut self.state, now, pkts, &mut ret);
+                } else {
+                    tracing::warn!(?peer_id, "no peer stored for id");
+                    ts_packet::pool::recycle_packet_vec(pkts);
+                }
+            }
+            return ret;
+        }
+        self.send_batch_at(now, &mut batches);
         let mut ret = SendResult::default();
-        for (peer_id, packets) in packets {
-            let Some(peer) = self.peers.get_mut(&peer_id) else {
-                tracing::warn!(?peer_id, "no peer stored for id");
-                ts_packet::pool::recycle_packet_vec(packets);
-                continue;
-            };
-
-            tracing::debug!(
-                ?peer_id,
-                n_packets = packets.len(),
-                "processing send packets"
-            );
-
-            peer.send(&mut self.state, packets, &mut ret);
+        for (peer_id, pkts) in batches {
+            if pkts.is_empty() {
+                ts_packet::pool::recycle_packet_vec(pkts);
+            } else {
+                insert_or_append_peer_vec(&mut ret.to_peers, peer_id, pkts);
+            }
         }
         ret
+    }
+
+    /// Zero-`HashMap` multi-peer outbound path: encrypts each `(PeerId, Vec<PacketMut>)` batch in
+    /// place (replacing queued/expired plaintexts with any emitted `HandshakeInitiation`),
+    /// flattening multi-peer AEAD sealing across [`CryptoPool`] in a single parallel pass when
+    /// total work across `>= 2` active peers meets [`PARALLEL_AEAD_THRESHOLD`].
+    pub fn send_batch(&mut self, batches: &mut [(PeerId, Vec<PacketMut>)]) {
+        self.send_batch_at(Instant::now(), batches);
+    }
+
+    fn send_batch_at(&mut self, now: Instant, batches: &mut [(PeerId, Vec<PacketMut>)]) {
+        if batches.is_empty() {
+            return;
+        }
+        if batches.len() == 1 {
+            let (peer_id, ref mut pkts) = batches[0];
+            if let Some(peer) = self.peers.get_mut(&peer_id) {
+                let input = core::mem::take(pkts);
+                let mut out = PeerVecOut {
+                    target: peer_id,
+                    packets: pkts,
+                };
+                peer.send_at(&mut self.state, now, input, &mut out);
+            } else {
+                tracing::warn!(?peer_id, "no peer stored for id");
+                ts_packet::pool::recycle_batch(pkts.drain(..));
+            }
+            return;
+        }
+
+        // Preserve strict sequential rotation/expiry semantics if the caller supplied duplicate
+        // `PeerId` entries in the same slice.
+        let has_dup_peers = batches
+            .iter()
+            .enumerate()
+            .any(|(i, (pid, _))| batches[..i].iter().any(|(prev, _)| prev == pid));
+        if has_dup_peers {
+            for (peer_id, pkts) in batches.iter_mut() {
+                if let Some(peer) = self.peers.get_mut(peer_id) {
+                    let input = core::mem::take(pkts);
+                    let mut out = PeerVecOut {
+                        target: *peer_id,
+                        packets: pkts,
+                    };
+                    peer.send_at(&mut self.state, now, input, &mut out);
+                } else {
+                    tracing::warn!(?peer_id, "no peer stored for id");
+                    ts_packet::pool::recycle_batch(pkts.drain(..));
+                }
+            }
+            return;
+        }
+
+        let mut send_jobs = core::mem::take(&mut self.state.send_jobs);
+        send_jobs.clear();
+        let mut total_pkts = 0usize;
+        let mut total_work = 0usize;
+
+        // Phase 1 (sequential): validate peers, handle queued/expired sessions, and reserve
+        // monotonic per-peer nonces for active sessions.
+        for (batch_idx, (peer_id, pkts)) in batches.iter_mut().enumerate() {
+            let Some(peer) = self.peers.get_mut(peer_id) else {
+                tracing::warn!(?peer_id, "no peer stored for id");
+                ts_packet::pool::recycle_batch(pkts.drain(..));
+                continue;
+            };
+            tracing::debug!(
+                ?peer_id,
+                n_packets = pkts.len(),
+                "processing send_batch packets"
+            );
+
+            match &mut peer.session {
+                SessionState::None(queue) => {
+                    queue.append_drain(pkts);
+                    if !peer.handshake.is_active() && peer.session.needs_rotation_at(now) {
+                        let mut out = PeerVecOut {
+                            target: *peer_id,
+                            packets: pkts,
+                        };
+                        peer.start_handshake(&mut self.state, &mut out, false);
+                    }
+                }
+                SessionState::Active { send, .. } => {
+                    if send.expired(now) {
+                        peer.session.deactivate(&mut self.state);
+                        let mut queue = Queue::default();
+                        queue.append_drain(pkts);
+                        peer.session = SessionState::None(queue);
+                        if !peer.handshake.is_active() && peer.session.needs_rotation_at(now) {
+                            let mut out = PeerVecOut {
+                                target: *peer_id,
+                                packets: pkts,
+                            };
+                            peer.start_handshake(&mut self.state, &mut out, false);
+                        }
+                        continue;
+                    }
+                    let (start_nonce, count) = send.reserve_nonces(pkts.len());
+                    if count < pkts.len() {
+                        for p in &mut pkts[count..] {
+                            p.as_mut().zeroize();
+                            p.truncate(0);
+                        }
+                        pkts.truncate(count);
+                    }
+                    total_pkts = total_pkts.saturating_add(count);
+                    total_work = total_work.saturating_add(batch_effective_work(&pkts[..count]));
+                    send_jobs.push(SendBatchJob {
+                        peer_id: *peer_id,
+                        batch_idx,
+                        start_nonce,
+                        count,
+                    });
+                }
+            }
+        }
+
+        // Phase 2 (parallel across CryptoPool when >= 2 active peers meet batch thresholds).
+        let mut parallel_ran = false;
+        let mut any_err = false;
+        if send_jobs.len() >= 2
+            && total_pkts >= PARALLEL_AEAD_THRESHOLD
+            && let Some(pool) = CryptoPool::get()
+            && pool.should_parallelize(total_pkts, total_work)
+        {
+            parallel_ran = true;
+            #[cfg(test)]
+            {
+                self.state.multi_peer_parallel_sends += 1;
+            }
+            let err_flag = AtomicBool::new(false);
+            if total_pkts <= INLINE_PARALLEL_ITEMS {
+                let mut inline_items: [Option<(&TransmitSession, u64, &mut PacketMut)>;
+                    INLINE_PARALLEL_ITEMS] = [const { None }; INLINE_PARALLEL_ITEMS];
+                let mut item_count = 0usize;
+                let mut job_cursor = 0usize;
+                for (batch_idx, (peer_id, pkts)) in batches.iter_mut().enumerate() {
+                    if job_cursor >= send_jobs.len() || send_jobs[job_cursor].batch_idx != batch_idx
+                    {
+                        continue;
+                    }
+                    let job = send_jobs[job_cursor];
+                    job_cursor += 1;
+                    let Some(peer) = self.peers.get(peer_id) else {
+                        continue;
+                    };
+                    let SessionState::Active { send, .. } = &peer.session else {
+                        continue;
+                    };
+                    let (active_pkts, _) = pkts.split_at_mut(job.count);
+                    for (offset, pkt) in active_pkts.iter_mut().enumerate() {
+                        inline_items[item_count] =
+                            Some((send, job.start_nonce + offset as u64, pkt));
+                        item_count += 1;
+                    }
+                }
+                pool.for_each_mut_with_work(
+                    &mut inline_items[..item_count],
+                    total_work,
+                    |_, slot| {
+                        if let Some((send, counter, pkt)) = slot.as_mut()
+                            && !send.seal_at(*counter, pkt)
+                        {
+                            err_flag.store(true, Ordering::Relaxed);
+                        }
+                    },
+                );
+            } else {
+                let mut heap_items: Vec<(&TransmitSession, u64, &mut PacketMut)> =
+                    Vec::with_capacity(total_pkts);
+                let mut job_cursor = 0usize;
+                for (batch_idx, (peer_id, pkts)) in batches.iter_mut().enumerate() {
+                    if job_cursor >= send_jobs.len() || send_jobs[job_cursor].batch_idx != batch_idx
+                    {
+                        continue;
+                    }
+                    let job = send_jobs[job_cursor];
+                    job_cursor += 1;
+                    let Some(peer) = self.peers.get(peer_id) else {
+                        continue;
+                    };
+                    let SessionState::Active { send, .. } = &peer.session else {
+                        continue;
+                    };
+                    let (active_pkts, _) = pkts.split_at_mut(job.count);
+                    for (offset, pkt) in active_pkts.iter_mut().enumerate() {
+                        heap_items.push((send, job.start_nonce + offset as u64, pkt));
+                    }
+                }
+                pool.for_each_mut_with_work(&mut heap_items, total_work, |_, (send, counter, pkt)| {
+                    if !send.seal_at(*counter, pkt) {
+                        err_flag.store(true, Ordering::Relaxed);
+                    }
+                });
+            }
+            any_err = err_flag.load(Ordering::Relaxed);
+        }
+
+        if !parallel_ran {
+            for &job in &send_jobs {
+                let Some(peer) = self.peers.get(&job.peer_id) else {
+                    continue;
+                };
+                let SessionState::Active { send, .. } = &peer.session else {
+                    continue;
+                };
+                let pkts = &mut batches[job.batch_idx].1;
+                let sealed = send.seal_reserved_slice(job.start_nonce, &mut pkts[..job.count]);
+                pkts.truncate(sealed);
+            }
+        }
+
+        // Phase 3 (sequential): compact any AEAD failure, update timers, and initiate rotation
+        // handshakes for sessions that crossed time/volume stale thresholds.
+        for &job in &send_jobs {
+            let pkts = &mut batches[job.batch_idx].1;
+            if parallel_ran && any_err {
+                let sealed = compact_sealed(&mut pkts[..job.count]);
+                pkts.truncate(sealed);
+            }
+            let Some(peer) = self.peers.get_mut(&job.peer_id) else {
+                continue;
+            };
+            if !pkts.is_empty() {
+                peer.cancel_keepalive();
+                peer.arm_persistent_keepalive(&mut self.state.scheduler);
+                peer.arm_new_handshake(&mut self.state.scheduler);
+            }
+            if !peer.handshake.is_active() && peer.session.needs_rotation_at(now) {
+                let mut out = PeerVecOut {
+                    target: job.peer_id,
+                    packets: pkts,
+                };
+                peer.start_handshake(&mut self.state, &mut out, false);
+            }
+        }
+
+        send_jobs.clear();
+        if send_jobs.capacity() <= MAX_RETAINED_BATCH_JOBS {
+            self.state.send_jobs = send_jobs;
+        }
     }
 
     /// Zero-`HashMap` fast path for sending a single-peer packet batch in place.
@@ -1793,19 +2157,42 @@ impl Endpoint {
         packets: impl IntoIterator<Item = PacketMut>,
     ) -> RecvResult {
         let mut ret = RecvResult::default();
+        self.recv_from_origin_into(from, authenticated_origin, packets, &mut ret);
+        ret
+    }
+
+    /// Allocation-reusing variant of [`Endpoint::recv_from_origin`] writing into `ret`.
+    pub fn recv_from_origin_into(
+        &mut self,
+        from: Option<PeerId>,
+        authenticated_origin: bool,
+        packets: impl IntoIterator<Item = PacketMut>,
+        ret: &mut RecvResult,
+    ) {
         let mut handshakes: Vec<PacketMut> = Vec::new();
-        let mut packets_by_session = SessionBuckets::Empty;
+        let mut session_buckets = core::mem::take(&mut self.state.recv_session_buckets);
+        session_buckets.clear();
 
         for packet in packets {
             match Message::try_from(packet.as_ref()) {
                 Ok(Message::HandshakeInitiation(_)) => handshakes.push(packet),
                 Ok(message) => {
                     if let Some(session_id) = message.receiver_id() {
-                        packets_by_session.push(session_id, packet);
+                        if let Some((_, bucket)) = session_buckets
+                            .iter_mut()
+                            .find(|(sid, _)| *sid == session_id)
+                        {
+                            bucket.push(packet);
+                        } else {
+                            let mut v = ts_packet::pool::acquire_packet_vec(16);
+                            v.push(packet);
+                            session_buckets.push((session_id, v));
+                        }
                     }
                 }
                 Err(()) => {
                     tracing::debug!(len = packet.len(), "dropping malformed wireguard message");
+                    ts_packet::pool::recycle_packet(packet);
                 }
             }
         }
@@ -1846,29 +2233,15 @@ impl Endpoint {
                 MAX_HANDSHAKES_PER_RECV_BATCH,
                 &mut cookie_replies_sent,
                 MAX_COOKIE_REPLIES_PER_RECV_BATCH,
-                &mut ret,
+                ret,
             );
         }
 
-        match packets_by_session {
-            SessionBuckets::Empty => {}
-            SessionBuckets::Single(session_id, packets) => {
-                tracing::trace!(n = 1, "processing packets");
-                self.dispatch_session_packets(
-                    session_id,
-                    from,
-                    authenticated_origin,
-                    &mut handshakes_processed,
-                    MAX_HANDSHAKES_PER_RECV_BATCH,
-                    &mut cookie_replies_sent,
-                    MAX_COOKIE_REPLIES_PER_RECV_BATCH,
-                    packets,
-                    &mut ret,
-                );
-            }
-            SessionBuckets::Many(list) => {
-                tracing::trace!(n = list.len(), "processing packets");
-                for (session_id, packets) in list {
+        match session_buckets.len() {
+            0 => {}
+            1 => {
+                if let Some((session_id, pkts)) = session_buckets.pop() {
+                    tracing::trace!(n = 1, "processing packets");
                     self.dispatch_session_packets(
                         session_id,
                         from,
@@ -1877,14 +2250,397 @@ impl Endpoint {
                         MAX_HANDSHAKES_PER_RECV_BATCH,
                         &mut cookie_replies_sent,
                         MAX_COOKIE_REPLIES_PER_RECV_BATCH,
-                        packets,
-                        &mut ret,
+                        pkts,
+                        ret,
                     );
+                }
+            }
+            n => {
+                tracing::trace!(n, "processing multi-session packets");
+                self.dispatch_multi_session_packets(
+                    &mut session_buckets,
+                    from,
+                    authenticated_origin,
+                    &mut handshakes_processed,
+                    MAX_HANDSHAKES_PER_RECV_BATCH,
+                    &mut cookie_replies_sent,
+                    MAX_COOKIE_REPLIES_PER_RECV_BATCH,
+                    ret,
+                );
+            }
+        }
+
+        for (_, vec) in session_buckets.drain(..) {
+            ts_packet::pool::recycle_packet_vec(vec);
+        }
+        if session_buckets.capacity() <= MAX_RETAINED_SESSION_BUCKETS {
+            self.state.recv_session_buckets = session_buckets;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_multi_session_packets(
+        &mut self,
+        buckets: &mut [(SessionId, Vec<PacketMut>)],
+        from: Option<PeerId>,
+        authenticated_origin: bool,
+        handshakes_processed: &mut usize,
+        max_handshakes: usize,
+        cookie_replies_sent: &mut usize,
+        max_cookie_replies: usize,
+        out: &mut RecvResult,
+    ) {
+        let now = Instant::now();
+        let mut plans = core::mem::take(&mut self.state.recv_bucket_plans);
+        plans.clear();
+        let mut slot_states = core::mem::take(&mut self.state.recv_slot_states);
+        slot_states.clear();
+
+        let mut active_sessions = 0usize;
+        let mut candidate_pkts = 0usize;
+        let mut candidate_work = 0usize;
+
+        // Phase A (sequential): origin/control filtering, handshake-response handling, and
+        // read-only ReplayWindow precheck across all active sessions.
+        for (session_id, packets) in buckets.iter_mut() {
+            let Some(&target_peer_id) = self.state.ids.get_by_session_id(session_id) else {
+                tracing::debug!(?session_id, "session not found");
+                ts_packet::pool::recycle_batch(packets.drain(..));
+                plans.push(RecvBucketPlan::Skip);
+                continue;
+            };
+            if !self.peers.contains_key(&target_peer_id) {
+                tracing::warn!(?target_peer_id, "no peer found");
+                ts_packet::pool::recycle_batch(packets.drain(..));
+                plans.push(RecvBucketPlan::Skip);
+                continue;
+            };
+
+            let pre_len = packets.len();
+            let mut resp_packets: Vec<PacketMut> = Vec::new();
+            let mut write = 0usize;
+            for read in 0..packets.len() {
+                let keep = match Message::try_from(packets[read].as_ref()) {
+                    Err(()) => {
+                        tracing::trace!("dropping invalid packet");
+                        false
+                    }
+                    Ok(Message::TransportDataHeader(_)) => {
+                        if authenticated_origin
+                            && from.is_some_and(|origin_id| origin_id != target_peer_id)
+                        {
+                            tracing::trace!(
+                                ?from,
+                                ?target_peer_id,
+                                "dropping cross-peer authenticated transport data"
+                            );
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    Ok(Message::HandshakeResponse(_)) => {
+                        resp_packets.push(packets[read].clone());
+                        false
+                    }
+                    Ok(Message::CookieReply(resp)) => {
+                        if from.is_some_and(|origin_id| origin_id != target_peer_id) {
+                            tracing::trace!(
+                                ?from,
+                                ?target_peer_id,
+                                "dropping cross-peer cookie reply"
+                            );
+                        } else if let Some(peer) = self.peers.get_mut(&target_peer_id) {
+                            if let Some(handshake_mac1) =
+                                peer.handshake.mac1_for_cookie_reply(resp.receiver_id)
+                            {
+                                peer.cookie_sender.receive_cookie(resp, handshake_mac1);
+                            } else {
+                                tracing::trace!(
+                                    "dropping cookie reply with no matching in-flight handshake mac1"
+                                );
+                            }
+                        }
+                        false
+                    }
+                    Ok(Message::HandshakeInitiation(_)) => {
+                        debug_assert!(
+                            false,
+                            "handshake initiations should have been filtered out prior to calling recv"
+                        );
+                        tracing::warn!("unexpected handshake init in recv");
+                        false
+                    }
+                };
+                if keep {
+                    if write != read {
+                        packets.swap(write, read);
+                    }
+                    write += 1;
+                }
+            }
+            if write < packets.len() {
+                ts_packet::pool::recycle_batch(packets.drain(write..));
+            }
+            for pkt in resp_packets {
+                let direct_udp_src = pkt.direct_udp_src();
+                let Ok(Message::HandshakeResponse(resp)) = Message::try_from(pkt.as_ref()) else {
+                    continue;
+                };
+                self.process_handshake_response(
+                    target_peer_id,
+                    from,
+                    authenticated_origin,
+                    direct_udp_src,
+                    handshakes_processed,
+                    max_handshakes,
+                    cookie_replies_sent,
+                    max_cookie_replies,
+                    resp,
+                    out,
+                );
+            }
+            let post_len = packets.len();
+            if post_len != pre_len {
+                tracing::trace!(n_dropped = pre_len - post_len, "dropped packets");
+            }
+            if packets.is_empty() {
+                plans.push(RecvBucketPlan::Skip);
+                continue;
+            }
+
+            let Some(peer) = self.peers.get(&target_peer_id) else {
+                ts_packet::pool::recycle_batch(packets.drain(..));
+                plans.push(RecvBucketPlan::Skip);
+                continue;
+            };
+            let Some(slot) = peer.session.active_recv_slot_at(*session_id, now) else {
+                plans.push(RecvBucketPlan::NeedsConfirm { target_peer_id });
+                continue;
+            };
+            let Some(recv_sess) = peer.session.recv_ref(slot) else {
+                plans.push(RecvBucketPlan::Skip);
+                continue;
+            };
+
+            let state_offset = slot_states.len();
+            let pkt_count = packets.len();
+            active_sessions += 1;
+            for pkt in packets.iter_mut() {
+                let st = recv_sess.precheck_slot(pkt);
+                if st.is_candidate() {
+                    candidate_pkts += 1;
+                    candidate_work = candidate_work
+                        .saturating_add(AEAD_FIXED_OVERHEAD_BYTES.saturating_add(pkt.len()));
+                }
+                slot_states.push(st);
+            }
+            plans.push(RecvBucketPlan::Active {
+                target_peer_id,
+                slot,
+                state_offset,
+                pkt_count,
+            });
+        }
+
+        // Phase B (parallel): stateless AEAD open across all active sessions in one CryptoPool pass.
+        if active_sessions >= 2
+            && candidate_pkts >= PARALLEL_AEAD_THRESHOLD
+            && let Some(pool) = CryptoPool::get()
+            && pool.should_parallelize(candidate_pkts, candidate_work)
+        {
+            #[cfg(test)]
+            {
+                self.state.multi_session_parallel_recvs += 1;
+            }
+            if candidate_pkts <= INLINE_PARALLEL_ITEMS {
+                let mut inline_items: [Option<(
+                    &ReceiveSession,
+                    &mut PackedSlotState,
+                    &mut PacketMut,
+                )>; INLINE_PARALLEL_ITEMS] = [const { None }; INLINE_PARALLEL_ITEMS];
+                let mut item_count = 0usize;
+                let mut rem_states = slot_states.as_mut_slice();
+                for ((_, packets), plan) in buckets.iter_mut().zip(plans.iter()) {
+                    let RecvBucketPlan::Active {
+                        target_peer_id,
+                        slot,
+                        pkt_count,
+                        ..
+                    } = *plan
+                    else {
+                        continue;
+                    };
+                    let (bucket_states, next_states) = rem_states.split_at_mut(pkt_count);
+                    rem_states = next_states;
+                    let Some(recv_sess) = self
+                        .peers
+                        .get(&target_peer_id)
+                        .and_then(|p| p.session.recv_ref(slot))
+                    else {
+                        continue;
+                    };
+                    for (pkt, st) in packets.iter_mut().zip(bucket_states.iter_mut()) {
+                        if st.is_candidate() {
+                            inline_items[item_count] = Some((recv_sess, st, pkt));
+                            item_count += 1;
+                        }
+                    }
+                }
+                pool.for_each_mut_with_work(
+                    &mut inline_items[..item_count],
+                    candidate_work,
+                    |_, item| {
+                        if let Some((recv_sess, st, pkt)) = item.as_mut() {
+                            recv_sess.open_slot(st, pkt);
+                        }
+                    },
+                );
+            } else {
+                let mut heap_items: Vec<(&ReceiveSession, &mut PackedSlotState, &mut PacketMut)> =
+                    Vec::with_capacity(candidate_pkts);
+                let mut rem_states = slot_states.as_mut_slice();
+                for ((_, packets), plan) in buckets.iter_mut().zip(plans.iter()) {
+                    let RecvBucketPlan::Active {
+                        target_peer_id,
+                        slot,
+                        pkt_count,
+                        ..
+                    } = *plan
+                    else {
+                        continue;
+                    };
+                    let (bucket_states, next_states) = rem_states.split_at_mut(pkt_count);
+                    rem_states = next_states;
+                    let Some(recv_sess) = self
+                        .peers
+                        .get(&target_peer_id)
+                        .and_then(|p| p.session.recv_ref(slot))
+                    else {
+                        continue;
+                    };
+                    for (pkt, st) in packets.iter_mut().zip(bucket_states.iter_mut()) {
+                        if st.is_candidate() {
+                            heap_items.push((recv_sess, st, pkt));
+                        }
+                    }
+                }
+                pool.for_each_mut_with_work(
+                    &mut heap_items,
+                    candidate_work,
+                    |_, (recv_sess, st, pkt)| {
+                        recv_sess.open_slot(st, pkt);
+                    },
+                );
+            }
+        } else if candidate_pkts > 0 {
+            let mut rem_states = slot_states.as_mut_slice();
+            for ((_, packets), plan) in buckets.iter_mut().zip(plans.iter()) {
+                let RecvBucketPlan::Active {
+                    target_peer_id,
+                    slot,
+                    pkt_count,
+                    ..
+                } = *plan
+                else {
+                    continue;
+                };
+                let (bucket_states, next_states) = rem_states.split_at_mut(pkt_count);
+                rem_states = next_states;
+                let Some(recv_sess) = self
+                    .peers
+                    .get(&target_peer_id)
+                    .and_then(|p| p.session.recv_ref(slot))
+                else {
+                    continue;
+                };
+                if pkt_count >= PARALLEL_AEAD_THRESHOLD
+                    && let Some(pool) = CryptoPool::get()
+                {
+                    let work = batch_effective_work(packets);
+                    if pool.should_parallelize(pkt_count, work) {
+                        pool.for_each_zip_mut_bytes(
+                            packets,
+                            bucket_states,
+                            work,
+                            |_, pkt, st| {
+                                recv_sess.open_slot(st, pkt);
+                            },
+                        );
+                        continue;
+                    }
+                }
+                for (pkt, st) in packets.iter_mut().zip(bucket_states.iter_mut()) {
+                    recv_sess.open_slot(st, pkt);
                 }
             }
         }
 
-        ret
+        // Phase C (sequential): commit ReplayWindow in wire order (rejecting intra-batch duplicate
+        // nonces), compact plaintexts, update timers, and deliver per peer.
+        for ((session_id, packets), plan) in buckets.iter_mut().zip(plans.iter()) {
+            match *plan {
+                RecvBucketPlan::Skip => {}
+                RecvBucketPlan::NeedsConfirm { target_peer_id } => {
+                    if let Some(peer) = self.peers.get_mut(&target_peer_id) {
+                        let confirm_pkts = core::mem::take(packets);
+                        peer.recv_transport_data_at(
+                            &mut self.state,
+                            *session_id,
+                            confirm_pkts,
+                            now,
+                            out,
+                        );
+                    } else {
+                        ts_packet::pool::recycle_batch(packets.drain(..));
+                    }
+                }
+                RecvBucketPlan::Active {
+                    target_peer_id,
+                    slot,
+                    state_offset,
+                    pkt_count,
+                } => {
+                    let bucket_states = &slot_states[state_offset..state_offset + pkt_count];
+                    let Some(peer) = self.peers.get_mut(&target_peer_id) else {
+                        ts_packet::pool::recycle_batch(packets.drain(..));
+                        continue;
+                    };
+                    let mut write = 0usize;
+                    if let Some(recv_sess) = peer.session.recv_mut(slot) {
+                        for (read, &st) in bucket_states.iter().enumerate() {
+                            if recv_sess.accept_opened(st) {
+                                if write != read {
+                                    packets.swap(write, read);
+                                }
+                                write += 1;
+                            }
+                        }
+                    }
+                    if write < packets.len() {
+                        ts_packet::pool::recycle_batch(packets.drain(write..));
+                    }
+                    if !packets.is_empty() {
+                        let accepted = core::mem::take(packets);
+                        peer.finish_authenticated_transport_recv(
+                            &mut self.state,
+                            accepted,
+                            now,
+                            out,
+                        );
+                    }
+                }
+            }
+        }
+
+        plans.clear();
+        if plans.capacity() <= MAX_RETAINED_BATCH_JOBS {
+            self.state.recv_bucket_plans = plans;
+        }
+        slot_states.clear();
+        if slot_states.capacity() <= MAX_RETAINED_RECV_STATES {
+            self.state.recv_slot_states = slot_states;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2491,6 +3247,25 @@ impl Endpoint {
     fn session_id_count(&self) -> usize {
         self.state.ids.sessions.len()
     }
+
+    #[cfg(test)]
+    pub(crate) fn multi_peer_parallel_send_count(&self) -> usize {
+        self.state.multi_peer_parallel_sends
+    }
+
+    #[cfg(test)]
+    pub(crate) fn multi_session_parallel_recv_count(&self) -> usize {
+        self.state.multi_session_parallel_recvs
+    }
+
+    #[cfg(test)]
+    pub(crate) fn send_at(
+        &mut self,
+        now: Instant,
+        packets: impl IntoIterator<Item = (PeerId, Vec<PacketMut>)>,
+    ) -> SendResult {
+        self.send_at_inner(now, packets)
+    }
 }
 
 fn insert_or_append_peer_vec(
@@ -2529,6 +3304,32 @@ trait QueueToPeer {
 struct SinglePeerOut {
     target: PeerId,
     packets: Vec<PacketMut>,
+}
+
+struct PeerVecOut<'a> {
+    target: PeerId,
+    packets: &'a mut Vec<PacketMut>,
+}
+
+impl QueueToPeer for PeerVecOut<'_> {
+    fn queue_to_peer(&mut self, peer: PeerId) -> &mut Vec<PacketMut> {
+        debug_assert_eq!(peer, self.target);
+        self.packets
+    }
+
+    fn push_to_peer_vec(&mut self, peer: PeerId, mut packets: Vec<PacketMut>) {
+        debug_assert_eq!(peer, self.target);
+        if packets.is_empty() {
+            ts_packet::pool::recycle_packet_vec(packets);
+            return;
+        }
+        if self.packets.is_empty() {
+            *self.packets = packets;
+        } else {
+            self.packets.append(&mut packets);
+            ts_packet::pool::recycle_packet_vec(packets);
+        }
+    }
 }
 
 impl QueueToPeer for SinglePeerOut {

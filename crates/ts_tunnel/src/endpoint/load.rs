@@ -1,9 +1,7 @@
 use core::time::Duration;
 use std::time::Instant;
 
-use ts_packet::PacketMut;
-
-use crate::{config::PeerId, messages::SessionId};
+use crate::config::PeerId;
 
 /// How many handshake initiations must arrive inside [`UNDER_LOAD_WINDOW`] before the endpoint
 /// treats itself as under load and starts demanding cookies.
@@ -225,48 +223,6 @@ impl OriginPreDhBuckets {
             true
         } else {
             false
-        }
-    }
-}
-
-/// Fast-path single-session packet accumulator preserving wire order across rekeys (`[L-06]`).
-pub(super) enum SessionBuckets {
-    Empty,
-    Single(SessionId, Vec<PacketMut>),
-    Many(Vec<(SessionId, Vec<PacketMut>)>),
-}
-
-impl SessionBuckets {
-    pub(super) fn push(&mut self, id: SessionId, packet: PacketMut) {
-        match self {
-            Self::Empty => {
-                let mut v = ts_packet::pool::acquire_packet_vec(16);
-                v.push(packet);
-                *self = Self::Single(id, v);
-            }
-            Self::Single(existing, v) if *existing == id => {
-                v.push(packet);
-            }
-            Self::Single(_, _) => {
-                let Self::Single(existing, v) = std::mem::replace(self, Self::Empty) else {
-                    unreachable!()
-                };
-                let mut list = Vec::with_capacity(4);
-                list.push((existing, v));
-                let mut next = ts_packet::pool::acquire_packet_vec(8);
-                next.push(packet);
-                list.push((id, next));
-                *self = Self::Many(list);
-            }
-            Self::Many(list) => {
-                if let Some((_, bucket)) = list.iter_mut().find(|(sid, _)| *sid == id) {
-                    bucket.push(packet);
-                } else {
-                    let mut next = ts_packet::pool::acquire_packet_vec(8);
-                    next.push(packet);
-                    list.push((id, next));
-                }
-            }
         }
     }
 }

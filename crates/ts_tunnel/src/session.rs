@@ -236,7 +236,7 @@ fn seal_one(
 }
 
 #[inline]
-fn batch_effective_work(packets: &[PacketMut]) -> usize {
+pub(crate) fn batch_effective_work(packets: &[PacketMut]) -> usize {
     let mut sum = packets.len().saturating_mul(AEAD_FIXED_OVERHEAD_BYTES);
     for pkt in packets {
         sum = sum.saturating_add(pkt.len());
@@ -244,7 +244,7 @@ fn batch_effective_work(packets: &[PacketMut]) -> usize {
     sum
 }
 
-fn compact_sealed(packets: &mut [PacketMut]) -> usize {
+pub(crate) fn compact_sealed(packets: &mut [PacketMut]) -> usize {
     let mut write = 0;
     for read in 0..packets.len() {
         if !packets[read].is_empty() {
@@ -275,44 +275,67 @@ impl TransmitSession {
         }
     }
 
-    /// Encrypt a contiguous slice of packets in place, using the multi-core AEAD pool when the
-    /// batch meets [`PARALLEL_AEAD_THRESHOLD`].
-    ///
-    /// Returns the number of packets sealed (equals `packets.len()` unless the u64 nonce generator
-    /// hit its clamp ceiling).
-    pub fn encrypt_slice(&self, packets: &mut [PacketMut]) -> usize {
-        let nonces = self.nonce.batch(packets.len());
-        let count = (nonces.end - nonces.cur) as usize;
-        let start = nonces.cur;
+    /// Reserve up to `n` consecutive 64-bit transport nonces, clamped at
+    /// [`REJECT_AFTER_MESSAGES`]. Returns `(start_nonce, reserved_count)`.
+    #[inline]
+    pub(crate) fn reserve_nonces(&self, n: usize) -> (u64, usize) {
+        let nonces = self.nonce.batch(n);
+        (nonces.cur, (nonces.end - nonces.cur) as usize)
+    }
+
+    /// Seal a single transport packet in place using an already-reserved `counter`.
+    #[inline]
+    pub(crate) fn seal_at(&self, counter: u64, pkt: &mut PacketMut) -> bool {
+        seal_one(&self.cipher, self.id, counter, pkt)
+    }
+
+    /// Seal `packets` in place starting at `start_nonce`, using [`CryptoPool`] when `packets.len()`
+    /// meets [`PARALLEL_AEAD_THRESHOLD`].
+    pub(crate) fn seal_reserved_slice(&self, start_nonce: u64, packets: &mut [PacketMut]) -> usize {
+        let count = packets.len();
         if count >= PARALLEL_AEAD_THRESHOLD
             && let Some(pool) = CryptoPool::get()
         {
-            let effective_work = batch_effective_work(&packets[..count]);
+            let effective_work = batch_effective_work(packets);
             if pool.should_parallelize(count, effective_work) {
                 let any_err = AtomicBool::new(false);
-                pool.for_each_mut_bytes(&mut packets[..count], effective_work, |idx, packet| {
-                    if !seal_one(&self.cipher, self.id, start + idx as u64, packet) {
+                pool.for_each_mut_with_work(packets, effective_work, |idx, packet| {
+                    if !self.seal_at(start_nonce + idx as u64, packet) {
                         any_err.store(true, Ordering::Relaxed);
                     }
                 });
                 return if any_err.load(Ordering::Relaxed) {
-                    compact_sealed(&mut packets[..count])
+                    compact_sealed(packets)
                 } else {
                     count
                 };
             }
         }
         let mut any_err = false;
-        for (idx, packet) in packets[..count].iter_mut().enumerate() {
-            if !seal_one(&self.cipher, self.id, start + idx as u64, packet) {
+        for (idx, packet) in packets.iter_mut().enumerate() {
+            if !self.seal_at(start_nonce + idx as u64, packet) {
                 any_err = true;
             }
         }
         if any_err {
-            compact_sealed(&mut packets[..count])
+            compact_sealed(packets)
         } else {
             count
         }
+    }
+
+    /// Encrypt a contiguous slice of packets in place, using the multi-core AEAD pool when the
+    /// batch meets [`PARALLEL_AEAD_THRESHOLD`].
+    ///
+    /// Any trailing packet past the [`REJECT_AFTER_MESSAGES`] nonce ceiling is zeroized and
+    /// truncated in place rather than left as plaintext. Returns the number of packets sealed.
+    pub fn encrypt_slice(&self, packets: &mut [PacketMut]) -> usize {
+        let (start, count) = self.reserve_nonces(packets.len());
+        for p in &mut packets[count..] {
+            p.as_mut().zeroize();
+            p.truncate(0);
+        }
+        self.seal_reserved_slice(start, &mut packets[..count])
     }
 
     /// Encrypt a batch of packets.
@@ -359,7 +382,7 @@ impl TransmitSession {
     /// matching wireguard-go (`REKEY_AFTER_TIME` 120s OR `REKEY_AFTER_MESSAGES`). The volume term
     /// makes rotation message-aware so the nonce never approaches the hard ceiling.
     pub fn stale(&self, now: Instant) -> bool {
-        now.duration_since(self.created) > REKEY_AFTER_TIME
+        now.saturating_duration_since(self.created) > REKEY_AFTER_TIME
             || self.nonce.count() >= REKEY_AFTER_MESSAGES
     }
 
@@ -367,7 +390,7 @@ impl TransmitSession {
     /// message count at/over the hard [`REJECT_AFTER_MESSAGES`] ceiling (wireguard-go parity). Past
     /// this the caller drops the send session and triggers a fresh handshake.
     pub fn expired(&self, now: Instant) -> bool {
-        now.duration_since(self.created) > REJECT_AFTER_TIME
+        now.saturating_duration_since(self.created) > REJECT_AFTER_TIME
             || self.nonce.count() >= REJECT_AFTER_MESSAGES
     }
 
@@ -377,12 +400,17 @@ impl TransmitSession {
     /// age the receive-rekey decision needs. The caller additionally gates on being the initiator
     /// and a once-per-keypair guard.
     pub fn needs_receive_rekey(&self, now: Instant) -> bool {
-        now.duration_since(self.created) > REKEY_AFTER_TIME_RECEIVING
+        now.saturating_duration_since(self.created) > REKEY_AFTER_TIME_RECEIVING
     }
 
     #[cfg(test)]
     pub(crate) fn set_nonce_for_test(&self, value: u64) {
         self.nonce.set_count(value);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_created_for_test(&mut self, created: Instant) {
+        self.created = created;
     }
 }
 
@@ -393,12 +421,17 @@ impl TransmitSession {
 /// candidate/opened states pack cleanly without a 16-byte `enum` discriminant.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-struct PackedSlotState(u64);
+pub(crate) struct PackedSlotState(u64);
 
 impl PackedSlotState {
-    const REJECT: Self = Self(u64::MAX);
+    pub(crate) const REJECT: Self = Self(u64::MAX);
     const AUTH_FAILED: Self = Self(u64::MAX - 1);
     const UNOPENED: Self = Self(u64::MAX - 2);
+
+    #[inline]
+    pub(crate) const fn is_candidate(self) -> bool {
+        self.0 < REJECT_AFTER_MESSAGES
+    }
 }
 
 /// Maximum capacity retained in [`ReceiveSession::scratch_states`] across oversized batches (`> 128`).
@@ -464,6 +497,71 @@ impl ReceiveSession {
         packets
     }
 
+    /// Phase A helper: parse transport header, verify receiver ID, pre-check [`ReplayWindow`]
+    /// without mutating it, and strip [`TransportDataHeader`] in place for valid candidates.
+    #[inline]
+    pub(crate) fn precheck_slot(&self, pkt: &mut PacketMut) -> PackedSlotState {
+        let Ok((header, _)) = TransportDataHeader::try_ref_from_prefix(pkt.as_ref()) else {
+            tracing::debug!("decode as transport packet failed");
+            return PackedSlotState::REJECT;
+        };
+
+        if header.receiver_id != self.id {
+            tracing::error!(message_session_id = ?header.receiver_id, "wrong receiver id");
+            debug_assert!(
+                false,
+                "decrypt_in_place given packet with wrong receiver ID"
+            );
+            return PackedSlotState::REJECT;
+        }
+
+        let counter: u64 = header.nonce.into();
+        if counter >= REJECT_AFTER_MESSAGES {
+            tracing::debug!(counter, "reject packet past REJECT_AFTER_MESSAGES");
+            return PackedSlotState::REJECT;
+        }
+        if !self.window.check(counter) {
+            tracing::trace!("reject old/replayed packet");
+            return PackedSlotState::REJECT;
+        }
+
+        pkt.truncate_front(size_of::<TransportDataHeader>());
+        PackedSlotState(counter)
+    }
+
+    /// Phase B helper: stateless AEAD open in place for a slot that passed [`Self::precheck_slot`].
+    #[inline]
+    pub(crate) fn open_slot(&self, state: &mut PackedSlotState, pkt: &mut PacketMut) {
+        let raw = state.0;
+        if raw < REJECT_AFTER_MESSAGES {
+            let nonce = Nonce::from(raw);
+            *state = if self.cipher.open(nonce.bytes(), pkt).is_ok() {
+                PackedSlotState(raw)
+            } else {
+                PackedSlotState::AUTH_FAILED
+            };
+        }
+    }
+
+    /// Phase C helper: atomically check-and-commit [`ReplayWindow`] for a slot opened in Phase B,
+    /// rejecting intra-batch duplicate counters.
+    #[inline]
+    pub(crate) fn accept_opened(&mut self, state: PackedSlotState) -> bool {
+        if state.0 < REJECT_AFTER_MESSAGES {
+            if !self.window.try_accept(state.0) {
+                tracing::trace!("reject old/replayed packet");
+                false
+            } else {
+                true
+            }
+        } else {
+            if state.0 == PackedSlotState::AUTH_FAILED.0 {
+                tracing::debug!("decryption failed");
+            }
+            false
+        }
+    }
+
     fn decrypt_parallel(
         &mut self,
         mut packets: Vec<PacketMut>,
@@ -473,52 +571,26 @@ impl ReceiveSession {
         const INLINE_STATES: usize = 128;
         let len = packets.len();
         let mut stack_states = [PackedSlotState::REJECT; INLINE_STATES];
+        let mut scratch = core::mem::take(&mut self.scratch_states);
         let states: &mut [PackedSlotState] = if len <= INLINE_STATES {
             &mut stack_states[..len]
         } else {
-            self.scratch_states.clear();
-            self.scratch_states.resize(len, PackedSlotState::REJECT);
-            &mut self.scratch_states[..len]
+            scratch.clear();
+            scratch.resize(len, PackedSlotState::REJECT);
+            &mut scratch[..len]
         };
         let mut candidates = 0usize;
 
         // Phase A (sequential): parse headers, validate receiver ID, pre-check ReplayWindow.
         for (pkt, slot) in packets.iter_mut().zip(states.iter_mut()) {
-            let Ok((header, _)) = TransportDataHeader::try_ref_from_prefix(pkt.as_ref()) else {
-                tracing::debug!("decode as transport packet failed");
-                *slot = PackedSlotState::REJECT;
-                continue;
-            };
-
-            if header.receiver_id != self.id {
-                tracing::error!(message_session_id = ?header.receiver_id, "wrong receiver id");
-                debug_assert!(
-                    false,
-                    "decrypt_in_place given packet with wrong receiver ID"
-                );
-                *slot = PackedSlotState::REJECT;
-                continue;
-            };
-
-            let counter: u64 = header.nonce.into();
-            if counter >= REJECT_AFTER_MESSAGES {
-                tracing::debug!(counter, "reject packet past REJECT_AFTER_MESSAGES");
-                *slot = PackedSlotState::REJECT;
-                continue;
+            let st = self.precheck_slot(pkt);
+            if st.is_candidate() {
+                candidates += 1;
             }
-            if !self.window.check(counter) {
-                tracing::trace!("reject old/replayed packet");
-                *slot = PackedSlotState::REJECT;
-                continue;
-            }
-
-            pkt.truncate_front(size_of::<TransportDataHeader>());
-            candidates += 1;
-            *slot = PackedSlotState(counter);
+            *slot = st;
         }
 
         // Phase B (parallel): run stateless AEAD open across worker threads on valid candidates.
-        let cipher = &self.cipher;
         let candidate_work = if candidates == len {
             total_bytes
         } else {
@@ -528,31 +600,15 @@ impl ReceiveSession {
             && pool.should_parallelize(candidates, candidate_work)
         {
             pool.for_each_zip_mut_bytes(&mut packets, states, candidate_work, |_, pkt, state| {
-                let raw = state.0;
-                if raw < REJECT_AFTER_MESSAGES {
-                    let nonce = Nonce::from(raw);
-                    *state = if cipher.open(nonce.bytes(), pkt).is_ok() {
-                        PackedSlotState(raw)
-                    } else {
-                        PackedSlotState::AUTH_FAILED
-                    };
-                }
+                self.open_slot(state, pkt);
             });
         } else if candidates > 0 {
             for (pkt, state) in packets.iter_mut().zip(states.iter_mut()) {
-                let raw = state.0;
-                if raw < REJECT_AFTER_MESSAGES {
-                    let nonce = Nonce::from(raw);
-                    *state = if cipher.open(nonce.bytes(), pkt).is_ok() {
-                        PackedSlotState(raw)
-                    } else {
-                        PackedSlotState::AUTH_FAILED
-                    };
-                }
+                self.open_slot(state, pkt);
             }
         } else {
             for state in states.iter_mut() {
-                if state.0 < REJECT_AFTER_MESSAGES {
+                if state.is_candidate() {
                     *state = PackedSlotState::UNOPENED;
                 }
             }
@@ -562,28 +618,16 @@ impl ReceiveSession {
         // duplicate counters), compact verified plaintexts, and recycle rejected/failed buffers.
         let mut write = 0usize;
         for (read, &state) in states.iter().enumerate() {
-            let keep = if state.0 < REJECT_AFTER_MESSAGES {
-                if !self.window.try_accept(state.0) {
-                    tracing::trace!("reject old/replayed packet");
-                    false
-                } else {
-                    true
-                }
-            } else {
-                if state.0 == PackedSlotState::AUTH_FAILED.0 {
-                    tracing::debug!("decryption failed");
-                }
-                false
-            };
-            if keep {
+            if self.accept_opened(state) {
                 if write != read {
                     packets.swap(write, read);
                 }
                 write += 1;
             }
         }
-        if self.scratch_states.capacity() > MAX_RETAINED_SCRATCH_STATES {
-            self.scratch_states = Vec::new();
+        scratch.clear();
+        if scratch.capacity() <= MAX_RETAINED_SCRATCH_STATES {
+            self.scratch_states = scratch;
         }
         if write < packets.len() {
             ts_packet::pool::recycle_batch(packets.drain(write..));
@@ -656,7 +700,7 @@ impl ReceiveSession {
     /// transmit side and the WireGuard spec, once the receive-triggered rekey (#26) made the
     /// previously-lenient 240s bound unnecessary. See [`REJECT_AFTER_TIME_RECV`].
     pub fn expired(&self, now: Instant) -> bool {
-        now.duration_since(self.created) > REJECT_AFTER_TIME_RECV
+        now.saturating_duration_since(self.created) > REJECT_AFTER_TIME_RECV
     }
 }
 

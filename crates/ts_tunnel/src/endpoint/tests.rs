@@ -72,6 +72,12 @@ fn bare_endpoint_state() -> EndpointState {
         ids: IdMap::default(),
         timestamps: Default::default(),
         scheduler: Default::default(),
+        send_jobs: Vec::new(),
+        recv_session_buckets: Vec::new(),
+        recv_bucket_plans: Vec::new(),
+        recv_slot_states: Vec::new(),
+        multi_peer_parallel_sends: 0,
+        multi_session_parallel_recvs: 0,
     }
 }
 
@@ -3906,4 +3912,551 @@ fn parked_timers_and_fast_single_peer_paths_eliminate_scheduler_churn() {
         gen_b,
         "bidirectional steady-state traffic must not churn B's scheduler"
     );
+}
+
+#[cfg(miri)]
+fn bare_miri_endpoint(seed: u8) -> Endpoint {
+    let pubkey = NodePublicKey::from([seed | 1; 32]);
+    let privkey = crate::NodePrivateKey::from([seed.wrapping_add(0x40); 32]);
+    let my_key = NodeKeyPair {
+        public: pubkey,
+        private: privkey,
+    };
+    Endpoint {
+        state: EndpointState {
+            my_cofactor_id: None,
+            my_cookie: MACReceiver::new(&pubkey),
+            cookies: CookieGenerator::new(&pubkey),
+            loads: Default::default(),
+            unattributed_under_load_mt: 16_000,
+            unattributed_under_load_refill: None,
+            unattributed_init_mt: 32_000,
+            unattributed_init_refill: None,
+            unattributed_replay_init_mt: 16_000,
+            unattributed_replay_init_refill: None,
+            cross_peer_resp_mt: 32_000,
+            cross_peer_resp_refill: None,
+            recent_init_digests: Box::new([[0u8; 16]; 512]),
+            recent_init_digest_pos: 0,
+            recent_init_digest_len: 0,
+            my_key,
+            ids: IdMap::default(),
+            timestamps: Default::default(),
+            scheduler: Default::default(),
+            send_jobs: Vec::new(),
+            recv_session_buckets: Vec::new(),
+            recv_bucket_plans: Vec::new(),
+            recv_slot_states: Vec::new(),
+            multi_peer_parallel_sends: 0,
+            multi_session_parallel_recvs: 0,
+        },
+        peers: HashMap::new(),
+    }
+}
+
+#[cfg(miri)]
+fn make_bare_miri_peer(id: PeerId, seed: u8, sess: SessionState) -> Peer {
+    // Non-contributory all-zero public key cleanly skips X25519 DH inside `start_handshake`
+    // under Miri while still exercising queue/expiry/clamping and CryptoPool worker threads.
+    let pubkey = NodePublicKey::from([0u8; 32]);
+    let _ = seed;
+    Peer {
+        id,
+        config: PeerConfig {
+            key: pubkey,
+            psk: crate::Psk::from([0u8; 32]),
+            persistent_keepalive_interval: None,
+        },
+        session: sess,
+        handshake: Handshake::none(),
+        last_seen_timestamp: None,
+        cookie_sender: MACSender::new(&pubkey),
+        keepalive: None,
+        parked_keepalive: None,
+        keepalive_rearm_at: None,
+        send_another_keepalive: false,
+        persistent_keepalive: None,
+        persistent_keepalive_rearm_at: None,
+        new_handshake: None,
+        parked_new_handshake: None,
+        new_handshake_rearm_at: None,
+        handshake_attempts: 0,
+        static_shared: None,
+        handshake_recv_tokens_mt: 8_000,
+        last_handshake_recv_refill: None,
+        origins: [OriginPreDhBuckets::default(); 2],
+    }
+}
+
+#[cfg(miri)]
+fn seed_direct_session_pair_for_miri(
+    gw: &mut Endpoint,
+    peer_ep: &mut Endpoint,
+    pid: PeerId,
+    seed: u8,
+) {
+    let now = Instant::now();
+    let k_gw_to_p: chacha20poly1305::Key = [seed ^ 0xA5; 32].into();
+    let k_p_to_gw: chacha20poly1305::Key = [seed ^ 0x5A; 32].into();
+    let sid_on_p = peer_ep.state.ids.allocate_session(pid);
+    let sid_on_gw = gw.state.ids.allocate_session(pid);
+
+    gw.peers.insert(
+        pid,
+        make_bare_miri_peer(
+            pid,
+            seed,
+            SessionState::Active {
+                send: TransmitSession::new(k_gw_to_p, sid_on_p, now),
+                recv: Box::new(ReceiveSession::new(k_p_to_gw, sid_on_gw, now)),
+                recv_prev: None,
+                is_initiator: true,
+                last_minute_handshake_sent: false,
+            },
+        ),
+    );
+    peer_ep.peers.insert(
+        pid,
+        make_bare_miri_peer(
+            pid,
+            seed,
+            SessionState::Active {
+                send: TransmitSession::new(k_p_to_gw, sid_on_gw, now),
+                recv: Box::new(ReceiveSession::new(k_gw_to_p, sid_on_p, now)),
+                recv_prev: None,
+                is_initiator: false,
+                last_minute_handshake_sent: false,
+            },
+        ),
+    );
+}
+
+#[test]
+fn multipeer_send_parallelizes_active_peers_and_preserves_queued_expired_and_clamped_semantics() {
+    #[cfg(not(miri))]
+    use crate::messages::Message;
+
+    let payload_len: usize = if cfg!(miri) { 672 } else { 1280 };
+
+    // Direct `encrypt_slice` check: clamped trailing packets past `REJECT_AFTER_MESSAGES` must be
+    // zeroized and truncated in place rather than left as plaintext.
+    {
+        let sess = TransmitSession::new([0x5Au8; 32].into(), SessionId::from(7), Instant::now());
+        sess.set_nonce_for_test(crate::session::REJECT_AFTER_MESSAGES - 2);
+        let mut slice_pkts: Vec<PacketMut> = (0..4u8)
+            .map(|i| PacketMut::from(vec![0xA0 | i; payload_len].as_slice()))
+            .collect();
+        let sealed = sess.encrypt_slice(&mut slice_pkts);
+        assert_eq!(sealed, 2);
+        assert!(
+            slice_pkts[2].is_empty() && slice_pkts[3].is_empty(),
+            "clamped trailing packets must be zeroized and truncated"
+        );
+    }
+
+    // Under Miri, use 4 normal active peers x 4 x 672 B (18 active packets, > 14 KiB effective
+    // work) without interpreted X25519 scalar multiplications so Miri's Tree Borrows / race
+    // detector verifies all multi-peer CryptoPool worker lanes in seconds.
+    let normal_active: usize = if cfg!(miri) { 4 } else { 15 };
+    let clamped_idx = normal_active;
+    let queued_idx = normal_active + 1;
+    let expired_idx = normal_active + 2;
+    let total_peers = normal_active + 3;
+    let first_expected_nonce: u64 = if cfg!(miri) { 0 } else { 1 };
+
+    #[cfg(miri)]
+    let mut gw = bare_miri_endpoint(0x11);
+    #[cfg(not(miri))]
+    let gw_key = NodeKeyPair::new();
+    #[cfg(not(miri))]
+    let mut gw = Endpoint::new(gw_key.clone());
+    let mut peer_eps: Vec<Endpoint> = Vec::with_capacity(total_peers);
+
+    for idx in 0..total_peers {
+        let pid = PeerId(idx as u32 + 1);
+        #[cfg(miri)]
+        {
+            let mut p_ep = bare_miri_endpoint(idx as u8 + 0x20);
+            if idx == queued_idx {
+                gw.peers.insert(
+                    pid,
+                    make_bare_miri_peer(pid, idx as u8, SessionState::None(Queue::default())),
+                );
+            } else {
+                seed_direct_session_pair_for_miri(&mut gw, &mut p_ep, pid, idx as u8 + 1);
+            }
+            peer_eps.push(p_ep);
+        }
+        #[cfg(not(miri))]
+        {
+            let p_key = NodeKeyPair::new();
+            let psk = crate::Psk::from([idx as u8; 32]);
+            let mut p_ep = Endpoint::new(p_key.clone());
+            gw.upsert_peer(
+                pid,
+                PeerConfig {
+                    key: p_key.public,
+                    psk: psk.clone(),
+                    persistent_keepalive_interval: None,
+                },
+            );
+            p_ep.upsert_peer(
+                pid,
+                PeerConfig {
+                    key: gw_key.public,
+                    psk,
+                    persistent_keepalive_interval: None,
+                },
+            );
+            if idx != queued_idx {
+                complete_test_handshake(&mut gw, &mut p_ep, pid);
+            }
+            peer_eps.push(p_ep);
+        }
+    }
+
+    // Seed clamped peer at `REJECT_AFTER_MESSAGES - 2`.
+    let clamped_pid = PeerId(clamped_idx as u32 + 1);
+    let queued_pid = PeerId(queued_idx as u32 + 1);
+    let expired_pid = PeerId(expired_idx as u32 + 1);
+    {
+        let peer_clamped = gw.peers.get_mut(&clamped_pid).unwrap();
+        let SessionState::Active { send, .. } = &mut peer_clamped.session else {
+            panic!("clamped peer must be active");
+        };
+        send.set_nonce_for_test(crate::session::REJECT_AFTER_MESSAGES - 2);
+    }
+
+    // Refresh active peers' `created` to `now + 250s` and evaluate `send_at(now + 300s)` so ONLY
+    // `expired_pid` is past `REJECT_AFTER_TIME` regardless of monotonic clock origin or Miri speed.
+    let now = Instant::now();
+    let fresh_base = now + StdDuration::from_secs(250);
+    for idx in 0..=clamped_idx {
+        let p = gw.peers.get_mut(&PeerId(idx as u32 + 1)).unwrap();
+        if let SessionState::Active { send, .. } = &mut p.session {
+            send.set_created_for_test(fresh_base);
+        }
+    }
+    let send_now = now + StdDuration::from_secs(300);
+
+    let make_payload = |peer_idx: usize, pkt_idx: usize| -> Vec<u8> {
+        let mut v = vec![0u8; payload_len];
+        v[0] = peer_idx as u8;
+        v[1] = pkt_idx as u8;
+        for (i, b) in v[2..].iter_mut().enumerate() {
+            *b = ((peer_idx * 31 + pkt_idx * 17 + i) & 0xFF) as u8;
+        }
+        v
+    };
+
+    let ids_before = gw.session_id_count();
+    let mut outbound: Vec<(PeerId, Vec<PacketMut>)> = Vec::with_capacity(total_peers);
+    for peer_idx in 0..normal_active {
+        let pkts = (0..4usize)
+            .map(|k| PacketMut::from(make_payload(peer_idx, k).as_slice()))
+            .collect();
+        outbound.push((PeerId(peer_idx as u32 + 1), pkts));
+    }
+    outbound.push((
+        clamped_pid,
+        (0..4usize)
+            .map(|k| PacketMut::from(make_payload(clamped_idx, k).as_slice()))
+            .collect(),
+    ));
+    outbound.push((
+        queued_pid,
+        (0..3usize)
+            .map(|k| PacketMut::from(make_payload(queued_idx, k).as_slice()))
+            .collect(),
+    ));
+    outbound.push((
+        expired_pid,
+        (0..2usize)
+            .map(|k| PacketMut::from(make_payload(expired_idx, k).as_slice()))
+            .collect(),
+    ));
+
+    let mut res = gw.send_at(send_now, outbound);
+
+    if crate::parallel_aead::CryptoPool::get().is_some() {
+        assert_eq!(
+            gw.multi_peer_parallel_send_count(),
+            1,
+            "active peers must seal in parallel via CryptoPool"
+        );
+    }
+
+    // 1. Verify all normal active peers: 4 transport frames with monotonic nonces,
+    //    decrypting byte-for-byte on each remote peer.
+    for (peer_idx, peer_ep) in peer_eps.iter_mut().enumerate().take(normal_active) {
+        let pid = PeerId(peer_idx as u32 + 1);
+        let frames = res.to_peers.remove(&pid).expect("active peer frames");
+        assert_eq!(frames.len(), 4, "peer {peer_idx} must emit 4 frames");
+        for (k, frame) in frames.iter().enumerate() {
+            let hdr = crate::messages::TransportDataHeader::try_read_from_prefix(frame.as_ref())
+                .expect("transport header")
+                .0;
+            assert_eq!(u64::from(hdr.nonce), first_expected_nonce + k as u64);
+        }
+        let mut rx = peer_ep.recv(frames);
+        let plain = rx.to_local.remove(&pid).expect("decrypted plaintexts");
+        assert_eq!(plain.len(), 4);
+        for (k, p) in plain.iter().enumerate() {
+            assert_eq!(p.as_ref(), make_payload(peer_idx, k).as_slice());
+        }
+    }
+
+    // 2. Verify clamped peer: 2 transport frames (`MAX - 2`, `MAX - 1`) + 1 `HandshakeInitiation` (under real keys).
+    {
+        #[cfg_attr(miri, allow(unused_mut))]
+        let mut frames = res
+            .to_peers
+            .remove(&clamped_pid)
+            .expect("clamped peer frames");
+        #[cfg(not(miri))]
+        {
+            assert_eq!(frames.len(), 3);
+            let init_frame = frames.pop().unwrap();
+            assert!(matches!(
+                Message::try_from(init_frame.as_ref()),
+                Ok(Message::HandshakeInitiation(_))
+            ));
+        }
+        assert_eq!(frames.len(), 2);
+        for (k, frame) in frames.iter().enumerate() {
+            let hdr = crate::messages::TransportDataHeader::try_read_from_prefix(frame.as_ref())
+                .expect("transport header")
+                .0;
+            assert_eq!(
+                u64::from(hdr.nonce),
+                crate::session::REJECT_AFTER_MESSAGES - 2 + k as u64
+            );
+        }
+        let mut rx = peer_eps[clamped_idx].recv(frames);
+        let plain = rx
+            .to_local
+            .remove(&clamped_pid)
+            .expect("clamped plaintexts");
+        assert_eq!(plain.len(), 2);
+        assert_eq!(plain[0].as_ref(), make_payload(clamped_idx, 0).as_slice());
+        assert_eq!(plain[1].as_ref(), make_payload(clamped_idx, 1).as_slice());
+    }
+
+    // 3. Verify `SessionState::None` peer and time-expired peer queued packets in order (and under
+    //    native keys, emitted `HandshakeInitiation`s that flush queued plaintexts on completion).
+    #[cfg(miri)]
+    {
+        assert_eq!(
+            gw.session_id_count(),
+            ids_before - 1,
+            "time-expired peer must deactivate and release its receive SessionId"
+        );
+        for &(pid, expected_queued) in &[(queued_pid, 3usize), (expired_pid, 2usize)] {
+            let SessionState::None(ref q) = gw.peers.get(&pid).unwrap().session else {
+                panic!("peer {pid:?} must be in SessionState::None");
+            };
+            assert_eq!(q.0.len(), expected_queued);
+        }
+    }
+    #[cfg(not(miri))]
+    {
+        let _ = ids_before;
+        for &(peer_idx, expected_queued) in &[(queued_idx, 3usize), (expired_idx, 2usize)] {
+            let pid = PeerId(peer_idx as u32 + 1);
+            let init_frames = res.to_peers.remove(&pid).expect("handshake initiation");
+            assert_eq!(init_frames.len(), 1);
+            assert!(matches!(
+                Message::try_from(init_frames[0].as_ref()),
+                Ok(Message::HandshakeInitiation(_))
+            ));
+            let resp = peer_eps[peer_idx]
+                .recv(init_frames)
+                .to_peers
+                .remove(&pid)
+                .expect("handshake response");
+            let flushed = gw
+                .recv(resp)
+                .to_peers
+                .remove(&pid)
+                .expect("flushed queued transport data");
+            assert_eq!(flushed.len(), expected_queued);
+            let delivered = peer_eps[peer_idx]
+                .recv(flushed)
+                .to_local
+                .remove(&pid)
+                .expect("delivered queued data");
+            assert_eq!(delivered.len(), expected_queued);
+            for (k, pkt) in delivered.iter().enumerate() {
+                assert_eq!(pkt.as_ref(), make_payload(peer_idx, k).as_slice());
+            }
+        }
+    }
+}
+
+#[test]
+fn multisession_recv_parallelizes_and_rejects_duplicates_and_cross_peer_auth_origin() {
+    let n_peers: usize = if cfg!(miri) { 4 } else { 16 };
+    let payload_len: usize = if cfg!(miri) { 672 } else { 1280 };
+
+    #[cfg(miri)]
+    let mut gw = bare_miri_endpoint(0x55);
+    #[cfg(not(miri))]
+    let gw_key = NodeKeyPair::new();
+    #[cfg(not(miri))]
+    let mut gw = Endpoint::new(gw_key.clone());
+    let mut peer_eps: Vec<Endpoint> = Vec::with_capacity(n_peers);
+    let mut replay_frames: Vec<PacketMut> = Vec::new();
+
+    for idx in 0..n_peers {
+        let pid = PeerId(idx as u32 + 1);
+        #[cfg(miri)]
+        let mut p_ep = {
+            let mut ep = bare_miri_endpoint((idx as u8) ^ 0x70);
+            seed_direct_session_pair_for_miri(&mut gw, &mut ep, pid, (idx as u8) ^ 0x3C);
+            ep
+        };
+        #[cfg(not(miri))]
+        let mut p_ep = {
+            let p_key = NodeKeyPair::new();
+            let psk = crate::Psk::from([(idx as u8) ^ 0x3C; 32]);
+            let mut ep = Endpoint::new(p_key.clone());
+            gw.upsert_peer(
+                pid,
+                PeerConfig {
+                    key: p_key.public,
+                    psk: psk.clone(),
+                    persistent_keepalive_interval: None,
+                },
+            );
+            ep.upsert_peer(
+                pid,
+                PeerConfig {
+                    key: gw_key.public,
+                    psk,
+                    persistent_keepalive_interval: None,
+                },
+            );
+            complete_test_handshake(&mut gw, &mut ep, pid);
+            ep
+        };
+        if idx == 1 || idx == n_peers - 1 {
+            let old = p_ep.send_single(pid, vec![PacketMut::from(&[0xEEu8; 64][..])]);
+            assert_eq!(old.len(), 1);
+            replay_frames.push(old[0].clone());
+            let seeded = gw.recv(old);
+            assert_eq!(seeded.to_local.get(&pid).map(Vec::len), Some(1));
+        }
+        peer_eps.push(p_ep);
+    }
+
+    let make_payload = |peer_idx: usize, pkt_idx: usize, tag: u8| -> Vec<u8> {
+        let mut v = vec![0u8; payload_len];
+        v[0] = tag;
+        v[1] = peer_idx as u8;
+        v[2] = pkt_idx as u8;
+        for (i, b) in v[3..].iter_mut().enumerate() {
+            *b = ((peer_idx * 19 + pkt_idx * 29 + i + tag as usize) & 0xFF) as u8;
+        }
+        v
+    };
+
+    // Each peer encrypts 4 x 1280 B packets.
+    let mut per_peer_ciphertexts: Vec<Vec<PacketMut>> = peer_eps
+        .iter_mut()
+        .enumerate()
+        .map(|(peer_idx, peer_ep)| {
+            let pid = PeerId(peer_idx as u32 + 1);
+            let plain: Vec<PacketMut> = (0..4usize)
+                .map(|k| PacketMut::from(make_payload(peer_idx, k, 1).as_slice()))
+                .collect();
+            let enc = peer_ep.send_single(pid, plain);
+            assert_eq!(enc.len(), 4);
+            enc
+        })
+        .collect();
+
+    // Clone intra-batch duplicate nonces before interleaving.
+    let dup_a = per_peer_ciphertexts[0][1].clone();
+    let dup_b = per_peer_ciphertexts[n_peers / 2][2].clone();
+    let dup_c = per_peer_ciphertexts[n_peers - 1][3].clone();
+
+    let mut mixed_batch: Vec<PacketMut> = Vec::with_capacity(n_peers * 4 + 5);
+    for k in 0..4usize {
+        for peer_pkts in &mut per_peer_ciphertexts {
+            mixed_batch.push(peer_pkts.remove(0));
+        }
+        if k == 1 {
+            mixed_batch.push(dup_a.clone());
+            mixed_batch.push(replay_frames[0].clone());
+        } else if k == 2 {
+            mixed_batch.push(dup_b.clone());
+        } else if k == 3 {
+            mixed_batch.push(dup_c.clone());
+            mixed_batch.push(replay_frames[1].clone());
+        }
+    }
+
+    let mut rx = gw.recv_from_origin(None, false, mixed_batch);
+    if crate::parallel_aead::CryptoPool::get().is_some() {
+        assert_eq!(
+            gw.multi_session_parallel_recv_count(),
+            1,
+            "active sessions must decrypt in parallel via CryptoPool"
+        );
+    }
+    assert_eq!(rx.to_local.len(), n_peers);
+    for peer_idx in 0..n_peers {
+        let pid = PeerId(peer_idx as u32 + 1);
+        let delivered = rx.to_local.remove(&pid).expect("delivered peer batch");
+        assert_eq!(
+            delivered.len(),
+            4,
+            "peer {peer_idx} must accept exactly 4 packets (rejecting duplicates and replays)"
+        );
+        for (k, pkt) in delivered.iter().enumerate() {
+            assert_eq!(pkt.as_ref(), make_payload(peer_idx, k, 1).as_slice());
+        }
+    }
+
+    // `authenticated_origin = true` attributed to `PeerId(1)`: frames belonging to
+    // `PeerId(2)..=PeerId(n_peers)` must be dropped BEFORE decryption (leaving their replay windows
+    // untouched!), while `PeerId(1)`'s 4 frames still decrypt.
+    let mut spoofed_batch: Vec<PacketMut> = Vec::with_capacity(n_peers * 4);
+    let mut saved_legit_other_peers: Vec<PacketMut> = Vec::with_capacity((n_peers - 1) * 4);
+    for (peer_idx, peer_ep) in peer_eps.iter_mut().enumerate().take(n_peers) {
+        let pid = PeerId(peer_idx as u32 + 1);
+        let plain: Vec<PacketMut> = (0..4usize)
+            .map(|k| PacketMut::from(make_payload(peer_idx, k, 2).as_slice()))
+            .collect();
+        let enc = peer_ep.send_single(pid, plain);
+        if peer_idx >= 1 {
+            for p in &enc {
+                saved_legit_other_peers.push(p.clone());
+            }
+        }
+        spoofed_batch.extend(enc);
+    }
+
+    let mut spoof_rx = gw.recv_from_origin(Some(PeerId(1)), true, spoofed_batch);
+    assert_eq!(
+        spoof_rx.to_local.len(),
+        1,
+        "cross-peer frames on authenticated_origin must be dropped before delivery"
+    );
+    let p1_plain = spoof_rx.to_local.remove(&PeerId(1)).unwrap();
+    assert_eq!(p1_plain.len(), 4);
+    for (k, pkt) in p1_plain.iter().enumerate() {
+        assert_eq!(pkt.as_ref(), make_payload(0, k, 2).as_slice());
+    }
+
+    let mut followup_rx = gw.recv_from_origin(None, false, saved_legit_other_peers);
+    assert_eq!(followup_rx.to_local.len(), n_peers - 1);
+    for peer_idx in 1..n_peers {
+        let pid = PeerId(peer_idx as u32 + 1);
+        let plain = followup_rx.to_local.remove(&pid).unwrap();
+        assert_eq!(plain.len(), 4);
+        for (k, pkt) in plain.iter().enumerate() {
+            assert_eq!(pkt.as_ref(), make_payload(peer_idx, k, 2).as_slice());
+        }
+    }
 }
