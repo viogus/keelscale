@@ -176,6 +176,9 @@ pub struct Client<Io> {
     pong_tx: tokio::sync::mpsc::Sender<[u8; 8]>,
     pong_rx: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<[u8; 8]>>>,
     last_health_warn: std::sync::Mutex<Option<Instant>>,
+    /// Deferred decode/EOF error encountered after `>= 1` valid data packets in [`Self::recv_batch`],
+    /// surfaced on the immediately following receive call so valid prefix packets are never lost.
+    pending_recv_err: std::sync::Mutex<Option<Error>>,
 }
 
 /// Establish and upgrade a http connection to the derp region.
@@ -260,10 +263,39 @@ where
         })?
     }
 
+    fn new_framed_write(write_conn: WriteHalf<Io>) -> FramedWrite<WriteHalf<Io>, frame::Codec> {
+        let mut fw = FramedWrite::new(write_conn, frame::Codec);
+        // Raise `FramedWrite`'s default 8 KiB auto-flush boundary above `MAX_WRITE_COALESCE_BYTES`
+        // (+ 1 max DERP frame) so `SinkExt::feed` never splits a <= 16 KiB coalesced batch early.
+        fw.set_backpressure_boundary(
+            MAX_WRITE_COALESCE_BYTES.saturating_add(frame::MAX_PACKET_SIZE + 64),
+        );
+        fw
+    }
+
+    fn from_framed_parts(
+        fr: FramedRead<ReadHalf<Io>, frame::Codec>,
+        fw: FramedWrite<WriteHalf<Io>, frame::Codec>,
+        rate_limiter: Option<RateLimiter>,
+    ) -> Self {
+        let (pong_tx, pong_rx) = tokio::sync::mpsc::channel(16);
+        Self {
+            read_conn: Mutex::new(fr),
+            write_conn: Mutex::new(fw),
+            rate_limiter: std::sync::Mutex::new(rate_limiter),
+            rx_seq: Arc::new(AtomicU64::new(0)),
+            rx_notify: Arc::new(tokio::sync::Notify::new()),
+            pong_tx,
+            pong_rx: std::sync::Mutex::new(Some(pong_rx)),
+            last_health_warn: std::sync::Mutex::new(None),
+            pending_recv_err: std::sync::Mutex::new(None),
+        }
+    }
+
     async fn handshake_inner(conn: Io, node_keypair: &NodeKeyPair) -> Result<Self, Error> {
         let (read_conn, write_conn) = tokio::io::split(conn);
 
-        let mut fw = FramedWrite::new(write_conn, frame::Codec);
+        let mut fw = Self::new_framed_write(write_conn);
         let mut fr = FramedRead::new(read_conn, frame::Codec);
 
         let frame = fr.next().await.ok_or_else(|| {
@@ -331,17 +363,7 @@ where
             info.token_bucket_bytes_burst(),
         );
 
-        let (pong_tx, pong_rx) = tokio::sync::mpsc::channel(16);
-        Ok(Self {
-            read_conn: Mutex::new(fr),
-            write_conn: Mutex::new(fw),
-            rate_limiter: std::sync::Mutex::new(rate_limiter),
-            rx_seq: Arc::new(AtomicU64::new(0)),
-            rx_notify: Arc::new(tokio::sync::Notify::new()),
-            pong_tx,
-            pong_rx: std::sync::Mutex::new(Some(pong_rx)),
-            last_health_warn: std::sync::Mutex::new(None),
-        })
+        Ok(Self::from_framed_parts(fr, fw, rate_limiter))
     }
 
     /// Take the bounded channel yielding queued `Pong` payloads produced when [`Self::recv_one`]
@@ -442,7 +464,15 @@ where
                     Some(g) => g,
                     None => wr_guard.insert(self.write_conn.lock().await),
                 };
-                let raw = RawFrame::from_body(&send_hdr, msg.len())?;
+                let raw = match RawFrame::from_body(&send_hdr, msg.len()) {
+                    Ok(raw) => raw,
+                    Err(err) => {
+                        if queued_frames > 0 {
+                            futures::SinkExt::<(RawFrame<'_>, &[u8])>::flush(&mut **wr).await?;
+                        }
+                        return Err(err.into());
+                    }
+                };
                 futures::SinkExt::<(RawFrame<'_>, &[u8])>::feed(&mut **wr, (raw, msg)).await?;
                 queued_frames += 1;
                 queued_bytes = queued_bytes.saturating_add(wire_len);
@@ -629,6 +659,14 @@ where
     /// Waits for a single data packet from a peer to arrive via this DERP server and returns it.
     /// DERP control messages (KeepAlive, Ping, etc) are handled inline and are not returned.
     pub async fn recv_one(&self) -> Result<(NodePublicKey, PacketMut), Error> {
+        if let Some(err) = self
+            .pending_recv_err
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            return Err(err);
+        }
         loop {
             let frame = {
                 let mut r = self.read_conn.lock().await;
@@ -643,6 +681,14 @@ where
     }
 
     async fn recv_raw_batches(&self) -> Vec<Result<(NodePublicKey, Vec<PacketMut>), Error>> {
+        if let Some(err) = self
+            .pending_recv_err
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            return vec![Err(err)];
+        }
         let mut r = self.read_conn.lock().await;
         let mut batches: Vec<Result<(NodePublicKey, Vec<PacketMut>), Error>> = Vec::new();
         let mut frames_drained = 0usize;
@@ -694,8 +740,28 @@ where
     /// Wait for at least one data packet and non-blockingly drain up to [`MAX_READ_BATCH_FRAMES`]
     /// already-buffered frames under one `read_conn` lock acquisition, coalescing consecutive
     /// packets from the same source `NodePublicKey` into pooled [`PacketMut`] batches.
+    ///
+    /// If a mid-batch frame decode or EOF error follows one or more valid data packets, the valid
+    /// packets are returned first and the terminal `Err` is surfaced on the next receive call.
     pub async fn recv_batch(&self) -> Result<Vec<(NodePublicKey, Vec<PacketMut>)>, Error> {
-        self.recv_raw_batches().await.into_iter().collect()
+        let raw = self.recv_raw_batches().await;
+        let mut out = Vec::with_capacity(raw.len());
+        for item in raw {
+            match item {
+                Ok(batch) => out.push(batch),
+                Err(err) => {
+                    if out.is_empty() {
+                        return Err(err);
+                    }
+                    *self
+                        .pending_recv_err
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(err);
+                    break;
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -844,18 +910,11 @@ mod tests {
         server_io.shutdown().await.expect("close server side");
 
         let (read_conn, write_conn) = tokio::io::split(client_io);
-        let (pong_tx, pong_rx) = tokio::sync::mpsc::channel(16);
-        Client {
-            read_conn: Mutex::new(FramedRead::new(read_conn, frame::Codec)),
-            write_conn: Mutex::new(FramedWrite::new(write_conn, frame::Codec)),
-            // These recv/control-frame tests don't exercise the send rate-limit; no limiter.
-            rate_limiter: std::sync::Mutex::new(None),
-            rx_seq: Arc::new(AtomicU64::new(0)),
-            rx_notify: Arc::new(tokio::sync::Notify::new()),
-            pong_tx,
-            pong_rx: std::sync::Mutex::new(Some(pong_rx)),
-            last_health_warn: std::sync::Mutex::new(None),
-        }
+        Client::from_framed_parts(
+            FramedRead::new(read_conn, frame::Codec),
+            Client::new_framed_write(write_conn),
+            None,
+        )
     }
 
     /// Wiring guard for the server-advertised send rate-limit: `send_one` must DROP (silently, as
@@ -877,18 +936,11 @@ mod tests {
         // no refill within the test — `from_server_info` rejects rate 0, so build directly).
         let payload = [1u8, 2, 3, 4];
         let one_packet = send_packet_wire_len(payload.len());
-        let (pong_tx, pong_rx) = tokio::sync::mpsc::channel(16);
-        let client = Client {
-            read_conn: Mutex::new(FramedRead::new(read_conn, frame::Codec)),
-            write_conn: Mutex::new(FramedWrite::new(write_conn, frame::Codec)),
-            // burst == one packet, rate 1 byte/s (negligible refill across the back-to-back sends).
-            rate_limiter: std::sync::Mutex::new(Some(RateLimiter::new(1, one_packet))),
-            rx_seq: Arc::new(AtomicU64::new(0)),
-            rx_notify: Arc::new(tokio::sync::Notify::new()),
-            pong_tx,
-            pong_rx: std::sync::Mutex::new(Some(pong_rx)),
-            last_health_warn: std::sync::Mutex::new(None),
-        };
+        let client = Client::from_framed_parts(
+            FramedRead::new(read_conn, frame::Codec),
+            Client::new_framed_write(write_conn),
+            Some(RateLimiter::new(1, one_packet)),
+        );
 
         let dest = NodePublicKey::from([0x42u8; 32]);
         // First send fits the full burst → delivered. Second (same instant, bucket drained) → dropped.
@@ -1028,17 +1080,11 @@ mod tests {
         server_io.shutdown().await.expect("shutdown server duplex");
 
         let (read_conn, write_conn) = tokio::io::split(client_io);
-        let (pong_tx, pong_rx) = tokio::sync::mpsc::channel(16);
-        let client = Client {
-            read_conn: Mutex::new(FramedRead::new(read_conn, frame::Codec)),
-            write_conn: Mutex::new(FramedWrite::new(write_conn, frame::Codec)),
-            rate_limiter: std::sync::Mutex::new(None),
-            rx_seq: Arc::new(AtomicU64::new(0)),
-            rx_notify: Arc::new(tokio::sync::Notify::new()),
-            pong_tx,
-            pong_rx: std::sync::Mutex::new(Some(pong_rx)),
-            last_health_warn: std::sync::Mutex::new(None),
-        };
+        let client = Client::from_framed_parts(
+            FramedRead::new(read_conn, frame::Codec),
+            Client::new_framed_write(write_conn),
+            None,
+        );
 
         let (got_src, pkt) = client
             .recv_one()
@@ -1355,17 +1401,11 @@ mod tests {
             flushes: Arc::clone(&flushes),
         };
         let (read_conn, write_conn) = tokio::io::split(client_io);
-        let (pong_tx, pong_rx) = tokio::sync::mpsc::channel(16);
-        let client = Client {
-            read_conn: Mutex::new(FramedRead::new(read_conn, frame::Codec)),
-            write_conn: Mutex::new(FramedWrite::new(write_conn, frame::Codec)),
-            rate_limiter: std::sync::Mutex::new(None),
-            rx_seq: Arc::new(AtomicU64::new(0)),
-            rx_notify: Arc::new(tokio::sync::Notify::new()),
-            pong_tx,
-            pong_rx: std::sync::Mutex::new(Some(pong_rx)),
-            last_health_warn: std::sync::Mutex::new(None),
-        };
+        let client = Client::from_framed_parts(
+            FramedRead::new(read_conn, frame::Codec),
+            Client::new_framed_write(write_conn),
+            None,
+        );
 
         let peer_a = NodePublicKey::from([0x11u8; 32]);
         let peer_b = NodePublicKey::from([0x22u8; 32]);
@@ -1438,17 +1478,11 @@ mod tests {
     {
         let (client_io, mut server_io) = tokio::io::duplex(128 * 1024);
         let (read_conn, write_conn) = tokio::io::split(client_io);
-        let (pong_tx, pong_rx) = tokio::sync::mpsc::channel(16);
-        let client = Client {
-            read_conn: Mutex::new(FramedRead::new(read_conn, frame::Codec)),
-            write_conn: Mutex::new(FramedWrite::new(write_conn, frame::Codec)),
-            rate_limiter: std::sync::Mutex::new(None),
-            rx_seq: Arc::new(AtomicU64::new(0)),
-            rx_notify: Arc::new(tokio::sync::Notify::new()),
-            pong_tx,
-            pong_rx: std::sync::Mutex::new(Some(pong_rx)),
-            last_health_warn: std::sync::Mutex::new(None),
-        };
+        let client = Client::from_framed_parts(
+            FramedRead::new(read_conn, frame::Codec),
+            Client::new_framed_write(write_conn),
+            None,
+        );
         let mut pong_rx = client.take_pong_rx().expect("pong_rx");
 
         let peer_a = NodePublicKey::from([0xA1u8; 32]);
@@ -1531,5 +1565,111 @@ mod tests {
         assert_eq!(ok_pkts.len(), 1);
         assert_eq!(ok_pkts[0].as_ref(), b"pkt-4-before-err");
         assert!(items[1].is_err(), "second item must surface Codec decode Err");
+    }
+
+    #[tokio::test]
+    async fn send_batch_coalesces_15kib_mtu_frames_into_one_flush_and_flushes_prefix_before_from_body_err()
+    {
+        let flushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (client_raw, server_io) = tokio::io::duplex(256 * 1024);
+        let client_io = FlushCountingIo {
+            inner: client_raw,
+            flushes: Arc::clone(&flushes),
+        };
+        let (read_conn, write_conn) = tokio::io::split(client_io);
+        let client = Client::from_framed_parts(
+            FramedRead::new(read_conn, frame::Codec),
+            Client::new_framed_write(write_conn),
+            None,
+        );
+
+        let peer = NodePublicKey::from([0x33u8; 32]);
+        // 12 x 1,200 B = 14,844 wire bytes (> 8 KiB FramedWrite default, < 16 KiB MAX_WRITE_COALESCE_BYTES)
+        // must coalesce into 1 single flush!
+        let twelve_mtu: Vec<Vec<u8>> = (0..12u8).map(|i| vec![i; 1200]).collect();
+        client
+            .send_batch([(peer, twelve_mtu)])
+            .await
+            .expect("12 MTU frames");
+        assert_eq!(
+            flushes.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "14.8 KiB batch (< MAX_WRITE_COALESCE_BYTES) must coalesce into 1 flush, not split at 8 KiB"
+        );
+
+        // Valid prefix packet followed by an oversized (> 64 KiB) packet failing `RawFrame::from_body`
+        // must flush the already-queued prefix before returning `Err`.
+        flushes.store(0, std::sync::atomic::Ordering::Relaxed);
+        let res = client
+            .send_batch([(
+                peer,
+                vec![
+                    vec![0x77u8; 128],
+                    vec![0x88u8; frame::MAX_PACKET_SIZE + 128],
+                ],
+            )])
+            .await;
+        assert!(res.is_err(), "oversized packet must return Err");
+        assert_eq!(
+            flushes.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "valid prefix queued before mid-batch RawFrame::from_body error must be flushed"
+        );
+
+        drop(client);
+        let mut server_rd = FramedRead::new(server_io, frame::Codec);
+        let mut count = 0usize;
+        while let Some(frame) = server_rd.next().await {
+            drop(frame.expect("decode delivered frame"));
+            count += 1;
+        }
+        assert_eq!(count, 12 + 1);
+    }
+
+    #[tokio::test]
+    async fn public_recv_batch_delivers_valid_packets_before_surfacing_trailing_decode_error() {
+        let (client_io, mut server_io) = tokio::io::duplex(128 * 1024);
+        let (read_conn, write_conn) = tokio::io::split(client_io);
+        let client = Client::from_framed_parts(
+            FramedRead::new(read_conn, frame::Codec),
+            Client::new_framed_write(write_conn),
+            None,
+        );
+
+        let peer = NodePublicKey::from([0xC3u8; 32]);
+        let mut body = Vec::with_capacity(32 + 16);
+        body.extend_from_slice(&peer.to_bytes());
+        body.extend_from_slice(b"deliver-me-first");
+        server_io
+            .write_all(&[FrameType::RecvPacket as u8])
+            .await
+            .unwrap();
+        server_io
+            .write_all(&(body.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        server_io.write_all(&body).await.unwrap();
+        // Trailing malformed oversized RecvPacket header.
+        server_io
+            .write_all(&[FrameType::RecvPacket as u8])
+            .await
+            .unwrap();
+        server_io.write_all(&100_000u32.to_be_bytes()).await.unwrap();
+        server_io.flush().await.unwrap();
+
+        let first = client
+            .recv_batch()
+            .await
+            .expect("first recv_batch call must deliver valid packets before trailing decode Err");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, peer);
+        assert_eq!(first[0].1.len(), 1);
+        assert_eq!(first[0].1[0].as_ref(), b"deliver-me-first");
+
+        let second = client.recv_batch().await;
+        assert!(
+            second.is_err(),
+            "second recv_batch call must surface the deferred decode Err"
+        );
     }
 }

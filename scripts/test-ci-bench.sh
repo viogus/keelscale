@@ -259,4 +259,21 @@ fi
 grep -q 'ALLOC_FAIL' "$TMP/c9b.md"
 echo "ok: Case 9 positive max_allocs ceiling tolerates bounded timer jitter (<= max_allocs) and fails above ceiling"
 
+# --- Case 10: Unmeasured allocs=-1 (max_allocs=-1, e.g. #![forbid(unsafe_code)] bench) renders n/a ---
+cat >"$HOOK" <<'EOF'
+#!/bin/sh
+side=$1; suite=$2
+if [ "$suite" = "keel_control" ]; then
+  echo "BENCH_METRIC case=control_netmap_delta_100_peers ns_per_op=6400.00 ops=300 allocs=-1 alloc_bytes=0 wire_bytes=374 max_allocs=-1"
+else
+  echo "BENCH_METRIC case=${suite}_case ns_per_op=50.00 ops=500 allocs=0 alloc_bytes=0 max_allocs=0"
+fi
+EOF
+chmod +x "$HOOK"
+
+KEEL_BENCH_SKIP_COMPILE=1 KEEL_BENCH_FAKE_BASE=1 KEEL_BENCH_RUNNER_HOOK="$HOOK" \
+  sh "$CI_BENCH" --base FAKE_BASE --rounds 3 --summary-out "$TMP/c10.md" >/dev/null
+grep -q '`control_netmap_delta_100_peers` | .* | n/a | n/a | PASS |' "$TMP/c10.md"
+echo "ok: Case 10 unmeasured allocs=-1 renders as n/a without bogus -1/0 counts"
+
 echo "PASS: ci-bench regression gate tests"

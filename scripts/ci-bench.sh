@@ -5,8 +5,9 @@
 #   sh scripts/ci-bench.sh --smoke
 #     1. Compiles every `[[bench]]` target across the workspace (`--benches --no-run`) so
 #        benchmarks never bit-rot.
-#     2. Runs the 7 `ci_gate` hot-path suites on HEAD and enforces `allocs <= max_allocs`
-#        (hard zero-allocation gate on steady-state packet/crypto/ACL/GSO/GRO/keepalive loops).
+#     2. Runs the 7 `ci_gate` hot-path suites on HEAD (6 `CountingAllocator` zero-alloc suites
+#        plus 1 `#![forbid(unsafe_code)]` `keel-control` pointer-identity/wire-size suite) and
+#        enforces `allocs <= max_allocs` on steady-state packet/crypto/ACL/GSO/GRO/keepalive loops.
 #
 #   sh scripts/ci-bench.sh --base <git-ref> [--rounds 7] [--max-regression-pct 15] [--overlay-missing]
 #     1. Compiles all `--benches --no-run` on HEAD and stages prebuilt `ci_gate` binaries for
@@ -391,10 +392,12 @@ for c in case_order:
     head_med_allocs = int(round(statistics.median(x["allocs"] for x in head_list)))
     head_med_ns = statistics.median(x["ns"] for x in head_list)
 
+    unmeasured_allocs = max_allocs_cfg < 0 and all(x["allocs"] < 0 for x in all_head)
     violating = [x for x in all_head if x["max_allocs"] >= 0 and x["allocs"] > x["max_allocs"]]
     hard_alloc_bad = bool(violating)
     disp_head_allocs = violating[0]["allocs"] if violating else (head_allocs_max if max_allocs_cfg == 0 else head_med_allocs)
     disp_max_allocs = violating[0]["max_allocs"] if violating else max_allocs_cfg
+    head_alloc_str = "n/a" if unmeasured_allocs else str(disp_head_allocs)
 
     if mode == "smoke" or not base_list:
         base_ns_str = "—"
@@ -408,15 +411,19 @@ for c in case_order:
         else:
             status = "NEW (smoke-checked)"
     else:
+        base_unmeasured = all(x["allocs"] < 0 for x in base_list)
         base_allocs_min = min(x["allocs"] for x in base_list)
         base_med_allocs = int(round(statistics.median(x["allocs"] for x in base_list)))
         base_med_ns = statistics.median(x["ns"] for x in base_list)
-        if max_allocs_cfg <= 0 and base_allocs_min == 0 and head_allocs_max > 0:
-            hard_alloc_bad = True
-            disp_head_allocs = head_allocs_max
-
-        alloc_limit = int(base_med_allocs * 1.10) + (max_allocs_cfg if 0 < max_allocs_cfg <= 16 else 2)
-        rel_alloc_bad = (base_med_allocs > 0 or max_allocs_cfg > 0) and head_med_allocs > alloc_limit
+        if not unmeasured_allocs and not base_unmeasured:
+            if max_allocs_cfg <= 0 and base_allocs_min == 0 and head_allocs_max > 0:
+                hard_alloc_bad = True
+                disp_head_allocs = head_allocs_max
+                head_alloc_str = str(disp_head_allocs)
+            alloc_limit = int(base_med_allocs * 1.10) + (max_allocs_cfg if 0 < max_allocs_cfg <= 16 else 2)
+            rel_alloc_bad = (base_med_allocs > 0 or max_allocs_cfg > 0) and head_med_allocs > alloc_limit
+        else:
+            rel_alloc_bad = False
 
         # Pair by round index for interleaved cancellation of drift.
         base_by_r = {x["round"]: x["ns"] for x in base_list}
@@ -425,10 +432,10 @@ for c in case_order:
         delta_pct = (med_ratio - 1.0) * 100.0
         base_ns_str = f"{base_med_ns:.2f}"
         delta_str = f"{delta_pct:+.1f}%"
-        base_alloc_str = str(base_med_allocs)
+        base_alloc_str = "n/a" if base_unmeasured else str(base_med_allocs)
 
         if hard_alloc_bad:
-            status = f"ALLOC_FAIL (base={base_med_allocs}, head={disp_head_allocs}, max={disp_max_allocs})"
+            status = f"ALLOC_FAIL (base={base_alloc_str}, head={disp_head_allocs}, max={disp_max_allocs})"
             failed = True
         elif rel_alloc_bad or med_ratio > threshold_ratio:
             if stage == "initial":
@@ -444,7 +451,7 @@ for c in case_order:
         else:
             status = "PASS (confirmed)" if use_pass == "confirm" else "PASS"
 
-    rows.append((c, base_ns_str, f"{head_med_ns:.2f}", delta_str, base_alloc_str, str(disp_head_allocs), status))
+    rows.append((c, base_ns_str, f"{head_med_ns:.2f}", delta_str, base_alloc_str, head_alloc_str, status))
 
 if stage == "initial" and confirm_suites and not failed:
     print("CONFIRM_SUITES=" + " ".join(confirm_suites))

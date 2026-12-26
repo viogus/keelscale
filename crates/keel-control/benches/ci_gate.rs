@@ -143,11 +143,11 @@ fn main() {
         "BENCH_METRIC case=control_keepalive_zstd ns_per_op={ka_ns:.2} ops={rounds} allocs={ka_ptr_mismatches} alloc_bytes=0 max_allocs=0"
     );
     println!(
-        "BENCH_METRIC case=control_netmap_full_100_peers ns_per_op={full_ns:.2} ops={full_rounds} allocs=0 alloc_bytes={} max_allocs=-1",
+        "BENCH_METRIC case=control_netmap_full_100_peers ns_per_op={full_ns:.2} ops={full_rounds} allocs=-1 alloc_bytes=0 wire_bytes={} max_allocs=-1",
         full_wire.len()
     );
     println!(
-        "BENCH_METRIC case=control_netmap_delta_100_peers ns_per_op={delta_ns:.2} ops={rounds} allocs=0 alloc_bytes={delta_wire_len} max_allocs=-1"
+        "BENCH_METRIC case=control_netmap_delta_100_peers ns_per_op={delta_ns:.2} ops={rounds} allocs=-1 alloc_bytes=0 wire_bytes={delta_wire_len} max_allocs=-1"
     );
 
     if check_gates {

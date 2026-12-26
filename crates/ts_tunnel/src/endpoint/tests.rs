@@ -4690,3 +4690,101 @@ fn multisession_recv_at_deterministic_clock_ignores_wall_clock_drift_and_gates_s
     assert_eq!(delivered[0].as_ref(), &[0x66u8; 1280][..]);
     assert_eq!(delivered[1].as_ref(), &[0x77u8; 1280][..]);
 }
+
+#[test]
+fn recv_from_origin_into_at_threads_injected_clock_into_handshake_respond_and_confirm_encrypt() {
+    let pid = PeerId(1);
+    let make_pair = || {
+        let k_init = NodeKeyPair::new();
+        let k_resp = NodeKeyPair::new();
+        let pub_init = k_init.public;
+        let pub_resp = k_resp.public;
+        let mut initiator = Endpoint::new(k_init);
+        let mut responder = Endpoint::new(k_resp);
+        initiator.upsert_peer(
+            pid,
+            PeerConfig {
+                key: pub_resp,
+                psk: [0u8; 32].into(),
+                persistent_keepalive_interval: None,
+            },
+        );
+        responder.upsert_peer(
+            pid,
+            PeerConfig {
+                key: pub_init,
+                psk: [0u8; 32].into(),
+                persistent_keepalive_interval: None,
+            },
+        );
+        (initiator, responder)
+    };
+
+    // 1. Injected future clock (`+250s > REJECT_AFTER_TIME_RECV = 180s`): `respond_to_handshake`
+    //    must stamp the tentative responder session at `t_future` rather than `Instant::now()`, so
+    //    subsequent confirmation and transport traffic at `t_future + 1s` are not mis-expired.
+    {
+        let (mut initiator, mut responder) = make_pair();
+        let t_future = Instant::now() + StdDuration::from_secs(250);
+        let mut init_out = SendResult::default();
+        initiator
+            .peers
+            .get_mut(&pid)
+            .unwrap()
+            .start_handshake(&mut initiator.state, &mut init_out, false);
+        let init_pkts = init_out.to_peers.remove(&pid).unwrap();
+
+        let mut resp_out = responder.recv_from_origin_at(Some(pid), false, init_pkts, t_future);
+        let resp_pkts = resp_out.to_peers.remove(&pid).expect("handshake response");
+
+        let mut confirm_out =
+            initiator.recv_from_origin_at(Some(pid), false, resp_pkts, t_future);
+        let confirm_pkts = confirm_out
+            .to_peers
+            .remove(&pid)
+            .expect("empty confirmation packet");
+        assert_eq!(confirm_pkts.len(), 1);
+
+        drop(responder.recv_from_origin_at(Some(pid), false, confirm_pkts, t_future));
+        let data = initiator.send_single(pid, vec![PacketMut::from(&b"future-clock-ok!"[..])]);
+        assert_eq!(data.len(), 1);
+        let mut delivered = responder.recv_from_origin_at(
+            Some(pid),
+            false,
+            data,
+            t_future + StdDuration::from_secs(1),
+        );
+        let plain = delivered
+            .to_local
+            .remove(&pid)
+            .expect("responder session stamped at injected clock must accept data at t_future+1s");
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].as_ref(), b"future-clock-ok!");
+    }
+
+    // 2. Injected past clock (`-250s < Instant::now() - REJECT_AFTER_TIME`): completing an
+    //    unstaged initiator handshake at `t_past` must encrypt the empty confirmation packet via
+    //    `encrypt_or_queue_at(..., t_past)` rather than tearing the fresh session down against
+    //    wall-clock `Instant::now()`.
+    if let Some(t_past) = Instant::now().checked_sub(StdDuration::from_secs(250)) {
+        let (mut initiator, mut responder) = make_pair();
+        let mut init_out = SendResult::default();
+        initiator
+            .peers
+            .get_mut(&pid)
+            .unwrap()
+            .start_handshake(&mut initiator.state, &mut init_out, false);
+        let init_pkts = init_out.to_peers.remove(&pid).unwrap();
+
+        let mut resp_out = responder.recv_from_origin_at(Some(pid), false, init_pkts, t_past);
+        let resp_pkts = resp_out.to_peers.remove(&pid).expect("handshake response");
+
+        let mut confirm_out = initiator.recv_from_origin_at(Some(pid), false, resp_pkts, t_past);
+        let confirm_pkts = confirm_out.to_peers.remove(&pid).unwrap_or_default();
+        assert_eq!(
+            confirm_pkts.len(),
+            1,
+            "unstaged initiator handshake at t_past must emit confirmation keepalive instead of self-expiring"
+        );
+    }
+}

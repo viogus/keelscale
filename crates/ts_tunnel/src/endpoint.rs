@@ -224,7 +224,7 @@ impl SessionState {
     /// wireguard-go `Peer.SendPriorityMessage` (`device/send.go`), which bails on
     /// `keypair == nil || keypair.sendNonce >= RejectAfterMessages || time.Since(keypair.created) >=
     /// RejectAfterTime` — [`TransmitSession::expired`] is exactly that nonce-or-age pair. Unlike
-    /// [`Self::encrypt_or_queue`] this never queues and never tears the session down: Go is explicit
+    /// [`Self::encrypt_or_queue_at`] this never queues and never tears the session down: Go is explicit
     /// that a priority message "is only intended to flow around symmetric session establishment, but
     /// it should never trigger a new session", so a missing or spent keypair simply drops it.
     fn encrypt_priority(&mut self, msg: &[u8]) -> Option<PacketMut> {
@@ -246,6 +246,7 @@ impl SessionState {
     ///
     /// Returns the encrypted packets if a session is available, otherwise queues the packets and
     /// returns None to signal that the caller needs to establish a session.
+    #[cfg(test)]
     fn encrypt_or_queue(
         &mut self,
         endpoint: &mut EndpointState,
@@ -841,7 +842,7 @@ impl Peer {
             // Session was just activated, therefore it can encrypt.
             packets = self
                 .session
-                .encrypt_or_queue(endpoint, packets)
+                .encrypt_or_queue_at(endpoint, packets, now)
                 .unwrap_or_default();
         }
         // Any outbound packet satisfies a pending reactive keepalive (`[M-17]`).
@@ -1000,7 +1001,7 @@ impl Peer {
             handshake,
             &self.config.psk,
             &self.cookie_sender,
-            Instant::now(),
+            now,
         );
         // A previous tentative responder session was replaced (e.g. the peer retransmitted its
         // initiation, or rekeyed): free its now-orphaned receive id so it doesn't leak.
