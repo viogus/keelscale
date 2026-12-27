@@ -4,7 +4,7 @@
 # TLS certs, nodes online, router links, fleet keelscaled & VPS sshd auth audit,
 # and OpenWrt router apk + split-DNS status.
 # Requires a populated private/fleet.env or scripts/fleet.env (copy from scripts/fleet.env.example) or KEEL_FLEET_ENV.
-# Usage: tailnet-smoke.sh [--quick] [--verbose] [--exclude n1,n2]
+# Usage: tailnet-smoke.sh [--quick] [--control-only] [--verbose] [--exclude n1,n2]
 set -u
 umask 077
 
@@ -26,11 +26,13 @@ else
 fi
 
 QUICK=0
+CONTROL_ONLY=0
 VERBOSE=0
 EXCLUDE_CSV=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --quick) QUICK=1; shift ;;
+    --control-only) CONTROL_ONLY=1; shift ;;
     --verbose|-v) VERBOSE=1; shift ;;
     --exclude)
       if [ "$#" -lt 2 ] || [ -z "$2" ]; then
@@ -50,7 +52,7 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      echo "Usage: $0 [--quick] [--verbose] [--exclude n1,n2]"
+      echo "Usage: $0 [--quick] [--control-only] [--verbose] [--exclude n1,n2]"
       exit 0
       ;;
     *)
@@ -63,6 +65,138 @@ done
 if [ "$FLEET_ENV_DUAL_WARN" = "1" ]; then
   echo "[tailnet-smoke] WARN: both private/fleet.env and scripts/fleet.env exist; using private/fleet.env" >&2
 fi
+check_local_ancestor_entry() {
+  local anc="$1" my_uid="$2" label="$3" luid auid amode
+  if [ -L "$anc" ]; then
+    luid=$(stat -c %u "$anc" 2>/dev/null || stat -f %u "$anc" 2>/dev/null || true)
+    if [ "$luid" != "0" ] && [ "$luid" != "$my_uid" ]; then
+      echo "ERROR: $label ancestor symlink '$anc' is owned by untrusted uid '$luid'" >&2
+      exit 2
+    fi
+  fi
+  auid=$(stat -Lc %u "$anc" 2>/dev/null || stat -Lf %u "$anc" 2>/dev/null || true)
+  if [ "$auid" != "0" ] && [ "$auid" != "$my_uid" ]; then
+    echo "ERROR: $label ancestor '$anc' is owned by untrusted uid '$auid'" >&2
+    exit 2
+  fi
+  amode=$(ls -ldL "$anc" 2>/dev/null | awk '{print $1}' || true)
+  case "$amode" in
+    ""|*+*)
+      echo "ERROR: $label ancestor '$anc' carries extended ACLs or unreadable mode ($amode)" >&2
+      exit 2
+      ;;
+    d????w*|d???????w*)
+      case "$amode" in
+        d????????[tT]*)
+          if [ "$auid" != "0" ]; then
+            echo "ERROR: $label sticky ancestor '$anc' must be owned by root" >&2
+            exit 2
+          fi
+          ;;
+        *)
+          echo "ERROR: $label ancestor '$anc' must not be un-sticky group/world writable ($amode)" >&2
+          exit 2
+          ;;
+      esac
+      ;;
+    d*) ;;
+    *)
+      echo "ERROR: $label ancestor '$anc' is not a directory ($amode)" >&2
+      exit 2
+      ;;
+  esac
+}
+
+walk_local_namei_ancestors() {
+  local in_dir="$1" my_uid="$2" label="$3" cur="/" rem seg nxt hops=0 rl
+  case "$in_dir" in
+    /*) ;;
+    *) echo "ERROR: internal non-absolute path in $label ancestor check: $in_dir" >&2; exit 2 ;;
+  esac
+  check_local_ancestor_entry "/" "$my_uid" "$label"
+  rem="${in_dir#/}"
+  while [ -n "$rem" ]; do
+    case "$rem" in
+      */*) seg="${rem%%/*}"; rem="${rem#*/}" ;;
+      *)   seg="$rem"; rem="" ;;
+    esac
+    case "$seg" in
+      ""|".") continue ;;
+      "..") cur=$(dirname "$cur"); continue ;;
+    esac
+    if [ "$cur" = "/" ]; then
+      nxt="/$seg"
+    else
+      nxt="$cur/$seg"
+    fi
+    check_local_ancestor_entry "$nxt" "$my_uid" "$label"
+    if [ -L "$nxt" ]; then
+      hops=$((hops + 1))
+      if [ "$hops" -gt 40 ]; then
+        echo "ERROR: $label symlink chain exceeds 40 hops: $in_dir" >&2
+        exit 2
+      fi
+      rl=$(readlink "$nxt" 2>/dev/null || true)
+      if [ -z "$rl" ]; then
+        echo "ERROR: unreadable symlink in $label ancestor: $nxt" >&2
+        exit 2
+      fi
+      case "$rl" in
+        /*) cur="/"; rem="${rl#/}${rem:+/$rem}" ;;
+        *)  rem="${rl}${rem:+/$rem}" ;;
+      esac
+    else
+      cur="$nxt"
+    fi
+  done
+}
+
+check_local_path_ancestors() {
+  local p="$1" label="$2" my_uid dir amode cwd_p cwd_l
+  my_uid=$(id -u)
+  [ -n "$my_uid" ] || { echo "ERROR: cannot determine uid for $label" >&2; exit 2; }
+  case "/$p/" in
+    */../*)
+      echo "ERROR: $label must not contain '..' path traversal: $p" >&2
+      exit 2
+      ;;
+  esac
+  dir=$(dirname "$p")
+  if [ ! -d "$dir" ] || [ -L "$dir" ]; then
+    echo "ERROR: $label parent must be a real directory: $dir" >&2
+    exit 2
+  fi
+  if [ "$(stat -c %u "$dir" 2>/dev/null || stat -f %u "$dir" 2>/dev/null || true)" != "$my_uid" ]; then
+    echo "ERROR: $label parent '$dir' must be owned by uid $my_uid" >&2
+    exit 2
+  fi
+  amode=$(ls -ld "$dir" 2>/dev/null | awk '{print $1}' || true)
+  case "$amode" in
+    ""|?????w*|????????w*|*+*)
+      echo "ERROR: $label parent '$dir' must not be group/world writable or carry extended ACLs ($amode)" >&2
+      exit 2
+      ;;
+    d*) ;;
+    *)
+      echo "ERROR: $label parent '$dir' is not a directory ($amode)" >&2
+      exit 2
+      ;;
+  esac
+  case "$dir" in
+    /*)
+      walk_local_namei_ancestors "$dir" "$my_uid" "$label"
+      ;;
+    *)
+      cwd_p=$(pwd -P) || { echo "ERROR: cannot resolve physical cwd for $label" >&2; exit 2; }
+      cwd_l=$(pwd) || { echo "ERROR: cannot resolve logical cwd for $label" >&2; exit 2; }
+      walk_local_namei_ancestors "$cwd_p/$dir" "$my_uid" "$label"
+      if [ "$cwd_l" != "$cwd_p" ]; then
+        walk_local_namei_ancestors "$cwd_l/$dir" "$my_uid" "$label"
+      fi
+      ;;
+  esac
+}
+
 case "$FLEET_ENV" in
   */*) _fe_path="$FLEET_ENV" ;;
   *)   _fe_path="./$FLEET_ENV" ;;
@@ -80,14 +214,19 @@ if [ "$FLEET_ENV_EXPLICIT" = "1" ] || [ -e "$_fe_path" ] || [ -L "$_fe_path" ]; 
     echo "ERROR: Fleet inventory exists but is not readable: ${FLEET_ENV}" >&2
     exit 2
   fi
-  _fe_mode=$(ls -ldL "$_fe_path" 2>/dev/null | awk '{print $1}' || true)
+  if [ "$(stat -c %u "$_fe_path" 2>/dev/null || stat -f %u "$_fe_path" 2>/dev/null || true)" != "$(id -u)" ]; then
+    echo "ERROR: Fleet inventory '${FLEET_ENV}' must be owned by uid $(id -u)" >&2
+    exit 2
+  fi
+  _fe_mode=$(ls -ld "$_fe_path" 2>/dev/null | awk '{print $1}' || true)
   case "$_fe_mode" in
-    ""|????------*) ;;
+    -[r-][w-][x-]------|-[r-][w-][x-]------.|-[r-][w-][x-]------@) ;;
     *)
       echo "ERROR: Fleet inventory '${FLEET_ENV}' has permissive mode (${_fe_mode}); run: chmod 0600 '${FLEET_ENV}'" >&2
       exit 2
       ;;
   esac
+  check_local_path_ancestors "$_fe_path" "Fleet inventory"
   # shellcheck disable=SC1090
   . "$_fe_path"
 fi
@@ -146,7 +285,7 @@ DERP_HK_LABEL="${DERP_HK_LABEL:-$DERP_HK_NAME}"
 DERP_JP_LABEL="${DERP_JP_LABEL:-$DERP_JP_NAME}"
 DERP_SG_LABEL="${DERP_SG_LABEL:-$DERP_SG_NAME}"
 
-SSH_BASE="-o ConnectTimeout=8 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=accept-new"
+SSH_BASE="-o ConnectTimeout=8 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=accept-new"
 if [ -n "${FLEET_SSH_KNOWN_HOSTS:-}" ]; then
   case "$FLEET_SSH_KNOWN_HOSTS" in
     /*) ;;
@@ -158,7 +297,7 @@ if [ -n "${FLEET_SSH_KNOWN_HOSTS:-}" ]; then
   case "$FLEET_SSH_KNOWN_HOSTS" in
     *[!A-Za-z0-9./_-]*) echo "ERROR: Invalid characters in FLEET_SSH_KNOWN_HOSTS: $FLEET_SSH_KNOWN_HOSTS" >&2; exit 2 ;;
   esac
-  [ -f "$FLEET_SSH_KNOWN_HOSTS" ] && [ ! -L "$FLEET_SSH_KNOWN_HOSTS" ] && [ -r "$FLEET_SSH_KNOWN_HOSTS" ] || {
+  [ ! -L "$FLEET_SSH_KNOWN_HOSTS" ] && [ -f "$FLEET_SSH_KNOWN_HOSTS" ] && [ -r "$FLEET_SSH_KNOWN_HOSTS" ] || {
     echo "ERROR: Unreadable FLEET_SSH_KNOWN_HOSTS file: $FLEET_SSH_KNOWN_HOSTS" >&2
     exit 2
   }
@@ -166,19 +305,14 @@ if [ -n "${FLEET_SSH_KNOWN_HOSTS:-}" ]; then
     echo "ERROR: FLEET_SSH_KNOWN_HOSTS must be owned by uid $(id -u): $FLEET_SSH_KNOWN_HOSTS" >&2
     exit 2
   }
-  _kh_dir=$(dirname "$FLEET_SSH_KNOWN_HOSTS")
-  [ -d "$_kh_dir" ] && [ ! -L "$_kh_dir" ] || {
-    echo "ERROR: FLEET_SSH_KNOWN_HOSTS parent must be a real directory: $_kh_dir" >&2
-    exit 2
-  }
-  [ "$(stat -c %u "$_kh_dir" 2>/dev/null || stat -f %u "$_kh_dir" 2>/dev/null || true)" = "$(id -u)" ] || {
-    echo "ERROR: FLEET_SSH_KNOWN_HOSTS parent must be owned by uid $(id -u): $_kh_dir" >&2
-    exit 2
-  }
-  case "$(ls -ld "$_kh_dir" 2>/dev/null | awk '{print $1}' || true)" in
-    ?????w*|????????w*) echo "ERROR: FLEET_SSH_KNOWN_HOSTS parent must not be group/world writable: $_kh_dir" >&2; exit 2 ;;
+  _kh_fmode=$(ls -ld "$FLEET_SSH_KNOWN_HOSTS" 2>/dev/null | awk '{print $1}' || true)
+  case "$_kh_fmode" in
+    ""|?????w*|????????w*|*+*) echo "ERROR: FLEET_SSH_KNOWN_HOSTS must not be group/world writable or carry extended ACLs: $FLEET_SSH_KNOWN_HOSTS" >&2; exit 2 ;;
+    -*) ;;
+    *) echo "ERROR: FLEET_SSH_KNOWN_HOSTS must be a regular file: $FLEET_SSH_KNOWN_HOSTS" >&2; exit 2 ;;
   esac
-  SSH_BASE="-o ConnectTimeout=8 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${FLEET_SSH_KNOWN_HOSTS}"
+  check_local_path_ancestors "$FLEET_SSH_KNOWN_HOSTS" "FLEET_SSH_KNOWN_HOSTS"
+  SSH_BASE="-o ConnectTimeout=8 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${FLEET_SSH_KNOWN_HOSTS}"
 elif [ "${KEEL_ALLOW_SSH_TOFU:-0}" = "1" ]; then
   echo "WARN: KEEL_ALLOW_SSH_TOFU=1: SSH host-key checking is using TOFU (accept-new)" >&2
 else
@@ -372,7 +506,7 @@ for _dr_entry in ${FLEET_DERP_RELAYS:-}; do
   [ -n "$_dr_host" ] && DERP_RELAY_HOSTS="${DERP_RELAY_HOSTS:+$DERP_RELAY_HOSTS }$_dr_host"
 done
 set +f
-ALL_KNOWN="${FLEET_SMOKE_NODES:-} ${FLEET_CANARY_NODES:-} ${FLEET_VPS_NODES:-} ${FLEET_ROUTER_NODES:-} ${DERP_RELAY_HOSTS} ${DERP_EXTRA_PROBES}"
+ALL_KNOWN="${FLEET_SMOKE_NODES:-} ${FLEET_CANARY_NODES:-} ${FLEET_VPS_NODES:-} ${FLEET_ROUTER_NODES:-} ${DERP_RELAY_HOSTS} ${DERP_EXTRA_PROBES} ${HS_PRIMARY_HOST:-} ${HS_STANDBY_CN_HOST:-} ${HS_STANDBY_INTL_HOST:-}"
 
 EXCLUDE_NODES=""
 EXCLUDE_COUNT=0
@@ -530,8 +664,11 @@ ssh_stdin_exec() {
   set +f
   exec ssh "$@"
 }
+is_control_sudo_host() {
+  in_word_list "$1" "${KEEL_HA_SUDO_HOSTS:-${HS_SUDO_HOSTS:-}}" || in_word_list "$1" "${FLEET_SMOKE_SUDO_NODES:-}"
+}
 control_root_prefix() {
-  if in_word_list "$1" "${HS_SUDO_HOSTS:-}" || in_word_list "$1" "${FLEET_SMOKE_SUDO_NODES:-}"; then
+  if is_control_sudo_host "$1"; then
     printf 'sudo -n '
   fi
 }
@@ -592,70 +729,333 @@ cert_exp_local() { # host:port servername
   fi
 }
 
+smoke_ctrl_root_snippet() {
+  if [ "${KEEL_DEPLOY_CONTROL_TEST_ROOTS:-0}" = "1" ]; then
+    cat <<'EOF_SR'
+R="${KEEL_DEPLOY_CONTROL_NODE_ROOT:?}"
+R="${R%/}"
+case "$R" in /*/*) ;; *) exit 1 ;; esac
+case "$R" in */../*|*/..|*/./*|*/.|*//*|*[!A-Za-z0-9._/-]*) exit 1 ;; esac
+EOF_SR
+  else
+    printf '%s\n' 'R=""'
+  fi
+}
+
+run_remote_kc_subcmd() {
+  # $1 = host, $2 = mode ("health" | "nodes_json")
+  _rkc_host="$1"
+  _rkc_mode="$2"
+  _rkc_pfx=$(control_root_prefix "$_rkc_host")
+  _rkc_rsnip=$(smoke_ctrl_root_snippet)
+  ssh_n "$_rkc_host" "${_rkc_pfx}sh -eu -c '
+    $_rkc_rsnip
+    if [ -z \"\$R\" ]; then
+      PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"
+      export PATH
+    fi
+    MODE=\"\$1\"
+    KC_BIN=\"\$R/usr/local/bin/keel-control\"
+    if [ ! -x \"\$KC_BIN\" ] && [ -z \"\$R\" ]; then
+      KC_BIN=\$(command -v keel-control 2>/dev/null || true)
+    fi
+    [ -n \"\$KC_BIN\" ] && [ -x \"\$KC_BIN\" ] && [ ! -L \"\$KC_BIN\" ] || exit 1
+    HA_ENV_P=\"\"
+    for _hec in \"\$R/etc/keelscale/ha.env\" \"\$R/usr/local/etc/keelscale/ha.env\"; do
+      [ ! -L \"\$_hec\" ] || exit 1
+      if [ -e \"\$_hec\" ]; then
+        [ -f \"\$_hec\" ] || exit 1
+        [ -n \"\$HA_ENV_P\" ] || HA_ENV_P=\"\$_hec\"
+      fi
+    done
+    file_uid() { stat -c \"%u\" \"\$1\" 2>/dev/null || stat -f \"%u\" \"\$1\" 2>/dev/null || true; }
+    _tab=\$(printf \"\\t\")
+    _cr=\$(printf \"\\r\")
+    _sq=\$(printf \"\\\\047\")
+    trim_ws() {
+      _tw=\"\$1\"
+      while :; do
+        case \"\$_tw\" in
+          \" \"*|\"\$_tab\"*|\"\$_cr\"*) _tw=\"\${_tw#?}\" ;;
+          *\" \"|*\"\$_tab\"|*\"\$_cr\") _tw=\"\${_tw%?}\" ;;
+          *) break ;;
+        esac
+      done
+      printf \"%s\" \"\$_tw\"
+    }
+    parse_env_val() {
+      _raw=\"\$1\"
+      while :; do
+        case \"\$_raw\" in *\"\$_cr\") _raw=\"\${_raw%?}\" ;; *) break ;; esac
+      done
+      case \"\$_raw\" in *\"\$_cr\"*) return 1 ;; esac
+      [ -n \"\$_raw\" ] || { printf \"\"; return 0; }
+      case \"\$_raw\" in
+        \" \"*|\"\$_tab\"*)
+          _lt=\$(trim_ws \"\$_raw\")
+          case \"\$_lt\" in \"\"|\\#*) printf \"\"; return 0 ;; esac
+          ;;
+      esac
+      _pv=\$(trim_ws \"\$_raw\")
+      case \"\$_pv\" in
+        \\\"*)
+          _pv=\"\${_pv#\\\"}\"
+          case \"\$_pv\" in
+            *\\\"*)
+              _val=\"\${_pv%%\\\"*}\"
+              _rr=\"\${_pv#*\\\"}\"
+              case \"\$_val\" in *\\\\*) return 1 ;; esac
+              if [ -n \"\$_rr\" ]; then
+                case \"\$_rr\" in \" \"*|\"\$_tab\"*) ;; *) return 1 ;; esac
+                _af=\$(trim_ws \"\$_rr\")
+                case \"\$_af\" in \"\"|\\#*) ;; *) return 1 ;; esac
+              fi
+              _pv=\"\$_val\"
+              ;;
+            *) return 1 ;;
+          esac
+          ;;
+        \"\$_sq\"*)
+          _pv=\"\${_pv#\"\$_sq\"}\"
+          case \"\$_pv\" in
+            *\"\$_sq\"*)
+              _val=\"\${_pv%%\"\$_sq\"*}\"
+              _rr=\"\${_pv#*\"\$_sq\"}\"
+              if [ -n \"\$_rr\" ]; then
+                case \"\$_rr\" in \" \"*|\"\$_tab\"*) ;; *) return 1 ;; esac
+                _af=\$(trim_ws \"\$_rr\")
+                case \"\$_af\" in \"\"|\\#*) ;; *) return 1 ;; esac
+              fi
+              _pv=\"\$_val\"
+              ;;
+            *) return 1 ;;
+          esac
+          ;;
+        *)
+          _clean=\"\"; _rem=\"\$_pv\"
+          while [ -n \"\$_rem\" ]; do
+            case \"\$_rem\" in \" #\"*|\"\$_tab#\"*) break ;; esac
+            _rest=\"\${_rem#?}\"
+            _ch=\"\${_rem%\"\$_rest\"}\"
+            _clean=\"\${_clean}\${_ch}\"
+            _rem=\"\$_rest\"
+          done
+          _pv=\$(trim_ws \"\$_clean\")
+          case \"\$_pv\" in *\\\"*|*\"\$_sq\"*|*\\\\*|*\" \"*|*\"\$_tab\"*) return 1 ;; esac
+          ;;
+      esac
+      printf \"%s\" \"\$_pv\"
+    }
+    MAN_P=\"\"; NK_P=\"\"; ST_P=\"\"; ST_LEGACY_P=\"\"
+    if [ -n \"\$HA_ENV_P\" ]; then
+      [ -r \"\$HA_ENV_P\" ] || exit 1
+      _hd=\$(dirname \"\$HA_ENV_P\")
+      [ -d \"\$_hd\" ] && [ ! -L \"\$_hd\" ] || exit 1
+      _my_uid=\$(id -u)
+      [ \"\$(file_uid \"\$HA_ENV_P\")\" = \"\$_my_uid\" ] || exit 1
+      [ \"\$(file_uid \"\$_hd\")\" = \"\$_my_uid\" ] || exit 1
+      _dm=\$(ls -ld \"\$_hd\" 2>/dev/null | awk \"{print \\\$1}\" || true)
+      case \"\$_dm\" in \"\"|?????w*|????????w*|*+*) exit 1 ;; d*) ;; *) exit 1 ;; esac
+      _hm=\$(ls -ld \"\$HA_ENV_P\" 2>/dev/null | awk \"{print \\\$1}\" || true)
+      case \"\$_hm\" in -[r-][w-][x-]------|-[r-][w-][x-]------.|-[r-][w-][x-]------@) ;; *) exit 1 ;; esac
+      while IFS=\"=\" read -r _hk _hv || [ -n \"\$_hk\" ]; do
+        _hk=\$(trim_ws \"\$_hk\")
+        case \"\$_hk\" in
+          \"\"|\\#*) continue ;;
+          export\" \"*|export\"\$_tab\"*) _hk=\$(trim_ws \"\${_hk#export}\") ;;
+        esac
+        case \"\$_hk\" in
+          KEEL_HA_MANIFEST|KEEL_HA_NOISE_KEY|KEEL_HA_CONTROL_STATE_FILE|KEEL_HA_STATE_FILE)
+            _parsed=\$(parse_env_val \"\$_hv\") || exit 1
+            case \"\$_hk\" in
+              KEEL_HA_MANIFEST) MAN_P=\"\$_parsed\" ;;
+              KEEL_HA_NOISE_KEY) NK_P=\"\$_parsed\" ;;
+              KEEL_HA_CONTROL_STATE_FILE) ST_P=\"\$_parsed\" ;;
+              KEEL_HA_STATE_FILE) ST_LEGACY_P=\"\$_parsed\" ;;
+            esac
+            ;;
+        esac
+      done < \"\$HA_ENV_P\"
+      [ -n \"\$ST_P\" ] || ST_P=\"\$ST_LEGACY_P\"
+    fi
+    if [ -z \"\$MAN_P\" ]; then
+      if [ \"\$(uname -s 2>/dev/null || true)\" = \"FreeBSD\" ] || [ -f \"\$R/usr/local/etc/keelscale/tailnet.hujson\" ]; then
+        MAN_P=\"\$R/usr/local/etc/keelscale/tailnet.hujson\"
+      else
+        MAN_P=\"\$R/etc/keelscale/tailnet.hujson\"
+      fi
+    fi
+    if [ -z \"\$NK_P\" ]; then
+      if [ \"\$(uname -s 2>/dev/null || true)\" = \"FreeBSD\" ] || [ -f \"\$R/usr/local/etc/keelscale/tailnet.hujson\" ]; then
+        NK_P=\"\$R/var/db/keelscale/control-noise.key\"
+      else
+        NK_P=\"\$R/var/lib/keelscale/control-noise.key\"
+      fi
+    fi
+    if [ -z \"\$ST_P\" ]; then
+      _nkb=\$(basename \"\$NK_P\"); _nkd=\$(dirname \"\$NK_P\")
+      case \"\$_nkb\" in
+        *-noise.key) _pfx=\"\${_nkb%-noise.key}\"; [ -n \"\$_pfx\" ] && ST_P=\"\$_nkd/\${_pfx}-state.json\" ;;
+        *.key) _pfx=\"\${_nkb%.key}\"; [ -n \"\$_pfx\" ] && ST_P=\"\$_nkd/\${_pfx}.state.json\" ;;
+      esac
+      [ -n \"\$ST_P\" ] || ST_P=\"\$_nkd/\${_nkb}.state.json\"
+    fi
+    for _cp in \"\$MAN_P\" \"\$NK_P\" \"\$ST_P\"; do
+      case \"\$_cp\" in /*/*) ;; *) exit 1 ;; esac
+      case \"\$_cp\" in */../*|*/..|*/./*|*/.|*//*|*[!A-Za-z0-9._/-]*) exit 1 ;; esac
+    done
+    [ -f \"\$MAN_P\" ] && [ ! -L \"\$MAN_P\" ]
+    [ -f \"\$NK_P\" ] && [ ! -L \"\$NK_P\" ]
+    [ ! -L \"\$ST_P\" ]
+    if [ \"\$MODE\" = \"health\" ]; then
+      if [ -e \"\$ST_P\" ]; then
+        [ -f \"\$ST_P\" ]
+        printf \"STATE_PRESENT=1\\n\"
+      else
+        printf \"STATE_PRESENT=0\\n\"
+      fi
+      \"\$KC_BIN\" health --manifest \"\$MAN_P\" --noise-key-path \"\$NK_P\" --state-file \"\$ST_P\"
+    else
+      \"\$KC_BIN\" nodes list --json --manifest \"\$MAN_P\" --noise-key-path \"\$NK_P\" --state-file \"\$ST_P\"
+    fi
+  ' _ \"$_rkc_mode\"" 2>/dev/null
+}
+
 ha_raw=""
 ha_seen=0
-for _ha_h in "$HS_PRIMARY_HOST" "$HS_STANDBY_CN_HOST" "$HS_STANDBY_INTL_HOST"; do
-  [ -n "$_ha_h" ] || continue
-  if in_word_list "$_ha_h" "$EXCLUDE_NODES"; then
-    continue
-  fi
-  ha_seen=$((ha_seen + 1))
-  _ha_pfx=$(control_root_prefix "$_ha_h")
-  _ha_script=$(ssh_n "$_ha_h" "${_ha_pfx}sh -c 'ha=\"\"; for p in /usr/local/bin/keel-control-ha.sh /usr/local/sbin/keel-control-ha.sh; do if [ -x \"\$p\" ]; then ha=\"\$p\"; break; fi; done; printf \"%s\" \"\$ha\"'" 2>/dev/null || true)
-  case "$_ha_script" in
-    /usr/local/bin/keel-control-ha.sh|/usr/local/sbin/keel-control-ha.sh) ;;
-    *) _ha_script="" ;;
-  esac
-  if [ -z "$_ha_script" ]; then
-    _ha_line="__ha_unavailable__"
-  elif ! _ha_out=$(ssh_n "$_ha_h" "${_ha_pfx}${_ha_script} status 2>/dev/null" 2>/dev/null); then
-    _ha_line="__ssh_fail__"
-  else
-    _ha_line=$(printf '%s' "$_ha_out" | tr '\n' ' ' | sed 's/[[:space:]]*$//')
-  fi
-  ha_raw="${ha_raw}${_ha_h}|${_ha_line}
-"
-done
-if [ "$ha_seen" -ne 3 ]; then
-  ha_verdict="FAIL excluded_control_host (all 3 control hosts required for quorum check)"
+ha_cluster_hosts="$HS_PRIMARY_HOST $HS_STANDBY_CN_HOST $HS_STANDBY_INTL_HOST"
+if [ "$HS_PRIMARY_HOST" = "$HS_STANDBY_CN_HOST" ] || [ "$HS_PRIMARY_HOST" = "$HS_STANDBY_INTL_HOST" ] || [ "$HS_STANDBY_CN_HOST" = "$HS_STANDBY_INTL_HOST" ]; then
+  ha_verdict="FAIL duplicate_control_hosts_in_fleet_env"
 else
-ha_verdict=$(printf '%s' "$ha_raw" | python3 -c '
+  for _ha_h in "$HS_PRIMARY_HOST" "$HS_STANDBY_CN_HOST" "$HS_STANDBY_INTL_HOST"; do
+    [ -n "$_ha_h" ] || continue
+    if ! in_word_list "$_ha_h" "$EXCLUDE_NODES"; then
+      ha_seen=$((ha_seen + 1))
+    fi
+    _ha_pfx=$(control_root_prefix "$_ha_h")
+    _ha_rsnip=$(smoke_ctrl_root_snippet)
+    _ha_rc=0
+    _ha_out=$(ssh_n "$_ha_h" "${_ha_pfx}sh -eu -c '
+      $_ha_rsnip
+      HA_ENV_P=\"\"
+      for _hec in \"\$R/etc/keelscale/ha.env\" \"\$R/usr/local/etc/keelscale/ha.env\"; do
+        [ ! -L \"\$_hec\" ] || exit 1
+        if [ -e \"\$_hec\" ]; then
+          [ -f \"\$_hec\" ] || exit 1
+          [ -n \"\$HA_ENV_P\" ] || HA_ENV_P=\"\$_hec\"
+        fi
+      done
+      ha=\"\"
+      for p in \"\$R/usr/local/bin/keel-control-ha.sh\" \"\$R/usr/local/sbin/keel-control-ha.sh\"; do
+        if [ -x \"\$p\" ] && [ ! -L \"\$p\" ]; then ha=\"\$p\"; break; fi
+      done
+      if [ -z \"\$ha\" ]; then
+        echo \"__ha_unavailable__\"
+        exit 0
+      fi
+      if [ -n \"\$R\" ] && [ -n \"\$HA_ENV_P\" ]; then
+        \"\$ha\" --env \"\$HA_ENV_P\" status
+      else
+        \"\$ha\" status
+      fi
+    '" 2>/dev/null) || _ha_rc=$?
+    if [ "$_ha_rc" -eq 0 ]; then
+      _ha_line=$(printf '%s' "$_ha_out" | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+      [ -n "$_ha_line" ] || _ha_line="__probe_error__"
+    elif [ "$_ha_rc" -eq 255 ]; then
+      _ha_line="__ssh_fail__"
+    else
+      _ha_line="__probe_error__"
+    fi
+    ha_raw="${ha_raw}${_ha_h}|${_ha_line}
+"
+  done
+  ha_verdict=$(printf '%s' "$ha_raw" | python3 -c '
 import sys
 lines = [line.rstrip("\n") for line in sys.stdin if line.strip()]
-want = set(sys.argv[1].split())
+want = [h for h in sys.argv[1].split() if h]
+excluded = set(sys.argv[2].split())
+want_set = set(want)
 nodes = {}
-ssh_failed = set()
+ssh_failed = []
+probe_errors = []
+ha_unavail = []
 for line in lines:
     host, _, rest = line.partition("|")
+    s = rest.strip()
+    if s == "__ssh_fail__":
+        if host in want_set and host not in excluded:
+            ssh_failed.append(host)
+        nodes[host] = {}
+        continue
+    if s == "__probe_error__":
+        if host in want_set:
+            probe_errors.append(host)
+        nodes[host] = {}
+        continue
+    if s == "__ha_unavailable__":
+        if host in want_set and host not in excluded:
+            ha_unavail.append(host)
+        nodes[host] = {}
+        continue
     kv = {}
-    if rest.strip() == "__ssh_fail__":
-        ssh_failed.add(host)
-    else:
-        for tok in rest.split():
-            if "=" in tok:
-                k, v = tok.split("=", 1)
-                kv[k] = v
+    for tok in s.split():
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            kv[k] = v
     nodes[host] = kv
+
+leaders = [h for h, kv in nodes.items() if kv.get("role") == "leader"]
+active_svcs = [h for h, kv in nodes.items() if kv.get("service") == "active"]
+non_leader_active = [h for h, kv in nodes.items() if kv.get("service") == "active" and kv.get("role") != "leader"]
+if len(leaders) > 1:
+    print("FAIL SPLIT_BRAIN:multiple_leaders=" + ",".join(sorted(leaders)))
+    sys.exit(0)
+if len(active_svcs) > 1:
+    print("FAIL SPLIT_BRAIN:multiple_active_services=" + ",".join(sorted(active_svcs)))
+    sys.exit(0)
+if len(leaders) == 1 and len(active_svcs) == 1 and leaders[0] != active_svcs[0]:
+    print("FAIL SPLIT_BRAIN:leader=%s_but_active_service=%s" % (leaders[0], active_svcs[0]))
+    sys.exit(0)
+if non_leader_active:
+    print("FAIL SPLIT_BRAIN:non_leader_active_service=" + ",".join(sorted(non_leader_active)))
+    sys.exit(0)
+if excluded & want_set:
+    print("FAIL excluded_control_host (all 3 control hosts required for quorum check)")
+    sys.exit(0)
+
 errs = []
+if probe_errors:
+    errs.append("probe_error:" + ",".join(sorted(probe_errors)))
 if ssh_failed:
     errs.append("ssh_fail:" + ",".join(sorted(ssh_failed)))
-if set(nodes) != want:
-    errs.append("ssh_fail:" + ",".join(sorted(want - set(nodes))))
-leaders = [h for h, kv in nodes.items() if kv.get("role") == "leader"]
-if len(leaders) != 1:
-    errs.append("leaders=" + (",".join(leaders) if leaders else "none"))
-leader = leaders[0] if len(leaders) == 1 else ""
+if ha_unavail:
+    errs.append("ha_unavailable:" + ",".join(sorted(ha_unavail)))
+missing = sorted(want_set - set(nodes.keys()))
+if missing:
+    errs.append("missing:" + ",".join(missing))
+want_leaders = [h for h in want if nodes.get(h, {}).get("role") == "leader"]
+if len(want_leaders) != 1:
+    errs.append("leaders=" + (",".join(want_leaders) if want_leaders else "none"))
+leader = want_leaders[0] if len(want_leaders) == 1 else ""
 terms = set()
 min_lease = None
-for h, kv in nodes.items():
+for h in want:
+    kv = nodes.get(h, {})
+    if not kv:
+        continue
+    rep_node = kv.get("node", "")
+    if rep_node != h:
+        errs.append(h + ":node_mismatch=" + (rep_node or "?"))
     if kv.get("role") not in ("leader", "follower"):
         errs.append(h + ":role=" + kv.get("role", "?"))
     if leader and kv.get("leader") != leader:
         errs.append(h + ":leader=" + kv.get("leader", "?"))
     term = kv.get("term", "")
-    if not term:
-        errs.append(h + ":term=?")
-    terms.add(term)
+    if not term or not term.isdigit():
+        errs.append(h + ":term=" + (term or "?"))
+    else:
+        terms.add(term)
     if kv.get("quorum_lost_since") != "0":
         errs.append(h + ":quorum_lost=" + kv.get("quorum_lost_since", "?"))
     if kv.get("unhealthy_since") != "0":
@@ -673,9 +1073,9 @@ for h, kv in nodes.items():
         now = int(kv.get("now", "0"))
         lease_secs = int(kv.get("lease_secs", "0"))
         last_hb = int(kv.get("last_heartbeat", "0"))
-        if until < now:
+        if now <= 0 or until <= now:
             errs.append(h + ":lease_expired")
-        if lease_secs <= 0 or last_hb <= 0 or now - last_hb > lease_secs:
+        if lease_secs <= 0 or last_hb <= 0 or last_hb > now + 5 or now - last_hb > lease_secs:
             errs.append(h + ":heartbeat_stale")
         rem = until - now
         min_lease = rem if min_lease is None else min(min_lease, rem)
@@ -686,9 +1086,9 @@ if len(terms) > 1:
 if errs:
     print("FAIL " + "; ".join(errs))
 else:
-    term = next(iter(terms))
-    print("OK leader=%s term=%s lease=%ss" % (leader, term, min_lease))
-' "$(printf '%s' "$ha_raw" | awk -F'|' 'NF && $1 != "" {printf "%s%s", sep, $1; sep=" "}')" 2>/dev/null || echo "FAIL parse")
+    term = next(iter(terms)) if terms else "0"
+    print("OK leader=%s term=%s lease=%ss" % (leader, term, min_lease if min_lease is not None else 0))
+' "$ha_cluster_hosts" "$EXCLUDE_NODES" 2>/dev/null || echo "FAIL parse")
 fi
 kc_leader=""
 case "$ha_verdict" in
@@ -705,11 +1105,18 @@ _kc_ip=""
 if [ -n "$kc_leader" ]; then
   _kc_ip=$(control_host_ip "$kc_leader")
   if [ -n "$_kc_ip" ]; then
-    _kc_hc=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --resolve "${HS_DOMAIN}:443:${_kc_ip}" "https://${HS_DOMAIN}/health" 2>/dev/null || echo 000)
+    case "$_kc_ip" in
+      *:*) _kc_res_ip="[${_kc_ip}]" ;;
+      *)   _kc_res_ip="$_kc_ip" ;;
+    esac
+    _kc_hc=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --resolve "${HS_DOMAIN}:443:${_kc_res_ip}" "https://${HS_DOMAIN}/health" 2>/dev/null || echo 000)
     [ "$_kc_hc" = "200" ] && ok "keel-control /health (${kc_leader})" "$_kc_hc" || bad "keel-control /health (${kc_leader})" "${_kc_hc:-000}"
-    _kc_kc=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --resolve "${HS_DOMAIN}:443:${_kc_ip}" "https://${HS_DOMAIN}/key" 2>/dev/null || echo 000)
+    _kc_kc=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --resolve "${HS_DOMAIN}:443:${_kc_res_ip}" "https://${HS_DOMAIN}/key" 2>/dev/null || echo 000)
     [ "$_kc_kc" = "200" ] && ok "keel-control /key (${kc_leader})" "$_kc_kc" || bad "keel-control /key (${kc_leader})" "${_kc_kc:-000}"
-    _kc_dns=$(python3 - "$HS_DOMAIN" <<'PY' 2>/dev/null || true
+    if [ "${KEEL_DEPLOY_CONTROL_TEST_ROOTS:-0}" = "1" ] && [ -n "${KEEL_SMOKE_FAKE_DNS_A:-}" ]; then
+      _kc_dns="$KEEL_SMOKE_FAKE_DNS_A"
+    else
+      _kc_dns=$(python3 - "$HS_DOMAIN" <<'PY' 2>/dev/null || true
 import json, sys, urllib.request
 name = sys.argv[1]
 url = "https://cloudflare-dns.com/dns-query?name=" + name + "&type=A"
@@ -721,23 +1128,42 @@ if answers:
     print(answers[0])
 PY
 )
+    fi
     [ "$_kc_dns" = "$_kc_ip" ] && ok "control DNS A matches leader" "${_kc_dns}" || bad "control DNS A matches leader" "dns=${_kc_dns:-none} leader=${_kc_ip}"
   else
     skip "keel-control /health (${kc_leader})" "no ip for ${kc_leader}"
     skip "control DNS A matches leader" "no ip for ${kc_leader}"
   fi
-  _kc_pfx=$(control_root_prefix "$kc_leader")
-  _kc_health=$(ssh_n "$kc_leader" "${_kc_pfx}keel-control health 2>/dev/null" 2>/dev/null || true)
-  kc_health_state=$(printf '%s' "$_kc_health" | python3 -c '
+  _kc_h_rc=0
+  _kc_health_raw=$(run_remote_kc_subcmd "$kc_leader" "health") || _kc_h_rc=$?
+  if [ "$_kc_h_rc" -ne 0 ]; then
+    kc_health_state="FAIL probe_error"
+  else
+    _kc_st_present=$(printf '%s\n' "$_kc_health_raw" | sed -n '1s/^STATE_PRESENT=//p')
+    _kc_health=$(printf '%s\n' "$_kc_health_raw" | sed '1d')
+    kc_health_state=$(printf '%s' "$_kc_health" | python3 -c '
 import json, sys
+st_pres = sys.argv[1]
+if st_pres not in ("0", "1"):
+    print("FAIL probe_error")
+    sys.exit(0)
+req_state = st_pres == "1"
 try:
     d = json.load(sys.stdin)
 except Exception:
     print("FAIL no_json")
     sys.exit(0)
-ok = d.get("status") == "ok" and d.get("manifestValid") is True
-print(("OK" if ok else "FAIL") + " status=%s manifestValid=%s dynamic=%s" % (d.get("status"), str(d.get("manifestValid")).lower(), d.get("dynamicNodes")))
-' 2>/dev/null || echo "FAIL parse")
+sr = d.get("stateReadable")
+ok = (
+    isinstance(d, dict)
+    and d.get("status") == "ok"
+    and d.get("manifestValid") is True
+    and isinstance(sr, bool)
+    and (not req_state or sr is True)
+)
+print(("OK" if ok else "FAIL") + " status=%s manifestValid=%s stateReadable=%s dynamic=%s" % (d.get("status"), str(d.get("manifestValid")).lower(), str(sr).lower(), d.get("dynamicNodes")))
+' "${_kc_st_present:-}" 2>/dev/null || echo "FAIL parse")
+  fi
   case "$kc_health_state" in
     OK\ *) ok "keel-control manifest" "${kc_health_state#OK }" ;;
     *)      bad "keel-control manifest" "${kc_health_state#FAIL }" ;;
@@ -754,9 +1180,20 @@ else
   if [ -z "$_kc_ip" ]; then
     skip "control CN probe" "no ip for ${kc_leader}"
   else
-    c_cn=$(ssh_n "$SMOKE_CN_PROBE_HOST" "curl -sS -m 8 -o /dev/null -w '%{http_code}' --resolve ${HS_DOMAIN}:443:${_kc_ip} https://${HS_DOMAIN}/health" 2>/dev/null || echo 000)
+    case "$_kc_ip" in
+      *:*) _kc_cn_res_ip="[${_kc_ip}]" ;;
+      *)   _kc_cn_res_ip="$_kc_ip" ;;
+    esac
+    c_cn=$(ssh_n "$SMOKE_CN_PROBE_HOST" "curl -sS -m 8 -o /dev/null -w '%{http_code}' --resolve '${HS_DOMAIN}:443:${_kc_cn_res_ip}' 'https://${HS_DOMAIN}/health'" 2>/dev/null || echo 000)
     [ "$c_cn" = "200" ] && ok "control CN probe (${kc_leader})" "$c_cn" || bad "control CN probe (${kc_leader})" "${c_cn:-000}"
   fi
+fi
+
+if [ "$CONTROL_ONLY" = "1" ]; then
+  if [ "$FAIL" -ne 0 ]; then
+    exit 1
+  fi
+  exit 0
 fi
 
 MAX_BK_AGE="${SMOKE_MAX_BACKUP_AGE_SEC:-129600}"
@@ -789,10 +1226,7 @@ esac
 case "$OFFSITE_BK_DIR" in
   /|""|*..*|*[!A-Za-z0-9._/-]*) echo "ERROR: Unsafe HS_BACKUP_OFFSITE_DIR '$OFFSITE_BK_DIR'" >&2; exit 2 ;;
 esac
-offsite_bk_pfx=""
-if in_word_list "$OFFSITE_BK_HOST" "${HS_SUDO_HOSTS:-}" || in_word_list "$OFFSITE_BK_HOST" "${FLEET_SMOKE_SUDO_NODES:-}"; then
-  offsite_bk_pfx="sudo -n "
-fi
+offsite_bk_pfx=$(control_root_prefix "$OFFSITE_BK_HOST")
 if in_word_list "$OFFSITE_BK_HOST" "$EXCLUDE_NODES"; then
   skip "hs offsite backup" "${OFFSITE_BK_HOST} excluded"
 else
@@ -1068,8 +1502,7 @@ else
 fi
 
 keel_control_nodes_json() {
-  _kcn_pfx=$(control_root_prefix "$1")
-  ssh_n "$1" "${_kcn_pfx}keel-control nodes list --json 2>/dev/null" 2>/dev/null || true
+  run_remote_kc_subcmd "$1" "nodes_json" || true
 }
 
 nodes_json=""
@@ -1636,10 +2069,7 @@ EOF
 
   if ! in_word_list "$HS_PRIMARY_HOST" "$FLEET_NODES" && ! in_word_list "$HS_PRIMARY_HOST" "$EXCLUDE_NODES"; then
     sshd_expected=$((sshd_expected + 1))
-    hs_sshd_pfx=""
-    if in_word_list "$HS_PRIMARY_HOST" "${HS_SUDO_HOSTS:-}" || in_word_list "$HS_PRIMARY_HOST" "${FLEET_SMOKE_SUDO_NODES:-}"; then
-      hs_sshd_pfx="sudo -n "
-    fi
+    hs_sshd_pfx=$(control_root_prefix "$HS_PRIMARY_HOST")
     hs_sshd_auth=$(ssh_n "$HS_PRIMARY_HOST" "${hs_sshd_pfx}sh -eu -c '
       t=\$(/usr/sbin/sshd -T 2>/dev/null || true)
       [ -n \"\$t\" ] || { echo no_sshd_t; exit 0; }
@@ -1729,14 +2159,29 @@ EOF
       if [ "$REQ_AUTH" = "1" ]; then
         [ -n "$AK_PATH" ] || fail_derp "no_auth_keys_flag"
         case "$AK_PATH" in
-          /*) ;;
+          /*/*) ;;
           *) fail_derp "bad_auth_keys_path" ;;
         esac
+        case "$AK_PATH" in
+          */../*|*/..|*/./*|*/.|*//*) fail_derp "bad_auth_keys_path" ;;
+        esac
         [ -f "$AK_PATH" ] && [ ! -L "$AK_PATH" ] || fail_derp "missing_auth_keys_file"
-        MODE_INFO=$(ls -ld "$AK_PATH" 2>/dev/null || true)
-        case "$MODE_INFO" in
-          -rw-------*) ;;
+        AK_UID=$(stat -c "%u" "$AK_PATH" 2>/dev/null || stat -f "%u" "$AK_PATH" 2>/dev/null || true)
+        [ "$AK_UID" = "0" ] || fail_derp "bad_auth_keys_owner"
+        MODE_TOK=$(ls -ld "$AK_PATH" 2>/dev/null | awk '{print $1}' || true)
+        case "$MODE_TOK" in
+          -rw-------|-rw-------.|-rw-------@|-r--------|-r--------.|-r--------@) ;;
           *) fail_derp "bad_auth_keys_mode" ;;
+        esac
+        AK_DIR=$(dirname "$AK_PATH")
+        [ -d "$AK_DIR" ] && [ ! -L "$AK_DIR" ] || fail_derp "bad_auth_keys_dir"
+        AK_DUID=$(stat -c "%u" "$AK_DIR" 2>/dev/null || stat -f "%u" "$AK_DIR" 2>/dev/null || true)
+        [ "$AK_DUID" = "0" ] || fail_derp "bad_auth_keys_dir_owner"
+        DMODE_TOK=$(ls -ld "$AK_DIR" 2>/dev/null | awk '{print $1}' || true)
+        case "$DMODE_TOK" in
+          ""|?????w*|????????w*|*+*) fail_derp "bad_auth_keys_dir_mode" ;;
+          d*) ;;
+          *) fail_derp "bad_auth_keys_dir_mode" ;;
         esac
         AK_COUNT=$(LC_ALL=C awk '
           NR == 1 { sub(/^\357\273\277/, "") }

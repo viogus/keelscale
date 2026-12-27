@@ -37,7 +37,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config python3 file
+          sudo apt-get install -y build-essential pkg-config python3 file shellcheck
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
@@ -69,6 +69,7 @@ jobs:
           sh scripts/pre-commit-privacy.sh --all
           sh scripts/test-apk-validator.sh
           sh scripts/test-keel-control-ha.sh
+          sh scripts/test-deploy-fleet-control.sh
           sh scripts/test-ci-bench.sh
           python3 -c '
           import glob, json, pathlib, re

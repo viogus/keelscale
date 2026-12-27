@@ -109,6 +109,15 @@ keel_control_configtest()
 keel_control_prestart()
 {
     rc_flags=""
+    if [ -e /usr/local/etc/keelscale/ha.env ] || [ -L /usr/local/etc/keelscale/ha.env ] || [ -e /etc/keelscale/ha.env ] || [ -L /etc/keelscale/ha.env ]; then
+        _ha_script=""
+        for _ha_cand in /usr/local/bin/keel-control-ha.sh /usr/local/sbin/keel-control-ha.sh; do
+            if [ -x "${_ha_cand}" ] && [ ! -L "${_ha_cand}" ]; then _ha_script="${_ha_cand}"; break; fi
+        done
+        if [ -z "${_ha_script}" ] || ! "${_ha_script}" assert-leader-state >/dev/null 2>&1; then
+            err 1 "HA is configured; ${name} may only be started by the active keel-control-ha leader"
+        fi
+    fi
     _bin_clean=$(keel_control_clean_abs_path "${keel_control_bin}") || err 1 "refusing unsafe keel_control_bin '${keel_control_bin}'"
     keel_control_valid_listen "${keel_control_listen}" || err 1 "refusing unsafe keel_control_listen '${keel_control_listen}'"
     keel_control_valid_extra_flags "${_keel_ctl_extra_flags}" || err 1 "refusing unsafe shell metacharacters in keel_control_flags"

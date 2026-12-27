@@ -146,9 +146,9 @@ fi
 
 file_mode_is_private() {
   _f="$1"
-  _mode=$(ls -ldL "$_f" 2>/dev/null | awk '{print $1}' || true)
+  _mode=$(ls -ld "$_f" 2>/dev/null | awk '{print $1}' || true)
   case "$_mode" in
-    ????------|????------.|????------+|????------@) return 0 ;;
+    -[r-][w-][x-]------|-[r-][w-][x-]------.|-[r-][w-][x-]------@) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -157,22 +157,127 @@ file_uid() {
   stat -c '%u' "$1" 2>/dev/null || stat -f '%u' "$1" 2>/dev/null || true
 }
 
+file_uid_deref() {
+  stat -Lc '%u' "$1" 2>/dev/null || stat -Lf '%u' "$1" 2>/dev/null || true
+}
+
 dir_is_not_group_world_writable() {
   _dm=$(ls -ld "$1" 2>/dev/null | awk '{print $1}' || true)
   case "$_dm" in
-    ?????w*|????????w*) return 1 ;;
-    *) return 0 ;;
+    ""|?????w*|????????w*|*+*) return 1 ;;
+    d*) return 0 ;;
+    *) return 1 ;;
   esac
+}
+
+check_ancestor_dir_entry() {
+  _cae="$1"
+  _cmy="$2"
+  if [ -L "$_cae" ]; then
+    _cluid=$(file_uid "$_cae")
+    [ "$_cluid" = "0" ] || [ "$_cluid" = "$_cmy" ] || return 1
+  fi
+  _cauid=$(file_uid_deref "$_cae")
+  [ "$_cauid" = "0" ] || [ "$_cauid" = "$_cmy" ] || return 1
+  _camode=$(ls -ldL "$_cae" 2>/dev/null | awk '{print $1}' || true)
+  case "$_camode" in
+    ""|*+*) return 1 ;;
+    d????w*|d???????w*)
+      case "$_camode" in
+        d????????[tT]*) [ "$_cauid" = "0" ] || return 1 ;;
+        *) return 1 ;;
+      esac
+      ;;
+    d*) ;;
+    *) return 1 ;;
+  esac
+  return 0
+}
+
+walk_namei_dir_ancestors() {
+  _wn_in="$1"
+  _wn_uid="$2"
+  case "$_wn_in" in
+    /*) ;;
+    *) return 1 ;;
+  esac
+  check_ancestor_dir_entry "/" "$_wn_uid" || return 1
+  _wn_cur="/"
+  _wn_rem="${_wn_in#/}"
+  _wn_hops=0
+  while [ -n "$_wn_rem" ]; do
+    case "$_wn_rem" in
+      */*) _wn_seg="${_wn_rem%%/*}"; _wn_rem="${_wn_rem#*/}" ;;
+      *)   _wn_seg="$_wn_rem"; _wn_rem="" ;;
+    esac
+    case "$_wn_seg" in
+      ""|".") continue ;;
+      "..")
+        _wn_cur=$(dirname "$_wn_cur")
+        continue
+        ;;
+    esac
+    if [ "$_wn_cur" = "/" ]; then
+      _wn_next="/$_wn_seg"
+    else
+      _wn_next="$_wn_cur/$_wn_seg"
+    fi
+    check_ancestor_dir_entry "$_wn_next" "$_wn_uid" || return 1
+    if [ -L "$_wn_next" ]; then
+      _wn_hops=$((_wn_hops + 1))
+      [ "$_wn_hops" -le 40 ] || return 1
+      _wn_rl=$(readlink "$_wn_next" 2>/dev/null || true)
+      [ -n "$_wn_rl" ] || return 1
+      case "$_wn_rl" in
+        /*)
+          _wn_cur="/"
+          _wn_rem="${_wn_rl#/}${_wn_rem:+/$_wn_rem}"
+          ;;
+        *)
+          _wn_rem="${_wn_rl}${_wn_rem:+/$_wn_rem}"
+          ;;
+      esac
+    else
+      _wn_cur="$_wn_next"
+    fi
+  done
+  return 0
+}
+
+check_safe_path_and_ancestors() {
+  _sp="$1"
+  _my_uid=$(id -u)
+  [ -n "$_my_uid" ] || return 1
+  case "/$_sp/" in
+    */../*) return 1 ;;
+  esac
+  _sdir=$(dirname "$_sp")
+  [ -d "$_sdir" ] && [ ! -L "$_sdir" ] || return 1
+  [ "$(file_uid "$_sdir")" = "$_my_uid" ] || return 1
+  dir_is_not_group_world_writable "$_sdir" || return 1
+  # Kernel-style left-to-right namei resolution from `/` inspects EVERY traversed directory
+  # and EVERY interior/chained symlink target component before descending or following links!
+  case "$_sdir" in
+    /*)
+      walk_namei_dir_ancestors "$_sdir" "$_my_uid" || return 1
+      ;;
+    *)
+      _cwd_p=$(pwd -P) || return 1
+      _cwd_l=$(pwd) || return 1
+      walk_namei_dir_ancestors "$_cwd_p/$_sdir" "$_my_uid" || return 1
+      if [ "$_cwd_l" != "$_cwd_p" ]; then
+        walk_namei_dir_ancestors "$_cwd_l/$_sdir" "$_my_uid" || return 1
+      fi
+      ;;
+  esac
+  return 0
 }
 
 file_is_trusted_private() {
   _tf="$1"
   [ -f "$_tf" ] && [ ! -L "$_tf" ] && [ -r "$_tf" ] || return 1
   [ "$(file_uid "$_tf")" = "$(id -u)" ] || return 1
-  _td=$(dirname "$_tf")
-  [ -d "$_td" ] && [ ! -L "$_td" ] || return 1
-  [ "$(file_uid "$_td")" = "$(id -u)" ] || return 1
-  dir_is_not_group_world_writable "$_td" || return 1
+  check_safe_path_and_ancestors "$_tf" || return 1
   file_mode_is_private "$_tf"
 }
 
@@ -180,37 +285,44 @@ file_is_trusted_known_hosts() {
   _kh="$1"
   [ -f "$_kh" ] && [ ! -L "$_kh" ] && [ -r "$_kh" ] || return 1
   [ "$(file_uid "$_kh")" = "$(id -u)" ] || return 1
-  _kd=$(dirname "$_kh")
-  [ -d "$_kd" ] && [ ! -L "$_kd" ] || return 1
-  [ "$(file_uid "$_kd")" = "$(id -u)" ] || return 1
-  dir_is_not_group_world_writable "$_kd" || return 1
-  _km=$(ls -ldL "$_kh" 2>/dev/null | awk '{print $1}' || true)
+  check_safe_path_and_ancestors "$_kh" || return 1
+  _km=$(ls -ld "$_kh" 2>/dev/null | awk '{print $1}' || true)
   case "$_km" in
-    ?????w*|????????w*|?????????w*) return 1 ;;
-    *) return 0 ;;
+    ""|?????w*|????????w*|*+*) return 1 ;;
+    -*) return 0 ;;
+    *) return 1 ;;
   esac
+}
+
+_LOADED_HA_ENV_PATH=""
+
+validate_and_source_ha_env() {
+  _vhp="$1"
+  [ -f "$_vhp" ] && [ ! -L "$_vhp" ] || die "HA env file is not a regular non-symlink file: $_vhp"
+  [ -r "$_vhp" ] || die "HA env file is not readable: $_vhp"
+  [ "$(file_uid "$_vhp")" = "$(id -u)" ] || die "HA env file '$_vhp' is not owned by uid $(id -u)"
+  check_safe_path_and_ancestors "$_vhp" || die "HA env file '$_vhp' has unsafe path or group/world-writable/ACL directory"
+  file_mode_is_private "$_vhp" || die "HA env file '$_vhp' has permissive mode; run: chmod 0600 '$_vhp'"
+  # shellcheck disable=SC1090
+  . "$_vhp"
 }
 
 load_ha_env_file() {
   _hp=""
   if [ -n "${KEEL_HA_ENV_FILE:-}" ]; then
     _hp="$KEEL_HA_ENV_FILE"
-    [ -f "$_hp" ] && [ ! -L "$_hp" ] && [ -r "$_hp" ] || die "HA env file is missing, symlinked, or unreadable: $_hp"
-  elif [ -f /etc/keelscale/ha.env ] || [ -L /etc/keelscale/ha.env ]; then
-    _hp="/etc/keelscale/ha.env"
-  elif [ -f /usr/local/etc/keelscale/ha.env ] || [ -L /usr/local/etc/keelscale/ha.env ]; then
-    _hp="/usr/local/etc/keelscale/ha.env"
   else
-    return 0
+    for _hec in /etc/keelscale/ha.env /usr/local/etc/keelscale/ha.env; do
+      [ ! -L "$_hec" ] || die "HA env file must not be a symlink: $_hec"
+      if [ -e "$_hec" ]; then
+        [ -f "$_hec" ] || die "HA env file is not a regular file: $_hec"
+        [ -n "$_hp" ] || _hp="$_hec"
+      fi
+    done
+    [ -n "$_hp" ] || return 0
   fi
-  [ -f "$_hp" ] && [ ! -L "$_hp" ] || die "HA env file is not a regular file: $_hp"
-  [ -r "$_hp" ] || die "HA env file is not readable: $_hp"
-  [ "$(file_uid "$_hp")" = "$(id -u)" ] || die "HA env file '$_hp' is not owned by uid $(id -u)"
-  [ "$(file_uid "$(dirname "$_hp")")" = "$(id -u)" ] || die "HA env directory '$(dirname "$_hp")' is not owned by uid $(id -u)"
-  dir_is_not_group_world_writable "$(dirname "$_hp")" || die "HA env directory '$(dirname "$_hp")' is group/world writable"
-  file_mode_is_private "$_hp" || die "HA env file '$_hp' has permissive mode; run: chmod 0600 '$_hp'"
-  # shellcheck disable=SC1090
-  . "$_hp"
+  validate_and_source_ha_env "$_hp"
+  _LOADED_HA_ENV_PATH="$_hp"
 }
 
 load_ha_env_file
@@ -239,9 +351,13 @@ STANDBY_CN_HOST=""
 STANDBY_CN_IP=""
 STANDBY_INTL_HOST=""
 STANDBY_INTL_IP=""
+CLUSTER_HOSTS=""
 NODE=""
 SELF_IP=""
 SSH_OPTS="-o ConnectTimeout=4 -o ServerAliveInterval=2 -o ServerAliveCountMax=2 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=accept-new"
+
+_PROTECTHOME_FLEET_HIDDEN=0
+_PROTECTHOME_KH_HIDDEN=0
 
 load_fleet_env() {
   _fe="$FLEET_ENV"
@@ -249,15 +365,22 @@ load_fleet_env() {
     */*) ;;
     *) _fe="./$_fe" ;;
   esac
-  if [ "$FLEET_ENV_EXPLICIT" = "1" ] || [ -e "$_fe" ] || [ -L "$_fe" ]; then
+  if [ "$COMMAND" = "assert-leader-state" ] && [ ! -e "$_fe" ] && [ ! -L "$_fe" ]; then
+    case "$_fe" in
+      /root/*|/home/*) _PROTECTHOME_FLEET_HIDDEN=1 ;;
+    esac
+  fi
+  if [ "$_PROTECTHOME_FLEET_HIDDEN" != "1" ] && { [ "$FLEET_ENV_EXPLICIT" = "1" ] || [ -e "$_fe" ] || [ -L "$_fe" ]; }; then
     [ -f "$_fe" ] && [ ! -L "$_fe" ] || die "Fleet inventory is not a regular non-symlink file: $FLEET_ENV"
     [ -r "$_fe" ] || die "Fleet inventory is not readable: $FLEET_ENV"
     [ "$(file_uid "$_fe")" = "$(id -u)" ] || die "Fleet inventory '$FLEET_ENV' is not owned by uid $(id -u)"
-    [ "$(file_uid "$(dirname "$_fe")")" = "$(id -u)" ] || die "Fleet inventory directory '$(dirname "$_fe")' is not owned by uid $(id -u)"
-    dir_is_not_group_world_writable "$(dirname "$_fe")" || die "Fleet inventory directory '$(dirname "$_fe")' is group/world writable"
+    check_safe_path_and_ancestors "$_fe" || die "Fleet inventory '$FLEET_ENV' has unsafe path or group/world-writable/ACL directory"
     file_mode_is_private "$_fe" || die "Fleet inventory '$FLEET_ENV' has permissive mode; run: chmod 0600 '$FLEET_ENV'"
     # shellcheck disable=SC1090
     . "$_fe"
+    if [ -n "${_LOADED_HA_ENV_PATH:-}" ]; then
+      validate_and_source_ha_env "$_LOADED_HA_ENV_PATH"
+    fi
   fi
   DOMAIN="${KEEL_HA_DOMAIN:-${HS_DOMAIN:-}}"
   ZONE_NAME="${KEEL_HA_ZONE_NAME:-${HS_ZONE_NAME:-}}"
@@ -278,8 +401,15 @@ load_fleet_env() {
     case "$FLEET_SSH_KNOWN_HOSTS" in
       *[!A-Za-z0-9./_-]*) die "Invalid characters in FLEET_SSH_KNOWN_HOSTS: $FLEET_SSH_KNOWN_HOSTS" ;;
     esac
-    file_is_trusted_known_hosts "$FLEET_SSH_KNOWN_HOSTS" || die "FLEET_SSH_KNOWN_HOSTS must be a regular non-symlink file owned by uid $(id -u) in a non-group/world-writable directory: $FLEET_SSH_KNOWN_HOSTS"
-    SSH_OPTS="-o ConnectTimeout=4 -o ServerAliveInterval=2 -o ServerAliveCountMax=2 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$FLEET_SSH_KNOWN_HOSTS"
+    if [ "$COMMAND" = "assert-leader-state" ] && [ ! -e "$FLEET_SSH_KNOWN_HOSTS" ] && [ ! -L "$FLEET_SSH_KNOWN_HOSTS" ]; then
+      case "$FLEET_SSH_KNOWN_HOSTS" in
+        /root/*|/home/*) _PROTECTHOME_KH_HIDDEN=1 ;;
+      esac
+    fi
+    if [ "$_PROTECTHOME_KH_HIDDEN" != "1" ]; then
+      file_is_trusted_known_hosts "$FLEET_SSH_KNOWN_HOSTS" || die "FLEET_SSH_KNOWN_HOSTS must be a regular non-symlink file owned by uid $(id -u) in a non-group/world-writable directory: $FLEET_SSH_KNOWN_HOSTS"
+      SSH_OPTS="-o ConnectTimeout=4 -o ServerAliveInterval=2 -o ServerAliveCountMax=2 -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$FLEET_SSH_KNOWN_HOSTS"
+    fi
   fi
 }
 
@@ -840,18 +970,28 @@ load_state() {
     _ls_key="${_ls_pair%%=*}"
     _ls_val="${_ls_pair#*=}"
     case "$_ls_val" in
-      ""|*[!0-9]*) _ls_val=0 ;;
+      "") _ls_val=0 ;;
+      *[!0-9]*) die "Invalid non-numeric state field $_ls_key" ;;
       *) [ "${#_ls_val}" -le 18 ] || die "Invalid oversized state field $_ls_key" ;;
     esac
     eval "$_ls_key=\$_ls_val"
   done
   case "$HA_STATE_DIGEST" in ""|*[!0-9a-f]*) HA_STATE_DIGEST="" ;; esac
   [ "${#HA_STATE_DIGEST}" -le 64 ] || HA_STATE_DIGEST=""
-  if [ -n "$HA_LEADER" ] && ! in_word_list "$HA_LEADER" "$CLUSTER_HOSTS"; then
-    die "Invalid leader in HA state: $HA_LEADER"
-  fi
-  if [ -n "$HA_VOTED_FOR" ] && ! in_word_list "$HA_VOTED_FOR" "$CLUSTER_HOSTS"; then
-    die "Invalid voted_for in HA state: $HA_VOTED_FOR"
+  if [ "$_PROTECTHOME_FLEET_HIDDEN" = "1" ] && [ -z "$PRIMARY_HOST" ]; then
+    for _ls_h in "$HA_LEADER" "$HA_VOTED_FOR"; do
+      [ -n "$_ls_h" ] || continue
+      case "$_ls_h" in
+        -*|*@*|*:*|*[!A-Za-z0-9.@_:-]*) die "Invalid host token in HA state: $_ls_h" ;;
+      esac
+    done
+  else
+    if [ -n "$HA_LEADER" ] && ! in_word_list "$HA_LEADER" "$CLUSTER_HOSTS"; then
+      die "Invalid leader in HA state: $HA_LEADER"
+    fi
+    if [ -n "$HA_VOTED_FOR" ] && ! in_word_list "$HA_VOTED_FOR" "$CLUSTER_HOSTS"; then
+      die "Invalid voted_for in HA state: $HA_VOTED_FOR"
+    fi
   fi
   case "$HA_ROLE" in leader|follower|candidate) ;; *) HA_ROLE="follower" ;; esac
 }
@@ -2092,8 +2232,9 @@ peer_sync_receive() {
   mkdir -p "$KEEL_HA_STATE_DIR"
   _ps_stage=$(mktemp -d "$KEEL_HA_STATE_DIR/sync.XXXXXX")
   _ps_archive=$(mktemp "$KEEL_HA_STATE_DIR/sync-archive.XXXXXX")
+  _ps_bak=""
   _ps_list="$_ps_stage/.members"
-  _ps_cleanup() { rm -rf "$_ps_stage" "$_ps_archive" 2>/dev/null || true; }
+  _ps_cleanup() { rm -rf "$_ps_stage" "$_ps_archive" ${_ps_bak:+"$_ps_bak"} 2>/dev/null || true; }
   _ps_restore_bak() {
     for _ps_pair in "manifest:$KEEL_HA_MANIFEST" "noise-key:$KEEL_HA_NOISE_KEY" "state:$KEEL_HA_CONTROL_STATE_FILE"; do
       _ps_name="${_ps_pair%%:*}"
@@ -2239,12 +2380,6 @@ $_ps_name:$(local_sha256 "$_ps_file")"
   _ps_bak="$KEEL_HA_STATE_DIR/sync-backup.$$"
   rm -rf "$_ps_bak" 2>/dev/null || true
   mkdir -m 0700 "$_ps_bak" || { unlock_state; warn "cannot create sync backup dir"; return 1; }
-  if ! tar -xf "$_ps_archive" -C "$_ps_stage"; then
-    unlock_state
-    warn "failed to re-extract sync archive"
-    rm -rf "$_ps_bak" 2>/dev/null || true
-    return 1
-  fi
   _ps_ok=1
   for _ps_pair in "manifest:$KEEL_HA_MANIFEST" "noise-key:$KEEL_HA_NOISE_KEY" "state:$KEEL_HA_CONTROL_STATE_FILE"; do
     _ps_name="${_ps_pair%%:*}"
@@ -2373,6 +2508,8 @@ $_ss_name:$(local_sha256 "$_ss_stage/$_ss_name")"
     return 1
   fi
   _ss_changed=0
+  _ss_prev_epoch="$HA_STATE_EPOCH"
+  _ss_prev_digest="$HA_STATE_DIGEST"
   _ss_send_epoch="$HA_STATE_EPOCH"
   if [ "$HA_STATE_DIGEST" != "$_ss_state_hash" ]; then
     _ss_changed=1
@@ -2413,20 +2550,23 @@ version:$(local_sha256 "$_ss_stage/version")"
       warn "state sync to $_ss_peer failed: ${_ss_reply:-no response}"
     fi
   done
+  _ss_commit_ok=1
   if [ "$_ss_ok" -ge $((MAJORITY - 1)) ] && [ "$_ss_changed" = "1" ]; then
     if lock_state; then
       load_state
       if [ "$HA_ROLE" = "leader" ] && [ "$HA_LEADER" = "$NODE" ] && [ "$HA_TERM" = "$_ss_term" ] \
-        && [ "$HA_STATE_DIGEST" = "$_ss_state_hash" ] && [ "$HA_STATE_EPOCH" -lt "$_ss_send_epoch" ]; then
+        && [ "$HA_STATE_DIGEST" = "$_ss_prev_digest" ] && [ "$HA_STATE_EPOCH" = "$_ss_prev_epoch" ]; then
         HA_STATE_EPOCH="$_ss_send_epoch"
         HA_STATE_DIGEST="$_ss_state_hash"
-        save_state
+        save_state || _ss_commit_ok=0
       fi
       unlock_state
+    else
+      _ss_commit_ok=0
     fi
   fi
   _ss_cleanup
-  [ "$_ss_ok" -ge $((MAJORITY - 1)) ]
+  [ "$_ss_ok" -ge $((MAJORITY - 1)) ] && [ "$_ss_commit_ok" = "1" ]
 }
 
 schedule_sync_refresh() {
@@ -3484,6 +3624,21 @@ main() {
       warn "HA configuration validation failed; using minimal fence-local"
       minimal_fence_local
     fi
+    return $?
+  fi
+  if [ "$COMMAND" = "assert-leader-state" ] && [ "$_PROTECTHOME_FLEET_HIDDEN" = "1" ] && { \
+    [ "${FLEET_CONFIGURED:-0}" != "1" ] || [ -z "$DOMAIN" ] || [ -z "$ZONE_NAME" ] \
+    || [ -z "$PRIMARY_HOST" ] || [ -z "$PRIMARY_IP" ] \
+    || [ -z "$STANDBY_CN_HOST" ] || [ -z "$STANDBY_CN_IP" ] \
+    || [ -z "$STANDBY_INTL_HOST" ] || [ -z "$STANDBY_INTL_IP" ]; \
+  }; then
+    NODE="${CLI_NODE:-${KEEL_HA_NODE:-$(hostname 2>/dev/null || true)}}"
+    case "$NODE" in
+      ""|-*|*[!A-Za-z0-9.@_:-]*) die "Cannot determine valid local node identity for assert-leader-state under ProtectHome=true" ;;
+    esac
+    CLUSTER_HOSTS="$NODE${PRIMARY_HOST:+ $PRIMARY_HOST}${STANDBY_CN_HOST:+ $STANDBY_CN_HOST}${STANDBY_INTL_HOST:+ $STANDBY_INTL_HOST}"
+    setup_runtime_paths
+    cmd_assert_leader_state
     return $?
   fi
   if [ "$COMMAND" = "daemon" ]; then

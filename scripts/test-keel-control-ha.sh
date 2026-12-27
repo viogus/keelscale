@@ -289,7 +289,8 @@ if ! grep -q 'manifest primary' "$TMP/nodes/standby-intl/etc/tailnet.hujson"; th
 fi
 ok "standby-cn fails over, fences old leader, updates DNS, syncs state"
 
-# A synced write is replicated on the next leader tick.
+# A synced write is replicated on the next leader tick, and subsequent writes
+# increment HA_STATE_EPOCH on BOTH leader and followers without getting stuck (C1).
 printf 'manifest updated-by-cn\n' > "$TMP/nodes/standby-cn/etc/tailnet.hujson"
 printf '{"version":1,"leader":"standby-cn"}\n' > "$TMP/nodes/standby-cn/var/control-state.json"
 advance 2
@@ -300,14 +301,52 @@ fi
 if ! grep -q '"leader":"standby-cn"' "$TMP/nodes/standby-intl/var/control-state.json"; then
   fail "standby-intl did not receive updated control state"
 fi
-ok "leader periodically replicates manifest and control state"
+printf 'manifest updated-by-cn-v2\n' > "$TMP/nodes/standby-cn/etc/tailnet.hujson"
+printf '{"version":2,"leader":"standby-cn"}\n' > "$TMP/nodes/standby-cn/var/control-state.json"
+advance 2
+run_node standby-cn tick
+if ! grep -q 'updated-by-cn-v2' "$TMP/nodes/standby-intl/etc/tailnet.hujson"; then
+  fail "standby-intl did not receive second updated manifest (leader HA_STATE_EPOCH stuck behind follower)"
+fi
+if ! grep -q '"version":2' "$TMP/nodes/standby-intl/var/control-state.json"; then
+  fail "standby-intl did not receive second updated control state"
+fi
+_ldr_ep=$(awk -F= '/^HA_STATE_EPOCH=/{print $2}' "$TMP/nodes/standby-cn/state/agent.state")
+_flw_ep=$(awk -F= '/^HA_STATE_EPOCH=/{print $2}' "$TMP/nodes/standby-intl/state/agent.state")
+[ -n "$_ldr_ep" ] && [ "$_ldr_ep" = "$_flw_ep" ] && [ "$_ldr_ep" -ge 2 ] \
+  || fail "leader HA_STATE_EPOCH ($_ldr_ep) diverged from follower ($_flw_ep)"
+ok "leader periodically replicates multiple manifest and control state epochs in lockstep"
+
+# Host-local ha.env KEEL_HA_* settings must override shared fleet.env defaults (I5).
+cp -fp "$TMP/fleet.env" "$TMP/fleet-override.env"
+printf 'KEEL_HA_CONTROL_PORT=9999\n' >> "$TMP/fleet-override.env"
+chmod 0600 "$TMP/fleet-override.env"
+cat > "$TMP/ha-override.env" <<EOF
+KEEL_FLEET_ENV=$TMP/fleet-override.env
+KEEL_HA_CONTROL_PORT=8443
+EOF
+chmod 0600 "$TMP/ha-override.env"
+# Inject an invalid KEEL_HA_CONTROL_PORT in fleet.env while ha.env overrides it to valid 8443:
+sed 's/^KEEL_HA_CONTROL_PORT=9999$/KEEL_HA_CONTROL_PORT=bad_from_fleet/' "$TMP/fleet-override.env" > "$TMP/fleet-override.tmp"
+mv -f "$TMP/fleet-override.tmp" "$TMP/fleet-override.env"
+chmod 0600 "$TMP/fleet-override.env"
+(
+  set -a
+  # shellcheck disable=SC1090
+  . "$TMP/nodes/standby-cn/env"
+  set +a
+  unset KEEL_FLEET_ENV
+  sh "$HA_SCRIPT" --node standby-cn --env "$TMP/ha-override.env" status >/dev/null
+) || fail "host-local ha.env KEEL_HA_* setting was overwritten by shared fleet.env"
+rm -f "$TMP/fleet-override.env" "$TMP/ha-override.env"
+ok "host-local ha.env overrides shared fleet.env KEEL_HA_* settings"
 
 # Sync transport rejects unexpected archive members before installing anything.
 _evil_stage="$TMP/evil-stage"
 mkdir -p "$_evil_stage"
 printf 'evil\n' > "$_evil_stage/evil"
 tar -cf "$TMP/evil.tar" -C "$_evil_stage" evil
-if (cd "$TMP" && KEEL_HA_TEST_CALLER=standby-cn run_node standby-intl peer sync-receive "$(printf '%064d' 0)" 1 2) < "$TMP/evil.tar" >/dev/null 2>&1; then
+if (cd "$TMP" && KEEL_HA_TEST_CALLER=standby-cn run_node standby-intl peer sync-receive "$(printf '%064d' 0)" 3 2) < "$TMP/evil.tar" >/dev/null 2>&1; then
   fail "sync-receive accepted unexpected archive member"
 fi
 [ ! -e "$TMP/nodes/standby-intl/etc/evil" ] || fail "sync-receive extracted unexpected member"
@@ -318,9 +357,9 @@ _inc_stage="$TMP/inc-stage"
 mkdir -p "$_inc_stage"
 printf 'manifest incomplete\n' > "$_inc_stage/manifest"
 printf 'privkey:%064d\n' 0 > "$_inc_stage/noise-key"
-printf '2\n' > "$_inc_stage/version"
+printf '4\n' > "$_inc_stage/version"
 tar -cf "$TMP/inc.tar" -C "$_inc_stage" manifest noise-key version
-if (cd "$TMP" && KEEL_HA_TEST_CALLER=standby-cn run_node standby-intl peer sync-receive "$(printf '%064d' 0)" 2 2) < "$TMP/inc.tar" >/dev/null 2>&1; then
+if (cd "$TMP" && KEEL_HA_TEST_CALLER=standby-cn run_node standby-intl peer sync-receive "$(printf '%064d' 0)" 4 2) < "$TMP/inc.tar" >/dev/null 2>&1; then
   fail "sync-receive accepted archive missing required state"
 fi
 if grep -q 'manifest incomplete' "$TMP/nodes/standby-intl/etc/tailnet.hujson"; then
@@ -611,5 +650,140 @@ grep -q 'Failed to install failback bundle' "$ROOT/scripts/hs-failover.sh" || fa
 grep -q 'notBefore' "$ROOT/scripts/control/derp-recv-cert" || fail "certificate notBefore validation missing"
 grep -q 'date +%s) + 300' "$ROOT/scripts/control/derp-recv-cert" || fail "certificate notBefore clock-skew grace missing"
 grep -q 'HA_DNS_FAIL_SINCE' "$HA_SCRIPT" || fail "stale DNS leader escalation missing"
-ok "daemon supervision, watchdog, and failback/cert guards are installed"
+grep -q 'assert-leader-state' "$ROOT/packaging/freebsd/keel_control" || fail "FreeBSD keel_control prestart missing HA assert-leader-state gate"
+grep -q '^# BEFORE: keel_control$' "$ROOT/packaging/freebsd/keel_control_ha" || fail "FreeBSD keel_control_ha must run BEFORE keel_control"
+
+# Physical (`pwd -P`) AND chained multi-hop symlink ancestor check:
+# 1. Single symlink into un-sticky 0777 physical ancestor MUST be rejected!
+mkdir -p "$TMP/shared_0777/sub" "$TMP/safe_parent"
+chmod 0777 "$TMP/shared_0777"
+chmod 0700 "$TMP/shared_0777/sub" "$TMP/safe_parent"
+ln -s "$TMP/shared_0777/sub" "$TMP/safe_parent/link_sub"
+cp -fp "$TMP/ha.env" "$TMP/shared_0777/sub/ha.env"
+chmod 0600 "$TMP/shared_0777/sub/ha.env"
+if (
+  set -a
+  # shellcheck disable=SC1090
+  . "$TMP/nodes/primary/env"
+  set +a
+  sh "$HA_SCRIPT" --node primary --env "$TMP/safe_parent/link_sub/ha.env" status >/dev/null 2>&1
+); then
+  fail "symlinked directory traversing un-sticky 0777 physical ancestor must be rejected (pwd -P)"
+fi
+# 2. Chained double-symlink (`safe/sym1 -> evil_0777/a`, `evil_0777/a/sym2 -> good/b`) where final
+#    `pwd -P` lands in `good/b/realdir` MUST ALSO inspect `evil_0777` and reject fail-closed (I-R8-1)!
+mkdir -p "$TMP/evil_0777/a" "$TMP/good_tree/b/realdir" "$TMP/safe_chain"
+chmod 0777 "$TMP/evil_0777"
+chmod 0700 "$TMP/evil_0777/a" "$TMP/good_tree" "$TMP/good_tree/b" "$TMP/good_tree/b/realdir" "$TMP/safe_chain"
+ln -s "$TMP/evil_0777/a" "$TMP/safe_chain/sym1"
+ln -s "$TMP/good_tree/b" "$TMP/evil_0777/a/sym2"
+cp -fp "$TMP/ha.env" "$TMP/good_tree/b/realdir/ha.env"
+chmod 0600 "$TMP/good_tree/b/realdir/ha.env"
+if (
+  set -a
+  # shellcheck disable=SC1090
+  . "$TMP/nodes/primary/env"
+  set +a
+  sh "$HA_SCRIPT" --node primary --env "$TMP/safe_chain/sym1/sym2/realdir/ha.env" status >/dev/null 2>&1
+); then
+  fail "chained double-symlink hopping through un-sticky 0777 directory must be rejected (I-R8-1)"
+fi
+# 3. Interior symlink inside readlink target (`safe/sym1 -> evil_0777/mid/sub`, `evil_0777/mid -> good/x`)
+#    MUST ALSO inspect `evil_0777` left-to-right before resolving `mid` (I-R9-1)!
+mkdir -p "$TMP/evil_int_0777" "$TMP/good_int/x/sub/realdir" "$TMP/safe_int"
+chmod 0777 "$TMP/evil_int_0777"
+chmod 0700 "$TMP/good_int" "$TMP/good_int/x" "$TMP/good_int/x/sub" "$TMP/good_int/x/sub/realdir" "$TMP/safe_int"
+ln -s "$TMP/good_int/x" "$TMP/evil_int_0777/mid"
+ln -s "$TMP/evil_int_0777/mid/sub" "$TMP/safe_int/sym1"
+cp -fp "$TMP/ha.env" "$TMP/good_int/x/sub/realdir/ha.env"
+chmod 0600 "$TMP/good_int/x/sub/realdir/ha.env"
+if (
+  set -a
+  # shellcheck disable=SC1090
+  . "$TMP/nodes/primary/env"
+  set +a
+  sh "$HA_SCRIPT" --node primary --env "$TMP/safe_int/sym1/realdir/ha.env" status >/dev/null 2>&1
+); then
+  fail "interior symlink in readlink target traversing un-sticky 0777 directory must be rejected (I-R9-1)"
+fi
+rm -rf "$TMP/shared_0777" "$TMP/safe_parent" "$TMP/evil_0777" "$TMP/good_tree" "$TMP/safe_chain" \
+  "$TMP/evil_int_0777" "$TMP/good_int" "$TMP/safe_int"
+
+# Hardened systemd `ProtectHome=true` hides `/root` and `/home` during `ExecStartPre=... assert-leader-state`
+# EVEN WHEN `FLEET_CONFIGURED=1` and `KEEL_HA_SYNC_STATE=1` are set in `/etc/keelscale/ha.env` (matching `keel-control-ha.env.example`!).
+cat > "$TMP/ha-protecthome.env" <<EOF_PH
+FLEET_CONFIGURED=1
+KEEL_HA_SYNC_STATE=1
+KEEL_HA_NODE=standby-cn
+KEEL_FLEET_ENV=/root/.protecthome_hidden/fleet.env
+FLEET_SSH_KNOWN_HOSTS=/root/.protecthome_hidden/known_hosts
+KEEL_HA_STATE_DIR=$TMP/nodes/standby-cn/state
+KEEL_HA_MANIFEST=$TMP/nodes/standby-cn/etc/tailnet.hujson
+KEEL_HA_NOISE_KEY=$TMP/nodes/standby-cn/var/control-noise.key
+KEEL_HA_CONTROL_STATE_FILE=$TMP/nodes/standby-cn/var/control-state.json
+KEEL_HA_SERVICE_MANAGER=fake
+KEEL_HA_FAKE_NOW_FILE=$TMP/now
+EOF_PH
+chmod 0600 "$TMP/ha-protecthome.env"
+_ph_now=$(cat "$TMP/now")
+_ph_lease=$((_ph_now + 20))
+cat > "$TMP/nodes/standby-cn/state/agent.state" <<EOF_PHS
+HA_ROLE=leader
+HA_TERM=2
+HA_VOTED_TERM=2
+HA_VOTED_FOR=standby-cn
+HA_LEADER=standby-cn
+HA_LEASE_UNTIL=$_ph_lease
+HA_LAST_HEARTBEAT=$_ph_now
+HA_QUORUM_LOST_SINCE=0
+HA_UNHEALTHY_SINCE=0
+HA_LAST_SYNC=$_ph_now
+HA_LAST_DNS_CHECK=$_ph_now
+HA_STATE_EPOCH=2
+HA_STATE_DIGEST=
+EOF_PHS
+chmod 0600 "$TMP/nodes/standby-cn/state/agent.state"
+sh "$HA_SCRIPT" --env "$TMP/ha-protecthome.env" assert-leader-state >/dev/null \
+  || fail "assert-leader-state broke when /root paths are hidden under ProtectHome=true with FLEET_CONFIGURED=1"
+# SSH-using commands (`tick`) MUST still fail closed when /root paths are missing!
+if sh "$HA_SCRIPT" --env "$TMP/ha-protecthome.env" tick >/dev/null 2>&1; then
+  fail "SSH-using command tick must fail closed when FLEET_ENV / FLEET_SSH_KNOWN_HOSTS under /root are missing"
+fi
+# Follower with HA_LEADER=primary and HA_VOTED_FOR=primary MUST fail closed with `not active HA leader state`:
+cat > "$TMP/nodes/standby-cn/state/agent.state" <<EOF_PHF
+HA_ROLE=follower
+HA_TERM=2
+HA_VOTED_TERM=2
+HA_VOTED_FOR=primary
+HA_LEADER=primary
+HA_LEASE_UNTIL=$_ph_lease
+HA_LAST_HEARTBEAT=$_ph_now
+HA_QUORUM_LOST_SINCE=0
+HA_UNHEALTHY_SINCE=0
+HA_LAST_SYNC=$_ph_now
+HA_LAST_DNS_CHECK=$_ph_now
+HA_STATE_EPOCH=2
+HA_STATE_DIGEST=
+EOF_PHF
+chmod 0600 "$TMP/nodes/standby-cn/state/agent.state"
+_ph_flw_err=$(sh "$HA_SCRIPT" --env "$TMP/ha-protecthome.env" assert-leader-state 2>&1 || true)
+case "$_ph_flw_err" in
+  *"not active HA leader state"*) ;;
+  *) fail "expected 'not active HA leader state' on follower under ProtectHome=true, got: $_ph_flw_err" ;;
+esac
+# Corrupt non-numeric HA_TERM in agent.state MUST fail closed (I1):
+sed 's/^HA_TERM=2$/HA_TERM=corrupt_term/' "$TMP/nodes/standby-cn/state/agent.state" > "$TMP/ph.bad"
+mv -f "$TMP/ph.bad" "$TMP/nodes/standby-cn/state/agent.state"
+chmod 0600 "$TMP/nodes/standby-cn/state/agent.state"
+if (
+  set -a
+  # shellcheck disable=SC1090
+  . "$TMP/nodes/standby-cn/env"
+  set +a
+  sh "$HA_SCRIPT" --node standby-cn status >/dev/null 2>&1
+); then
+  fail "load_state must fail closed on non-numeric HA_TERM in agent.state"
+fi
+rm -f "$TMP/ha-protecthome.env"
+ok "daemon supervision, watchdog, ProtectHome assert-leader-state, FreeBSD rc.d, and physical ancestor guards are installed"
 printf 'PASS: keel-control HA tests\n'

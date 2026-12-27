@@ -6,7 +6,8 @@
 # Install scripts/keel-control-ha.sh as /usr/local/bin/keel-control-ha.sh.
 #
 # PROVIDE: keel_control_ha
-# REQUIRE: NETWORKING SERVERS DAEMON keel_control
+# REQUIRE: NETWORKING SERVERS DAEMON
+# BEFORE: keel_control
 # KEYWORD: shutdown
 
 . /etc/rc.subr
