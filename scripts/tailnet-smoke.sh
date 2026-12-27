@@ -1223,7 +1223,12 @@ if [ "$QUICK" = "0" ]; then
       exit 0
     }
     PID=""
+    INIT_MNT=$(readlink /proc/1/ns/mnt 2>/dev/null || true)
     for p in $(pidof keelscaled 2>/dev/null || true); do
+      if [ -n "$INIT_MNT" ] && [ -L "/proc/$p/ns/mnt" ]; then
+        _pmnt=$(readlink "/proc/$p/ns/mnt" 2>/dev/null || true)
+        [ -z "$_pmnt" ] || [ "$_pmnt" = "$INIT_MNT" ] || continue
+      fi
       awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); exit} END{exit rc}' "/proc/$p/status" 2>/dev/null || continue
       cmdline=$(tr "\0" " " 2>/dev/null < "/proc/$p/cmdline" || true)
       case "$cmdline" in
@@ -1656,7 +1661,12 @@ EOF
         echo "$1"
         exit 0
       }
+      INIT_MNT=$(readlink /proc/1/ns/mnt 2>/dev/null || true)
       for p in $(pidof derper 2>/dev/null || true); do
+        if [ -n "$INIT_MNT" ] && [ -L "/proc/$p/ns/mnt" ]; then
+          _pmnt=$(readlink "/proc/$p/ns/mnt" 2>/dev/null || true)
+          [ -z "$_pmnt" ] || [ "$_pmnt" = "$INIT_MNT" ] || continue
+        fi
         awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); exit} END{exit rc}' "/proc/$p/status" 2>/dev/null && fail_derp "legacy_go_derper"
       done
       case "$INIT_SYS" in
@@ -1667,6 +1677,10 @@ EOF
       DPID=""
       DCOUNT=0
       for p in $(pidof keel-derper 2>/dev/null || true); do
+        if [ -n "$INIT_MNT" ] && [ -L "/proc/$p/ns/mnt" ]; then
+          _pmnt=$(readlink "/proc/$p/ns/mnt" 2>/dev/null || true)
+          [ -z "$_pmnt" ] || [ "$_pmnt" = "$INIT_MNT" ] || continue
+        fi
         awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); exit} END{exit rc}' "/proc/$p/status" 2>/dev/null || continue
         cmdline=$(tr "\0" " " 2>/dev/null < "/proc/$p/cmdline" || true)
         case "$cmdline" in

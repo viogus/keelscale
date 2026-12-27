@@ -1134,7 +1134,12 @@ deploy_one() {
       fi
     fi
     GO_TS=0
+    _init_mnt=\$(readlink /proc/1/ns/mnt 2>/dev/null || true)
     for p in \$(pidof tailscaled 2>/dev/null || true); do
+      if [ -n \"\$_init_mnt\" ] && [ -L \"/proc/\$p/ns/mnt\" ]; then
+        _pmnt=\$(readlink \"/proc/\$p/ns/mnt\" 2>/dev/null || true)
+        [ -z \"\$_pmnt\" ] || [ \"\$_pmnt\" = \"\$_init_mnt\" ] || continue
+      fi
       _uid=\"\"
       if [ ! -r \"/proc/\$p/status\" ]; then
         [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
@@ -1333,7 +1338,12 @@ deploy_one() {
       if [ -x /etc/init.d/tailscale ]; then /etc/init.d/tailscale disable 2>/dev/null || true; fi
       /etc/init.d/keelscaled enable
       OLD_PID=\"\"
+      _init_mnt=\$(readlink /proc/1/ns/mnt 2>/dev/null || true)
       for p in \$(pidof keelscaled 2>/dev/null || true); do
+        if [ -n \"\$_init_mnt\" ] && [ -L \"/proc/\$p/ns/mnt\" ]; then
+          _pmnt=\$(readlink \"/proc/\$p/ns/mnt\" 2>/dev/null || true)
+          [ -z \"\$_pmnt\" ] || [ \"\$_pmnt\" = \"\$_init_mnt\" ] || continue
+        fi
         _uid=\"\"
         if [ ! -r \"/proc/\$p/status\" ]; then
           [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
@@ -1359,11 +1369,8 @@ deploy_one() {
       $restart_cmd
       i=0
       while [ \"\$i\" -lt 30 ]; do
-        CUR_PID=\$(pidof keelscaled 2>/dev/null || true)
-        if [ -n \"\$OLD_PID\" ]; then
-          case \" \$CUR_PID \" in
-            *\" \$OLD_PID \"*) i=\$((i + 1)); sleep 1; continue ;;
-          esac
+        if [ -n \"\$OLD_PID\" ] && [ -d \"/proc/\$OLD_PID\" ]; then
+          i=\$((i + 1)); sleep 1; continue
         fi
         if /usr/local/bin/keel status --json 2>/dev/null | grep -q \"\\\"backend_state\\\": \\\"Running\\\"\"; then
           rm -f /usr/local/bin/keelscaled.prev
@@ -1709,7 +1716,12 @@ deploy_one() {
     $reload_cmd
     $procd_extra
     OLD_PID=\"\"
+    _init_mnt=\$(readlink /proc/1/ns/mnt 2>/dev/null || true)
     for p in \$(pidof keelscaled 2>/dev/null || true); do
+      if [ -n \"\$_init_mnt\" ] && [ -L \"/proc/\$p/ns/mnt\" ]; then
+        _pmnt=\$(readlink \"/proc/\$p/ns/mnt\" 2>/dev/null || true)
+        [ -z \"\$_pmnt\" ] || [ \"\$_pmnt\" = \"\$_init_mnt\" ] || continue
+      fi
       _uid=\"\"
       if [ ! -r \"/proc/\$p/status\" ]; then
         [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
@@ -1735,11 +1747,8 @@ deploy_one() {
     $restart_cmd
     i=0
     while [ \"\$i\" -lt 30 ]; do
-      CUR_PID=\$(pidof keelscaled 2>/dev/null || true)
-      if [ -n \"\$OLD_PID\" ]; then
-        case \" \$CUR_PID \" in
-          *\" \$OLD_PID \"*) i=\$((i + 1)); sleep 1; continue ;;
-        esac
+      if [ -n \"\$OLD_PID\" ] && [ -d \"/proc/\$OLD_PID\" ]; then
+        i=\$((i + 1)); sleep 1; continue
       fi
       if /usr/local/bin/keel status --json 2>/dev/null | grep -q \"\\\"backend_state\\\": \\\"Running\\\"\"; then
         $prev_cleanup
@@ -1789,13 +1798,24 @@ deploy_one() {
         # Stop the new service before touching any restored file, even if a later
         # restore step fails; a partially restored live service is unsafe.
         $stop_cmd >/dev/null 2>&1 || true
+        host_keel_alive() {
+          _init_mnt=\$(readlink /proc/1/ns/mnt 2>/dev/null || true)
+          for _hp in \$(pidof keelscaled 2>/dev/null || true); do
+            if [ -n \"\$_init_mnt\" ] && [ -L \"/proc/\$_hp/ns/mnt\" ]; then
+              _pmnt=\$(readlink \"/proc/\$_hp/ns/mnt\" 2>/dev/null || true)
+              [ -z \"\$_pmnt\" ] || [ \"\$_pmnt\" = \"\$_init_mnt\" ] || continue
+            fi
+            return 0
+          done
+          return 1
+        }
         i=0
         while [ \"\$i\" -lt 10 ]; do
-          if ! pgrep -x keelscaled >/dev/null 2>&1; then break; fi
+          if ! host_keel_alive; then break; fi
           i=\$((i + 1))
           [ \"\$i\" -ge 10 ] || sleep 1
         done
-        if pgrep -x keelscaled >/dev/null 2>&1; then
+        if host_keel_alive; then
           echo \"ROLLBACK_STOP_FAILED\" >&2
           exit 1
         fi
@@ -1991,7 +2011,12 @@ deploy_derp_one() {
         ;;
     esac
     DPID=\"\"
+    _init_mnt=\$(readlink /proc/1/ns/mnt 2>/dev/null || true)
     for p in \$(pidof keel-derper 2>/dev/null || true); do
+      if [ -n \"\$_init_mnt\" ] && [ -L \"/proc/\$p/ns/mnt\" ]; then
+        _pmnt=\$(readlink \"/proc/\$p/ns/mnt\" 2>/dev/null || true)
+        [ -z \"\$_pmnt\" ] || [ \"\$_pmnt\" = \"\$_init_mnt\" ] || continue
+      fi
       _uid=\"\"
       if [ ! -r \"/proc/\$p/status\" ]; then
         [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
@@ -2016,6 +2041,10 @@ deploy_derp_one() {
     done
     GO_DERPER=0
     for p in \$(pidof derper 2>/dev/null || true); do
+      if [ -n \"\$_init_mnt\" ] && [ -L \"/proc/\$p/ns/mnt\" ]; then
+        _pmnt=\$(readlink \"/proc/\$p/ns/mnt\" 2>/dev/null || true)
+        [ -z \"\$_pmnt\" ] || [ \"\$_pmnt\" = \"\$_init_mnt\" ] || continue
+      fi
       _uid=\"\"
       if [ ! -r \"/proc/\$p/status\" ]; then
         [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
@@ -2162,7 +2191,12 @@ deploy_derp_one() {
     mv -f \"\$TMP_BIN\" /usr/local/bin/keel-derper
     TMP_BIN=\"\"
     OLD_PID=\"\"
+    _init_mnt=\$(readlink /proc/1/ns/mnt 2>/dev/null || true)
     for p in \$(pidof keel-derper 2>/dev/null || true); do
+      if [ -n \"\$_init_mnt\" ] && [ -L \"/proc/\$p/ns/mnt\" ]; then
+        _pmnt=\$(readlink \"/proc/\$p/ns/mnt\" 2>/dev/null || true)
+        [ -z \"\$_pmnt\" ] || [ \"\$_pmnt\" = \"\$_init_mnt\" ] || continue
+      fi
       _uid=\"\"
       if [ ! -r \"/proc/\$p/status\" ]; then
         [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
@@ -2190,6 +2224,10 @@ deploy_derp_one() {
     while [ \"\$i\" -lt 20 ]; do
       NEW_PID=\"\"
       for p in \$(pidof keel-derper 2>/dev/null || true); do
+        if [ -n \"\$_init_mnt\" ] && [ -L \"/proc/\$p/ns/mnt\" ]; then
+          _pmnt=\$(readlink \"/proc/\$p/ns/mnt\" 2>/dev/null || true)
+          [ -z \"\$_pmnt\" ] || [ \"\$_pmnt\" = \"\$_init_mnt\" ] || continue
+        fi
         _uid=\"\"
         if [ ! -r \"/proc/\$p/status\" ]; then
           [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
@@ -2300,9 +2338,14 @@ deploy_derp_one() {
         elif [ \"\$rc\" = \"0\" ]; then
           rb_ok=0
           rb_i=0
+          _init_mnt=\$(readlink /proc/1/ns/mnt 2>/dev/null || true)
           while [ \"\$rb_i\" -lt 20 ]; do
             rb_pid=\"\"
             for p in \$(pidof keel-derper 2>/dev/null || true); do
+              if [ -n \"\$_init_mnt\" ] && [ -L \"/proc/\$p/ns/mnt\" ]; then
+                _pmnt=\$(readlink \"/proc/\$p/ns/mnt\" 2>/dev/null || true)
+                [ -z \"\$_pmnt\" ] || [ \"\$_pmnt\" = \"\$_init_mnt\" ] || continue
+              fi
               if listener_owned_by \"\$p\" \"$derp_port\"; then rb_pid=\"\$p\"; break; fi
             done
             if [ -n \"\$rb_pid\" ] && curl -ksf --max-time 3 \"https://127.0.0.1:${derp_port}/derp/latency-check\" >/dev/null 2>&1; then
