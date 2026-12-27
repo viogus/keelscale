@@ -120,7 +120,7 @@ KEELSCALED_BIN=target/x86_64-unknown-linux-musl/release/keelscaled \
 sh scripts/package-openwrt.sh \
   --bin target/aarch64-unknown-linux-musl/release/keelscaled \
   --arch aarch64_cortex-a53 \
-  --version 0.9.6 \
+  --version 0.9.7 \
   --release 1 \
   --out-dir dist
 ```
@@ -155,14 +155,15 @@ keelscaled \
   - `KEEL_DISABLE_MULTIQUEUE_INLINE_RX=1` (or `true`): Disables parallel multi-queue inbound WireGuard decryption directly from `SO_REUSEPORT` UDP receive workers into inner-flow-hashed `down_queue_worker` TUN lanes whenever the active TUN device opens `> 1` queues (falling back to the staged `UnderlayToDataplane -> DataPlane -> down_dispatcher` channel pipeline).
   - `KEEL_INLINE_SINGLE_QUEUE=1` (or `true`): Opts single-queue TUN (`1` active TUN queue) into inline zero-channel-hop TX/RX execution (off by default on single-queue TUN so 3-stage multi-core coalescing stays active; single-queue TX inline stays disabled whenever `> 1` TUN queues are active).
 
-**Reference Data-Plane Benchmarks (`v0.9.6` static `aarch64-unknown-linux-musl` `--release` on Linux 6.8)**:
+**Reference Data-Plane & Smart-Routing Benchmarks (`v0.9.7` static `aarch64-unknown-linux-musl` `--release` on Linux 6.8)**:
 
 | Workload | Median Throughput / Metric | Resource / Latency Notes |
 |---|---|---|
-| Direct Kernel TUN (`keel0`, 4 queues) Full-Duplex `4 TX + 4 RX` | **`5,133 Mbps`** (`6,120 Mbps` peak) | `15.29 MiB` post-load `VmRSS`, `161.9 us` `24 x 512B` UDP burst (`100%` delivery) |
-| Direct Kernel TUN (`keel0`) Unidirectional `1` / `8` Streams | **`3,834 Mbps`** (`1s`) / **`5,177 Mbps`** (`8s`) | `159.0 us` TCP 64B `p50` RTT, zero steady-state hot-path heap allocations |
-| SNAT Subnet-Router Gateway (`4` shards + `4` queues) Full-Duplex `4+4` | **`4,254 Mbps`** (`3,851 Mbps` 4s unidir) | `195.7 us` SNAT TCP 64B `p99` RTT, `27.90 MiB` active 4-shard gateway `VmRSS` |
-| Built-in 2-Hop Geneve `PeerRelay` (`UDP_SEGMENT` + `UDP_GRO`) | **`3,664 Mbps`** full-stack (`4,458 Mbps` peak) | **`27.14 Gbps`** (`2.59 Mpps`) pure relay forwarding microbenchmark |
+| Direct Kernel TUN (`keel0`, 4 queues) Full-Duplex `4 TX + 4 RX` | **`5,453 Mbps`** (`5,804–6,120 Mbps` peak) | `12.90–13.23 MiB` post-load `VmRSS`, `154.9 us` TCP 64B `p50` (`168.5 us` `p99`), `0` hot-path allocs |
+| Direct Kernel TUN (`keel0`) Unidirectional `1` / `8` Streams | **`3,829 Mbps`** (`1s`) / **`5,177 Mbps`** (`8s`) | `153.8 us` UDP 64B `p50` RTT, `100%` `24 x 512B` UDP burst delivery |
+| SNAT Subnet-Router Gateway (`4` shards + `4` queues) Full-Duplex `4+4` | **`4,241–4,254 Mbps`** (`3,851 Mbps` 4s unidir) | `195.7 us` SNAT TCP 64B `p99` RTT, `27.90 MiB` active 4-shard gateway `VmRSS` |
+| Built-in 2-Hop Geneve `PeerRelay` (`UDP_SEGMENT` + `UDP_GRO`) | **`3,664 Mbps`** full-stack (`4,458 Mbps` peak) | **`12.3 ms`** 1-RTT idle warm-VNI resume, automatic `>3.6 Gbps` direct MTU-blackhole failover |
+| `keel-control` Isolated Prometheus `/metrics` Scrape (`7.1 KiB`) | **`66.2 us` `p50`** (`100.5 us` `p99`) | `3.39 MiB` control-plane `VmRSS` (`+100 kB`), lock-free pool atomics |
 
 ### `keel` (Control CLI)
 
