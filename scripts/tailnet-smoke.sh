@@ -601,7 +601,7 @@ for _ha_h in "$HS_PRIMARY_HOST" "$HS_STANDBY_CN_HOST" "$HS_STANDBY_INTL_HOST"; d
   fi
   ha_seen=$((ha_seen + 1))
   _ha_pfx=$(control_root_prefix "$_ha_h")
-  _ha_script=$(ssh_n "$_ha_h" "${_ha_pfx}sh -c 'ha=""; for p in /usr/local/bin/keel-control-ha.sh /usr/local/sbin/keel-control-ha.sh; do if [ -x "\$p" ]; then ha="\$p"; break; fi; done; printf "%s" "\$ha"'" 2>/dev/null || true)
+  _ha_script=$(ssh_n "$_ha_h" "${_ha_pfx}sh -c 'ha=\"\"; for p in /usr/local/bin/keel-control-ha.sh /usr/local/sbin/keel-control-ha.sh; do if [ -x \"\$p\" ]; then ha=\"\$p\"; break; fi; done; printf \"%s\" \"\$ha\"'" 2>/dev/null || true)
   case "$_ha_script" in
     /usr/local/bin/keel-control-ha.sh|/usr/local/sbin/keel-control-ha.sh) ;;
     *) _ha_script="" ;;

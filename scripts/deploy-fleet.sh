@@ -473,6 +473,7 @@ stream_derp_to_node_stage() {
 
 run_node_root_cmd() {
   # $1 = node, $2 = N_SUDO (0|1), $3 = sh script (single-quote safe: must not contain literal ')
+  [ "$#" -eq 3 ] || die "Internal error: run_node_root_cmd expected 3 arguments, got $#"
   local node="$1" use_sudo="$2" cmd="$3"
   case "$cmd" in
     *"'"*) die "Internal error: remote command contains literal single quote" ;;
@@ -1701,7 +1702,7 @@ deploy_one() {
     TMP_INIT=\"\"
     mv -f \"\$TMP_SW\" /usr/local/sbin/keelscale-switch.sh
     TMP_SW=\"\"
-    [ ! -d /usr/local/bin/keel ] || { echo "refusing directory /usr/local/bin/keel" >&2; exit 1; }
+    [ ! -d /usr/local/bin/keel ] || { echo \"refusing directory /usr/local/bin/keel\" >&2; exit 1; }
     ln -sf keelscaled /usr/local/bin/keel
     mv -f \"\$TMP_BIN\" /usr/local/bin/keelscaled
     TMP_BIN=\"\"
@@ -1789,13 +1790,13 @@ deploy_one() {
         # restore step fails; a partially restored live service is unsafe.
         $stop_cmd >/dev/null 2>&1 || true
         i=0
-        while [ "\$i" -lt 10 ]; do
+        while [ \"\$i\" -lt 10 ]; do
           if ! pgrep -x keelscaled >/dev/null 2>&1; then break; fi
           i=\$((i + 1))
-          [ "\$i" -ge 10 ] || sleep 1
+          [ \"\$i\" -ge 10 ] || sleep 1
         done
         if pgrep -x keelscaled >/dev/null 2>&1; then
-          echo "ROLLBACK_STOP_FAILED" >&2
+          echo \"ROLLBACK_STOP_FAILED\" >&2
           exit 1
         fi
         RESTORE_OK=1
@@ -2147,9 +2148,9 @@ deploy_derp_one() {
     printf \"%s\\n\" \"$rb_token\" > \"\$RB/owner\" || exit 1
     if [ -f /usr/local/bin/keel-derper ] && [ ! -L /usr/local/bin/keel-derper ]; then
       ln -f /usr/local/bin/keel-derper /usr/local/bin/keel-derper.prev 2>/dev/null || cp -fp /usr/local/bin/keel-derper /usr/local/bin/keel-derper.prev
-      [ -f /usr/local/bin/keel-derper.prev ] || { echo "DERP_BACKUP_FAILED" >&2; exit 1; }
+      [ -f /usr/local/bin/keel-derper.prev ] || { echo \"DERP_BACKUP_FAILED\" >&2; exit 1; }
     else
-      : > "\$RB/bin.absent"
+      : > \"\$RB/bin.absent\"
     fi
     TMP_BIN=\$(mktemp /usr/local/bin/.keel-derper.tmp.XXXXXX)
     cp -f /var/run/keel-derper-deploy/keel-derper.new \"\$TMP_BIN\"
