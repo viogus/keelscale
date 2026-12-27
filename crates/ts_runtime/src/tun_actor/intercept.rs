@@ -628,7 +628,7 @@ async fn flush_outbound_batch(
     }
     let batch = core::mem::replace(outbound, ts_packet::pool::acquire_packet_vec(64));
 
-    let Some(bridge) = up.direct_bridge() else {
+    let Some(bridge) = up.direct_bridge().filter(|b| b.is_inline_enabled()) else {
         return up.send(batch).is_ok();
     };
     if up.is_closed() {

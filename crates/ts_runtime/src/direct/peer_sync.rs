@@ -153,7 +153,10 @@ async fn handoff_received_inline(
     limit: usize,
 ) -> bool {
     debug_assert!(limit > 0);
-    let Some(bridge) = to_dataplane.direct_bridge() else {
+    let Some(bridge) = to_dataplane
+        .direct_bridge()
+        .filter(|b| b.is_inline_enabled())
+    else {
         return handoff_received(to_dataplane, peer_id, packets, limit).await;
     };
     if to_dataplane.is_closed() {
@@ -317,7 +320,9 @@ pub(super) async fn run_direct_rx(
 ) {
     let batching = receive_batching_enabled();
     let handoff_limit = if (cfg!(target_os = "linux") && batching)
-        || to_dataplane.direct_bridge().is_some()
+        || to_dataplane
+            .direct_bridge()
+            .is_some_and(|b| b.is_inline_enabled())
     {
         128
     } else {

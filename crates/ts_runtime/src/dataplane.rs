@@ -137,8 +137,8 @@ pub(crate) struct WeakDirectOverlayEntry {
 /// (`ts_dataplane::async_tokio::DataPlane`), and `DirectManager` (`MagicSock`) exclusively through
 /// [`std::sync::Weak`] handles so no device, socket, or channel lifetime is ever extended past
 /// its owning actor's teardown.
-#[derive(Default)]
 pub(crate) struct DirectDatapathBridge {
+    inline_enabled: std::sync::atomic::AtomicBool,
     dataplane: std::sync::RwLock<Option<std::sync::Weak<ts_dataplane::async_tokio::DataPlane>>>,
     underlay: std::sync::RwLock<Option<WeakDirectUnderlayEntry>>,
     underlay_gen: std::sync::atomic::AtomicU64,
@@ -146,6 +146,23 @@ pub(crate) struct DirectDatapathBridge {
     overlay: std::sync::RwLock<Option<WeakDirectOverlayEntry>>,
     #[cfg(feature = "tun")]
     overlay_gen: std::sync::atomic::AtomicU64,
+}
+
+impl Default for DirectDatapathBridge {
+    fn default() -> Self {
+        let inline_single = std::env::var("KEEL_INLINE_SINGLE_QUEUE")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        Self {
+            inline_enabled: std::sync::atomic::AtomicBool::new(inline_single),
+            dataplane: std::sync::RwLock::new(None),
+            underlay: std::sync::RwLock::new(None),
+            underlay_gen: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "tun")]
+            overlay: std::sync::RwLock::new(None),
+            #[cfg(feature = "tun")]
+            overlay_gen: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
 }
 
 impl core::fmt::Debug for DirectDatapathBridge {
@@ -156,6 +173,23 @@ impl core::fmt::Debug for DirectDatapathBridge {
 }
 
 impl DirectDatapathBridge {
+    /// Report whether inline zero-channel-hop execution is active (enabled automatically for
+    /// multi-queue worker fan-out or explicitly via `KEEL_INLINE_SINGLE_QUEUE=1`; off by default on
+    /// single-queue TUN/UDP so 3-stage multi-core pipelining and 128-packet stage coalescing stay active).
+    #[inline]
+    #[cfg_attr(not(any(feature = "tun", test)), allow(dead_code))]
+    pub(crate) fn is_inline_enabled(&self) -> bool {
+        self.inline_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn set_inline_enabled(&self, enabled: bool) {
+        self.inline_enabled
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
     pub(crate) fn register_dataplane(&self, dp: &Arc<ts_dataplane::async_tokio::DataPlane>) {
         *self
             .dataplane
@@ -302,6 +336,7 @@ impl OverlayToDataplane {
 
     /// Whether the dataplane end has gone away.
     #[inline]
+    #[cfg_attr(not(feature = "tun"), allow(dead_code))]
     pub fn is_closed(&self) -> bool {
         self.tx.is_closed()
     }
