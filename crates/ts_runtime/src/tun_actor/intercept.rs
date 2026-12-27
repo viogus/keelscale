@@ -546,6 +546,18 @@ pub(super) const fn per_queue_max_forwards(n_queues: usize) -> usize {
     if div < 16 { 16 } else { div }
 }
 
+/// Encrypted `(PeerId, Vec<PacketMut>)` batch handed from stage-2 [`tx_lane_worker`] to stage-3
+/// [`udp_tx_worker`] so WireGuard AEAD encryption pipelines concurrently with kernel `sendmmsg`.
+pub(super) type EncryptedPeerBatch = (ts_transport::PeerId, Vec<ts_packet::PacketMut>);
+
+/// Per-queue bounded encrypted batch channel depth (`<= 64` aggregate batches across `1..=8` queues).
+#[inline]
+pub(super) const fn per_queue_udp_tx_cap(n_queues: usize) -> usize {
+    let q = if n_queues == 0 { 1 } else { n_queues };
+    let div = 64 / q;
+    if div < 8 { 8 } else { div }
+}
+
 /// Non-blocking handoff onto a bounded plaintext lane channel: tail-drops and zeroizes on `Full`
 /// (returning `true` so the producer stays live without growing RSS), and zeroizes + returns
 /// `false` when the consumer has closed.
@@ -896,9 +908,11 @@ fn arm_idle_trim(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_inline_outbound_batch(
     batch: Vec<ts_packet::PacketMut>,
     queue_hint: Option<usize>,
+    udp_tx: Option<&tokio::sync::mpsc::Sender<EncryptedPeerBatch>>,
     force_inline: bool,
     up: &OverlayToDataplane,
     inline_tx: &mut InlineTxState,
@@ -965,6 +979,90 @@ async fn execute_inline_outbound_batch(
     else {
         return false;
     };
+
+    if let Some(udp_tx) = udp_tx {
+        async fn enqueue_encrypted(
+            udp_tx: &tokio::sync::mpsc::Sender<EncryptedPeerBatch>,
+            shutdown: &mut watch::Receiver<bool>,
+            item: EncryptedPeerBatch,
+        ) -> bool {
+            match udp_tx.try_send(item) {
+                Ok(()) => true,
+                Err(tokio::sync::mpsc::error::TrySendError::Full(item)) => {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => {
+                            ts_packet::pool::recycle_packet_vec(item.1);
+                            false
+                        }
+                        res = udp_tx.reserve() => match res {
+                            Ok(permit) => {
+                                permit.send(item);
+                                true
+                            }
+                            Err(_) => {
+                                ts_packet::pool::recycle_packet_vec(item.1);
+                                false
+                            }
+                        },
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(dropped)) => {
+                    ts_packet::pool::recycle_packet_vec(dropped.1);
+                    false
+                }
+            }
+        }
+
+        match direct_out {
+            ts_dataplane::async_tokio::DirectPeerBatches::Empty => {}
+            ts_dataplane::async_tokio::DirectPeerBatches::Single(peer_id, pkts) => {
+                if dp.is_halted() || *shutdown.borrow() {
+                    ts_packet::pool::recycle_packet_vec(pkts);
+                    return false;
+                }
+                if !enqueue_encrypted(udp_tx, shutdown, (peer_id, pkts)).await {
+                    return false;
+                }
+            }
+            ts_dataplane::async_tokio::DirectPeerBatches::Many(mut peer_batches) => {
+                if dp.is_halted() || *shutdown.borrow() {
+                    for (_, pkts) in peer_batches.drain(..) {
+                        ts_packet::pool::recycle_packet_vec(pkts);
+                    }
+                    inline_tx.scratch.reclaim_direct_peers(peer_batches);
+                    return false;
+                }
+                let mut failed = false;
+                {
+                    let mut iter = peer_batches.drain(..);
+                    while let Some((peer_id, pkts)) = iter.next() {
+                        if dp.is_halted() || *shutdown.borrow() {
+                            ts_packet::pool::recycle_packet_vec(pkts);
+                            for (_, rem) in iter {
+                                ts_packet::pool::recycle_packet_vec(rem);
+                            }
+                            failed = true;
+                            break;
+                        }
+                        if !enqueue_encrypted(udp_tx, shutdown, (peer_id, pkts)).await {
+                            for (_, rem) in iter {
+                                ts_packet::pool::recycle_packet_vec(rem);
+                            }
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                inline_tx.scratch.reclaim_direct_peers(peer_batches);
+                if failed {
+                    return false;
+                }
+            }
+        }
+        arm_idle_trim(idle_trim_armed, idle_trim_notify);
+        return true;
+    }
 
     match direct_out {
         ts_dataplane::async_tokio::DirectPeerBatches::Empty => {}
@@ -1061,6 +1159,7 @@ async fn flush_outbound_batch(
             execute_inline_outbound_batch(
                 batch,
                 None,
+                None,
                 false,
                 up,
                 inline_tx,
@@ -1085,12 +1184,13 @@ async fn flush_outbound_batch(
     }
 }
 
-/// Parallel stage-2/3 TX worker for multi-queue TUN queue `queue_idx`: coalesces up to 128
+/// Parallel stage-2 TX worker for multi-queue TUN queue `queue_idx`: coalesces up to 128
 /// packets in strict FIFO order from `lane_rx`, runs lock-split `DataPlane::process_outbound_inline`,
-/// and sends direct UDP bursts on `MagicSock` queue `queue_idx`.
+/// and pipelines encrypted batches onto stage-3 [`udp_tx_worker`] (`MagicSock` queue `queue_idx`).
 pub(super) async fn tx_lane_worker(
     queue_idx: usize,
     lane_rx: tokio::sync::mpsc::Receiver<Vec<ts_packet::PacketMut>>,
+    udp_tx: tokio::sync::mpsc::Sender<EncryptedPeerBatch>,
     up: OverlayToDataplane,
     mut shutdown: watch::Receiver<bool>,
     idle_trim_armed: Arc<std::sync::atomic::AtomicBool>,
@@ -1169,6 +1269,7 @@ pub(super) async fn tx_lane_worker(
         if !execute_inline_outbound_batch(
             batch,
             Some(queue_idx),
+            Some(&udp_tx),
             true,
             &up,
             &mut inline_tx,
@@ -1179,6 +1280,146 @@ pub(super) async fn tx_lane_worker(
         .await
         {
             break;
+        }
+    }
+}
+
+/// Dedicated stage-3 encrypted UDP TX worker for multi-queue lane `queue_idx`: pipelines kernel
+/// `sendmmsg` / veth softirq execution concurrently with stage-2 WireGuard AEAD in
+/// [`tx_lane_worker`] while preserving strict per-queue FIFO order and `Weak`-only lifetimes.
+pub(super) async fn udp_tx_worker(
+    queue_idx: usize,
+    udp_rx: tokio::sync::mpsc::Receiver<EncryptedPeerBatch>,
+    direct_bridge: Arc<crate::dataplane::DirectDatapathBridge>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    struct UdpTxGuard {
+        active: Option<EncryptedPeerBatch>,
+        pending: Option<EncryptedPeerBatch>,
+        rx: tokio::sync::mpsc::Receiver<EncryptedPeerBatch>,
+    }
+    impl Drop for UdpTxGuard {
+        fn drop(&mut self) {
+            if let Some((_, pkts)) = self.active.take() {
+                ts_packet::pool::recycle_packet_vec(pkts);
+            }
+            if let Some((_, pkts)) = self.pending.take() {
+                ts_packet::pool::recycle_packet_vec(pkts);
+            }
+            while let Ok((_, pkts)) = self.rx.try_recv() {
+                ts_packet::pool::recycle_packet_vec(pkts);
+            }
+        }
+    }
+
+    let mut guard = UdpTxGuard {
+        active: None,
+        pending: None,
+        rx: udp_rx,
+    };
+    let mut cached_dp: Option<std::sync::Weak<ts_dataplane::async_tokio::DataPlane>> = None;
+    let mut underlay_gen: u64 = 0;
+    let mut underlay: Option<CachedDirectUnderlay> = None;
+    let mut fast_turns: u8 = 0;
+
+    loop {
+        if *shutdown.borrow() || bridge_dataplane_halted(Some(&direct_bridge), &mut cached_dp) {
+            break;
+        }
+        let (peer_id, mut pkts) = if let Some(p) = guard.pending.take() {
+            guard.active = Some(p);
+            fast_turns = fast_turns.saturating_add(1);
+            if fast_turns >= 16 {
+                fast_turns = 0;
+                tokio::task::yield_now().await;
+                if *shutdown.borrow()
+                    || bridge_dataplane_halted(Some(&direct_bridge), &mut cached_dp)
+                {
+                    break;
+                }
+            }
+            let Some(item) = guard.active.take() else {
+                break;
+            };
+            item
+        } else {
+            match guard.rx.try_recv() {
+                Ok(item) => {
+                    guard.active = Some(item);
+                    fast_turns = fast_turns.saturating_add(1);
+                    if fast_turns >= 16 {
+                        fast_turns = 0;
+                        tokio::task::yield_now().await;
+                        if *shutdown.borrow()
+                            || bridge_dataplane_halted(Some(&direct_bridge), &mut cached_dp)
+                        {
+                            break;
+                        }
+                    }
+                    let Some(item) = guard.active.take() else {
+                        break;
+                    };
+                    item
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    fast_turns = 0;
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => break,
+                        res = guard.rx.recv() => match res {
+                            Some(item) => item,
+                            None => break,
+                        },
+                    }
+                }
+            }
+        };
+        if *shutdown.borrow() || bridge_dataplane_halted(Some(&direct_bridge), &mut cached_dp) {
+            ts_packet::pool::recycle_packet_vec(pkts);
+            break;
+        }
+
+        while pkts.len() < 128 {
+            match guard.rx.try_recv() {
+                Ok((next_peer, mut more))
+                    if next_peer == peer_id && pkts.len() + more.len() <= 128 =>
+                {
+                    pkts.append(&mut more);
+                    ts_packet::pool::recycle_packet_vec(more);
+                }
+                Ok(other) => {
+                    guard.pending = Some(other);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+
+        let cur_ur_gen = direct_bridge.underlay_gen();
+        if underlay_gen != cur_ur_gen {
+            underlay_gen = cur_ur_gen;
+            underlay = direct_bridge.weak_underlay().map(|entry| CachedDirectUnderlay {
+                id: entry.id,
+                sock: entry.sock,
+                lookup: crate::direct::CachedPeerToDisco::new(entry.peer_db, entry.peer_db_gen),
+            });
+        }
+
+        if let Some(u) = underlay.as_mut()
+            && let Some(sock) = u.sock.upgrade()
+        {
+            send_one_direct_peer_on_queue(
+                &sock,
+                Some(queue_idx),
+                u,
+                &mut shutdown,
+                peer_id,
+                pkts,
+            )
+            .await;
+        } else {
+            ts_packet::pool::recycle_packet_vec(pkts);
         }
     }
 }

@@ -57,12 +57,13 @@ pub(super) struct ReceiveState {
 }
 
 impl ReceiveState {
-    pub(super) fn new_for_queues(
+    pub(super) fn new_with_gro_budget(
         connected: Option<mpsc::Receiver<crate::connected::Received>>,
         rebound: tokio::sync::watch::Receiver<Option<Arc<UdpSocket>>>,
         sock_gro: Arc<AtomicBool>,
         udp_gro: bool,
         queue_count: usize,
+        gro_budget: Option<Arc<crate::receive_batch::GroSlotBudget>>,
     ) -> Self {
         Self {
             connected,
@@ -73,8 +74,9 @@ impl ReceiveState {
             pending_recv_error: None,
             udp_gro,
             ordinary_buffer: Vec::new(),
-            receiver: crate::receive_batch::enabled()
-                .then(|| crate::receive_batch::Receiver::with_gro_for_queues(udp_gro, queue_count)),
+            receiver: crate::receive_batch::enabled().then(|| {
+                crate::receive_batch::Receiver::with_gro_budget(udp_gro, queue_count, gro_budget)
+            }),
             rebound,
             last_activity: ([None; 16], 0),
             connected_streak: 0,
@@ -865,15 +867,24 @@ pub(super) async fn bind_underlay_group(
 
 /// Underlay socket buffer size, both directions (Go magicsock's `socketBufferSize`).
 pub(super) const SOCKET_BUFFER_SIZE: usize = 7 << 20;
+/// Aggregate multi-queue kernel buffer ceiling across `2..=MAX_UDP_QUEUES` sockets (`14 MiB` per
+/// direction instead of `56 MiB` uncapped, while preserving `3.5 MiB` per socket on 4-queue nodes
+/// so single-peer high-BDP bursts never suffer UDP `sk_rcvbuf` tail-drops).
+pub(super) const MULTI_QUEUE_AGGREGATE_BUFFER_CAP: usize = 2 * SOCKET_BUFFER_SIZE;
 
-/// Per-socket kernel send/receive buffer target when `queue_count` sockets share one port, keeping
-/// aggregate `SO_SNDBUFFORCE` / `SO_RCVBUFFORCE` memory bounded (`<= 7..8 MiB` per direction
-/// instead of `7 MiB * M`).
 #[inline]
 pub(super) const fn per_socket_buffer_size(queue_count: usize) -> usize {
-    let q = if queue_count == 0 { 1 } else { queue_count };
-    let div = SOCKET_BUFFER_SIZE / q;
-    if div < (1 << 20) { 1 << 20 } else { div }
+    if queue_count <= 1 {
+        return SOCKET_BUFFER_SIZE;
+    }
+    let div = MULTI_QUEUE_AGGREGATE_BUFFER_CAP / queue_count;
+    if div > SOCKET_BUFFER_SIZE {
+        SOCKET_BUFFER_SIZE
+    } else if div < (1 << 20) {
+        1 << 20
+    } else {
+        div
+    }
 }
 
 /// How long a default-mode [`MagicSock::rebind`] waits for the old socket's last clone to be

@@ -1611,12 +1611,21 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             });
         } else {
             let lane_cap = per_queue_lane_cap(n_tun_queues);
+            let udp_tx_cap = per_queue_udp_tx_cap(n_tun_queues);
             let shared_dns_tcp = SharedDnsTcpService::new();
             for q in 0..n_tun_queues {
                 let (tx_lane_tx, tx_lane_rx) = tokio::sync::mpsc::channel(lane_cap);
+                let (udp_tx_tx, udp_tx_rx) = tokio::sync::mpsc::channel(udp_tx_cap);
+                self._joinset.spawn(udp_tx_worker(
+                    q,
+                    udp_tx_rx,
+                    Arc::clone(&self.env.direct_bridge),
+                    self.env.shutdown.clone(),
+                ));
                 self._joinset.spawn(tx_lane_worker(
                     q,
                     tx_lane_rx,
+                    udp_tx_tx,
                     up.clone(),
                     self.env.shutdown.clone(),
                     idle_trim_armed.clone(),

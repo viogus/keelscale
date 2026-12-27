@@ -552,6 +552,8 @@ impl MagicSock {
         let rebound = sock_tx.subscribe();
         let udp_gro_active = Arc::new(AtomicBool::new(udp_gro));
 
+        let gro_budget = (total_queues > 1)
+            .then(|| crate::receive_batch::GroSlotBudget::new(total_queues));
         let mut extra_socks = Vec::with_capacity(group.len());
         let mut extra_gro_active = Vec::with_capacity(group.len());
         let mut extra_rx = Vec::with_capacity(group.len());
@@ -561,12 +563,13 @@ impl MagicSock {
             let sib_gro_flag = Arc::new(AtomicBool::new(sib_gro));
             extra_socks.push(sib_tx);
             extra_gro_active.push(Arc::clone(&sib_gro_flag));
-            extra_rx.push(tokio::sync::Mutex::new(ReceiveState::new_for_queues(
+            extra_rx.push(tokio::sync::Mutex::new(ReceiveState::new_with_gro_budget(
                 None,
                 sib_rebound,
                 sib_gro_flag,
                 sib_gro,
                 total_queues,
+                gro_budget.clone(),
             )));
         }
 
@@ -581,12 +584,13 @@ impl MagicSock {
             rebinding: tokio::sync::Mutex::new(()),
             connected: Mutex::new(connected),
             connected_sockets: settings.connected_sockets,
-            connected_rx: tokio::sync::Mutex::new(ReceiveState::new_for_queues(
+            connected_rx: tokio::sync::Mutex::new(ReceiveState::new_with_gro_budget(
                 Some(connected_rx),
                 rebound,
                 Arc::clone(&udp_gro_active),
                 udp_gro,
                 total_queues,
+                gro_budget,
             )),
             extra_rx,
             udp_gro_active,

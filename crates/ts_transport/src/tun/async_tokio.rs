@@ -222,37 +222,57 @@ fn trim_ip_padding(packet: &mut PacketMut) {
 enum GroSlotBuf {
     /// Uncoalesced packet operating directly in-place on the decrypted `PacketMut` (zero copy).
     Packet(PacketMut),
-    /// Promoted flow-head buffer holding a warm 64 KiB `BytesMut`.
-    Coalesced(BytesMut),
+    /// Promoted flow-head buffer holding a warm 64 KiB `BytesMut` and its historical plaintext
+    /// high-water mark so warm reuse avoids redundant 64 KiB `memset`s on the steady-state hot
+    /// path while guaranteeing full volatile zeroization on eviction, cancellation, or drop.
+    Coalesced { buf: BytesMut, high_water: usize },
 }
 
 #[cfg(target_os = "linux")]
-type WarmHeads = Vec<(BytesMut, Instant)>;
+struct WarmHead {
+    buf: BytesMut,
+    high_water: usize,
+    last_used: Instant,
+}
+
+#[cfg(target_os = "linux")]
+type WarmHeads = Vec<WarmHead>;
+
+#[cfg(target_os = "linux")]
+fn zeroize_coalesced_buf(mut buf: BytesMut, high_water: usize) {
+    let target_len = high_water.max(buf.len()).min(buf.capacity());
+    if buf.len() < target_len {
+        buf.resize(target_len, 0);
+    }
+    ts_packet::pool::zeroize_slice(buf.as_mut());
+}
 
 #[cfg(target_os = "linux")]
 fn zeroize_warm_heads(mut heads: WarmHeads) {
-    for (mut buf, _) in heads.drain(..) {
-        ts_packet::pool::zeroize_slice(buf.as_mut());
+    for head in heads.drain(..) {
+        zeroize_coalesced_buf(head.buf, head.high_water);
     }
 }
 
 #[cfg(target_os = "linux")]
 fn take_expired_warm_heads(heads: &mut WarmHeads, now: Instant) -> WarmHeads {
-    if heads.is_empty() || now.saturating_duration_since(heads[0].1) < WARM_GRO_IDLE_TRIM {
+    if heads.is_empty()
+        || now.saturating_duration_since(heads[0].last_used) < WARM_GRO_IDLE_TRIM
+    {
         return Vec::new();
     }
-    if now.saturating_duration_since(heads[heads.len() - 1].1) >= WARM_GRO_IDLE_TRIM {
+    if now.saturating_duration_since(heads[heads.len() - 1].last_used) >= WARM_GRO_IDLE_TRIM {
         return core::mem::take(heads);
     }
-    let cutoff =
-        heads.partition_point(|(_, ts)| now.saturating_duration_since(*ts) >= WARM_GRO_IDLE_TRIM);
+    let cutoff = heads
+        .partition_point(|h| now.saturating_duration_since(h.last_used) >= WARM_GRO_IDLE_TRIM);
     heads.drain(..cutoff).collect()
 }
 
 #[cfg(target_os = "linux")]
-fn next_warm_head_expiry(heads: &[(BytesMut, Instant)], now: Instant) -> Option<Duration> {
-    let (_, oldest) = heads.first()?;
-    let age = now.saturating_duration_since(*oldest);
+fn next_warm_head_expiry(heads: &[WarmHead], now: Instant) -> Option<Duration> {
+    let oldest = heads.first()?.last_used;
+    let age = now.saturating_duration_since(oldest);
     Some(
         WARM_GRO_IDLE_TRIM
             .saturating_sub(age)
@@ -281,26 +301,37 @@ impl GroSlot {
     }
 
     fn promote_to_coalesced(&mut self, warm_heads: &mut WarmHeads) -> &mut BytesMut {
-        if let GroSlotBuf::Coalesced(ref mut buf) = self.buf {
+        if let GroSlotBuf::Coalesced { ref mut buf, .. } = self.buf {
             return buf;
         }
-        let mut head = warm_heads
-            .pop()
-            .map(|(b, _)| b)
-            .unwrap_or_else(|| BytesMut::with_capacity(GRO_BUF_CAP));
+        let (mut head, prev_hw) = warm_heads.pop().map_or_else(
+            || (BytesMut::with_capacity(GRO_BUF_CAP), 0),
+            |w| (w.buf, w.high_water),
+        );
         head.clear();
         if head.capacity() < GRO_BUF_CAP {
             head.reserve(GRO_BUF_CAP);
         }
-        let old = core::mem::replace(&mut self.buf, GroSlotBuf::Coalesced(head));
+        let old = core::mem::replace(
+            &mut self.buf,
+            GroSlotBuf::Coalesced {
+                buf: head,
+                high_water: prev_hw,
+            },
+        );
         if let GroSlotBuf::Packet(pkt) = old {
-            if let GroSlotBuf::Coalesced(ref mut dst) = self.buf {
-                dst.extend_from_slice(pkt.as_ref());
+            if let GroSlotBuf::Coalesced {
+                ref mut buf,
+                ref mut high_water,
+            } = self.buf
+            {
+                buf.extend_from_slice(pkt.as_ref());
+                *high_water = (*high_water).max(buf.len());
             }
             ts_packet::pool::zeroize_and_recycle_packet(pkt);
         }
         match self.buf {
-            GroSlotBuf::Coalesced(ref mut buf) => buf,
+            GroSlotBuf::Coalesced { ref mut buf, .. } => buf,
             GroSlotBuf::Packet(_) => unreachable!(),
         }
     }
@@ -311,7 +342,7 @@ impl AsRef<[u8]> for GroSlot {
     fn as_ref(&self) -> &[u8] {
         match &self.buf {
             GroSlotBuf::Packet(pkt) => pkt.as_ref(),
-            GroSlotBuf::Coalesced(buf) => buf.as_ref(),
+            GroSlotBuf::Coalesced { buf, .. } => buf.as_ref(),
         }
     }
 }
@@ -321,7 +352,7 @@ impl AsMut<[u8]> for GroSlot {
     fn as_mut(&mut self) -> &mut [u8] {
         match &mut self.buf {
             GroSlotBuf::Packet(pkt) => pkt.as_mut(),
-            GroSlotBuf::Coalesced(buf) => buf.as_mut(),
+            GroSlotBuf::Coalesced { buf, .. } => buf.as_mut(),
         }
     }
 }
@@ -335,13 +366,21 @@ impl GroBuffer for GroSlot {
         // slot and promotes it on the first `buf_extend_from_slice` into a warm 64 KiB head buffer.
         let cap = match &self.buf {
             GroSlotBuf::Packet(pkt) => pkt.capacity(),
-            GroSlotBuf::Coalesced(buf) => buf.capacity(),
+            GroSlotBuf::Coalesced { buf, .. } => buf.capacity(),
         };
         cap.max(GRO_BUF_CAP)
     }
 
     fn buf_extend_from_slice(&mut self, src: &[u8], pool: &mut WarmHeads) {
-        self.promote_to_coalesced(pool).extend_from_slice(src);
+        let dst = self.promote_to_coalesced(pool);
+        dst.extend_from_slice(src);
+        if let GroSlotBuf::Coalesced {
+            ref buf,
+            ref mut high_water,
+        } = self.buf
+        {
+            *high_water = (*high_water).max(buf.len());
+        }
     }
 }
 
@@ -417,19 +456,28 @@ impl Drop for TxStagingGuard<'_> {
             .tx
             .warm_heads
             .last()
-            .map_or(now, |(_, last)| now.max(*last));
+            .map_or(now, |h| now.max(h.last_used));
         let max_warm_heads = self.tx.max_warm_heads;
         let completed = self.completed;
         for slot in self.tx.staging.drain(..) {
             match slot.into_buf() {
-                GroSlotBuf::Coalesced(mut buf) => {
-                    ts_packet::pool::zeroize_slice(buf.as_mut());
+                GroSlotBuf::Coalesced {
+                    mut buf,
+                    high_water,
+                } => {
+                    let hw = high_water.max(buf.len());
                     if completed
                         && self.tx.warm_heads.len() < max_warm_heads
                         && buf.capacity() >= GRO_BUF_CAP
                     {
                         buf.clear();
-                        self.tx.warm_heads.push((buf, ts));
+                        self.tx.warm_heads.push(WarmHead {
+                            buf,
+                            high_water: hw,
+                            last_used: ts,
+                        });
+                    } else {
+                        zeroize_coalesced_buf(buf, hw);
                     }
                 }
                 GroSlotBuf::Packet(pkt) => {
@@ -473,6 +521,13 @@ impl LinuxTxOffload {
         let next_warm = next_warm_head_expiry(&self.warm_heads, now);
         zeroize_warm_heads(expired);
         next_warm
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxTxOffload {
+    fn drop(&mut self) {
+        zeroize_warm_heads(core::mem::take(&mut self.warm_heads));
     }
 }
 

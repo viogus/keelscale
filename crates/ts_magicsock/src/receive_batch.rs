@@ -32,6 +32,45 @@ pub(crate) const fn per_queue_gro_max_batch(queue_count: usize) -> usize {
     if div < 2 { 2 } else { div }
 }
 
+/// Shared per-`MagicSock` budget capping aggregate 64 KiB `UDP_GRO` `recvmmsg` slots across all
+/// `1..=MAX_UDP_QUEUES` `SO_REUSEPORT` sockets strictly at [`GRO_MAX_BATCH`] (`16` slots = `1.0 MiB`),
+/// while allowing the first active socket to claim `16 - 2 * (M - 1)` slots (e.g. `10` slots at
+/// `M = 4` instead of `4` when peer-to-peer traffic hashes onto one `SO_REUSEPORT` 4-tuple).
+pub(crate) struct GroSlotBudget {
+    state: std::sync::Mutex<(usize, usize)>,
+}
+
+impl GroSlotBudget {
+    pub(crate) fn new(queue_count: usize) -> std::sync::Arc<Self> {
+        let q = queue_count.clamp(1, crate::MAX_UDP_QUEUES);
+        std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new((GRO_MAX_BATCH, q)),
+        })
+    }
+
+    pub(crate) fn claim_one_queue(&self) -> usize {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (rem_slots, rem_queues) = &mut *guard;
+        if *rem_queues <= 1 {
+            let taken = (*rem_slots).max(2);
+            *rem_slots = 0;
+            *rem_queues = 0;
+            return taken;
+        }
+        let reserve_for_others = (*rem_queues - 1) * 2;
+        let claim = rem_slots
+            .saturating_sub(reserve_for_others)
+            .max(2)
+            .min(*rem_slots);
+        *rem_slots = rem_slots.saturating_sub(claim);
+        *rem_queues -= 1;
+        claim
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Datagram {
     pub(crate) data: ts_packet::PacketMut,
@@ -385,6 +424,11 @@ pub(crate) struct Receiver {
         allow(dead_code)
     )]
     gro_max_batch: usize,
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "linux")),
+        allow(dead_code)
+    )]
+    gro_budget: Option<std::sync::Arc<GroSlotBudget>>,
     max_dgram_len: usize,
     fallback_buf: Vec<u8>,
     /// Whether the kernel batch syscall is still worth trying; cleared on the first unsupported
@@ -400,16 +444,27 @@ impl Receiver {
 
     pub(crate) fn with_gro(gro: bool) -> Self {
         let slot_len = Self::slot_len_for(gro, usize::MAX);
-        Self::with_gro_slot_and_max_inner(gro, GRO_MAX_BATCH, false, slot_len, usize::MAX)
+        Self::with_gro_slot_and_max_inner(gro, GRO_MAX_BATCH, None, false, slot_len, usize::MAX)
     }
 
-    /// Construct a `Receiver` whose `UDP_GRO` slot ceiling is partitioned across `queue_count`
-    /// sockets and whose 64 KiB slot buffers allocate lazily upon the first readable datagram.
-    pub(crate) fn with_gro_for_queues(gro: bool, queue_count: usize) -> Self {
+    /// Construct a `Receiver` whose `UDP_GRO` slot ceiling is governed by `gro_budget` across
+    /// `queue_count` sockets and whose 64 KiB slot buffers allocate lazily on first readable data.
+    pub(crate) fn with_gro_budget(
+        gro: bool,
+        queue_count: usize,
+        gro_budget: Option<std::sync::Arc<GroSlotBudget>>,
+    ) -> Self {
         let slot_len = Self::slot_len_for(gro, usize::MAX);
         let gro_cap = per_queue_gro_max_batch(queue_count);
         let lazy = queue_count > 1;
-        Self::with_gro_slot_and_max_inner(gro, gro_cap, lazy, slot_len, usize::MAX)
+        Self::with_gro_slot_and_max_inner(
+            gro,
+            gro_cap,
+            if lazy { gro_budget } else { None },
+            lazy,
+            slot_len,
+            usize::MAX,
+        )
     }
 
     /// Construct a `Receiver` (optionally `UDP_GRO`-capable) that drops individual datagrams (or
@@ -421,7 +476,7 @@ impl Receiver {
     )]
     pub(crate) fn with_gro_and_max_datagram(gro: bool, max_dgram_len: usize) -> Self {
         let slot_len = Self::slot_len_for(gro, max_dgram_len);
-        Self::with_gro_slot_and_max_inner(gro, GRO_MAX_BATCH, false, slot_len, max_dgram_len)
+        Self::with_gro_slot_and_max_inner(gro, GRO_MAX_BATCH, None, false, slot_len, max_dgram_len)
     }
 
     #[inline]
@@ -441,12 +496,13 @@ impl Receiver {
     )]
     #[allow(dead_code)]
     pub(crate) fn with_slot_len(slot_len: usize) -> Self {
-        Self::with_gro_slot_and_max_inner(false, GRO_MAX_BATCH, false, slot_len, usize::MAX)
+        Self::with_gro_slot_and_max_inner(false, GRO_MAX_BATCH, None, false, slot_len, usize::MAX)
     }
 
     fn with_gro_slot_and_max_inner(
         gro: bool,
         gro_max_batch: usize,
+        gro_budget: Option<std::sync::Arc<GroSlotBudget>>,
         lazy: bool,
         slot_len: usize,
         max_dgram_len: usize,
@@ -471,6 +527,7 @@ impl Receiver {
             slot_len,
             gro,
             gro_max_batch,
+            gro_budget,
             max_dgram_len,
             // Allocated lazily only if the batch syscall falls back to single recvmsg.
             fallback_buf: Vec::new(),
@@ -599,6 +656,9 @@ impl Receiver {
                         }
                         return Err(err);
                     }
+                }
+                if let Some(budget) = self.gro_budget.take() {
+                    self.gro_max_batch = budget.claim_one_queue();
                 }
                 let batch_cap = if self.gro {
                     self.gro_max_batch

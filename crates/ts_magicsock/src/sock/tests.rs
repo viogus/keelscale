@@ -11098,17 +11098,32 @@ async fn multiqueue_rebind_swaps_entire_socket_group_and_delivers_across_queues(
 
 #[tokio::test]
 async fn multiqueue_concurrent_pinned_port_binds_never_share_reuseport_group_and_scale_buffers() {
-    // Verify per-socket buffer and GRO slot scaling prevent M× memory amplification.
+    // Verify per-socket buffer and adaptive GRO slot budget prevent M× memory amplification.
     for q in 1..=crate::MAX_UDP_QUEUES {
         let per_sock = super::bind::per_socket_buffer_size(q);
         assert!(per_sock >= (1 << 20));
-        assert!(per_sock * q <= (8 << 20));
+        assert!(per_sock * q <= super::bind::MULTI_QUEUE_AGGREGATE_BUFFER_CAP);
         let gro_slots = crate::receive_batch::per_queue_gro_max_batch(q);
         assert!(gro_slots >= 2);
         assert!(
             gro_slots * q <= crate::receive_batch::GRO_MAX_BATCH,
             "aggregate UDP_GRO recvmmsg slots ({}) across {q} queues must never exceed 16 (1 MiB)",
             gro_slots * q
+        );
+        let budget = crate::receive_batch::GroSlotBudget::new(q);
+        let mut total_claimed = 0usize;
+        for idx in 0..q {
+            let claimed = budget.claim_one_queue();
+            assert!(claimed >= 2);
+            if idx == 0 && q == 4 {
+                assert_eq!(claimed, 10, "primary active socket on 4-queue node claims 10 slots");
+            }
+            total_claimed += claimed;
+        }
+        assert_eq!(
+            total_claimed,
+            crate::receive_batch::GRO_MAX_BATCH,
+            "adaptive GroSlotBudget across all {q} queues must sum strictly to 16 slots (1.0 MiB)"
         );
     }
 
