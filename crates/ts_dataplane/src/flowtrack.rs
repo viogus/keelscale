@@ -23,6 +23,7 @@
 
 use std::{
     net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -57,7 +58,8 @@ pub(crate) struct Tuple {
 /// Whether Go's `UpdateOutboundFlowState` / `runIn4` switch tracks this protocol at all: its two
 /// arms are `case ipproto.UDP, ipproto.SCTP`. Everything else — TCP, ICMP, TSMP, anything
 /// portless — is decided without state.
-fn is_tracked(proto: IpProto) -> bool {
+#[inline]
+pub(crate) fn is_tracked(proto: IpProto) -> bool {
     matches!(proto, IpProto::UDP | IpProto::SCTP)
 }
 
@@ -96,16 +98,127 @@ struct LruNode {
     next: Option<usize>,
 }
 
-/// Partitioned reverse-flow cache isolating host-originated outbound flows (`self_pool`) from
-/// spoofed-source forwarded subnet/exit flows (`transit_pool`) so transit UDP floods cannot evict
-/// host `ShieldsUp` reverse-flow state (`[M-18]`).
-#[derive(Debug, Default)]
-pub(crate) struct FlowCache {
+#[derive(Debug)]
+struct FlowCacheInner {
+    min_gen: u64,
     self_pool: LruPool,
     transit_pool: LruPool,
 }
 
+impl Default for FlowCacheInner {
+    fn default() -> Self {
+        Self {
+            min_gen: 1,
+            self_pool: LruPool::default(),
+            transit_pool: LruPool::default(),
+        }
+    }
+}
+
+/// Batch-scoped guard over [`FlowCache`] validated against a specific ACL filter generation.
+pub(crate) struct FlowGenGuard<'a> {
+    guard: MutexGuard<'a, FlowCacheInner>,
+}
+
+impl FlowGenGuard<'_> {
+    #[inline]
+    pub(crate) fn record_outbound_classified_at(
+        &mut self,
+        proto: IpProto,
+        src: SocketAddr,
+        dst: SocketAddr,
+        is_self_origin: bool,
+        now: Instant,
+    ) {
+        if !is_tracked(proto) {
+            return;
+        }
+        let tuple = Tuple {
+            proto,
+            src: dst,
+            dst: src,
+        };
+        if is_self_origin {
+            self.guard.self_pool.add_bounded_at(
+                tuple,
+                SELF_LRU_MAX,
+                Some(SELF_MAX_PER_REMOTE_IP),
+                now,
+            );
+        } else {
+            self.guard
+                .transit_pool
+                .add_bounded_at(tuple, LRU_MAX, None, now);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn admits_inbound_at(
+        &mut self,
+        proto: IpProto,
+        src: SocketAddr,
+        dst: SocketAddr,
+        now: Instant,
+    ) -> bool {
+        if !is_tracked(proto) {
+            return false;
+        }
+        let tuple = Tuple { proto, src, dst };
+        self.guard.self_pool.get_at(&tuple, now) || self.guard.transit_pool.get_at(&tuple, now)
+    }
+}
+
+/// Partitioned, generation-fenced reverse-flow cache isolating host-originated outbound flows
+/// (`self_pool`) from spoofed-source forwarded subnet/exit flows (`transit_pool`) so transit UDP
+/// floods cannot evict host `ShieldsUp` reverse-flow state (`[M-18]`), while rejecting stale
+/// concurrent snapshot insertions after an ACL filter update (`[M-19]`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FlowCache(Arc<Mutex<FlowCacheInner>>);
+
 impl FlowCache {
+    #[inline]
+    fn lock_inner(&self) -> MutexGuard<'_, FlowCacheInner> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Return the current minimum valid ACL filter generation for this cache.
+    #[inline]
+    pub(crate) fn current_generation(&self) -> u64 {
+        self.lock_inner().min_gen
+    }
+
+    /// Advance the ACL filter generation and atomically clear all cached reverse-flow entries so
+    /// neither pre-existing entries nor in-flight TX batches holding an older snapshot generation
+    /// can admit packets under the new filter (`[M-19]`).
+    pub(crate) fn flush_next_generation(&self) -> u64 {
+        let mut inner = self.lock_inner();
+        inner.min_gen = inner.min_gen.wrapping_add(1).max(1);
+        inner.self_pool.clear();
+        inner.transit_pool.clear();
+        inner.min_gen
+    }
+
+    /// Acquire a batch-scoped lock unconditionally (for synchronous `&mut DataPlane` callers).
+    #[inline]
+    pub(crate) fn lock_unconditional(&self) -> FlowGenGuard<'_> {
+        FlowGenGuard {
+            guard: self.lock_inner(),
+        }
+    }
+
+    /// Acquire a batch-scoped lock iff `snap_gen` is still current (`>= min_gen`).
+    #[inline]
+    pub(crate) fn lock_for_gen(&self, snap_gen: u64) -> Option<FlowGenGuard<'_>> {
+        let guard = self.lock_inner();
+        if snap_gen < guard.min_gen {
+            None
+        } else {
+            Some(FlowGenGuard { guard })
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn record_outbound(&mut self, proto: IpProto, src: SocketAddr, dst: SocketAddr) {
         self.record_outbound_classified(proto, src, dst, true);
@@ -133,16 +246,27 @@ impl FlowCache {
         if !is_tracked(proto) {
             return;
         }
-        let tuple = Tuple {
-            proto,
-            src: dst,
-            dst: src,
+        let mut guard = FlowGenGuard {
+            guard: self.lock_inner(),
         };
-        if is_self_origin {
-            self.self_pool
-                .add_bounded_at(tuple, SELF_LRU_MAX, Some(SELF_MAX_PER_REMOTE_IP), now);
-        } else {
-            self.transit_pool.add_bounded_at(tuple, LRU_MAX, None, now);
+        guard.record_outbound_classified_at(proto, src, dst, is_self_origin, now);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_outbound_at_gen(
+        &self,
+        snap_gen: u64,
+        proto: IpProto,
+        src: SocketAddr,
+        dst: SocketAddr,
+        is_self_origin: bool,
+        now: Instant,
+    ) {
+        if !is_tracked(proto) {
+            return;
+        }
+        if let Some(mut guard) = self.lock_for_gen(snap_gen) {
+            guard.record_outbound_classified_at(proto, src, dst, is_self_origin, now);
         }
     }
 
@@ -156,6 +280,7 @@ impl FlowCache {
         self.admits_inbound_at(proto, src, dst, Instant::now())
     }
 
+    #[cfg(test)]
     pub(crate) fn admits_inbound_at(
         &mut self,
         proto: IpProto,
@@ -166,21 +291,37 @@ impl FlowCache {
         if !is_tracked(proto) {
             return false;
         }
-        let tuple = Tuple { proto, src, dst };
-        self.self_pool.get_at(&tuple, now) || self.transit_pool.get_at(&tuple, now)
+        let mut guard = FlowGenGuard {
+            guard: self.lock_inner(),
+        };
+        guard.admits_inbound_at(proto, src, dst, now)
     }
 
-    /// Drop all cached reverse-flow entries (called whenever a new ACL packet filter is installed
-    /// so revoked UDP/SCTP flows cannot persist across policy updates, `[M-19]`).
+    #[cfg(test)]
+    pub(crate) fn admits_inbound_at_gen(
+        &self,
+        snap_gen: u64,
+        proto: IpProto,
+        src: SocketAddr,
+        dst: SocketAddr,
+        now: Instant,
+    ) -> bool {
+        if !is_tracked(proto) {
+            return false;
+        }
+        self.lock_for_gen(snap_gen)
+            .is_some_and(|mut g| g.admits_inbound_at(proto, src, dst, now))
+    }
+
+    /// Drop all cached reverse-flow entries and advance generation (`[M-19]`).
     pub(crate) fn clear(&mut self) {
-        self.self_pool.clear();
-        self.transit_pool.clear();
+        let _ = self.flush_next_generation();
     }
 
     /// How many host-originated flows are currently tracked. Never exceeds [`LRU_MAX`].
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.self_pool.by_tuple.len()
+        self.lock_inner().self_pool.by_tuple.len()
     }
 }
 
@@ -530,5 +671,34 @@ mod tests {
             flows.admits_inbound(IpProto::UDP, remote_b, local(4000)),
             "flow to another remote address was not evicted"
         );
+    }
+
+    #[test]
+    fn set_packet_filter_generation_fence_rejects_stale_inflight_flow_insert() {
+        let flows = FlowCache::default();
+        let src = sa("100.64.0.1:45000");
+        let dst = sa("100.64.0.2:53");
+        let now = Instant::now();
+
+        let gen0 = flows.current_generation();
+        flows.record_outbound_at_gen(gen0, IpProto::UDP, src, dst, true, now);
+        assert!(flows.admits_inbound_at_gen(gen0, IpProto::UDP, dst, src, now));
+
+        // Simulate `set_packet_filter` advancing generation and flushing cached reverse flows.
+        let gen1 = flows.flush_next_generation();
+        assert!(gen1 > gen0);
+        assert!(!flows.admits_inbound_at_gen(gen1, IpProto::UDP, dst, src, now));
+
+        // An in-flight TX thread still holding old `gen0` snapshot finishes after `set_packet_filter`:
+        // it MUST NOT re-populate `flows` under `gen1` (`[M-19]` concurrency fence).
+        flows.record_outbound_at_gen(gen0, IpProto::UDP, src, dst, true, now);
+        assert!(
+            !flows.admits_inbound_at_gen(gen1, IpProto::UDP, dst, src, now),
+            "stale snapshot generation must never insert into post-flush FlowCache"
+        );
+
+        // Fresh TX under `gen1` records and admits normally.
+        flows.record_outbound_at_gen(gen1, IpProto::UDP, src, dst, true, now);
+        assert!(flows.admits_inbound_at_gen(gen1, IpProto::UDP, dst, src, now));
     }
 }

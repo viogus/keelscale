@@ -86,14 +86,14 @@ impl CachedDiscoToPeer {
 }
 
 /// Generation-guarded 1-entry `PeerId -> DiscoPublicKey` lookup cache for the direct TX hot path.
-pub(super) struct CachedPeerToDisco {
+pub(crate) struct CachedPeerToDisco {
     peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>,
     peer_db_gen: Arc<AtomicU64>,
     cached: Option<(u64, PeerId, DiscoPublicKey)>,
 }
 
 impl CachedPeerToDisco {
-    pub(super) fn new(
+    pub(crate) fn new(
         peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>,
         peer_db_gen: Arc<AtomicU64>,
     ) -> Self {
@@ -105,7 +105,7 @@ impl CachedPeerToDisco {
     }
 
     #[inline]
-    pub(super) fn resolve(&mut self, id: PeerId) -> Option<DiscoPublicKey> {
+    pub(crate) fn resolve(&mut self, id: PeerId) -> Option<DiscoPublicKey> {
         let cur_gen = self.peer_db_gen.load(Ordering::Acquire);
         if let Some((cached_gen, cached_id, disco_key)) = self.cached
             && cached_gen == cur_gen
@@ -133,7 +133,141 @@ pub(super) fn direct_rx_backoff(consecutive: u32) -> Option<Duration> {
     Some(Duration::from_millis(1 << doublings).min(DIRECT_RX_MAX_BACKOFF))
 }
 
-/// Bridge packets received directly from [`MagicSock`] into the dataplane underlay queue.
+#[derive(Default)]
+struct InlineRxState {
+    dp_weak: Option<std::sync::Weak<ts_dataplane::async_tokio::DataPlane>>,
+    snap_cache: ts_dataplane::async_tokio::SnapCache,
+    #[cfg(feature = "tun")]
+    overlay_gen: u64,
+    #[cfg(feature = "tun")]
+    overlay: Option<crate::dataplane::WeakDirectOverlayEntry>,
+}
+
+async fn handoff_received_inline(
+    to_dataplane: &UnderlayToDataplane,
+    inline_rx: &mut InlineRxState,
+    #[cfg_attr(not(feature = "tun"), allow(unused_variables))]
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    peer_id: PeerId,
+    packets: Vec<ts_packet::PacketMut>,
+    limit: usize,
+) -> bool {
+    debug_assert!(limit > 0);
+    let Some(bridge) = to_dataplane.direct_bridge() else {
+        return handoff_received(to_dataplane, peer_id, packets, limit).await;
+    };
+    if to_dataplane.is_closed() {
+        ts_packet::pool::recycle_packet_vec(packets);
+        return false;
+    }
+    let mut dp = inline_rx.dp_weak.as_ref().and_then(std::sync::Weak::upgrade);
+    if dp.is_none() {
+        inline_rx.dp_weak = bridge.dataplane_weak();
+        dp = inline_rx.dp_weak.as_ref().and_then(std::sync::Weak::upgrade);
+    }
+    let Some(dp) = dp else {
+        return handoff_received(to_dataplane, peer_id, packets, limit).await;
+    };
+
+    let mut remaining = packets;
+    loop {
+        let more = if remaining.len() > limit {
+            Some(remaining.split_off(limit))
+        } else {
+            None
+        };
+        let chunk = remaining;
+
+        // CRITICAL: inspect encrypted WireGuard frame header BEFORE in-place AEAD decryption!
+        to_dataplane.note_activity(peer_id, &chunk);
+
+        #[cfg(feature = "tun")]
+        let upgraded_ov = {
+            let cur_ov_gen = bridge.overlay_gen();
+            if inline_rx.overlay_gen != cur_ov_gen {
+                inline_rx.overlay_gen = cur_ov_gen;
+                inline_rx.overlay = bridge.weak_overlay();
+            }
+            inline_rx.overlay.as_ref().and_then(|ov| {
+                ov.tun
+                    .upgrade()
+                    .map(|tun| (ov.id, tun, &ov.idle_trim_armed, &ov.idle_trim_notify))
+            })
+        };
+        #[cfg(feature = "tun")]
+        let direct_ov_id = upgraded_ov.as_ref().map(|(id, _, _, _)| *id);
+        #[cfg(not(feature = "tun"))]
+        let direct_ov_id: Option<ts_transport::OverlayTransportId> = None;
+
+        let Ok(direct_tun_pkts) = dp
+            .process_inbound_inline(&mut inline_rx.snap_cache, peer_id, false, chunk, direct_ov_id)
+            .await
+        else {
+            if let Some(tail) = more {
+                ts_packet::pool::recycle_packet_vec(tail);
+            }
+            return false;
+        };
+
+        #[cfg(feature = "tun")]
+        if let Some(mut tun_pkts) = direct_tun_pkts {
+            if !tun_pkts.is_empty()
+                && let Some((_, tun_dev, weak_armed, weak_notify)) = upgraded_ov.as_ref()
+            {
+                if *shutdown.borrow() {
+                    ts_packet::pool::recycle_packet_vec(tun_pkts);
+                    if let Some(tail) = more {
+                        ts_packet::pool::recycle_packet_vec(tail);
+                    }
+                    return false;
+                }
+                use ts_transport::OverlayTransport as _;
+                let send_res = tokio::select! {
+                    biased;
+                    res = tun_dev.send(tun_pkts.drain(..)) => Some(res),
+                    _ = shutdown.changed() => None,
+                };
+                ts_packet::pool::recycle_packet_vec(tun_pkts);
+                match send_res {
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => {
+                        tracing::warn!(error = %e, "tun inline send error");
+                    }
+                    None => {
+                        if let Some(tail) = more {
+                            ts_packet::pool::recycle_packet_vec(tail);
+                        }
+                        return false;
+                    }
+                }
+                if let Some(armed) = weak_armed.upgrade()
+                    && !armed.load(Ordering::Relaxed)
+                    && !armed.swap(true, Ordering::AcqRel)
+                    && let Some(notify) = weak_notify.upgrade()
+                {
+                    notify.notify_one();
+                }
+            } else {
+                ts_packet::pool::recycle_packet_vec(tun_pkts);
+            }
+        }
+        #[cfg(not(feature = "tun"))]
+        if let Some(tun_pkts) = direct_tun_pkts {
+            ts_packet::pool::recycle_packet_vec(tun_pkts);
+        }
+
+        match more {
+            Some(tail) => {
+                remaining = tail;
+                tokio::task::yield_now().await;
+            }
+            None => return true,
+        }
+    }
+}
+
+/// Bridge packets received directly from [`MagicSock`] into the dataplane (zero-hop inline to TUN
+/// when available).
 pub(super) async fn run_direct_rx(
     sock: Arc<MagicSock>,
     peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>,
@@ -189,6 +323,7 @@ pub(super) async fn run_direct_rx(
     }
 
     let mut lookup = CachedDiscoToPeer::new(peer_db, peer_db_gen);
+    let mut inline_rx = InlineRxState::default();
     let mut rx_batch: Vec<ts_magicsock::ReceivedData> = Vec::with_capacity(128);
     let mut errors: u32 = 0;
     let mut turns: u8 = 0;
@@ -222,8 +357,15 @@ pub(super) async fn run_direct_rx(
                         match buckets {
                             PeerBuckets::Empty => {}
                             PeerBuckets::Single(peer_id, pkts) => {
-                                if !handoff_received(&to_dataplane, peer_id, pkts, handoff_limit)
-                                    .await
+                                if !handoff_received_inline(
+                                    &to_dataplane,
+                                    &mut inline_rx,
+                                    &mut shutdown,
+                                    peer_id,
+                                    pkts,
+                                    handoff_limit,
+                                )
+                                .await
                                 {
                                     tracing::error!("underlay receive channel closed");
                                     return;
@@ -231,8 +373,10 @@ pub(super) async fn run_direct_rx(
                             }
                             PeerBuckets::Many(groups) => {
                                 for (peer_id, pkts) in groups {
-                                    if !handoff_received(
+                                    if !handoff_received_inline(
                                         &to_dataplane,
+                                        &mut inline_rx,
+                                        &mut shutdown,
                                         peer_id,
                                         pkts,
                                         handoff_limit,
@@ -282,8 +426,17 @@ pub(super) async fn run_direct_rx(
                         errors = 0;
                     }
                     if let Some(peer_id) = lookup.resolve(data.from_disco) {
-                        if !handoff_received(&to_dataplane, peer_id, vec![data.data], handoff_limit)
-                            .await
+                        let mut single = ts_packet::pool::acquire_packet_vec(1);
+                        single.push(data.data);
+                        if !handoff_received_inline(
+                            &to_dataplane,
+                            &mut inline_rx,
+                            &mut shutdown,
+                            peer_id,
+                            single,
+                            handoff_limit,
+                        )
+                        .await
                         {
                             tracing::error!("underlay receive channel closed");
                             return;

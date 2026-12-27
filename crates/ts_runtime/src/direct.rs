@@ -761,7 +761,8 @@ impl Message<PortmapClient> for DirectManager {
 mod peer_sync;
 #[cfg(test)]
 use peer_sync::CachedDiscoToPeer;
-use peer_sync::{CachedPeerToDisco, reconcile_peer_db_to_sock, run_direct_rx, verify_binding};
+pub(crate) use peer_sync::CachedPeerToDisco;
+use peer_sync::{reconcile_peer_db_to_sock, run_direct_rx, verify_binding};
 
 /// Resolve a peer's advertised capability version (`tailcfg.Node.Cap`) from its node key.
 ///
@@ -1871,6 +1872,13 @@ impl Actor for DirectManager {
 
         let (transport_id, from_dataplane, to_dataplane) =
             dataplane.ask(NewUnderlayTransport).await?;
+        env.direct_bridge.register_underlay(
+            transport_id,
+            &sock,
+            peer_db.clone(),
+            peer_db_gen.clone(),
+            env.peer_activity.clone(),
+        );
 
         tasks.spawn(run_direct_rx(
             sock.clone(),

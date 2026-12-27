@@ -192,6 +192,7 @@ pub mod reply {
         i64,
         String,
         tokio::task::AbortHandle,
+        crate::dataplane::PacketPumpAbort,
     );
 
     impl<T: Send + 'static> Reply for Option<T> {

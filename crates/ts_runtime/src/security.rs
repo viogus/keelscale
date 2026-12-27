@@ -82,7 +82,7 @@ impl SecurityGuard {
         }
     }
 
-    pub(crate) fn packet_pump(&mut self, abort: tokio::task::AbortHandle) {
+    pub(crate) fn packet_pump(&mut self, abort: crate::dataplane::PacketPumpAbort) {
         // Abort the forwarding pump first, even if the dataplane actor is blocked in a handler.
         self.failure
             .stops

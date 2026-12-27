@@ -107,10 +107,10 @@ fn get_recv_validates_the_returned_sessions_own_expiry() {
 
     // Case A: fresh recv + EXPIRED recv_prev. The fresh recv is returnable by its id; the
     // expired recv_prev must be rejected (the bug returned it because it checked recv's expiry).
-    let mut state = SessionState::Active {
-        send: TransmitSession::new(random_session_key(), recv_id, now),
-        recv: Box::new(ReceiveSession::new(random_session_key(), recv_id, now)),
-        recv_prev: Some(Box::new(ReceiveSession::new(
+    let state = SessionState::Active {
+        send: Arc::new(TransmitSession::new(random_session_key(), recv_id, now)),
+        recv: Arc::new(ReceiveSession::new(random_session_key(), recv_id, now)),
+        recv_prev: Some(Arc::new(ReceiveSession::new(
             random_session_key(),
             prev_id,
             old,
@@ -129,10 +129,10 @@ fn get_recv_validates_the_returned_sessions_own_expiry() {
 
     // Case B: EXPIRED recv + FRESH recv_prev. The fresh recv_prev must be returnable — the bug
     // wrongly rejected it because the *current* recv (which it checked) was expired.
-    let mut state = SessionState::Active {
-        send: TransmitSession::new(random_session_key(), recv_id, now),
-        recv: Box::new(ReceiveSession::new(random_session_key(), recv_id, old)),
-        recv_prev: Some(Box::new(ReceiveSession::new(
+    let state = SessionState::Active {
+        send: Arc::new(TransmitSession::new(random_session_key(), recv_id, now)),
+        recv: Arc::new(ReceiveSession::new(random_session_key(), recv_id, old)),
+        recv_prev: Some(Arc::new(ReceiveSession::new(
             random_session_key(),
             prev_id,
             now,
@@ -162,8 +162,8 @@ fn keep_key_fresh_receiving_is_initiator_only_aged_and_one_shot() {
     let fresh = now + Duration::from_secs(100); // well within the keypair life
 
     let make = |is_initiator: bool| SessionState::Active {
-        send: TransmitSession::new(random_session_key(), id, now),
-        recv: Box::new(ReceiveSession::new(random_session_key(), id, now)),
+        send: Arc::new(TransmitSession::new(random_session_key(), id, now)),
+        recv: Arc::new(ReceiveSession::new(random_session_key(), id, now)),
         recv_prev: None,
         is_initiator,
         last_minute_handshake_sent: false,
@@ -219,9 +219,9 @@ fn encrypt_or_queue_frees_recv_ids_when_send_expired() {
     // An active session whose SEND side is expired (created `old`), holding both receive
     // sessions under the allocated ids.
     let mut state = SessionState::Active {
-        send: TransmitSession::new(random_session_key(), recv_id, old),
-        recv: Box::new(ReceiveSession::new(random_session_key(), recv_id, old)),
-        recv_prev: Some(Box::new(ReceiveSession::new(
+        send: Arc::new(TransmitSession::new(random_session_key(), recv_id, old)),
+        recv: Arc::new(ReceiveSession::new(random_session_key(), recv_id, old)),
+        recv_prev: Some(Arc::new(ReceiveSession::new(
             random_session_key(),
             prev_id,
             old,
@@ -661,7 +661,7 @@ fn identity_change_frees_previous_and_pending_ids_and_cancels_all_timers() {
     let SessionState::Active { recv_prev, .. } = &mut a.peers.get_mut(&id).unwrap().session else {
         panic!("expected active session");
     };
-    *recv_prev = Some(Box::new(ReceiveSession::new(
+    *recv_prev = Some(Arc::new(ReceiveSession::new(
         random_session_key(),
         previous_id,
         Instant::now(),
@@ -4009,8 +4009,8 @@ fn seed_direct_session_pair_at_for_miri(
             pid,
             seed,
             SessionState::Active {
-                send: TransmitSession::new(k_gw_to_p, sid_on_p, now),
-                recv: Box::new(ReceiveSession::new(k_p_to_gw, sid_on_gw, now)),
+                send: Arc::new(TransmitSession::new(k_gw_to_p, sid_on_p, now)),
+                recv: Arc::new(ReceiveSession::new(k_p_to_gw, sid_on_gw, now)),
                 recv_prev: None,
                 is_initiator: true,
                 last_minute_handshake_sent: false,
@@ -4023,8 +4023,8 @@ fn seed_direct_session_pair_at_for_miri(
             pid,
             seed,
             SessionState::Active {
-                send: TransmitSession::new(k_p_to_gw, sid_on_gw, now),
-                recv: Box::new(ReceiveSession::new(k_gw_to_p, sid_on_p, now)),
+                send: Arc::new(TransmitSession::new(k_p_to_gw, sid_on_gw, now)),
+                recv: Arc::new(ReceiveSession::new(k_gw_to_p, sid_on_p, now)),
                 recv_prev: None,
                 is_initiator: false,
                 last_minute_handshake_sent: false,
@@ -4142,7 +4142,7 @@ fn multipeer_send_parallelizes_active_peers_and_preserves_queued_expired_and_cla
     for idx in 0..=clamped_idx {
         let p = gw.peers.get_mut(&PeerId(idx as u32 + 1)).unwrap();
         if let SessionState::Active { send, .. } = &mut p.session {
-            send.set_created_for_test(fresh_base);
+            Arc::get_mut(send).unwrap().set_created_for_test(fresh_base);
         }
     }
     let send_now = base_now + StdDuration::from_secs(300);
@@ -4361,7 +4361,7 @@ fn multisession_recv_parallelizes_and_rejects_duplicates_and_cross_peer_auth_ori
             complete_test_handshake(&mut gw, &mut ep, pid);
             if let SessionState::Active { send, .. } = &mut ep.peers.get_mut(&pid).unwrap().session
             {
-                send.set_created_for_test(base_now);
+                Arc::get_mut(send).unwrap().set_created_for_test(base_now);
             }
             ep
         };
@@ -4795,4 +4795,224 @@ fn recv_from_origin_into_at_threads_injected_clock_into_handshake_respond_and_co
             "unstaged initiator handshake at t_past must emit confirmation keepalive instead of self-expiring"
         );
     }
+}
+
+#[test]
+fn concurrent_tx_seal_and_rx_decrypt_preserve_nonces_and_replay_window() {
+    use std::sync::{Arc, Mutex};
+
+    let (a, mut b, pid, _) = establish_session(None, b"seed");
+    let now = Instant::now();
+
+    // Pre-generate 64 batches of 8 packets from B -> A so RX decryption can run concurrently
+    // against A's TX sealing on the exact same Endpoint (`Arc<Mutex<Endpoint>>`).
+    let rx_batches: Vec<Vec<PacketMut>> = (0..64u16)
+        .map(|batch_idx| {
+            let plain: Vec<PacketMut> = (0..8u16)
+                .map(|j| {
+                    let seq = batch_idx * 8 + j;
+                    PacketMut::from(format!("b2a-{seq:04}").as_bytes())
+                })
+                .collect();
+            b.send_single(pid, plain)
+        })
+        .collect();
+
+    let a_shared = Arc::new(Mutex::new(a));
+    let a_tx = Arc::clone(&a_shared);
+    let a_rx = Arc::clone(&a_shared);
+
+    let (tx_out, rx_out) = std::thread::scope(|s| {
+        let tx_handle = s.spawn(move || {
+            let mut sealed_batches = Vec::with_capacity(64);
+            for batch_idx in 0..64u16 {
+                let plain: Vec<PacketMut> = (0..8u16)
+                    .map(|j| {
+                        let seq = batch_idx * 8 + j;
+                        PacketMut::from(format!("a2b-{seq:04}").as_bytes())
+                    })
+                    .collect();
+                let prepared = a_tx.lock().unwrap().prepare_send_single(pid, plain, now);
+                match prepared {
+                    crate::PreparedSendSingle::Ready {
+                        session,
+                        start_nonce,
+                        count,
+                        mut packets,
+                    } => {
+                        session.seal_prepared_slice(start_nonce, count, &mut packets);
+                        a_tx.lock()
+                            .unwrap()
+                            .commit_send_single(pid, &session, &mut packets, now);
+                        assert_eq!(packets.len(), 8);
+                        sealed_batches.push(packets);
+                    }
+                    crate::PreparedSendSingle::Immediate(_) => {
+                        panic!("active session must enter two-phase Ready fast path");
+                    }
+                }
+            }
+            sealed_batches
+        });
+
+        let rx_handle = s.spawn(move || {
+            let mut delivered_count = 0usize;
+            for wire in rx_batches {
+                let crate::InboundFrameKind::TransportData(sid) = crate::prefilter_inbound_packet(
+                    &a_rx.lock().unwrap().mac_receiver(),
+                    wire[0].as_ref(),
+                ) else {
+                    panic!("expected TransportData frame");
+                };
+                let prepared = a_rx
+                    .lock()
+                    .unwrap()
+                    .prepare_recv_single_session(Some(pid), false, sid, wire, now);
+                match prepared {
+                    crate::PreparedRecvSingle::Active {
+                        target_peer_id,
+                        session,
+                        packets,
+                    } => {
+                        let decrypted = session.decrypt_shared(packets);
+                        let res = a_rx.lock().unwrap().commit_recv_single_session(
+                            target_peer_id,
+                            &session,
+                            decrypted,
+                            now,
+                        );
+                        let (_, local) = res.single_local.expect("single_local batch");
+                        delivered_count += local.len();
+                    }
+                    crate::PreparedRecvSingle::Completed(_) => {
+                        panic!("active session must enter two-phase Active fast path");
+                    }
+                }
+            }
+            delivered_count
+        });
+
+        (tx_handle.join().unwrap(), rx_handle.join().unwrap())
+    });
+
+    assert_eq!(rx_out, 64 * 8);
+    let mut b_received = 0usize;
+    for wire in tx_out {
+        let mut res = b.recv_from(Some(pid), wire);
+        b_received += res.to_local.remove(&pid).unwrap_or_default().len();
+    }
+    assert_eq!(b_received, 64 * 8);
+}
+
+#[test]
+fn revoked_session_drops_inflight_tx_and_rx_fail_closed_even_on_peer_id_reuse() {
+    let (mut a, mut b, pid, _) = establish_session(None, b"seed");
+    let now = Instant::now();
+
+    let inbound_wire = b.send_single(pid, vec![PacketMut::from(&b"secret-rx"[..])]);
+    let crate::InboundFrameKind::TransportData(sid) =
+        crate::prefilter_inbound_packet(&a.mac_receiver(), inbound_wire[0].as_ref())
+    else {
+        panic!("expected TransportData");
+    };
+
+    // Phase 1: snapshot both TX and RX sessions before revocation.
+    let crate::PreparedSendSingle::Ready {
+        session: tx_sess,
+        start_nonce,
+        count,
+        packets: mut tx_pkts,
+    } = a.prepare_send_single(pid, vec![PacketMut::from(&b"secret-tx"[..])], now)
+    else {
+        panic!("expected Ready");
+    };
+    let crate::PreparedRecvSingle::Active {
+        target_peer_id,
+        session: rx_sess,
+        packets: rx_pkts,
+    } = a.prepare_recv_single_session(Some(pid), false, sid, inbound_wire, now)
+    else {
+        panic!("expected Active");
+    };
+
+    // Decrypt RX before revocation so `commit_recv_single_session` itself must enforce the
+    // revocation fence, then remove `pid` AND immediately reuse `pid` with a brand-new peer key
+    // (ABA attack check!).
+    let decrypted_before_revoke = rx_sess.decrypt_shared(rx_pkts);
+    assert_eq!(decrypted_before_revoke.len(), 1);
+
+    assert!(a.remove_peer(pid));
+    let replacement = NodeKeyPair::new();
+    a.upsert_peer(
+        pid,
+        PeerConfig {
+            key: replacement.public,
+            psk: [0u8; 32].into(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    assert!(tx_sess.is_revoked());
+    assert!(rx_sess.is_revoked());
+
+    tx_sess.seal_prepared_slice(start_nonce, count, &mut tx_pkts);
+    a.commit_send_single(pid, &tx_sess, &mut tx_pkts, now);
+    assert!(
+        tx_pkts.is_empty(),
+        "revoked TX session must drop in-flight packets fail-closed even when PeerId is reused"
+    );
+
+    let rx_committed =
+        a.commit_recv_single_session(target_peer_id, &rx_sess, decrypted_before_revoke, now);
+    assert!(
+        rx_committed.single_local.is_none() && rx_committed.rest.to_local.is_empty(),
+        "revoked RX session must drop in-flight plaintext fail-closed even when PeerId is reused"
+    );
+}
+
+#[test]
+fn active_rekey_preserves_inflight_previous_send_without_spurious_rehandshake() {
+    let (mut a, mut b, pid, _) = establish_session(None, b"seed");
+    let now = Instant::now();
+
+    // Reserve a TX batch on `send_1` before rekey completes.
+    let crate::PreparedSendSingle::Ready {
+        session: send_1,
+        start_nonce,
+        count,
+        mut packets,
+    } = a.prepare_send_single(pid, vec![PacketMut::from(&b"inflight-across-rekey"[..])], now)
+    else {
+        panic!("expected Ready");
+    };
+
+    // Complete an explicit rekey B -> A so A rotates `recv_1 -> recv_prev` and installs `send_2`
+    // without calling `deactivate()`.
+    let mut b_init = SendResult::default();
+    b.peers
+        .get_mut(&pid)
+        .unwrap()
+        .start_handshake(&mut b.state, &mut b_init, false);
+    let a_resp = a.recv_from(Some(pid), b_init.to_peers.remove(&pid).unwrap());
+    let b_confirm = b.recv_from(Some(pid), a_resp.to_peers.get(&pid).unwrap().clone());
+    drop(a.recv_from(Some(pid), b_confirm.to_peers.get(&pid).unwrap().clone()));
+
+    assert!(
+        !send_1.is_revoked(),
+        "normal key rotation must keep just-replaced send unrevoked while peer holds recv_prev"
+    );
+    send_1.seal_prepared_slice(start_nonce, count, &mut packets);
+    a.commit_send_single(pid, &send_1, &mut packets, now);
+    assert_eq!(
+        packets.len(),
+        1,
+        "in-flight batch must seal without appending a spurious rehandshake"
+    );
+
+    // Remote peer B still holds the previous keypair in `recv_prev` and decrypts it cleanly!
+    let mut b_rx = b.recv_from(Some(pid), packets);
+    let plain = b_rx.to_local.remove(&pid).expect("B recv_prev decrypts");
+    assert_eq!(
+        &plain[0].as_ref()[..b"inflight-across-rekey".len()],
+        b"inflight-across-rekey"
+    );
 }

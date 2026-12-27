@@ -537,10 +537,46 @@ fn inbound_filter_verdict(
 /// Map of `(PeerId, src_ip)` to the peer's advertised `Node::cap_map` capability names (`[M-11]`).
 pub type PeerCapsMap = HashMap<(PeerId, std::net::IpAddr), Arc<[String]>>;
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn inbound_filter_verdict_with_caps(
     filter: &(dyn ts_packetfilter::Filter + Send + Sync),
-    flows: &mut flowtrack::FlowCache,
+    flows: &flowtrack::FlowCache,
+    peer_caps: Option<&PeerCapsMap>,
+    peer_id: PeerId,
+    proto: IpProto,
+    src: std::net::SocketAddr,
+    dst: std::net::SocketAddr,
+    l4: ts_packetfilter::L4Header,
+    frag: Option<Fragment>,
+    now: Instant,
+) -> bool {
+    let mut batch_guard: Option<flowtrack::FlowGenGuard<'_>> = None;
+    let mut stale = false;
+    inbound_filter_verdict_with_flow_guard(
+        filter,
+        flows,
+        None,
+        &mut batch_guard,
+        &mut stale,
+        peer_caps,
+        peer_id,
+        proto,
+        src,
+        dst,
+        l4,
+        frag,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inbound_filter_verdict_with_flow_guard<'a>(
+    filter: &(dyn ts_packetfilter::Filter + Send + Sync),
+    flows: &'a flowtrack::FlowCache,
+    flow_gen: Option<u64>,
+    flow_guard: &mut Option<flowtrack::FlowGenGuard<'a>>,
+    flow_gen_stale: &mut bool,
     peer_caps: Option<&PeerCapsMap>,
     peer_id: PeerId,
     proto: IpProto,
@@ -655,7 +691,23 @@ fn inbound_filter_verdict_with_caps(
     // This is the reply to a datagram `process_outbound` sent, so no ACL rule can be expected to
     // name it: our source port was ephemeral. A miss falls straight through to the rule match
     // below, which is exactly what Go does — the cache only ever admits, it never denies.
-    if flows.admits_inbound_at(proto, src, dst, now) {
+    let cached_hit = if flowtrack::is_tracked(proto) && !*flow_gen_stale {
+        if flow_guard.is_none() {
+            match flow_gen {
+                Some(g) => match flows.lock_for_gen(g) {
+                    Some(guard) => *flow_guard = Some(guard),
+                    None => *flow_gen_stale = true,
+                },
+                None => *flow_guard = Some(flows.lock_unconditional()),
+            }
+        }
+        flow_guard
+            .as_mut()
+            .is_some_and(|g| g.admits_inbound_at(proto, src, dst, now))
+    } else {
+        false
+    };
+    if cached_hit {
         tracing::trace!(
             ?src,
             ?dst,
@@ -988,7 +1040,7 @@ fn filter_inbound_from_peer_with_counters(
 #[allow(clippy::too_many_arguments)]
 fn filter_inbound_from_peer_with_caps(
     filter: &(dyn ts_packetfilter::Filter + Send + Sync),
-    flows: &mut flowtrack::FlowCache,
+    flows: &flowtrack::FlowCache,
     peer_caps: Option<&PeerCapsMap>,
     peer_id: PeerId,
     packets: &mut Vec<PacketMut>,
@@ -999,6 +1051,39 @@ fn filter_inbound_from_peer_with_caps(
     acl_drop_log: Option<&AclDropLog>,
     now: Instant,
 ) {
+    filter_inbound_from_peer_with_caps_at_gen(
+        filter,
+        flows,
+        None,
+        peer_caps,
+        peer_id,
+        packets,
+        reject_cfg,
+        harvest,
+        acl_drops,
+        last_acl_drop_log_ms,
+        acl_drop_log,
+        now,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_inbound_from_peer_with_caps_at_gen(
+    filter: &(dyn ts_packetfilter::Filter + Send + Sync),
+    flows: &flowtrack::FlowCache,
+    flow_gen: Option<u64>,
+    peer_caps: Option<&PeerCapsMap>,
+    peer_id: PeerId,
+    packets: &mut Vec<PacketMut>,
+    reject_cfg: RejectConfig,
+    harvest: &mut InboundHarvest,
+    acl_drops: Option<&AtomicU64>,
+    last_acl_drop_log_ms: Option<&AtomicU64>,
+    acl_drop_log: Option<&AclDropLog>,
+    now: Instant,
+) {
+    let mut batch_flow_guard: Option<flowtrack::FlowGenGuard<'_>> = None;
+    let mut flow_gen_stale = false;
     packets.retain(|packet| {
         let bytes = packet.as_ref();
         if !filter.is_lockdown() && fast_accept_inbound_tcp_non_syn(bytes) {
@@ -1373,8 +1458,20 @@ fn filter_inbound_from_peer_with_caps(
         let src = std::net::SocketAddr::new(src, src_port);
         let dst = std::net::SocketAddr::new(dst, dst_port);
 
-        let verdict = inbound_filter_verdict_with_caps(
-            filter, flows, peer_caps, peer_id, proto, src, dst, l4, frag, now,
+        let verdict = inbound_filter_verdict_with_flow_guard(
+            filter,
+            flows,
+            flow_gen,
+            &mut batch_flow_guard,
+            &mut flow_gen_stale,
+            peer_caps,
+            peer_id,
+            proto,
+            src,
+            dst,
+            l4,
+            frag,
+            now,
         );
 
         // Go, on any non-`Accept` outcome: "Tell them, via TSMP, we're dropping them due to the
@@ -1849,7 +1946,7 @@ pub struct DataPlane {
 
     /// Total inbound packets dropped by the ACL packet filter.
     pub acl_drops: Arc<AtomicU64>,
-    last_acl_drop_log_ms: AtomicU64,
+    last_acl_drop_log_ms: Arc<AtomicU64>,
     /// Bounded recent inbound ACL drop ring buffer.
     pub acl_drop_log: Arc<AclDropLog>,
     /// Per-`(PeerId, src_ip)` `Node::cap_map` capability names for `SrcIp::NodeCap` ACL rules (`[M-11]`).
@@ -1857,15 +1954,12 @@ pub struct DataPlane {
     /// Local host addresses (self IPs + `100.100.100.100` + `service_vips`) for `FlowCache`
     /// self-origin classification without altering wire TSMP advertisements (`[M-12]`).
     pub local_flow_self_addrs: Vec<std::net::IpAddr>,
+    /// Pointer identity of `packet_filter` at last `FlowCache` flush, catching direct field
+    /// replacements made via `async_tokio::DataPlane::inner()`.
+    last_flushed_filter_ptr: usize,
     /// Reusable multi-peer WireGuard send scratch buffer avoiding intermediate `SendResult`
     /// `HashMap` allocations while parallelizing multi-peer encryption across `CryptoPool`.
     wg_send_scratch: Vec<(ts_tunnel::PeerId, Vec<PacketMut>)>,
-    /// Reusable overlay outbound WireGuard routing scratch buffer avoiding multi-peer `HashMap`s.
-    or_wg_scratch: Vec<(PeerId, Vec<PacketMut>)>,
-    /// Reusable overlay outbound loopback scratch buffer recycled from `write_fast_to_overlay`.
-    pub(crate) or_loopback_scratch: Vec<(OverlayTransportId, Vec<PacketMut>)>,
-    /// Reusable underlay outbound routing scratch buffer recycled from `write_fast_to_underlay`.
-    pub(crate) ur_out_scratch: Vec<((UnderlayTransportId, PeerId), Vec<PacketMut>)>,
 }
 
 /// Whether `packet` is a WireGuard handshake response: message type 2, a little-endian `u32`
@@ -1878,6 +1972,9 @@ fn is_wireguard_handshake_response(packet: &[u8]) -> bool {
 impl DataPlane {
     /// Creates a new data plane for a wireguard node key.
     pub fn new(my_key: NodeKeyPair) -> Self {
+        let packet_filter: Arc<dyn ts_packetfilter::Filter + Send + Sync> =
+            Arc::new(ts_packetfilter::DropAllFilter);
+        let filter_ptr = Arc::as_ptr(&packet_filter) as *const () as usize;
         DataPlane {
             wireguard: Endpoint::new(my_key),
             or_out: Default::default(),
@@ -1887,7 +1984,7 @@ impl DataPlane {
             src_filter_out: None,
             or_in: Default::default(),
             events: Default::default(),
-            packet_filter: Arc::new(ts_packetfilter::DropAllFilter),
+            packet_filter,
             wg_next: None,
             wg_next_range: None,
             wg_sched_tag: None,
@@ -1897,20 +1994,19 @@ impl DataPlane {
             peerapi_port: None,
             disable_tsmp_rejected: false,
             acl_drops: Arc::new(AtomicU64::new(0)),
-            last_acl_drop_log_ms: AtomicU64::new(0),
+            last_acl_drop_log_ms: Arc::new(AtomicU64::new(0)),
             acl_drop_log: Arc::new(AclDropLog::new()),
             peer_caps: Arc::new(HashMap::new()),
             local_flow_self_addrs: Vec::new(),
+            last_flushed_filter_ptr: filter_ptr,
             wg_send_scratch: Vec::new(),
-            or_wg_scratch: Vec::new(),
-            or_loopback_scratch: Vec::new(),
-            ur_out_scratch: Vec::new(),
         }
     }
 
     /// Install a freshly compiled inbound [`ts_packetfilter::Filter`] and flush cached outbound
     /// UDP/SCTP reverse-flow state so revoked ACL flows cannot linger (`[M-19]`).
     pub fn set_packet_filter(&mut self, filter: Arc<dyn ts_packetfilter::Filter + Send + Sync>) {
+        self.last_flushed_filter_ptr = Arc::as_ptr(&filter) as *const () as usize;
         self.packet_filter = filter;
         self.flows.clear();
     }
@@ -1930,6 +2026,42 @@ impl DataPlane {
     #[inline]
     pub fn sync_wireguard_timers(&mut self) {
         self.sync_wg_next_event();
+    }
+
+    #[inline]
+    pub(crate) fn sync_wg_next_event_and_get(&mut self) -> Option<Instant> {
+        self.sync_wg_next_event();
+        self.next_event()
+    }
+
+    pub(crate) fn build_snap(&mut self) -> DataplaneSnap {
+        let cur_ptr = Arc::as_ptr(&self.packet_filter) as *const () as usize;
+        if cur_ptr != self.last_flushed_filter_ptr {
+            self.last_flushed_filter_ptr = cur_ptr;
+            self.flows.clear();
+        }
+        let filter_gen = self.flows.current_generation();
+        DataplaneSnap {
+            or_out: self.or_out.clone(),
+            ur_out: Arc::new(self.ur_out.clone()),
+            fallback_ur_out: Arc::new(self.fallback_ur_out.clone()),
+            src_filter_in: Arc::clone(&self.src_filter_in),
+            src_filter_out: self.src_filter_out.clone(),
+            or_in: self.or_in.clone(),
+            packet_filter: Arc::clone(&self.packet_filter),
+            filter_gen,
+            capture: self.capture.clone(),
+            flows: self.flows.clone(),
+            disco_advertisement: self.disco_advertisement.clone(),
+            peerapi_port: self.peerapi_port,
+            disable_tsmp_rejected: self.disable_tsmp_rejected,
+            acl_drops: Arc::clone(&self.acl_drops),
+            last_acl_drop_log_ms: Arc::clone(&self.last_acl_drop_log_ms),
+            acl_drop_log: Arc::clone(&self.acl_drop_log),
+            peer_caps: Arc::clone(&self.peer_caps),
+            local_flow_self_addrs: Arc::from(self.local_flow_self_addrs.as_slice()),
+            mac_receiver: self.wireguard.mac_receiver(),
+        }
     }
 
     fn filter_and_track_outbound(&mut self, packets: &mut Vec<PacketMut>) {
@@ -2049,112 +2181,6 @@ impl DataPlane {
             to_peers,
             loopback,
             active_peers,
-        }
-    }
-
-    /// Zero-`HashMap` single-peer and multi-peer outbound fast path used by the async dataplane loop.
-    pub(crate) fn process_outbound_fast(
-        &mut self,
-        mut packets: Vec<PacketMut>,
-    ) -> FastOutboundResult {
-        self.filter_and_track_outbound(&mut packets);
-
-        match self.or_out.route_vec_into(
-            packets,
-            &mut self.or_wg_scratch,
-            &mut self.or_loopback_scratch,
-        ) {
-            or::outbound::FastVecResult::Empty => {
-                self.sync_wg_next_event();
-                FastOutboundResult {
-                    to_peers: FastUnderlayOut::Empty,
-                    loopback: FastOverlayIn::Empty,
-                    active_peers: InlinePeers::Empty,
-                }
-            }
-            or::outbound::FastVecResult::SingleWireguard(peer, pkts) => {
-                let active_peers = if pkts.is_empty() {
-                    InlinePeers::Empty
-                } else {
-                    InlinePeers::One(peer)
-                };
-                let encrypted = self.wireguard.send_single(ts_tunnel::PeerId(peer.0), pkts);
-                let to_peers = if encrypted.is_empty() {
-                    ts_packet::pool::recycle_packet_vec(encrypted);
-                    FastUnderlayOut::Empty
-                } else if let Some(&tid) = self.ur_out.table.get(&peer) {
-                    FastUnderlayOut::Single((tid, peer), encrypted)
-                } else {
-                    ts_packet::pool::recycle_packet_vec(encrypted);
-                    FastUnderlayOut::Empty
-                };
-                self.sync_wg_next_event();
-                FastOutboundResult {
-                    to_peers,
-                    loopback: FastOverlayIn::Empty,
-                    active_peers,
-                }
-            }
-            or::outbound::FastVecResult::General => {
-                let active_peers = InlinePeers::from_wg_batches(&self.or_wg_scratch);
-                let to_peers = if self.or_wg_scratch.is_empty() {
-                    FastUnderlayOut::Empty
-                } else {
-                    self.wg_send_scratch.clear();
-                    self.wg_send_scratch.extend(
-                        self.or_wg_scratch
-                            .drain(..)
-                            .map(|(k, v)| (ts_tunnel::PeerId(k.0), v)),
-                    );
-                    if self.or_wg_scratch.capacity() > 256 {
-                        self.or_wg_scratch = Vec::new();
-                    }
-                    self.wireguard.send_batch(&mut self.wg_send_scratch);
-                    let mut ur_batch = core::mem::take(&mut self.ur_out_scratch);
-                    self.ur_out.route_into_vec(
-                        self.wg_send_scratch
-                            .drain(..)
-                            .map(|(k, v)| (PeerId(k.0), v)),
-                        &mut ur_batch,
-                    );
-                    if self.wg_send_scratch.capacity() > 256 {
-                        self.wg_send_scratch = Vec::new();
-                    }
-                    if ur_batch.is_empty() {
-                        if ur_batch.capacity() <= 256 {
-                            self.ur_out_scratch = ur_batch;
-                        }
-                        FastUnderlayOut::Empty
-                    } else if ur_batch.len() == 1
-                        && let Some((key, pkts)) = ur_batch.pop()
-                    {
-                        if ur_batch.capacity() <= 256 {
-                            self.ur_out_scratch = ur_batch;
-                        }
-                        FastUnderlayOut::Single(key, pkts)
-                    } else {
-                        FastUnderlayOut::BatchVec(ur_batch)
-                    }
-                };
-                let loopback = if self.or_loopback_scratch.is_empty() {
-                    FastOverlayIn::Empty
-                } else if self.or_loopback_scratch.len() == 1
-                    && let Some((id, pkts)) = self.or_loopback_scratch.pop()
-                {
-                    if self.or_loopback_scratch.capacity() > 256 {
-                        self.or_loopback_scratch = Vec::new();
-                    }
-                    FastOverlayIn::Single(id, pkts)
-                } else {
-                    FastOverlayIn::BatchVec(core::mem::take(&mut self.or_loopback_scratch))
-                };
-                self.sync_wg_next_event();
-                FastOutboundResult {
-                    to_peers,
-                    loopback,
-                    active_peers,
-                }
-            }
         }
     }
 
@@ -2419,7 +2445,7 @@ impl DataPlane {
 
                     filter_inbound_from_peer_with_caps(
                         self.packet_filter.as_ref(),
-                        &mut self.flows,
+                        &self.flows,
                         Some(&self.peer_caps),
                         peer_id,
                         &mut packets,
@@ -2791,6 +2817,346 @@ pub(crate) struct FastInboundResult {
     pub(crate) rejected_flows: Vec<(PeerId, ts_packet::tsmp::TailscaleRejectedHeader)>,
     pub(crate) handshake_responded_peers: Vec<PeerId>,
     pub(crate) authenticated_udp_peers: InlineAuthUdpPeers,
+}
+
+#[derive(Clone)]
+pub(crate) struct DataplaneSnap {
+    pub(crate) or_out: or::outbound::Router,
+    pub(crate) ur_out: Arc<ur::outbound::Router>,
+    pub(crate) fallback_ur_out: Arc<HashMap<PeerId, UnderlayTransportId>>,
+    pub(crate) src_filter_in: Arc<ts_bart::Table<Option<PeerId>>>,
+    pub(crate) src_filter_out: Option<Arc<ts_bart::Table<()>>>,
+    pub(crate) or_in: or::inbound::Router,
+    pub(crate) packet_filter: Arc<dyn ts_packetfilter::Filter + Send + Sync>,
+    pub(crate) filter_gen: u64,
+    pub(crate) capture: Option<CaptureHook>,
+    pub(crate) flows: flowtrack::FlowCache,
+    pub(crate) disco_advertisement: Option<Arc<DiscoAdvertisementState>>,
+    pub(crate) peerapi_port: Option<u16>,
+    pub(crate) disable_tsmp_rejected: bool,
+    pub(crate) acl_drops: Arc<AtomicU64>,
+    pub(crate) last_acl_drop_log_ms: Arc<AtomicU64>,
+    pub(crate) acl_drop_log: Arc<AclDropLog>,
+    pub(crate) peer_caps: Arc<PeerCapsMap>,
+    pub(crate) local_flow_self_addrs: Arc<[std::net::IpAddr]>,
+    pub(crate) mac_receiver: ts_tunnel::MACReceiver,
+}
+
+pub(crate) struct DeferredInboundTsmp {
+    pub(crate) rejects_to_send: Vec<(PeerId, PacketMut)>,
+    pub(crate) priority_to_send: Vec<(ts_tunnel::PeerId, Vec<u8>)>,
+}
+
+impl DataplaneSnap {
+    pub(crate) fn filter_and_track_outbound(&self, packets: &mut Vec<PacketMut>) {
+        if let Some(hook) = &self.capture {
+            for p in packets.iter() {
+                hook(CapturePath::FromLocal, p.as_ref());
+            }
+        }
+
+        let mut cached_src_out: Option<(std::net::IpAddr, bool)> = None;
+        let mut write = 0usize;
+        for read in 0..packets.len() {
+            let allow = if outbound_packet_carries_tsmp(packets[read].as_ref()) {
+                tracing::debug!("[unexpected] TSMP packet written into the tun; dropping");
+                metric_out_to_wg_drop_tsmp().inc();
+                false
+            } else if let Some(ref src_filter_out) = self.src_filter_out {
+                if let Some(src) = packets[read].get_src_addr() {
+                    if let Some((last_ip, last_ok)) = cached_src_out
+                        && last_ip == src
+                    {
+                        last_ok
+                    } else {
+                        let allowed = src_filter_out.lookup(src).is_some();
+                        cached_src_out = Some((src, allowed));
+                        if !allowed {
+                            tracing::trace!(%src, "dropping outbound packet with unauthorized source IP");
+                        }
+                        allowed
+                    }
+                } else {
+                    tracing::trace!("dropping outbound packet without parseable source IP");
+                    false
+                }
+            } else {
+                true
+            };
+            if allow {
+                if write != read {
+                    packets.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        if write < packets.len() {
+            ts_packet::pool::recycle_batch(packets.drain(write..));
+        }
+
+        let mut flow_guard: Option<(Instant, flowtrack::FlowGenGuard<'_>)> = None;
+        for p in packets.iter() {
+            if let Some((proto, src, dst)) = outbound_udp_or_sctp_flow(p.as_ref()) {
+                if flow_guard.is_none() {
+                    match self.flows.lock_for_gen(self.filter_gen) {
+                        Some(g) => flow_guard = Some((Instant::now(), g)),
+                        None => break,
+                    }
+                }
+                if let Some((ts, ref mut g)) = flow_guard {
+                    let is_self_origin = if !self.local_flow_self_addrs.is_empty() {
+                        self.local_flow_self_addrs.contains(&src.ip())
+                    } else {
+                        self.disco_advertisement
+                            .as_ref()
+                            .is_some_and(|adv| adv.self_addrs.contains(&src.ip()))
+                    };
+                    g.record_outbound_classified_at(proto, src, dst, is_self_origin, ts);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn filter_and_route_inbound(
+        &self,
+        authenticated_origin: bool,
+        ts_tunnel::FastRecvResult {
+            single_local: fast_single_local,
+            single_auth_peer,
+            rest:
+                ts_tunnel::RecvResult {
+                    to_local,
+                    to_peers,
+                    sessions_established,
+                    authenticated_peers,
+                },
+        }: ts_tunnel::FastRecvResult,
+    ) -> (
+        FastInboundResult,
+        HashMap<ts_tunnel::PeerId, Vec<PacketMut>>,
+        Option<DeferredInboundTsmp>,
+    ) {
+        let authenticated_udp_peers = if authenticated_origin {
+            InlineAuthUdpPeers::Empty
+        } else if !authenticated_peers.is_empty() {
+            InlineAuthUdpPeers::Many(
+                authenticated_peers
+                    .into_iter()
+                    .map(|(p, src, lip)| (PeerId(p.0), src, lip))
+                    .collect(),
+            )
+        } else if let Some((p, src, lip)) = single_auth_peer {
+            InlineAuthUdpPeers::One((PeerId(p.0), src, lip))
+        } else {
+            InlineAuthUdpPeers::Empty
+        };
+
+        let handshake_responded_peers = if to_peers.is_empty() {
+            Vec::new()
+        } else {
+            to_peers
+                .iter()
+                .filter(|(_, pkts)| {
+                    pkts.iter()
+                        .any(|p| is_wireguard_handshake_response(p.as_ref()))
+                })
+                .map(|(peer, _)| PeerId(peer.0))
+                .collect()
+        };
+
+        if let Some(hook) = &self.capture {
+            if let Some((_, ref pkts)) = fast_single_local {
+                for p in pkts {
+                    hook(CapturePath::FromPeer, p.as_ref());
+                }
+            }
+            for packets in to_local.values() {
+                for p in packets {
+                    hook(CapturePath::FromPeer, p.as_ref());
+                }
+            }
+        }
+
+        let mut harvest = InboundHarvest::default();
+        let reject_cfg = RejectConfig {
+            disabled: self.disable_tsmp_rejected,
+            peerapi_port: self.peerapi_port,
+        };
+        let filter_now = Instant::now();
+
+        let mut filter_peer_packets =
+            |peer_id: ts_tunnel::PeerId, mut packets: Vec<PacketMut>| -> Vec<PacketMut> {
+                let mut cached_src: Option<(std::net::IpAddr, bool)> = None;
+                packets.retain(|packet| {
+                    let Some(src) = packet.get_src_addr() else {
+                        return false;
+                    };
+                    if let Some((last_ip, last_ok)) = cached_src
+                        && last_ip == src
+                    {
+                        return last_ok;
+                    }
+                    let verdict = self.src_filter_in.lookup(src) == Some(&Some(PeerId(peer_id.0)));
+                    cached_src = Some((src, verdict));
+                    verdict
+                });
+
+                let peer_id = PeerId(peer_id.0);
+                filter_inbound_from_peer_with_caps_at_gen(
+                    self.packet_filter.as_ref(),
+                    &self.flows,
+                    Some(self.filter_gen),
+                    Some(&self.peer_caps),
+                    peer_id,
+                    &mut packets,
+                    reject_cfg,
+                    &mut harvest,
+                    Some(&self.acl_drops),
+                    Some(&self.last_acl_drop_log_ms),
+                    Some(&self.acl_drop_log),
+                    filter_now,
+                );
+                packets
+            };
+
+        let mut single_local: Option<Vec<PacketMut>> = None;
+        let mut multi_local: Vec<Vec<PacketMut>> = Vec::new();
+        if let Some((peer_id, packets)) = fast_single_local {
+            debug_assert!(to_local.is_empty());
+            single_local = Some(filter_peer_packets(peer_id, packets));
+        } else if to_local.len() <= 1 {
+            if let Some((peer_id, packets)) = to_local.into_iter().next() {
+                single_local = Some(filter_peer_packets(peer_id, packets));
+            }
+        } else {
+            multi_local = to_local
+                .into_iter()
+                .map(|(peer_id, packets)| filter_peer_packets(peer_id, packets))
+                .collect();
+        }
+
+        let mut priority_to_send = Vec::new();
+        if !sessions_established.is_empty()
+            && !self.packet_filter.is_lockdown()
+            && let Some(ref advert) = self.disco_advertisement
+        {
+            for peer in sessions_established {
+                if let Some(msg) = advert.advertisement_for(PeerId(peer.0)) {
+                    priority_to_send.push((peer, msg));
+                }
+            }
+        }
+
+        let deferred = if harvest.rejects_to_send.is_empty() && priority_to_send.is_empty() {
+            None
+        } else {
+            Some(DeferredInboundTsmp {
+                rejects_to_send: std::mem::take(&mut harvest.rejects_to_send),
+                priority_to_send,
+            })
+        };
+
+        let to_local = if let Some(packets) = single_local {
+            match self.or_in.route_vec_fast(packets) {
+                or::inbound::FastResult::Empty => FastOverlayIn::Empty,
+                or::inbound::FastResult::Single(id, pkts) => FastOverlayIn::Single(id, pkts),
+                or::inbound::FastResult::Many(map) => FastOverlayIn::Many(map),
+            }
+        } else if !multi_local.is_empty() {
+            let routed = self.or_in.route(multi_local.into_iter().flatten());
+            if routed.is_empty() {
+                FastOverlayIn::Empty
+            } else {
+                FastOverlayIn::Many(routed)
+            }
+        } else {
+            FastOverlayIn::Empty
+        };
+
+        (
+            FastInboundResult {
+                to_local,
+                to_peers: FastUnderlayOut::Empty,
+                learned_disco_keys: harvest.learned_disco_keys,
+                rejected_flows: harvest.rejected_flows,
+                handshake_responded_peers,
+                authenticated_udp_peers,
+            },
+            to_peers,
+            deferred,
+        )
+    }
+
+    pub(crate) fn route_inbound_underlay_replies(
+        &self,
+        to_peers: HashMap<ts_tunnel::PeerId, Vec<PacketMut>>,
+    ) -> FastUnderlayOut {
+        if to_peers.is_empty() {
+            return FastUnderlayOut::Empty;
+        }
+        let mut fb_responses: Vec<((UnderlayTransportId, PeerId), PacketMut)> = Vec::new();
+        if !self.fallback_ur_out.is_empty() {
+            for (&peer_id, pkts) in &to_peers {
+                let tp = ts_transport::PeerId(peer_id.0);
+                if let Some(&fb_tid) = self.fallback_ur_out.get(&tp)
+                    && self.ur_out.table.get(&tp) != Some(&fb_tid)
+                {
+                    for pkt in pkts {
+                        let is_resp = pkt.len() == 92 && pkt[..4] == [2, 0, 0, 0];
+                        let is_cookie = pkt.len() == 64 && pkt[..4] == [3, 0, 0, 0];
+                        if is_resp || is_cookie {
+                            fb_responses.push(((fb_tid, tp), pkt.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        let mut routed = self.ur_out.route(
+            to_peers
+                .into_iter()
+                .map(|(k, v)| (ts_transport::PeerId(k.0), v)),
+        );
+        for (key, pkt) in fb_responses {
+            routed.entry(key).or_default().push(pkt);
+        }
+        FastUnderlayOut::Many(routed)
+    }
+}
+
+impl DataPlane {
+    pub(crate) fn seal_deferred_inbound_tsmp(
+        &mut self,
+        deferred: DeferredInboundTsmp,
+        to_peers: &mut HashMap<ts_tunnel::PeerId, Vec<PacketMut>>,
+    ) {
+        if !deferred.rejects_to_send.is_empty() {
+            let mut by_peer: HashMap<ts_tunnel::PeerId, Vec<PacketMut>> = HashMap::new();
+            for (peer, packet) in deferred.rejects_to_send {
+                by_peer
+                    .entry(ts_tunnel::PeerId(peer.0))
+                    .or_default()
+                    .push(packet);
+            }
+            let ts_tunnel::SendResult { to_peers: sealed } = self.wireguard.send(by_peer);
+            for (peer, packets) in sealed {
+                to_peers.entry(peer).or_default().extend(packets);
+            }
+        }
+        if !deferred.priority_to_send.is_empty() {
+            let mut priority: HashMap<ts_tunnel::PeerId, Vec<PacketMut>> = HashMap::new();
+            for (peer, msg) in deferred.priority_to_send {
+                tracing::debug!(peer_id = ?peer, "advertising our disco key over TSMP");
+                for (peer, packets) in self.wireguard.send_priority_message(peer, &msg).to_peers {
+                    priority.entry(peer).or_default().extend(packets);
+                }
+            }
+            for (peer, mut packets) in priority {
+                let queued = to_peers.entry(peer).or_default();
+                packets.append(queued);
+                *queued = packets;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

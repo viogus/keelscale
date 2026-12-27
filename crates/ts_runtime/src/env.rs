@@ -442,6 +442,9 @@ pub struct Env {
     pub(crate) latest_endpoints:
         Arc<std::sync::Mutex<Option<crate::direct::EndpointAdvertisement>>>,
 
+    /// Shared Weak-only zero-channel-hop datapath bridge for `TUN <-> DataPlane <-> MagicSock`.
+    pub(crate) direct_bridge: Arc<crate::dataplane::DirectDatapathBridge>,
+
     /// Whether the runtime is shutdown.
     ///
     /// This is provided so that actors can check whether a message send has failed because
@@ -655,6 +658,7 @@ impl Env {
             direct_path_changed: Arc::new(tokio::sync::Notify::new()),
             auth_udp_rx_hook: Arc::new(std::sync::Mutex::new(None)),
             latest_endpoints: Arc::new(std::sync::Mutex::new(None)),
+            direct_bridge: Arc::default(),
         };
 
         (

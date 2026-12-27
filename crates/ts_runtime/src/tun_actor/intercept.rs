@@ -548,6 +548,150 @@ pub(super) async fn send_local_reply(device: &Arc<AsyncTunTransport>, pkt: Vec<u
 /// reaped synchronously (`join_next`) before spawning the next. This back-pressures *new DNS
 /// forwards only* — the non-DNS uplink and the inline fast paths are never blocked. Returns when
 /// the overlay send half (`up`) is closed (the dataplane went away).
+struct CachedDirectUnderlay {
+    id: ts_transport::UnderlayTransportId,
+    sock: std::sync::Weak<ts_magicsock::MagicSock>,
+    lookup: crate::direct::CachedPeerToDisco,
+    peer_activity: crate::dataplane::PeerActivity,
+}
+
+#[derive(Default)]
+struct InlineTxState {
+    dp_weak: Option<std::sync::Weak<ts_dataplane::async_tokio::DataPlane>>,
+    scratch: ts_dataplane::async_tokio::TxInlineScratch,
+    snap_cache: ts_dataplane::async_tokio::SnapCache,
+    underlay_gen: u64,
+    underlay: Option<CachedDirectUnderlay>,
+}
+
+async fn send_one_direct_peer(
+    sock: &ts_magicsock::MagicSock,
+    underlay: &mut CachedDirectUnderlay,
+    shutdown: &mut watch::Receiver<bool>,
+    peer_id: ts_transport::PeerId,
+    pkts: Vec<ts_packet::PacketMut>,
+) {
+    underlay.peer_activity.note(peer_id, &pkts);
+    if !*shutdown.borrow() {
+        if let Some(disco_key) = underlay.lookup.resolve(peer_id) {
+            tokio::select! {
+                biased;
+                res = sock.send_wireguard_batch(&disco_key, &pkts) => {
+                    if let Err(e) = res {
+                        tracing::trace!(error = %e, "sending direct packet inline");
+                    }
+                }
+                _ = shutdown.changed() => {}
+            }
+        } else {
+            tracing::trace!(%peer_id, "dropping direct packet for peer without disco key");
+        }
+    }
+    ts_packet::pool::recycle_packet_vec(pkts);
+}
+
+async fn flush_outbound_batch(
+    outbound: &mut Vec<ts_packet::PacketMut>,
+    up: &OverlayToDataplane,
+    outbound_track: &Option<std::sync::Arc<std::sync::Mutex<PeerApiOutboundTable>>>,
+    inline_tx: &mut InlineTxState,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    if outbound.is_empty() {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let _ = outbound_track;
+    // Record locally-originated ephemeral flows so the PeerAPI datapath can reject spoofed
+    // stale SYNs targeting them ([3B-3], [RT3-4]). A poisoned table must never wedge the
+    // TUN uplink: packets still forward.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    if let Some(outbound_track) = outbound_track.as_ref()
+        && let Ok(mut track) = outbound_track.lock()
+    {
+        let now = std::time::Instant::now();
+        for pkt in outbound.iter() {
+            track.record(pkt.as_ref(), now);
+        }
+    }
+    let batch = core::mem::replace(outbound, ts_packet::pool::acquire_packet_vec(64));
+
+    let Some(bridge) = up.direct_bridge() else {
+        return up.send(batch).is_ok();
+    };
+    if up.is_closed() {
+        ts_packet::pool::recycle_packet_vec(batch);
+        return false;
+    }
+    let mut dp = inline_tx.dp_weak.as_ref().and_then(std::sync::Weak::upgrade);
+    if dp.is_none() {
+        inline_tx.dp_weak = bridge.dataplane_weak();
+        dp = inline_tx.dp_weak.as_ref().and_then(std::sync::Weak::upgrade);
+    }
+    let Some(dp) = dp else {
+        return up.send(batch).is_ok();
+    };
+
+    let cur_ur_gen = bridge.underlay_gen();
+    if inline_tx.underlay_gen != cur_ur_gen {
+        inline_tx.underlay_gen = cur_ur_gen;
+        inline_tx.underlay = bridge.weak_underlay().map(|entry| CachedDirectUnderlay {
+            id: entry.id,
+            sock: entry.sock,
+            lookup: crate::direct::CachedPeerToDisco::new(entry.peer_db, entry.peer_db_gen),
+            peer_activity: entry.peer_activity,
+        });
+    }
+
+    let upgraded_sock = inline_tx
+        .underlay
+        .as_ref()
+        .and_then(|u| u.sock.upgrade().map(|sock| (u.id, sock)));
+    let direct_tid = upgraded_sock.as_ref().map(|(id, _)| *id);
+
+    up.note_activity();
+    let Ok(direct_out) = dp
+        .process_outbound_inline(
+            &mut inline_tx.scratch,
+            &mut inline_tx.snap_cache,
+            batch,
+            direct_tid,
+        )
+        .await
+    else {
+        return false;
+    };
+
+    match direct_out {
+        ts_dataplane::async_tokio::DirectPeerBatches::Empty => {}
+        ts_dataplane::async_tokio::DirectPeerBatches::Single(peer_id, pkts) => {
+            if let (Some((_, sock)), Some(u)) =
+                (upgraded_sock.as_ref(), inline_tx.underlay.as_mut())
+            {
+                send_one_direct_peer(sock, u, shutdown, peer_id, pkts).await;
+            } else {
+                ts_packet::pool::recycle_packet_vec(pkts);
+            }
+        }
+        ts_dataplane::async_tokio::DirectPeerBatches::Many(mut peer_batches) => {
+            if let (Some((_, sock)), Some(u)) =
+                (upgraded_sock.as_ref(), inline_tx.underlay.as_mut())
+            {
+                for (peer_id, pkts) in peer_batches.drain(..) {
+                    send_one_direct_peer(sock, u, shutdown, peer_id, pkts).await;
+                }
+            } else {
+                for (_, pkts) in peer_batches.drain(..) {
+                    ts_packet::pool::recycle_packet_vec(pkts);
+                }
+            }
+            inline_tx.scratch.reclaim_direct_peers(peer_batches);
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn up_pump(
     dev_up: Arc<AsyncTunTransport>,
     up: OverlayToDataplane,
@@ -556,6 +700,7 @@ pub(super) async fn up_pump(
     mtu: u16,
     self_v4_rx: watch::Receiver<Vec<Ipv4Addr>>,
     outbound_track: Option<std::sync::Arc<std::sync::Mutex<PeerApiOutboundTable>>>,
+    mut shutdown: watch::Receiver<bool>,
 ) {
     // In-flight MagicDNS forward tasks. The slow `Decision::Forward` overlay round-trip
     // (bounded only by a ~5s timeout) is SPAWNED here rather than awaited inline, so one
@@ -577,27 +722,7 @@ pub(super) async fn up_pump(
     // three background tasks. Owned here so tasks abort automatically if `up_pump` exits.
     let mut dns_tcp_tasks: JoinSet<()> = JoinSet::new();
     let mut dns_tcp_tx: Option<netstack::WakingPipeSender> = None;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let _ = &outbound_track;
-    let flush_outbound = |outbound: &mut Vec<ts_packet::PacketMut>| -> bool {
-        if outbound.is_empty() {
-            return true;
-        }
-        // Record locally-originated ephemeral flows so the PeerAPI datapath can reject spoofed
-        // stale SYNs targeting them ([3B-3], [RT3-4]). A poisoned table must never wedge the
-        // TUN uplink: packets still forward.
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        if let Some(outbound_track) = outbound_track.as_ref()
-            && let Ok(mut track) = outbound_track.lock()
-        {
-            let now = std::time::Instant::now();
-            for pkt in outbound.iter() {
-                track.record(pkt.as_ref(), now);
-            }
-        }
-        let batch = core::mem::replace(outbound, ts_packet::pool::acquire_packet_vec(64));
-        up.send(batch).is_ok()
-    };
+    let mut inline_tx = InlineTxState::default();
     let mut outbound: Vec<ts_packet::PacketMut> = ts_packet::pool::acquire_packet_vec(64);
     loop {
         // Fast path: read directly into a pooled `Vec<PacketMut>` without an intermediate
@@ -610,7 +735,15 @@ pub(super) async fn up_pump(
             .iter()
             .any(|p| is_ipv4_service_ip(p.as_ref()) || is_ipv6_service_ip(p.as_ref()))
         {
-            if !flush_outbound(&mut outbound) {
+            if !flush_outbound_batch(
+                &mut outbound,
+                &up,
+                &outbound_track,
+                &mut inline_tx,
+                &mut shutdown,
+            )
+            .await
+            {
                 ts_packet::pool::recycle_packet_vec(outbound);
                 return;
             }
@@ -655,7 +788,15 @@ pub(super) async fn up_pump(
                 Intercept::Absorbed { reset } => {
                     ts_packet::pool::recycle_packet(p);
                     if let Some(reset) = reset {
-                        if !flush_outbound(&mut outbound) {
+                        if !flush_outbound_batch(
+                            &mut outbound,
+                            &up,
+                            &outbound_track,
+                            &mut inline_tx,
+                            &mut shutdown,
+                        )
+                        .await
+                        {
                             closed = true;
                             break;
                         }
@@ -667,7 +808,15 @@ pub(super) async fn up_pump(
                 // of that netstack's downlink and are written into the TUN there, so nothing is
                 // written back here. Never forwarded to the overlay.
                 Intercept::DnsStream => {
-                    if !flush_outbound(&mut outbound) {
+                    if !flush_outbound_batch(
+                        &mut outbound,
+                        &up,
+                        &outbound_track,
+                        &mut inline_tx,
+                        &mut shutdown,
+                    )
+                    .await
+                    {
                         ts_packet::pool::recycle_packet(p);
                         closed = true;
                         break;
@@ -691,7 +840,15 @@ pub(super) async fn up_pump(
                 // Authoritative reply (fast path): write it back into the TUN inline.
                 Intercept::Reply { response, src } => {
                     ts_packet::pool::recycle_packet(p);
-                    if !flush_outbound(&mut outbound) {
+                    if !flush_outbound_batch(
+                        &mut outbound,
+                        &up,
+                        &outbound_track,
+                        &mut inline_tx,
+                        &mut shutdown,
+                    )
+                    .await
+                    {
                         closed = true;
                         break;
                     }
@@ -708,7 +865,15 @@ pub(super) async fn up_pump(
                     src,
                 } => {
                     ts_packet::pool::recycle_packet(p);
-                    if !flush_outbound(&mut outbound) {
+                    if !flush_outbound_batch(
+                        &mut outbound,
+                        &up,
+                        &outbound_track,
+                        &mut inline_tx,
+                        &mut shutdown,
+                    )
+                    .await
+                    {
                         closed = true;
                         break;
                     }
@@ -736,7 +901,16 @@ pub(super) async fn up_pump(
             }
         }
         ts_packet::pool::recycle_packet_vec(slow_batch);
-        if closed || !flush_outbound(&mut outbound) {
+        if closed
+            || !flush_outbound_batch(
+                &mut outbound,
+                &up,
+                &outbound_track,
+                &mut inline_tx,
+                &mut shutdown,
+            )
+            .await
+        {
             ts_packet::pool::recycle_packet_vec(outbound);
             return;
         }

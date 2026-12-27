@@ -263,6 +263,7 @@ pub struct TransmitSession {
     nonce: NonceGenerator,
     id: SessionId,
     created: Instant,
+    revoked: AtomicBool,
 }
 
 impl TransmitSession {
@@ -272,6 +273,47 @@ impl TransmitSession {
             nonce: Default::default(),
             id,
             created: now,
+            revoked: AtomicBool::new(false),
+        }
+    }
+
+    /// Permanently mark this session revoked upon teardown (`deactivate`), preventing any
+    /// concurrent unlocked AEAD batch from emitting ciphertext after peer removal or key rotation.
+    #[inline]
+    pub fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+    }
+
+    /// Report whether this session has been torn down and revoked.
+    #[inline]
+    pub fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+    }
+
+    /// Seal `packets` in place using an already-reserved `[start_nonce, start_nonce + count)`
+    /// range outside the endpoint lock, recycling the batch fail-closed if revoked.
+    pub fn seal_prepared_slice(
+        &self,
+        start_nonce: u64,
+        count: usize,
+        packets: &mut Vec<PacketMut>,
+    ) {
+        if self.is_revoked() {
+            ts_packet::pool::recycle_batch(packets.drain(..));
+            return;
+        }
+        let clamped = count.min(packets.len());
+        if clamped < packets.len() {
+            for p in &mut packets[clamped..] {
+                p.as_mut().zeroize();
+                p.truncate(0);
+            }
+            packets.truncate(clamped);
+        }
+        let sealed = self.seal_reserved_slice(start_nonce, &mut packets[..clamped]);
+        packets.truncate(sealed);
+        if self.is_revoked() {
+            ts_packet::pool::recycle_batch(packets.drain(..));
         }
     }
 
@@ -437,15 +479,20 @@ impl PackedSlotState {
 /// Maximum capacity retained in [`ReceiveSession::scratch_states`] across oversized batches (`> 128`).
 const MAX_RETAINED_SCRATCH_STATES: usize = 512;
 
+struct ReceiveWindowState {
+    window: ReplayWindow,
+    /// Reusable per-slot state buffer for batches exceeding `INLINE_STATES` (`128`), eliminating
+    /// heap allocations on large GRO / relay bursts while occupying 0 heap bytes when unused.
+    scratch_states: Vec<PackedSlotState>,
+}
+
 /// Established session that can only receive.
 pub struct ReceiveSession {
     cipher: TransportCipher,
     id: SessionId,
     created: Instant,
-    window: ReplayWindow,
-    /// Reusable per-slot state buffer for batches exceeding `INLINE_STATES` (`128`), eliminating
-    /// heap allocations on large GRO / relay bursts while occupying 0 heap bytes when unused.
-    scratch_states: Vec<PackedSlotState>,
+    revoked: AtomicBool,
+    inner: std::sync::Mutex<ReceiveWindowState>,
 }
 
 impl Debug for ReceiveSession {
@@ -462,9 +509,24 @@ impl ReceiveSession {
             cipher: TransportCipher::new(key),
             id,
             created: now,
-            window: ReplayWindow::default(),
-            scratch_states: Vec::new(),
+            revoked: AtomicBool::new(false),
+            inner: std::sync::Mutex::new(ReceiveWindowState {
+                window: ReplayWindow::default(),
+                scratch_states: Vec::new(),
+            }),
         }
+    }
+
+    /// Permanently mark this receive session revoked upon teardown or `recv_prev` eviction.
+    #[inline]
+    pub fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+    }
+
+    /// Report whether this receive session has been revoked.
+    #[inline]
+    pub fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
     }
 
     /// Decrypt wireguard transport data messages in place.
@@ -473,18 +535,62 @@ impl ReceiveSession {
     /// [`PARALLEL_AEAD_THRESHOLD`] and byte/warmth thresholds on a multi-core pool, AEAD opens run
     /// in parallel while [`ReplayWindow`] validation and updates remain strictly sequential in
     /// batch order.
-    pub fn decrypt(&mut self, mut packets: Vec<PacketMut>) -> Vec<PacketMut> {
+    pub fn decrypt(&mut self, packets: Vec<PacketMut>) -> Vec<PacketMut> {
+        if self.is_revoked() {
+            ts_packet::pool::recycle_packet_vec(packets);
+            return Vec::new();
+        }
+        let state = self
+            .inner
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::decrypt_with_state(&self.cipher, self.id, state, packets)
+    }
+
+    /// Concurrent variant of [`Self::decrypt`] operating through `&self` outside the endpoint lock.
+    pub fn decrypt_shared(&self, packets: Vec<PacketMut>) -> Vec<PacketMut> {
+        if self.is_revoked() {
+            ts_packet::pool::recycle_packet_vec(packets);
+            return Vec::new();
+        }
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let out = Self::decrypt_with_state(&self.cipher, self.id, &mut state, packets);
+        drop(state);
+        if self.is_revoked() {
+            ts_packet::pool::recycle_packet_vec(out);
+            return Vec::new();
+        }
+        out
+    }
+
+    fn decrypt_with_state(
+        cipher: &TransportCipher,
+        session_id: SessionId,
+        state: &mut ReceiveWindowState,
+        mut packets: Vec<PacketMut>,
+    ) -> Vec<PacketMut> {
         if packets.len() >= PARALLEL_AEAD_THRESHOLD
             && let Some(pool) = CryptoPool::get()
         {
             let effective_work = batch_effective_work(&packets);
             if pool.should_parallelize(packets.len(), effective_work) {
-                return self.decrypt_parallel(packets, effective_work, pool);
+                return Self::decrypt_parallel_with_state(
+                    cipher,
+                    session_id,
+                    state,
+                    packets,
+                    effective_work,
+                    pool,
+                );
             }
         }
         let mut write = 0usize;
         for read in 0..packets.len() {
-            if self.decrypt_one(&mut packets[read]) {
+            if Self::decrypt_one_with_window(cipher, session_id, &mut state.window, &mut packets[read])
+            {
                 if write != read {
                     packets.swap(write, read);
                 }
@@ -500,13 +606,17 @@ impl ReceiveSession {
     /// Phase A helper: parse transport header, verify receiver ID, pre-check [`ReplayWindow`]
     /// without mutating it, and strip [`TransportDataHeader`] in place for valid candidates.
     #[inline]
-    pub(crate) fn precheck_slot(&self, pkt: &mut PacketMut) -> PackedSlotState {
+    fn precheck_slot_with_window(
+        session_id: SessionId,
+        window: &ReplayWindow,
+        pkt: &mut PacketMut,
+    ) -> PackedSlotState {
         let Ok((header, _)) = TransportDataHeader::try_ref_from_prefix(pkt.as_ref()) else {
             tracing::debug!("decode as transport packet failed");
             return PackedSlotState::REJECT;
         };
 
-        if header.receiver_id != self.id {
+        if header.receiver_id != session_id {
             tracing::error!(message_session_id = ?header.receiver_id, "wrong receiver id");
             debug_assert!(
                 false,
@@ -520,7 +630,7 @@ impl ReceiveSession {
             tracing::debug!(counter, "reject packet past REJECT_AFTER_MESSAGES");
             return PackedSlotState::REJECT;
         }
-        if !self.window.check(counter) {
+        if !window.check(counter) {
             tracing::trace!("reject old/replayed packet");
             return PackedSlotState::REJECT;
         }
@@ -529,13 +639,46 @@ impl ReceiveSession {
         PackedSlotState(counter)
     }
 
-    /// Phase B helper: stateless AEAD open in place for a slot that passed [`Self::precheck_slot`].
+    /// Batch Phase A helper locking `self.inner` once across an entire session bucket.
+    pub(crate) fn precheck_bucket(
+        &self,
+        packets: &mut [PacketMut],
+        slot_states: &mut Vec<PackedSlotState>,
+    ) -> (usize, usize) {
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut bucket_candidates = 0usize;
+        let mut bucket_work = 0usize;
+        for pkt in packets.iter_mut() {
+            let st = Self::precheck_slot_with_window(self.id, &state.window, pkt);
+            if st.is_candidate() {
+                bucket_candidates += 1;
+                let w = AEAD_FIXED_OVERHEAD_BYTES.saturating_add(pkt.len());
+                bucket_work = bucket_work.saturating_add(w);
+            }
+            slot_states.push(st);
+        }
+        (bucket_candidates, bucket_work)
+    }
+
+    /// Phase B helper: stateless AEAD open in place for a slot that passed precheck.
     #[inline]
     pub(crate) fn open_slot(&self, state: &mut PackedSlotState, pkt: &mut PacketMut) {
+        Self::open_slot_with_cipher(&self.cipher, state, pkt);
+    }
+
+    #[inline]
+    fn open_slot_with_cipher(
+        cipher: &TransportCipher,
+        state: &mut PackedSlotState,
+        pkt: &mut PacketMut,
+    ) {
         let raw = state.0;
         if raw < REJECT_AFTER_MESSAGES {
             let nonce = Nonce::from(raw);
-            *state = if self.cipher.open(nonce.bytes(), pkt).is_ok() {
+            *state = if cipher.open(nonce.bytes(), pkt).is_ok() {
                 PackedSlotState(raw)
             } else {
                 PackedSlotState::AUTH_FAILED
@@ -546,9 +689,9 @@ impl ReceiveSession {
     /// Phase C helper: atomically check-and-commit [`ReplayWindow`] for a slot opened in Phase B,
     /// rejecting intra-batch duplicate counters.
     #[inline]
-    pub(crate) fn accept_opened(&mut self, state: PackedSlotState) -> bool {
+    fn accept_opened_with_window(window: &mut ReplayWindow, state: PackedSlotState) -> bool {
         if state.0 < REJECT_AFTER_MESSAGES {
-            if !self.window.try_accept(state.0) {
+            if !window.try_accept(state.0) {
                 tracing::trace!("reject old/replayed packet");
                 false
             } else {
@@ -562,8 +705,35 @@ impl ReceiveSession {
         }
     }
 
-    fn decrypt_parallel(
-        &mut self,
+    /// Batch Phase C helper locking `self.inner` once to commit all opened slots in wire order.
+    pub(crate) fn accept_bucket(
+        &self,
+        packets: &mut Vec<PacketMut>,
+        bucket_states: &[PackedSlotState],
+    ) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut write = 0usize;
+        for (read, &st) in bucket_states.iter().enumerate() {
+            if Self::accept_opened_with_window(&mut state.window, st) {
+                if write != read {
+                    packets.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        drop(state);
+        if write < packets.len() {
+            ts_packet::pool::recycle_batch(packets.drain(write..));
+        }
+    }
+
+    fn decrypt_parallel_with_state(
+        cipher: &TransportCipher,
+        session_id: SessionId,
+        win_state: &mut ReceiveWindowState,
         mut packets: Vec<PacketMut>,
         total_bytes: usize,
         pool: &CryptoPool,
@@ -571,7 +741,7 @@ impl ReceiveSession {
         const INLINE_STATES: usize = 128;
         let len = packets.len();
         let mut stack_states = [PackedSlotState::REJECT; INLINE_STATES];
-        let mut scratch = core::mem::take(&mut self.scratch_states);
+        let mut scratch = core::mem::take(&mut win_state.scratch_states);
         let states: &mut [PackedSlotState] = if len <= INLINE_STATES {
             &mut stack_states[..len]
         } else {
@@ -583,7 +753,7 @@ impl ReceiveSession {
 
         // Phase A (sequential): parse headers, validate receiver ID, pre-check ReplayWindow.
         for (pkt, slot) in packets.iter_mut().zip(states.iter_mut()) {
-            let st = self.precheck_slot(pkt);
+            let st = Self::precheck_slot_with_window(session_id, &win_state.window, pkt);
             if st.is_candidate() {
                 candidates += 1;
             }
@@ -600,11 +770,11 @@ impl ReceiveSession {
             && pool.should_parallelize(candidates, candidate_work)
         {
             pool.for_each_zip_mut_bytes(&mut packets, states, candidate_work, |_, pkt, state| {
-                self.open_slot(state, pkt);
+                Self::open_slot_with_cipher(cipher, state, pkt);
             });
         } else if candidates > 0 {
             for (pkt, state) in packets.iter_mut().zip(states.iter_mut()) {
-                self.open_slot(state, pkt);
+                Self::open_slot_with_cipher(cipher, state, pkt);
             }
         } else {
             for state in states.iter_mut() {
@@ -618,7 +788,7 @@ impl ReceiveSession {
         // duplicate counters), compact verified plaintexts, and recycle rejected/failed buffers.
         let mut write = 0usize;
         for (read, &state) in states.iter().enumerate() {
-            if self.accept_opened(state) {
+            if Self::accept_opened_with_window(&mut win_state.window, state) {
                 if write != read {
                     packets.swap(write, read);
                 }
@@ -627,7 +797,7 @@ impl ReceiveSession {
         }
         scratch.clear();
         if scratch.capacity() <= MAX_RETAINED_SCRATCH_STATES {
-            self.scratch_states = scratch;
+            win_state.scratch_states = scratch;
         }
         if write < packets.len() {
             ts_packet::pool::recycle_batch(packets.drain(write..));
@@ -636,9 +806,14 @@ impl ReceiveSession {
     }
 
     /// Decrypt a wireguard transport data message in place.
-    #[tracing::instrument(level = "trace", skip_all, fields(session_id = ?self.id))]
+    #[tracing::instrument(level = "trace", skip_all, fields(session_id = ?session_id))]
     #[must_use]
-    fn decrypt_one(&mut self, pkt: &mut PacketMut) -> bool {
+    fn decrypt_one_with_window(
+        cipher: &TransportCipher,
+        session_id: SessionId,
+        window: &mut ReplayWindow,
+        pkt: &mut PacketMut,
+    ) -> bool {
         let Ok((header, _)) = TransportDataHeader::try_ref_from_prefix(pkt.as_ref()) else {
             tracing::debug!("decode as transport packet failed");
             return false;
@@ -646,22 +821,12 @@ impl ReceiveSession {
 
         let _guard = tracing::trace_span!("header_parsed", ?header).entered();
 
-        if header.receiver_id != self.id {
-            // Technically an unnecessary check, because a bespoke session is created for each
-            // session ID, with different AEAD keys. So, if the caller mistakenly hands the wrong
-            // packet to a session, it'll always fail to decrypt below. But, comparing one u32
-            // is cheaper than getting partway through AEAD decryption before finding that the
-            // authenticator is wrong, so might as well take the shortcut.
-            //
-            // Passing the wrong packet to a session is also a programmer error, so scream a bit
-            // more loudly in debug builds.
+        if header.receiver_id != session_id {
             tracing::error!(message_session_id = ?header.receiver_id, "wrong receiver id");
-
             debug_assert!(
                 false,
                 "decrypt_in_place given packet with wrong receiver ID"
             );
-
             return false;
         }
 
@@ -670,7 +835,7 @@ impl ReceiveSession {
             tracing::debug!(counter, "reject packet past REJECT_AFTER_MESSAGES");
             return false;
         }
-        if !self.window.check(counter) {
+        if !window.check(counter) {
             tracing::trace!("reject old/replayed packet");
             return false;
         }
@@ -678,9 +843,9 @@ impl ReceiveSession {
         let nonce = Nonce::from(header.nonce);
         pkt.truncate_front(size_of::<TransportDataHeader>());
 
-        match self.cipher.open(nonce.bytes(), pkt) {
+        match cipher.open(nonce.bytes(), pkt) {
             Ok(_) => {
-                let accepted = self.window.try_accept(counter);
+                let accepted = window.try_accept(counter);
                 debug_assert!(accepted, "single-threaded window check just passed");
                 accepted
             }
@@ -701,6 +866,30 @@ impl ReceiveSession {
     /// previously-lenient 240s bound unnecessary. See [`REJECT_AFTER_TIME_RECV`].
     pub fn expired(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.created) > REJECT_AFTER_TIME_RECV
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    fn decrypt_one(&mut self, pkt: &mut PacketMut) -> bool {
+        let state = self
+            .inner
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::decrypt_one_with_window(&self.cipher, self.id, &mut state.window, pkt)
+    }
+
+    #[cfg(test)]
+    fn decrypt_parallel(
+        &mut self,
+        packets: Vec<PacketMut>,
+        total_bytes: usize,
+        pool: &CryptoPool,
+    ) -> Vec<PacketMut> {
+        let state = self
+            .inner
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::decrypt_parallel_with_state(&self.cipher, self.id, state, packets, total_bytes, pool)
     }
 }
 
@@ -1284,9 +1473,9 @@ mod tests {
         }
 
         if CryptoPool::get().is_some() {
-            let cap_after_first = recv.scratch_states.capacity();
+            let cap_after_first = recv.inner.get_mut().unwrap().scratch_states.capacity();
             assert!((193..=MAX_RETAINED_SCRATCH_STATES).contains(&cap_after_first));
-            let ptr_after_first = recv.scratch_states.as_ptr();
+            let ptr_after_first = recv.inner.get_mut().unwrap().scratch_states.as_ptr();
 
             // Second 192-packet batch reuses the exact same `scratch_states` backing buffer.
             let mut batch2: Vec<PacketMut> = (0..192)
@@ -1296,7 +1485,10 @@ mod tests {
             let work2 = batch_effective_work(&batch2);
             let out2 = recv.decrypt_parallel(batch2, work2, CryptoPool::get().unwrap());
             assert_eq!(out2.len(), 192);
-            assert_eq!(recv.scratch_states.as_ptr(), ptr_after_first);
+            assert_eq!(
+                recv.inner.get_mut().unwrap().scratch_states.as_ptr(),
+                ptr_after_first
+            );
 
             // Freak batch > MAX_RETAINED_SCRATCH_STATES (512) sheds `scratch_states` after completion.
             let mut huge: Vec<PacketMut> =
@@ -1305,7 +1497,7 @@ mod tests {
             let huge_work = batch_effective_work(&huge);
             let out_huge = recv.decrypt_parallel(huge, huge_work, CryptoPool::get().unwrap());
             assert_eq!(out_huge.len(), 540);
-            assert_eq!(recv.scratch_states.capacity(), 0);
+            assert_eq!(recv.inner.get_mut().unwrap().scratch_states.capacity(), 0);
         }
     }
 }

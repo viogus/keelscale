@@ -1,6 +1,6 @@
 //! Inbound overlay routing, for packets originating from remote peers.
 
-use std::{collections::HashMap, net::IpAddr};
+use std::{collections::HashMap, net::IpAddr, sync::Arc};
 
 use ts_bart::{RoutingTable, Table};
 use ts_packet::{
@@ -20,9 +20,9 @@ pub enum RouteAction {
 }
 
 /// Routes packets that originate from remote peers.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Router {
-    table: Table<RouteAction>,
+    table: Arc<Table<RouteAction>>,
 }
 
 /// The result of routing a batch of packets.
@@ -240,7 +240,8 @@ impl Router {
     ///
     /// Returns the previous set of routes.
     pub fn swap(&mut self, routes: Table<RouteAction>) -> Table<RouteAction> {
-        std::mem::replace(&mut self.table, routes)
+        let prev = std::mem::replace(&mut self.table, Arc::new(routes));
+        Arc::try_unwrap(prev).unwrap_or_else(|shared| (*shared).clone())
     }
 }
 
@@ -364,6 +365,37 @@ mod tests {
                 );
             }
             other => panic!("expected Many, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cloned_router_snapshot_is_isolated_from_subsequent_swap() {
+        let mut initial = Table::default();
+        initial.insert(
+            "100.64.0.1/32".parse().unwrap(),
+            RouteAction::ToOverlay(1.into()),
+        );
+        let mut router = Router::default();
+        router.swap(initial);
+
+        let snap = router.clone();
+
+        let mut updated = Table::default();
+        updated.insert(
+            "100.64.0.1/32".parse().unwrap(),
+            RouteAction::ToOverlay(2.into()),
+        );
+        let prev = router.swap(updated);
+        assert_eq!(prev.size4(), 1);
+
+        let pkt = v4_packet("100.64.0.1".parse().unwrap(), b"x");
+        match snap.route_vec_fast(vec![pkt.clone()]) {
+            FastResult::Single(id, _) => assert_eq!(id, 1.into()),
+            other => panic!("expected snapshot to route to overlay 1, got {other:?}"),
+        }
+        match router.route_vec_fast(vec![pkt]) {
+            FastResult::Single(id, _) => assert_eq!(id, 2.into()),
+            other => panic!("expected live router to route to overlay 2, got {other:?}"),
         }
     }
 }

@@ -6,7 +6,7 @@ use ts_packet::{PacketMut, pool::recycle_packet_vec};
 use ts_transport::{PeerId, UnderlayTransportId};
 
 /// Routes packets that originate from the local device.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Router {
     /// The transport to use for sending to each wireguard peer.
     pub table: HashMap<PeerId, UnderlayTransportId>,

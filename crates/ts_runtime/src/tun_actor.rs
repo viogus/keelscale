@@ -1401,6 +1401,19 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         let up_outbound_track: Option<
             std::sync::Arc<std::sync::Mutex<PeerApiOutboundTable>>,
         > = None;
+
+        let idle_trim_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let idle_trim_notify = Arc::new(tokio::sync::Notify::new());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(ov_id) = up.overlay_id() {
+            self.env.direct_bridge.register_overlay(
+                ov_id,
+                &device,
+                &idle_trim_armed,
+                &idle_trim_notify,
+            );
+        }
+
         self._joinset.spawn(up_pump(
             dev_up,
             up,
@@ -1409,6 +1422,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             device_config.mtu.get(),
             self_v4_rx,
             up_outbound_track,
+            self.env.shutdown.clone(),
         ));
 
         // DOWN: dataplane -> device (diverting PeerAPI TCP into an in-datapath netstack on
@@ -1444,15 +1458,28 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                                 Ok(Some(bufs)) => bufs,
                                 Ok(None) => break,
                                 Err(_elapsed) => {
+                                    idle_trim_armed
+                                        .store(false, std::sync::atomic::Ordering::Release);
                                     idle_wait = dev_down.trim_idle_buffers().await;
                                     continue;
                                 }
                             }
+                        } else if idle_trim_armed.load(std::sync::atomic::Ordering::Acquire) {
+                            idle_wait = Some(IDLE_TRIM_AFTER);
+                            continue;
                         } else {
-                            let Some(bufs) = down.recv().await else {
-                                break;
-                            };
-                            bufs
+                            tokio::select! {
+                                res = down.recv() => {
+                                    let Some(bufs) = res else {
+                                        break;
+                                    };
+                                    bufs
+                                }
+                                () = idle_trim_notify.notified() => {
+                                    idle_wait = Some(IDLE_TRIM_AFTER);
+                                    continue;
+                                }
+                            }
                         }
                     }
                 };

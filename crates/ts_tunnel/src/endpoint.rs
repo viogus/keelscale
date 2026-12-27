@@ -2,7 +2,10 @@ use core::time::Duration;
 use std::{
     cmp::min,
     collections::{HashMap, VecDeque, vec_deque},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -22,7 +25,7 @@ use crate::{
     },
     macs::{CookieGenerator, MACReceiver, MACSender},
     messages::{HandshakeResponse, Message, SessionId},
-    parallel_aead::{AEAD_FIXED_OVERHEAD_BYTES, CryptoPool, PARALLEL_AEAD_THRESHOLD},
+    parallel_aead::{CryptoPool, PARALLEL_AEAD_THRESHOLD},
     session::{
         PackedSlotState, ReceiveSession, TransmitSession, batch_effective_work, compact_sealed,
     },
@@ -96,9 +99,9 @@ enum SessionState {
     None(Queue),
     /// Active session available.
     Active {
-        recv: Box<ReceiveSession>,
-        recv_prev: Option<Box<ReceiveSession>>,
-        send: TransmitSession,
+        recv: Arc<ReceiveSession>,
+        recv_prev: Option<Arc<ReceiveSession>>,
+        send: Arc<TransmitSession>,
         /// Whether *we* were the initiator of the handshake that produced this keypair. Only the
         /// original initiator may trigger a receive-path rekey (Go `keepKeyFreshReceiving` checks
         /// `keypair.isInitiator`); the responder must not, or both sides would initiate
@@ -137,8 +140,8 @@ impl SessionState {
                 let sealed = next.send.encrypt_slice(&mut ret);
                 ret.truncate(sealed);
                 *self = SessionState::Active {
-                    send: next.send,
-                    recv: Box::new(next.recv),
+                    send: Arc::new(next.send),
+                    recv: Arc::new(next.recv),
                     recv_prev: None,
                     is_initiator,
                     last_minute_handshake_sent: false,
@@ -150,12 +153,13 @@ impl SessionState {
                 mut recv_prev,
                 ..
             } => {
-                recv_prev
-                    .take()
-                    .inspect(|recv_prev| endpoint.ids.remove_session(recv_prev.id()));
+                recv_prev.take().inspect(|recv_prev| {
+                    recv_prev.revoke();
+                    endpoint.ids.remove_session(recv_prev.id());
+                });
                 *self = SessionState::Active {
-                    send: next.send,
-                    recv: Box::new(next.recv),
+                    send: Arc::new(next.send),
+                    recv: Arc::new(next.recv),
                     recv_prev: Some(recv),
                     is_initiator,
                     last_minute_handshake_sent: false,
@@ -185,18 +189,22 @@ impl SessionState {
         false
     }
 
-    /// Deactivate the session, releasing any active session IDs.
+    /// Deactivate the session, releasing any active session IDs and revoking shared session arcs.
     fn deactivate(&mut self, endpoint: &mut EndpointState) {
         if let SessionState::Active {
             recv,
             mut recv_prev,
+            send,
             ..
         } = self.take()
         {
+            send.revoke();
+            recv.revoke();
             endpoint.ids.remove_session(recv.id());
-            recv_prev
-                .as_mut()
-                .inspect(|recv_prev| endpoint.ids.remove_session(recv_prev.id()));
+            recv_prev.as_mut().inspect(|recv_prev| {
+                recv_prev.revoke();
+                endpoint.ids.remove_session(recv_prev.id());
+            });
         }
     }
 
@@ -287,26 +295,43 @@ impl SessionState {
 
     /// Get the receive session matching the given ID, if any (checked at `now`).
     #[cfg(test)]
-    fn get_recv(&mut self, id: SessionId) -> Option<&mut ReceiveSession> {
-        self.get_recv_at(id, Instant::now())
+    fn get_recv(&self, id: SessionId) -> Option<&ReceiveSession> {
+        self.get_recv_ref_at(id, Instant::now())
     }
 
-    fn get_recv_at(&mut self, id: SessionId, now: Instant) -> Option<&mut ReceiveSession> {
+    #[inline]
+    fn get_recv_arc_at(&self, id: SessionId, now: Instant) -> Option<Arc<ReceiveSession>> {
         match self {
             SessionState::None(_) => None,
             SessionState::Active {
                 recv, recv_prev, ..
             } => {
-                if recv.id() == id && !recv.expired(now) {
-                    Some(recv)
-                } else if let Some(recv_prev) = recv_prev.as_mut()
+                if recv.id() == id && !recv.expired(now) && !recv.is_revoked() {
+                    Some(Arc::clone(recv))
+                } else if let Some(recv_prev) = recv_prev.as_ref()
                     && recv_prev.id() == id
                     && !recv_prev.expired(now)
+                    && !recv_prev.is_revoked()
                 {
-                    Some(recv_prev)
+                    Some(Arc::clone(recv_prev))
                 } else {
                     None
                 }
+            }
+        }
+    }
+
+    #[inline]
+    fn has_live_recv_arc(&self, target: &Arc<ReceiveSession>, now: Instant) -> bool {
+        match self {
+            SessionState::None(_) => false,
+            SessionState::Active {
+                recv, recv_prev, ..
+            } => {
+                (Arc::ptr_eq(recv, target) && !recv.expired(now) && !recv.is_revoked())
+                    || recv_prev.as_ref().is_some_and(|prev| {
+                        Arc::ptr_eq(prev, target) && !prev.expired(now) && !prev.is_revoked()
+                    })
             }
         }
     }
@@ -910,8 +935,8 @@ impl Peer {
         now: Instant,
         out: &mut impl RecvSink,
     ) {
-        if let Some(session) = self.session.get_recv_at(session_id, now) {
-            packets = session.decrypt(packets);
+        if let Some(session) = self.session.get_recv_arc_at(session_id, now) {
+            packets = session.decrypt_shared(packets);
             if packets.is_empty() {
                 ts_packet::pool::recycle_packet_vec(packets);
                 return;
@@ -1287,6 +1312,81 @@ struct SendBatchJob {
     count: usize,
 }
 
+/// Two-phase single-peer outbound preparation result allowing AEAD sealing outside the
+/// [`Endpoint`] lock.
+pub enum PreparedSendSingle {
+    /// Active, non-expired transmit session ready for lock-free [`TransmitSession::seal_prepared_slice`].
+    Ready {
+        session: Arc<TransmitSession>,
+        start_nonce: u64,
+        count: usize,
+        packets: Vec<PacketMut>,
+    },
+    /// Completed synchronously under lock (queued cold-start / handshake initiation / unknown peer).
+    Immediate(Vec<PacketMut>),
+}
+
+/// Per-peer nonce reservation and [`TransmitSession`] handle for lock-free multi-peer sealing.
+#[derive(Clone)]
+pub struct PreparedBatchJob {
+    pub peer_id: PeerId,
+    pub batch_idx: usize,
+    pub session: Arc<TransmitSession>,
+    pub start_nonce: u64,
+    pub count: usize,
+}
+
+/// Two-phase single-session inbound preparation result allowing AEAD decryption and
+/// [`ReceiveSession`] replay-window updates outside the [`Endpoint`] lock.
+pub enum PreparedRecvSingle {
+    /// Active, non-expired receive session ready for [`ReceiveSession::decrypt_shared`].
+    Active {
+        target_peer_id: PeerId,
+        session: Arc<ReceiveSession>,
+        packets: Vec<PacketMut>,
+    },
+    /// Completed synchronously under lock (dropped / tentative responder confirmation).
+    Completed(FastRecvResult),
+}
+
+/// Lock-free wire classification of an inbound WireGuard datagram before acquiring [`Endpoint`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboundFrameKind {
+    /// Transport data frame (`type == 4`) carrying its 32-bit `receiver_id`.
+    TransportData(u32),
+    /// Well-formed control frame (`HandshakeInitiation` / `HandshakeResponse` passing `mac1`, or `CookieReply`).
+    ControlAllowed,
+    /// Malformed WireGuard frame or `HandshakeInitiation` / `HandshakeResponse` failing `mac1`.
+    Drop,
+}
+
+/// Classify and `mac1`-prefilter an inbound WireGuard datagram outside the [`Endpoint`] lock so
+/// malformed or blind spoofed handshake floods never contend with outbound encryption.
+#[inline]
+pub fn prefilter_inbound_packet(mac_receiver: &MACReceiver, pkt: &[u8]) -> InboundFrameKind {
+    match Message::try_from(pkt) {
+        Ok(Message::TransportDataHeader(hdr)) => {
+            InboundFrameKind::TransportData(hdr.receiver_id.into())
+        }
+        Ok(Message::HandshakeInitiation(init)) => {
+            if mac_receiver.verify_macs(init.as_bytes()) {
+                InboundFrameKind::ControlAllowed
+            } else {
+                InboundFrameKind::Drop
+            }
+        }
+        Ok(Message::HandshakeResponse(resp)) => {
+            if mac_receiver.verify_macs(resp.as_bytes()) {
+                InboundFrameKind::ControlAllowed
+            } else {
+                InboundFrameKind::Drop
+            }
+        }
+        Ok(Message::CookieReply(_)) => InboundFrameKind::ControlAllowed,
+        Err(()) => InboundFrameKind::Drop,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum RecvBucketPlan {
     Skip,
@@ -1506,6 +1606,362 @@ impl Endpoint {
     /// Return this endpoint's current static WireGuard public key.
     pub fn node_public_key(&self) -> NodePublicKey {
         self.state.my_key.public
+    }
+
+    /// Return a copy of this endpoint's current `mac1` verifier for lock-free inbound prefiltering.
+    #[inline]
+    pub fn mac_receiver(&self) -> MACReceiver {
+        self.state.my_cookie
+    }
+
+    /// Phase 1 of lock-split single-peer TX: reserve nonces and clone the active
+    /// [`TransmitSession`], or complete cold-start queueing/handshake initiation inline.
+    pub fn prepare_send_single(
+        &mut self,
+        peer_id: PeerId,
+        packets: Vec<PacketMut>,
+        now: Instant,
+    ) -> PreparedSendSingle {
+        let Some(peer) = self.peers.get_mut(&peer_id) else {
+            tracing::warn!(?peer_id, "no peer stored for id");
+            ts_packet::pool::recycle_packet_vec(packets);
+            return PreparedSendSingle::Immediate(Vec::new());
+        };
+        if let SessionState::Active { send, .. } = &peer.session
+            && !send.expired(now)
+            && !send.is_revoked()
+        {
+            let (start_nonce, count) = send.reserve_nonces(packets.len());
+            return PreparedSendSingle::Ready {
+                session: Arc::clone(send),
+                start_nonce,
+                count,
+                packets,
+            };
+        }
+        let mut single = SinglePeerOut {
+            target: peer_id,
+            packets: Vec::new(),
+        };
+        peer.send_at(&mut self.state, now, packets, &mut single);
+        PreparedSendSingle::Immediate(single.packets)
+    }
+
+    /// Phase 3 of lock-split single-peer TX: enforce revocation fence, update keepalive /
+    /// `new_handshake` timers, and append a rotation handshake initiation if `send` became stale.
+    pub fn commit_send_single(
+        &mut self,
+        peer_id: PeerId,
+        session: &Arc<TransmitSession>,
+        packets: &mut Vec<PacketMut>,
+        now: Instant,
+    ) {
+        if session.is_revoked() {
+            ts_packet::pool::recycle_batch(packets.drain(..));
+            return;
+        }
+        let Some(peer) = self.peers.get_mut(&peer_id) else {
+            ts_packet::pool::recycle_batch(packets.drain(..));
+            return;
+        };
+        if !packets.is_empty() {
+            peer.cancel_keepalive();
+            peer.arm_persistent_keepalive(&mut self.state.scheduler);
+            peer.arm_new_handshake(&mut self.state.scheduler);
+        }
+        if !peer.handshake.is_active() && peer.session.needs_rotation_at(now) {
+            let mut out = PeerVecOut {
+                target: peer_id,
+                packets,
+            };
+            peer.start_handshake(&mut self.state, &mut out, false);
+        }
+    }
+
+    /// Phase 1 of lock-split multi-peer TX: reserve nonces across all active peers into caller-owned
+    /// `jobs` (`Some((total_pkts, total_work))`), or complete inline (`None`) for `<= 1` / duplicate peers.
+    pub fn prepare_send_batch(
+        &mut self,
+        now: Instant,
+        batches: &mut [(PeerId, Vec<PacketMut>)],
+        jobs: &mut Vec<PreparedBatchJob>,
+    ) -> Option<(usize, usize)> {
+        jobs.clear();
+        if batches.len() <= 1 {
+            self.send_batch_at(now, batches);
+            return None;
+        }
+        let has_dup_peers = batches
+            .iter()
+            .enumerate()
+            .any(|(i, (pid, _))| batches[..i].iter().any(|(prev, _)| prev == pid));
+        if has_dup_peers {
+            self.send_batch_at(now, batches);
+            return None;
+        }
+
+        let mut total_pkts = 0usize;
+        let mut total_work = 0usize;
+        for (batch_idx, (peer_id, pkts)) in batches.iter_mut().enumerate() {
+            let Some(peer) = self.peers.get_mut(peer_id) else {
+                tracing::warn!(?peer_id, "no peer stored for id");
+                ts_packet::pool::recycle_batch(pkts.drain(..));
+                continue;
+            };
+            match &mut peer.session {
+                SessionState::None(queue) => {
+                    queue.append_drain(pkts);
+                    if !peer.handshake.is_active() && peer.session.needs_rotation_at(now) {
+                        let mut out = PeerVecOut {
+                            target: *peer_id,
+                            packets: pkts,
+                        };
+                        peer.start_handshake(&mut self.state, &mut out, false);
+                    }
+                }
+                SessionState::Active { send, .. } => {
+                    if send.expired(now) || send.is_revoked() {
+                        peer.session.deactivate(&mut self.state);
+                        let mut queue = Queue::default();
+                        queue.append_drain(pkts);
+                        peer.session = SessionState::None(queue);
+                        if !peer.handshake.is_active() && peer.session.needs_rotation_at(now) {
+                            let mut out = PeerVecOut {
+                                target: *peer_id,
+                                packets: pkts,
+                            };
+                            peer.start_handshake(&mut self.state, &mut out, false);
+                        }
+                        continue;
+                    }
+                    let (start_nonce, count) = send.reserve_nonces(pkts.len());
+                    if count < pkts.len() {
+                        for p in &mut pkts[count..] {
+                            p.as_mut().zeroize();
+                            p.truncate(0);
+                        }
+                        pkts.truncate(count);
+                    }
+                    total_pkts = total_pkts.saturating_add(count);
+                    total_work = total_work.saturating_add(batch_effective_work(&pkts[..count]));
+                    jobs.push(PreparedBatchJob {
+                        peer_id: *peer_id,
+                        batch_idx,
+                        session: Arc::clone(send),
+                        start_nonce,
+                        count,
+                    });
+                }
+            }
+        }
+        Some((total_pkts, total_work))
+    }
+
+    /// Phase 2 of lock-split multi-peer TX: seal all prepared peer batches completely outside the
+    /// [`Endpoint`] lock, flattening multi-peer AEAD work across [`CryptoPool`].
+    pub fn seal_prepared_batch(
+        batches: &mut [(PeerId, Vec<PacketMut>)],
+        jobs: &[PreparedBatchJob],
+        total_pkts: usize,
+        total_work: usize,
+    ) -> (bool, bool) {
+        let mut parallel_ran = false;
+        let mut any_err = false;
+        if jobs.len() >= 2
+            && total_pkts >= PARALLEL_AEAD_THRESHOLD
+            && let Some(pool) = CryptoPool::get()
+            && pool.should_parallelize(total_pkts, total_work)
+        {
+            parallel_ran = true;
+            let err_flag = AtomicBool::new(false);
+            if total_pkts <= INLINE_PARALLEL_ITEMS {
+                let mut inline_items: [Option<(&TransmitSession, u64, &mut PacketMut)>;
+                    INLINE_PARALLEL_ITEMS] = [const { None }; INLINE_PARALLEL_ITEMS];
+                let mut item_count = 0usize;
+                let mut job_cursor = 0usize;
+                for (batch_idx, (_peer_id, pkts)) in batches.iter_mut().enumerate() {
+                    if job_cursor >= jobs.len() || jobs[job_cursor].batch_idx != batch_idx {
+                        continue;
+                    }
+                    let job = &jobs[job_cursor];
+                    job_cursor += 1;
+                    if job.session.is_revoked() {
+                        continue;
+                    }
+                    let send: &TransmitSession = &job.session;
+                    let (active_pkts, _) = pkts.split_at_mut(job.count);
+                    for (offset, pkt) in active_pkts.iter_mut().enumerate() {
+                        inline_items[item_count] =
+                            Some((send, job.start_nonce + offset as u64, pkt));
+                        item_count += 1;
+                    }
+                }
+                pool.for_each_mut_with_work(
+                    &mut inline_items[..item_count],
+                    total_work,
+                    |_, slot| {
+                        if let Some((send, counter, pkt)) = slot.as_mut()
+                            && !send.seal_at(*counter, pkt)
+                        {
+                            err_flag.store(true, Ordering::Relaxed);
+                        }
+                    },
+                );
+            } else {
+                let mut heap_items: Vec<(&TransmitSession, u64, &mut PacketMut)> =
+                    Vec::with_capacity(total_pkts);
+                let mut job_cursor = 0usize;
+                for (batch_idx, (_peer_id, pkts)) in batches.iter_mut().enumerate() {
+                    if job_cursor >= jobs.len() || jobs[job_cursor].batch_idx != batch_idx {
+                        continue;
+                    }
+                    let job = &jobs[job_cursor];
+                    job_cursor += 1;
+                    if job.session.is_revoked() {
+                        continue;
+                    }
+                    let send: &TransmitSession = &job.session;
+                    let (active_pkts, _) = pkts.split_at_mut(job.count);
+                    for (offset, pkt) in active_pkts.iter_mut().enumerate() {
+                        heap_items.push((send, job.start_nonce + offset as u64, pkt));
+                    }
+                }
+                pool.for_each_mut_with_work(&mut heap_items, total_work, |_, (send, counter, pkt)| {
+                    if !send.seal_at(*counter, pkt) {
+                        err_flag.store(true, Ordering::Relaxed);
+                    }
+                });
+            }
+            any_err = err_flag.load(Ordering::Relaxed);
+        }
+
+        if !parallel_ran {
+            for job in jobs {
+                let pkts = &mut batches[job.batch_idx].1;
+                if job.session.is_revoked() {
+                    ts_packet::pool::recycle_batch(pkts.drain(..));
+                    continue;
+                }
+                let sealed = job
+                    .session
+                    .seal_reserved_slice(job.start_nonce, &mut pkts[..job.count]);
+                pkts.truncate(sealed);
+            }
+        }
+        (parallel_ran, any_err)
+    }
+
+    /// Phase 3 of lock-split multi-peer TX: enforce revocation fences, update timers, trigger
+    /// stale session rotations, and clear `jobs` while preserving its capacity.
+    pub fn commit_send_batch(
+        &mut self,
+        now: Instant,
+        batches: &mut [(PeerId, Vec<PacketMut>)],
+        jobs: &mut Vec<PreparedBatchJob>,
+        parallel_ran: bool,
+        any_err: bool,
+    ) {
+        #[cfg(test)]
+        if parallel_ran {
+            self.state.multi_peer_parallel_sends += 1;
+        }
+        for job in jobs.drain(..) {
+            let pkts = &mut batches[job.batch_idx].1;
+            if job.session.is_revoked() {
+                ts_packet::pool::recycle_batch(pkts.drain(..));
+                continue;
+            }
+            if parallel_ran && any_err {
+                let sealed = compact_sealed(&mut pkts[..job.count]);
+                pkts.truncate(sealed);
+            }
+            let Some(peer) = self.peers.get_mut(&job.peer_id) else {
+                ts_packet::pool::recycle_batch(pkts.drain(..));
+                continue;
+            };
+            if !pkts.is_empty() {
+                peer.cancel_keepalive();
+                peer.arm_persistent_keepalive(&mut self.state.scheduler);
+                peer.arm_new_handshake(&mut self.state.scheduler);
+            }
+            if !peer.handshake.is_active() && peer.session.needs_rotation_at(now) {
+                let mut out = PeerVecOut {
+                    target: job.peer_id,
+                    packets: pkts,
+                };
+                peer.start_handshake(&mut self.state, &mut out, false);
+            }
+        }
+    }
+
+    /// Phase 1 of lock-split single-session RX: resolve `raw_session_id` to an active
+    /// [`ReceiveSession`] handle for unlocked AEAD decryption, or complete tentative confirmation
+    /// / drops inline.
+    pub fn prepare_recv_single_session(
+        &mut self,
+        from: Option<PeerId>,
+        authenticated_origin: bool,
+        raw_session_id: u32,
+        packets: Vec<PacketMut>,
+        now: Instant,
+    ) -> PreparedRecvSingle {
+        let session_id = SessionId::from(raw_session_id);
+        let mut ret = FastRecvResult::default();
+        let Some(&target_peer_id) = self.state.ids.get_by_session_id(&session_id) else {
+            tracing::debug!(?session_id, "session not found");
+            ts_packet::pool::recycle_packet_vec(packets);
+            return PreparedRecvSingle::Completed(ret);
+        };
+        if authenticated_origin && from.is_some_and(|origin_id| origin_id != target_peer_id) {
+            tracing::trace!(
+                ?from,
+                ?target_peer_id,
+                "dropping cross-peer authenticated transport data"
+            );
+            ts_packet::pool::recycle_packet_vec(packets);
+            return PreparedRecvSingle::Completed(ret);
+        }
+        let Some(peer) = self.peers.get_mut(&target_peer_id) else {
+            tracing::warn!(?target_peer_id, "no peer found");
+            ts_packet::pool::recycle_packet_vec(packets);
+            return PreparedRecvSingle::Completed(ret);
+        };
+        if let Some(session) = peer.session.get_recv_arc_at(session_id, now) {
+            return PreparedRecvSingle::Active {
+                target_peer_id,
+                session,
+                packets,
+            };
+        }
+        // First transport packet confirming a tentative responder handshake (`handshake.confirm`).
+        peer.recv_transport_data_at(&mut self.state, session_id, packets, now, &mut ret);
+        PreparedRecvSingle::Completed(ret)
+    }
+
+    /// Phase 3 of lock-split single-session RX: enforce revocation & live-ownership fence, then
+    /// update receive-side keepalive and initiator `keep_key_fresh_receiving` rekey timers.
+    pub fn commit_recv_single_session(
+        &mut self,
+        target_peer_id: PeerId,
+        session: &Arc<ReceiveSession>,
+        decrypted: Vec<PacketMut>,
+        now: Instant,
+    ) -> FastRecvResult {
+        let mut ret = FastRecvResult::default();
+        if decrypted.is_empty() || session.is_revoked() {
+            ts_packet::pool::recycle_packet_vec(decrypted);
+            return ret;
+        }
+        let Some(peer) = self.peers.get_mut(&target_peer_id) else {
+            ts_packet::pool::recycle_packet_vec(decrypted);
+            return ret;
+        };
+        if !peer.session.has_live_recv_arc(session, now) {
+            ts_packet::pool::recycle_packet_vec(decrypted);
+            return ret;
+        }
+        peer.finish_authenticated_transport_recv(&mut self.state, decrypted, now, &mut ret);
+        ret
     }
 
     /// Replace this endpoint's static WireGuard keypair in-place (mirroring `wireguard-go`
@@ -2440,18 +2896,9 @@ impl Endpoint {
 
             let state_offset = slot_states.len();
             let pkt_count = packets.len();
-            let mut bucket_candidates = 0usize;
-            let mut bucket_work = 0usize;
             active_sessions += 1;
-            for pkt in packets.iter_mut() {
-                let st = recv_sess.precheck_slot(pkt);
-                if st.is_candidate() {
-                    bucket_candidates += 1;
-                    let w = AEAD_FIXED_OVERHEAD_BYTES.saturating_add(pkt.len());
-                    bucket_work = bucket_work.saturating_add(w);
-                }
-                slot_states.push(st);
-            }
+            let (bucket_candidates, bucket_work) =
+                recv_sess.precheck_bucket(packets.as_mut_slice(), &mut slot_states);
             candidate_pkts = candidate_pkts.saturating_add(bucket_candidates);
             candidate_work = candidate_work.saturating_add(bucket_work);
             plans.push(RecvBucketPlan::Active {
@@ -2632,19 +3079,10 @@ impl Endpoint {
                         ts_packet::pool::recycle_batch(packets.drain(..));
                         continue;
                     };
-                    let mut write = 0usize;
-                    if let Some(recv_sess) = peer.session.get_recv_at(*session_id, now) {
-                        for (read, &st) in bucket_states.iter().enumerate() {
-                            if recv_sess.accept_opened(st) {
-                                if write != read {
-                                    packets.swap(write, read);
-                                }
-                                write += 1;
-                            }
-                        }
-                    }
-                    if write < packets.len() {
-                        ts_packet::pool::recycle_batch(packets.drain(write..));
+                    if let Some(recv_sess) = peer.session.get_recv_arc_at(*session_id, now) {
+                        recv_sess.accept_bucket(packets, bucket_states);
+                    } else {
+                        ts_packet::pool::recycle_batch(packets.drain(..));
                     }
                     if !packets.is_empty() {
                         let accepted = core::mem::take(packets);

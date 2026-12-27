@@ -20,7 +20,10 @@ pub use ts_keys::{NodeKeyPair, NodePrivateKey, NodePublicKey};
 pub use crate::{
     config::{PeerConfig, PeerId, Psk},
     endpoint::{
-        Endpoint, Event, EventResult, FastRecvResult, MAX_PRIORITY_MESSAGE_CONTENT_SIZE,
-        RecvResult, SendResult,
+        Endpoint, Event, EventResult, FastRecvResult, InboundFrameKind,
+        MAX_PRIORITY_MESSAGE_CONTENT_SIZE, PreparedBatchJob, PreparedRecvSingle,
+        PreparedSendSingle, RecvResult, SendResult, prefilter_inbound_packet,
     },
+    macs::MACReceiver,
+    session::{ReceiveSession, TransmitSession},
 };

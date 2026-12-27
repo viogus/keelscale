@@ -103,6 +103,169 @@ impl Default for DatapathActivity {
     }
 }
 
+#[derive(Clone)]
+#[cfg_attr(not(any(feature = "tun", test)), allow(dead_code))]
+pub(crate) struct WeakDirectUnderlayEntry {
+    pub(crate) id: UnderlayTransportId,
+    pub(crate) sock: std::sync::Weak<ts_magicsock::MagicSock>,
+    pub(crate) peer_db: Arc<std::sync::RwLock<Option<Arc<crate::peer_tracker::PeerDb>>>>,
+    pub(crate) peer_db_gen: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) peer_activity: PeerActivity,
+}
+
+#[cfg(test)]
+pub(crate) struct DirectUnderlayUpgrade {
+    #[allow(dead_code)]
+    pub(crate) id: UnderlayTransportId,
+    #[allow(dead_code)]
+    pub(crate) sock: Arc<ts_magicsock::MagicSock>,
+    #[allow(dead_code)]
+    pub(crate) peer_db: Arc<std::sync::RwLock<Option<Arc<crate::peer_tracker::PeerDb>>>>,
+    #[allow(dead_code)]
+    pub(crate) peer_db_gen: Arc<std::sync::atomic::AtomicU64>,
+    #[allow(dead_code)]
+    pub(crate) peer_activity: PeerActivity,
+}
+
+#[cfg(feature = "tun")]
+#[derive(Clone)]
+pub(crate) struct WeakDirectOverlayEntry {
+    pub(crate) id: OverlayTransportId,
+    pub(crate) tun: std::sync::Weak<ts_transport::tun::AsyncTunTransport>,
+    pub(crate) idle_trim_armed: std::sync::Weak<std::sync::atomic::AtomicBool>,
+    pub(crate) idle_trim_notify: std::sync::Weak<tokio::sync::Notify>,
+}
+
+/// Zero-hop inline datapath registry bridging `TunActor` (`AsyncTunTransport`), `DataplaneActor`
+/// (`ts_dataplane::async_tokio::DataPlane`), and `DirectManager` (`MagicSock`) exclusively through
+/// [`std::sync::Weak`] handles so no device, socket, or channel lifetime is ever extended past
+/// its owning actor's teardown.
+#[derive(Default)]
+pub(crate) struct DirectDatapathBridge {
+    dataplane: std::sync::RwLock<Option<std::sync::Weak<ts_dataplane::async_tokio::DataPlane>>>,
+    underlay: std::sync::RwLock<Option<WeakDirectUnderlayEntry>>,
+    underlay_gen: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "tun")]
+    overlay: std::sync::RwLock<Option<WeakDirectOverlayEntry>>,
+    #[cfg(feature = "tun")]
+    overlay_gen: std::sync::atomic::AtomicU64,
+}
+
+impl core::fmt::Debug for DirectDatapathBridge {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DirectDatapathBridge")
+            .finish_non_exhaustive()
+    }
+}
+
+impl DirectDatapathBridge {
+    pub(crate) fn register_dataplane(&self, dp: &Arc<ts_dataplane::async_tokio::DataPlane>) {
+        *self
+            .dataplane
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(dp));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dataplane(&self) -> Option<Arc<ts_dataplane::async_tokio::DataPlane>> {
+        self.dataplane_weak().and_then(|w| w.upgrade())
+    }
+
+    pub(crate) fn dataplane_weak(
+        &self,
+    ) -> Option<std::sync::Weak<ts_dataplane::async_tokio::DataPlane>> {
+        self.dataplane
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn register_underlay(
+        &self,
+        id: UnderlayTransportId,
+        sock: &Arc<ts_magicsock::MagicSock>,
+        peer_db: Arc<std::sync::RwLock<Option<Arc<crate::peer_tracker::PeerDb>>>>,
+        peer_db_gen: Arc<std::sync::atomic::AtomicU64>,
+        peer_activity: PeerActivity,
+    ) {
+        *self
+            .underlay
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(WeakDirectUnderlayEntry {
+            id,
+            sock: Arc::downgrade(sock),
+            peer_db,
+            peer_db_gen,
+            peer_activity,
+        });
+        self.underlay_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline]
+    #[cfg_attr(not(feature = "tun"), allow(dead_code))]
+    pub(crate) fn underlay_gen(&self) -> u64 {
+        self.underlay_gen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg_attr(not(any(feature = "tun", test)), allow(dead_code))]
+    pub(crate) fn weak_underlay(&self) -> Option<WeakDirectUnderlayEntry> {
+        self.underlay
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn upgrade_underlay(&self) -> Option<DirectUnderlayUpgrade> {
+        let entry = self.weak_underlay()?;
+        let sock = entry.sock.upgrade()?;
+        Some(DirectUnderlayUpgrade {
+            id: entry.id,
+            sock,
+            peer_db: entry.peer_db,
+            peer_db_gen: entry.peer_db_gen,
+            peer_activity: entry.peer_activity,
+        })
+    }
+
+    #[cfg(feature = "tun")]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    pub(crate) fn register_overlay(
+        &self,
+        id: OverlayTransportId,
+        tun: &Arc<ts_transport::tun::AsyncTunTransport>,
+        idle_trim_armed: &Arc<std::sync::atomic::AtomicBool>,
+        idle_trim_notify: &Arc<tokio::sync::Notify>,
+    ) {
+        *self
+            .overlay
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(WeakDirectOverlayEntry {
+            id,
+            tun: Arc::downgrade(tun),
+            idle_trim_armed: Arc::downgrade(idle_trim_armed),
+            idle_trim_notify: Arc::downgrade(idle_trim_notify),
+        });
+        self.overlay_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(feature = "tun")]
+    #[inline]
+    pub(crate) fn overlay_gen(&self) -> u64 {
+        self.overlay_gen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(feature = "tun")]
+    pub(crate) fn weak_overlay(&self) -> Option<WeakDirectOverlayEntry> {
+        self.overlay
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
 /// Queue for packets sent from the overlay to the dataplane.
 ///
 /// A newtype around the raw channel rather than an alias for it, because this is the one seam every
@@ -113,9 +276,38 @@ impl Default for DatapathActivity {
 pub struct OverlayToDataplane {
     tx: mpsc::Sender<Vec<PacketMut>>,
     activity: DatapathActivity,
+    id: Option<OverlayTransportId>,
+    direct_bridge: Option<Arc<DirectDatapathBridge>>,
 }
 
 impl OverlayToDataplane {
+    #[inline]
+    #[cfg_attr(
+        not(any(all(feature = "tun", any(target_os = "linux", target_os = "macos")), test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn overlay_id(&self) -> Option<OverlayTransportId> {
+        self.id
+    }
+
+    #[inline]
+    #[cfg_attr(not(any(feature = "tun", test)), allow(dead_code))]
+    pub(crate) fn direct_bridge(&self) -> Option<&Arc<DirectDatapathBridge>> {
+        self.direct_bridge.as_ref()
+    }
+
+    #[inline]
+    #[cfg_attr(not(feature = "tun"), allow(dead_code))]
+    pub(crate) fn note_activity(&self) {
+        self.activity.note_send();
+    }
+
+    /// Whether the dataplane end has gone away.
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
     /// Hand a batch of packets to the dataplane, noting the datapath activity.
     ///
     /// Uses non-blocking `try_send` so a transient burst tail-drops cleanly when the dataplane queue
@@ -149,7 +341,15 @@ impl OverlayToDataplane {
     #[cfg(test)]
     pub(crate) fn for_test(activity: DatapathActivity) -> (Self, OverlayFromDataplane) {
         let (tx, rx) = mpsc::channel(DATAPLANE_CHANNEL_CAP);
-        (Self { tx, activity }, rx)
+        (
+            Self {
+                tx,
+                activity,
+                id: None,
+                direct_bridge: None,
+            },
+            rx,
+        )
     }
 }
 
@@ -406,9 +606,20 @@ fn is_wireguard_data(packet: &[u8]) -> bool {
 pub struct UnderlayToDataplane {
     tx: mpsc::Sender<(PeerId, Vec<PacketMut>)>,
     activity: PeerActivity,
+    direct_bridge: Option<Arc<DirectDatapathBridge>>,
 }
 
 impl UnderlayToDataplane {
+    #[inline]
+    pub(crate) fn direct_bridge(&self) -> Option<&Arc<DirectDatapathBridge>> {
+        self.direct_bridge.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn note_activity(&self, peer: PeerId, packets: &[PacketMut]) {
+        self.activity.note(peer, packets);
+    }
+
     /// Hand packets received from `peer` to the dataplane, noting the peer's traffic.
     ///
     /// Tail-drops on a full queue (`TrySendError::Full`) so bursts shed load without blocking the
@@ -447,7 +658,14 @@ impl UnderlayToDataplane {
         activity: PeerActivity,
     ) -> (Self, mpsc::Receiver<(PeerId, Vec<PacketMut>)>) {
         let (tx, rx) = mpsc::channel(DATAPLANE_CHANNEL_CAP);
-        (Self { tx, activity }, rx)
+        (
+            Self {
+                tx,
+                activity,
+                direct_bridge: None,
+            },
+            rx,
+        )
     }
 }
 
@@ -541,13 +759,38 @@ pub struct DataplaneActor {
     /// The shared per-peer traffic record (the same handle as `Env::peer_activity`), stamped into
     /// every underlay channel this actor hands out. Read by the direct manager.
     peer_activity: PeerActivity,
+    /// Shared Weak-only inline bridge for zero-channel-hop `TUN <-> DataPlane <-> MagicSock`.
+    direct_bridge: Arc<DirectDatapathBridge>,
 }
 
 impl Drop for DataplaneActor {
     fn drop(&mut self) {
+        self.dataplane.halt();
         self.task.abort();
         self.disco_key_task.abort();
         self.node_key_task.abort();
+    }
+}
+
+/// Synchronous fail-closed abort handle stopping both [`DataplaneActor`]'s background pump tasks
+/// and any zero-channel-hop inline `TUN <-> DataPlane <-> MagicSock` callers immediately.
+#[derive(Clone, Debug)]
+pub struct PacketPumpAbort {
+    task: tokio::task::AbortHandle,
+    dataplane: std::sync::Weak<ts_dataplane::async_tokio::DataPlane>,
+}
+
+impl PacketPumpAbort {
+    pub fn abort(&self) {
+        if let Some(dp) = self.dataplane.upgrade() {
+            dp.halt();
+        }
+        self.task.abort();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_finished(&self) -> bool {
+        self.task.is_finished()
     }
 }
 
@@ -578,8 +821,11 @@ pub struct AclDropLogHandle;
 
 impl DataplaneActor {
     /// Stop packet processing independently of this actor's mailbox or core-state lock.
-    pub async fn packet_pump_abort_handle(&self) -> tokio::task::AbortHandle {
-        self.task.abort_handle()
+    pub async fn packet_pump_abort_handle(&self) -> PacketPumpAbort {
+        PacketPumpAbort {
+            task: self.task.abort_handle(),
+            dataplane: Arc::downgrade(&self.dataplane),
+        }
     }
 
     pub async fn new_overlay_transport(
@@ -591,6 +837,8 @@ impl DataplaneActor {
             OverlayToDataplane {
                 tx,
                 activity: self.datapath_activity.clone(),
+                id: Some(id),
+                direct_bridge: Some(self.direct_bridge.clone()),
             },
             rx,
         )
@@ -613,6 +861,7 @@ impl DataplaneActor {
             UnderlayToDataplane {
                 tx,
                 activity: self.peer_activity.clone(),
+                direct_bridge: Some(self.direct_bridge.clone()),
             },
         )
     }
@@ -634,6 +883,7 @@ impl DataplaneActor {
             UnderlayToDataplane {
                 tx,
                 activity: self.peer_activity.clone(),
+                direct_bridge: None,
             },
         )
     }
@@ -658,7 +908,7 @@ impl DataplaneActor {
 }
 
 impl Message<PacketPumpAbortHandle> for DataplaneActor {
-    type Reply = tokio::task::AbortHandle;
+    type Reply = PacketPumpAbort;
 
     async fn handle(
         &mut self,
@@ -839,10 +1089,12 @@ impl Actor for DataplaneActor {
         // arrive via `PeerState`; this is the other half of `disco_advertisement`.
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
 
-        let task_dataplane = dataplane.clone();
+        let direct_bridge = env.direct_bridge.clone();
+        direct_bridge.register_dataplane(&dataplane);
+        let run_fut = dataplane.clone().run_arc();
 
         let task = tokio::task::spawn(async move {
-            task_dataplane.run().await;
+            let _ = run_fut.await;
         });
 
         let active_node_key_rx = node_key_rx.clone();
@@ -879,6 +1131,7 @@ impl Actor for DataplaneActor {
             last_self_node: None,
             datapath_activity,
             peer_activity,
+            direct_bridge,
             // Our disco key is generated once per run and never rotates (unlike the node key), so
             // it is snapshotted here rather than re-read per advertisement. Go reads it per call
             // (`Conn.DiscoPublicKey()`) because its disco key *can* be regenerated on rebind.
@@ -1798,5 +2051,78 @@ mod tests {
         tokio::time::advance(std::time::Duration::from_millis(1100)).await;
         activity.note_peers(&[p1]);
         assert_eq!(activity.next().await, vec![p1]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_bridge_weak_refs_drop_immediately_and_abort_halts_inline_pipeline() {
+        use crate::actor::Spawn as _;
+        use crate::env::ForwarderConfig;
+
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let env = Env::new(
+            ts_keys::NodeState::generate(),
+            shutdown_rx,
+            ForwarderConfig::from_control_config(&ts_control::Config::default()),
+        );
+        let dp_actor = DataplaneActor::spawn(env.clone());
+        assert!(dp_actor.wait_for_startup_with_result(|r| r.is_ok()).await);
+
+        let (ov_id, ov_up, _ov_down) = dp_actor.ask(NewOverlayTransport).await.unwrap();
+        let (ur_id, _ur_from, ur_to) = dp_actor.ask(NewUnderlayTransport).await.unwrap();
+        assert_eq!(ov_up.overlay_id(), Some(ov_id));
+        assert!(ov_up.direct_bridge().is_some());
+        assert!(ur_to.direct_bridge().is_some());
+
+        // Register a live MagicSock via Weak reference on `env.direct_bridge` and confirm dropping
+        // the strong `Arc<MagicSock>` immediately makes `upgrade_underlay` return `None`.
+        let sock = Arc::new(
+            ts_magicsock::MagicSock::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                env.keys.disco_keys.private.clone(),
+                env.keys.node_keys.public,
+            )
+            .await
+            .expect("bind loopback magicsock"),
+        );
+        let peer_db = Arc::new(std::sync::RwLock::new(None));
+        let peer_db_gen = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        env.direct_bridge.register_underlay(
+            ur_id,
+            &sock,
+            peer_db,
+            peer_db_gen,
+            env.peer_activity.clone(),
+        );
+        assert!(env.direct_bridge.upgrade_underlay().is_some());
+        drop(sock);
+        assert!(
+            env.direct_bridge.upgrade_underlay().is_none(),
+            "DirectDatapathBridge must hold only Weak<MagicSock> and never extend socket lifetime"
+        );
+
+        // Aborting `PacketPumpAbortHandle` (`SecurityGuard`) must immediately halt inline
+        // `process_outbound_inline` / `process_inbound_inline` on the registered `DataPlane`.
+        let pump_abort = dp_actor.ask(PacketPumpAbortHandle).await.unwrap();
+        let dp = env.direct_bridge.dataplane().expect("registered dataplane").clone();
+        assert!(!dp.is_halted());
+        pump_abort.abort();
+        for _ in 0..50 {
+            if dp.is_halted() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            dp.is_halted(),
+            "aborting PacketPumpAbortHandle must trip DataPlane::is_halted() fail-closed"
+        );
+        let mut scratch = ts_dataplane::async_tokio::TxInlineScratch::default();
+        let mut snap_cache = ts_dataplane::async_tokio::SnapCache::default();
+        assert!(
+            dp.process_outbound_inline(&mut scratch, &mut snap_cache, Vec::new(), Some(ur_id))
+                .await
+                .is_err()
+        );
+        dp_actor.kill();
     }
 }

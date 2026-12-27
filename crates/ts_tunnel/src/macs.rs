@@ -260,6 +260,7 @@ impl CookieGenerator {
 }
 
 /// Verifies MACs on inbound packets.
+#[derive(Clone, Copy)]
 pub struct MACReceiver {
     mac1_key: [u8; 32],
 }
