@@ -604,6 +604,13 @@ pub fn acquire_packet_vec(capacity: usize) -> Vec<PacketMut> {
     Vec::with_capacity(capacity)
 }
 
+/// Overwrite `buf` with zeroes using `zeroize::Zeroize` (SIMD-accelerated volatile stores +
+/// compiler fence, immune to dead-store elimination).
+#[inline]
+pub fn zeroize_slice(buf: &mut [u8]) {
+    buf.zeroize();
+}
+
 /// Zeroize a single [`PacketMut`]'s active slice and return it to the recycle pool.
 ///
 /// Use whenever `pkt` may contain unencrypted outbound or decrypted inbound plaintext.
