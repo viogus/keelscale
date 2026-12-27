@@ -11114,9 +11114,38 @@ async fn multiqueue_concurrent_pinned_port_binds_never_share_reuseport_group_and
 
     // Grab a free port, release it, then race 8 concurrent multi-queue binds on that exact port:
     // at most ONE instance may succeed (zero TOCTOU sharing of an SO_REUSEPORT group).
+    assert_ne!(
+        super::bind::linux_port_lock_name(0, 41641),
+        super::bind::linux_port_lock_name(1000, 41641),
+        "abstract AF_UNIX port lock names must be euid-scoped to prevent cross-UID squatting DoS"
+    );
     let probe = UdpSocket::bind(localhost()).await.unwrap();
     let target = probe.local_addr().unwrap();
     drop(probe);
+
+    // Pre-bind both legacy unscoped and foreign-UID abstract AF_UNIX names on Linux to verify a
+    // different-UID local process can NEVER block `MagicSock` from binding its pinned port.
+    #[cfg(target_os = "linux")]
+    let _foreign_squatters = {
+        use std::os::{
+            linux::net::SocketAddrExt as _,
+            unix::net::{SocketAddr as UnixSocketAddr, UnixDatagram},
+        };
+        // SAFETY: `geteuid(2)` takes no arguments, is thread-safe, and always succeeds.
+        let my_euid = unsafe { libc::geteuid() };
+        let other_euid = my_euid.wrapping_add(1000);
+        let legacy_addr =
+            UnixSocketAddr::from_abstract_name(format!("keelscale-udp-port:{}", target.port()).as_bytes())
+                .unwrap();
+        let foreign_addr = UnixSocketAddr::from_abstract_name(
+            super::bind::linux_port_lock_name(other_euid, target.port()).as_bytes(),
+        )
+        .unwrap();
+        (
+            UnixDatagram::bind_addr(&legacy_addr).unwrap(),
+            UnixDatagram::bind_addr(&foreign_addr).unwrap(),
+        )
+    };
 
     let barrier = Arc::new(tokio::sync::Barrier::new(8));
     let mut tasks = tokio::task::JoinSet::new();
@@ -11140,9 +11169,9 @@ async fn multiqueue_concurrent_pinned_port_binds_never_share_reuseport_group_and
             winners.push(sock);
         }
     }
-    assert!(
-        winners.len() <= 1,
-        "concurrent pinned-port binds must never allow >1 MagicSock to share {target} (got {} winners)",
-        winners.len()
+    assert_eq!(
+        winners.len(),
+        1,
+        "foreign-UID squatters must not DoS pinned bind and same-UID concurrent binds must elect exactly 1 winner on {target}"
     );
 }

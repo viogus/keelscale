@@ -3941,7 +3941,51 @@ fn multiqueue_plaintext_lane_try_send_zeroizes_on_full_and_closed() {
 #[tokio::test]
 async fn multiqueue_aborted_lane_worker_guard_zeroizes_queued_plaintext_and_dns_tcp_recovers() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use crate::tun_actor::intercept::{LaneWorkerGuard, SharedDnsTcpService};
+    use crate::tun_actor::intercept::{LaneWorkerGuard, SharedDnsTcpService, ZeroizingIter};
+
+    // 0. Dropping an UNPOLLED `async fn` wrapping `ZeroizingIter::new(bufs.drain(..))` (e.g. when
+    //    `biased; _ = shutdown.changed()` fires first in `down_queue_worker`) must still recycle
+    //    and zeroize every drained plaintext buffer via `ZeroizingIter::drop`.
+    async fn never_polled_consumer<I: Iterator<Item = ts_packet::PacketMut>>(iter: I) {
+        core::future::pending::<()>().await;
+        for p in iter {
+            drop(p);
+        }
+    }
+    let mut unpolled_vec = Vec::new();
+    ts_packet::pool::acquire_batch_with_space(&mut unpolled_vec, 2, 32, 64, 32);
+    unpolled_vec[0].as_mut().fill(0xCC);
+    unpolled_vec[1].as_mut().fill(0xDD);
+    let u0_base = unpolled_vec[0].as_ref().as_ptr() as usize - 32;
+    let u1_base = unpolled_vec[1].as_ref().as_ptr() as usize - 32;
+    {
+        let (sd_tx, mut sd_rx) = tokio::sync::watch::channel(false);
+        sd_tx.send_replace(true);
+        let z_drain = ZeroizingIter::new(unpolled_vec.drain(..));
+        tokio::select! {
+            biased;
+            _ = sd_rx.changed() => {}
+            () = never_polled_consumer(z_drain) => unreachable!(),
+        }
+    }
+    let mut raw_unpolled = Vec::new();
+    ts_packet::pool::acquire_raw_batch(&mut raw_unpolled, 64, 1664);
+    let mut unpolled_matches = 0usize;
+    for buf in &raw_unpolled {
+        let base = buf.as_ptr() as usize;
+        if base == u0_base || base == u1_base {
+            unpolled_matches += 1;
+        }
+    }
+    assert!(
+        unpolled_matches >= 1,
+        "unpolled async consumer dropped by biased select! must still zeroize & recycle via ZeroizingIter"
+    );
+    ts_packet::pool::recycle_batch(
+        raw_unpolled
+            .into_iter()
+            .map(ts_packet::PacketMut::from_bytes_mut),
+    );
 
     // 1. Aborting a task holding `LaneWorkerGuard` at an `.await` point must drain and zeroize
     //    both `pending` and queued `lane_rx` plaintext batches in `Drop` and return their

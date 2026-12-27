@@ -577,18 +577,27 @@ impl Receiver {
                 #[cfg(unix)]
                 {
                     use std::os::fd::AsRawFd as _;
-                    // SAFETY: `socket` owns a live open fd; a 0-length `MSG_PEEK | MSG_DONTWAIT`
-                    // reads no user memory and returns `EAGAIN` immediately when empty.
-                    let rc = unsafe {
-                        libc::recv(
-                            socket.as_raw_fd(),
-                            core::ptr::null_mut(),
-                            0,
-                            libc::MSG_PEEK | libc::MSG_DONTWAIT,
-                        )
-                    };
-                    if rc < 0 {
-                        return Err(io::Error::last_os_error());
+                    let mut dummy = 0u8;
+                    loop {
+                        // SAFETY: `socket` owns a live open fd and `dummy` is a valid 1-byte stack
+                        // location; a 0-length `MSG_PEEK | MSG_DONTWAIT` consumes nothing and
+                        // returns `EAGAIN` immediately when empty.
+                        let rc = unsafe {
+                            libc::recv(
+                                socket.as_raw_fd(),
+                                (&raw mut dummy).cast(),
+                                0,
+                                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                            )
+                        };
+                        if rc >= 0 {
+                            break;
+                        }
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err);
                     }
                 }
                 let batch_cap = if self.gro {

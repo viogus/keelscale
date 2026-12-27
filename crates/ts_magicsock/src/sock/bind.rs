@@ -520,6 +520,11 @@ impl Drop for PortLockGuard {
     fn drop(&mut self) {}
 }
 
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(super) fn linux_port_lock_name(euid: u32, port: u16) -> String {
+    format!("keelscale-udp-port:{euid}:{port}")
+}
+
 #[cfg(target_os = "linux")]
 fn acquire_linux_port_lock(port: u16) -> std::io::Result<Option<PortLockGuard>> {
     use std::os::{
@@ -530,7 +535,11 @@ fn acquire_linux_port_lock(port: u16) -> std::io::Result<Option<PortLockGuard>> 
     if port == 0 {
         return Ok(None);
     }
-    let name = format!("keelscale-udp-port:{port}");
+    // SAFETY: `geteuid(2)` is thread-safe, takes no arguments, and always succeeds. Scoping the
+    // abstract `AF_UNIX` lock by effective UID mirrors Linux `SO_REUSEPORT`'s `uid_eq` boundary
+    // 1:1 so an unprivileged different-UID local user cannot squat another UID's port lock.
+    let euid = unsafe { libc::geteuid() };
+    let name = linux_port_lock_name(euid, port);
     let addr = UnixSocketAddr::from_abstract_name(name.as_bytes())?;
     match UnixDatagram::bind_addr(&addr) {
         Ok(sock) => Ok(Some(PortLockGuard { _sock: sock })),
@@ -781,9 +790,10 @@ pub(super) async fn bind_underlay_group(
                 Err(err) => return Err(err),
             };
         let bound_addr = primary.local_addr()?;
-        if port_lock.is_none() {
-            // Ephemeral `:0` resolved to `bound_addr.port()`: hold the netns port lock for its
-            // lifetime (retrying `:0` if another instance concurrently locked that port).
+        if addr.port() == 0 && port_lock.is_none() {
+            // Ephemeral `:0` resolved to `bound_addr.port()`: hold the netns+euid port lock for
+            // its lifetime (retrying `:0` up to 3 times on collision, then falling back cleanly
+            // to a single non-`SO_REUSEPORT` socket rather than failing bring-up).
             match acquire_linux_port_lock(bound_addr.port()) {
                 Ok(guard) => {
                     port_lock = guard;
@@ -796,7 +806,17 @@ pub(super) async fn bind_underlay_group(
                     drop(primary);
                     continue;
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    drop(primary);
+                    tracing::warn!(
+                        %addr,
+                        error = %err,
+                        "magicsock: ephemeral port lock contested; falling back to single underlay UDP socket"
+                    );
+                    let (sock, gro) = bind_underlay(addr, false).await?;
+                    tune_socket_buffers_for_queues(&sock, 1);
+                    return Ok((vec![(sock, gro)], None));
+                }
             }
         } else {
             break (primary, bound_addr);

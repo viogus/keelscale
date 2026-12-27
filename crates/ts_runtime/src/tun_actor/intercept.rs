@@ -637,6 +637,40 @@ impl Drop for LaneWorkerGuard {
     }
 }
 
+/// Iterator adapter that zeroizes and recycles every unyielded [`ts_packet::PacketMut`] on `Drop`,
+/// ensuring decrypted plaintext passed into an `async fn` (such as `dev_down.send_queue(...)`) is
+/// wiped even if the returned future is dropped by a `biased` `tokio::select!` before its first poll.
+pub(super) struct ZeroizingIter<I: Iterator<Item = ts_packet::PacketMut>>(I);
+
+impl<I: Iterator<Item = ts_packet::PacketMut>> ZeroizingIter<I> {
+    #[inline]
+    pub(super) fn new(iter: I) -> Self {
+        Self(iter)
+    }
+}
+
+impl<I: Iterator<Item = ts_packet::PacketMut>> Iterator for ZeroizingIter<I> {
+    type Item = ts_packet::PacketMut;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<I: Iterator<Item = ts_packet::PacketMut>> Drop for ZeroizingIter<I> {
+    fn drop(&mut self) {
+        for pkt in self.0.by_ref() {
+            ts_packet::pool::zeroize_and_recycle_packet(pkt);
+        }
+    }
+}
+
 /// RAII wrapper around a plaintext `Vec<PacketMut>` ensuring every remaining packet is zeroized
 /// and returned to `ts_packet::pool` on early return, task cancellation, or panic.
 struct PlaintextVecGuard(Vec<ts_packet::PacketMut>);
@@ -1491,13 +1525,18 @@ pub(super) async fn down_queue_worker(
             }
         }
 
+        if *shutdown.borrow() || bridge_dataplane_halted(direct_bridge.as_ref(), &mut cached_dp) {
+            ts_packet::pool::zeroize_and_recycle_packet_vec(bufs);
+            break;
+        }
+        let z_drain = ZeroizingIter::new(bufs.drain(..));
         let send_res = tokio::select! {
             biased;
             _ = shutdown.changed() => {
-                ts_packet::pool::zeroize_and_recycle_packet_vec(bufs);
+                ts_packet::pool::recycle_packet_vec(bufs);
                 break;
             }
-            res = dev_down.send_queue(queue_idx, bufs.drain(..)) => res,
+            res = dev_down.send_queue(queue_idx, z_drain) => res,
         };
         ts_packet::pool::recycle_packet_vec(bufs);
         if let Err(e) = send_res {

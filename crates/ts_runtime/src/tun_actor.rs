@@ -1425,6 +1425,8 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             std::sync::Arc<std::sync::Mutex<PeerApiOutboundTable>>,
         > = None;
 
+        let n_tun_queues = device.queue_count();
+        self.env.direct_bridge.configure_for_tun_queues(n_tun_queues);
         let idle_trim_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let idle_trim_notify = Arc::new(tokio::sync::Notify::new());
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1437,8 +1439,6 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             );
         }
 
-        let n_tun_queues = device.queue_count();
-        self.env.direct_bridge.configure_for_tun_queues(n_tun_queues);
         if n_tun_queues <= 1 {
             self._joinset.spawn(up_pump(
                 dev_up,

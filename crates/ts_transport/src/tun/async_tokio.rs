@@ -230,9 +230,21 @@ enum GroSlotBuf {
 type WarmHeads = Vec<(BytesMut, Instant)>;
 
 #[cfg(target_os = "linux")]
+#[inline]
+fn volatile_zeroize_slice(buf: &mut [u8]) {
+    for byte in buf {
+        // SAFETY: `byte` is a valid mutable reference to an initialized `u8` in `buf`.
+        unsafe {
+            core::ptr::write_volatile(byte, 0);
+        }
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(target_os = "linux")]
 fn zeroize_warm_heads(mut heads: WarmHeads) {
     for (mut buf, _) in heads.drain(..) {
-        buf.as_mut().fill(0);
+        volatile_zeroize_slice(buf.as_mut());
     }
 }
 
@@ -423,15 +435,13 @@ impl Drop for TxStagingGuard<'_> {
         for slot in self.tx.staging.drain(..) {
             match slot.into_buf() {
                 GroSlotBuf::Coalesced(mut buf) => {
+                    volatile_zeroize_slice(buf.as_mut());
                     if completed
                         && self.tx.warm_heads.len() < max_warm_heads
                         && buf.capacity() >= GRO_BUF_CAP
                     {
-                        buf.as_mut().fill(0);
                         buf.clear();
                         self.tx.warm_heads.push((buf, ts));
-                    } else {
-                        buf.as_mut().fill(0);
                     }
                 }
                 GroSlotBuf::Packet(pkt) => {
@@ -667,6 +677,7 @@ impl AsyncTunTransport {
                             if age >= WARM_GRO_IDLE_TRIM {
                                 rx.raw_slots.clear();
                                 rx.raw_slots.shrink_to_fit();
+                                volatile_zeroize_slice(&mut rx.orig_buf);
                                 rx.orig_buf = Vec::new();
                             } else {
                                 next_due = min_opt(
