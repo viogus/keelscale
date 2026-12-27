@@ -697,10 +697,20 @@ async fn flush_outbound_batch(
                 inline_tx.scratch.reclaim_direct_peers(peer_batches);
                 return false;
             }
+            let mut halted_mid_send = false;
             if let Some(u) = inline_tx.underlay.as_mut()
                 && let Some(sock) = u.sock.upgrade()
             {
-                for (peer_id, pkts) in peer_batches.drain(..) {
+                let mut iter = peer_batches.drain(..);
+                while let Some((peer_id, pkts)) = iter.next() {
+                    if dp.is_halted() {
+                        ts_packet::pool::recycle_packet_vec(pkts);
+                        for (_, rem) in iter {
+                            ts_packet::pool::recycle_packet_vec(rem);
+                        }
+                        halted_mid_send = true;
+                        break;
+                    }
                     send_one_direct_peer(&sock, u, shutdown, peer_id, pkts).await;
                 }
             } else {
@@ -709,6 +719,9 @@ async fn flush_outbound_batch(
                 }
             }
             inline_tx.scratch.reclaim_direct_peers(peer_batches);
+            if halted_mid_send {
+                return false;
+            }
         }
     }
     arm_idle_trim(idle_trim_armed, idle_trim_notify);

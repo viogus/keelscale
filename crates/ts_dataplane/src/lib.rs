@@ -1907,6 +1907,12 @@ pub struct DataPlane {
     /// Last observed `self.wireguard.scheduler_tag()`, skipping `endpoint.scheduler`
     /// mutex acquisition when neither the `Endpoint` instance nor any WireGuard timer changed.
     wg_sched_tag: Option<(u64, u64)>,
+    /// Monotonic generation bumped whenever `self.events` (`wg_next` or `events.dispatch`) mutates
+    /// so `async_tokio::DataPlane::update_next_event_locked` never skips updating
+    /// `cached_next_event_ns` after internal `sync_wg_next_event()` calls.
+    pub(crate) timer_cache_gen: u64,
+    /// Last `(wireguard.scheduler_tag(), timer_cache_gen)` recorded into `cached_next_event_ns`.
+    pub(crate) async_cached_timer_tags: Option<((u64, u64), u64)>,
 
     /// Optional debug packet-capture hook (Go `tstun.Wrapper` capture hook). `None` (the default)
     /// means no capture and zero datapath overhead. Installed/cleared at runtime by the dataplane
@@ -1987,6 +1993,8 @@ impl DataPlane {
             wg_next: None,
             wg_next_range: None,
             wg_sched_tag: None,
+            timer_cache_gen: 0,
+            async_cached_timer_tags: None,
             capture: None,
             flows: flowtrack::FlowCache::default(),
             disco_advertisement: None,
@@ -2015,6 +2023,7 @@ impl DataPlane {
         let changed = self.wireguard.set_node_key(my_key);
         if changed {
             self.wg_sched_tag = None;
+            self.timer_cache_gen = self.timer_cache_gen.wrapping_add(1);
             self.sync_wg_next_event();
         }
         changed
@@ -2214,9 +2223,11 @@ impl DataPlane {
                 prev.cancel();
             }
             self.wg_next_range = Some(next);
+            self.timer_cache_gen = self.timer_cache_gen.wrapping_add(1);
         } else if let Some(prev) = self.wg_next.take() {
             prev.cancel();
             self.wg_next_range = None;
+            self.timer_cache_gen = self.timer_cache_gen.wrapping_add(1);
         } else {
             self.wg_next_range = None;
         }
@@ -2597,6 +2608,7 @@ impl DataPlane {
         let mut to_peers = HashMap::new();
         let now = Instant::now();
         for event in self.events.dispatch(now) {
+            self.timer_cache_gen = self.timer_cache_gen.wrapping_add(1);
             match event {
                 Subsystem::Wireguard => {
                     self.wg_next = None;
@@ -2847,13 +2859,27 @@ pub(crate) struct DataplaneSnap {
     pub(crate) mac_receiver: ts_tunnel::MACReceiver,
 }
 
+pub(crate) type PendingOutboundFlow = (
+    ts_packetfilter::IpProto,
+    std::net::SocketAddr,
+    std::net::SocketAddr,
+    bool,
+);
+
 pub(crate) struct DeferredInboundTsmp {
+    pub(crate) shields_up: bool,
+    pub(crate) peerapi_port: Option<u16>,
     pub(crate) rejects_to_send: Vec<(PeerId, PacketMut)>,
-    pub(crate) priority_to_send: Vec<(ts_tunnel::PeerId, Vec<u8>)>,
+    pub(crate) sessions_established: Vec<ts_tunnel::PeerId>,
 }
 
 impl DataplaneSnap {
-    pub(crate) fn filter_and_track_outbound(&self, packets: &mut Vec<PacketMut>) {
+    pub(crate) fn filter_outbound_src(
+        &self,
+        packets: &mut Vec<PacketMut>,
+        pending_flows: &mut Vec<PendingOutboundFlow>,
+    ) {
+        pending_flows.clear();
         if let Some(hook) = &self.capture {
             for p in packets.iter() {
                 hook(CapturePath::FromLocal, p.as_ref());
@@ -2896,29 +2922,41 @@ impl DataplaneSnap {
             }
         }
         if write < packets.len() {
+            for pkt in &mut packets[write..] {
+                pkt.as_mut().fill(0);
+                pkt.truncate(0);
+            }
             ts_packet::pool::recycle_batch(packets.drain(write..));
         }
 
-        let mut flow_guard: Option<(Instant, flowtrack::FlowGenGuard<'_>)> = None;
         for p in packets.iter() {
             if let Some((proto, src, dst)) = outbound_udp_or_sctp_flow(p.as_ref()) {
-                if flow_guard.is_none() {
-                    match self.flows.lock_for_gen(self.filter_gen) {
-                        Some(g) => flow_guard = Some((Instant::now(), g)),
-                        None => break,
-                    }
-                }
-                if let Some((ts, ref mut g)) = flow_guard {
-                    let is_self_origin = if !self.local_flow_self_addrs.is_empty() {
-                        self.local_flow_self_addrs.contains(&src.ip())
-                    } else {
-                        self.disco_advertisement
-                            .as_ref()
-                            .is_some_and(|adv| adv.self_addrs.contains(&src.ip()))
-                    };
-                    g.record_outbound_classified_at(proto, src, dst, is_self_origin, ts);
-                }
+                let is_self_origin = if !self.local_flow_self_addrs.is_empty() {
+                    self.local_flow_self_addrs.contains(&src.ip())
+                } else {
+                    self.disco_advertisement
+                        .as_ref()
+                        .is_some_and(|adv| adv.self_addrs.contains(&src.ip()))
+                };
+                pending_flows.push((proto, src, dst, is_self_origin));
             }
+        }
+    }
+
+    pub(crate) fn commit_outbound_flows(&self, pending_flows: &mut Vec<PendingOutboundFlow>) {
+        if pending_flows.is_empty() {
+            return;
+        }
+        // Sample `Instant::now()` outside `FlowCache`'s internal mutex (`[RevA-M-New-3]`).
+        let ts = Instant::now();
+        if let Some(mut g) = self.flows.lock_for_gen(self.filter_gen) {
+            for &(proto, src, dst, is_self_origin) in pending_flows.iter() {
+                g.record_outbound_classified_at(proto, src, dst, is_self_origin, ts);
+            }
+        }
+        pending_flows.clear();
+        if pending_flows.capacity() > 256 {
+            *pending_flows = Vec::new();
         }
     }
 
@@ -3040,24 +3078,22 @@ impl DataplaneSnap {
                 .collect();
         }
 
-        let mut priority_to_send = Vec::new();
-        if !sessions_established.is_empty()
+        let want_disco_advert = !sessions_established.is_empty()
             && !self.packet_filter.is_lockdown()
-            && let Some(ref advert) = self.disco_advertisement
-        {
-            for peer in sessions_established {
-                if let Some(msg) = advert.advertisement_for(PeerId(peer.0)) {
-                    priority_to_send.push((peer, msg));
-                }
-            }
-        }
+            && self.disco_advertisement.is_some();
 
-        let deferred = if harvest.rejects_to_send.is_empty() && priority_to_send.is_empty() {
+        let deferred = if harvest.rejects_to_send.is_empty() && !want_disco_advert {
             None
         } else {
             Some(DeferredInboundTsmp {
+                shields_up: self.packet_filter.shields_up(),
+                peerapi_port: self.peerapi_port,
                 rejects_to_send: std::mem::take(&mut harvest.rejects_to_send),
-                priority_to_send,
+                sessions_established: if want_disco_advert {
+                    sessions_established
+                } else {
+                    Vec::new()
+                },
             })
         };
 
@@ -3135,24 +3171,41 @@ impl DataPlane {
         to_peers: &mut HashMap<ts_tunnel::PeerId, Vec<PacketMut>>,
     ) {
         if self.packet_filter.is_lockdown() {
+            for (_, pkt) in deferred.rejects_to_send {
+                ts_packet::pool::recycle_packet(pkt);
+            }
             return;
         }
         if !deferred.rejects_to_send.is_empty() {
-            let mut by_peer: HashMap<ts_tunnel::PeerId, Vec<PacketMut>> = HashMap::new();
-            for (peer, packet) in deferred.rejects_to_send {
-                by_peer
-                    .entry(ts_tunnel::PeerId(peer.0))
-                    .or_default()
-                    .push(packet);
-            }
-            let ts_tunnel::SendResult { to_peers: sealed } = self.wireguard.send(by_peer);
-            for (peer, packets) in sealed {
-                to_peers.entry(peer).or_default().extend(packets);
+            if !self.disable_tsmp_rejected
+                && self.packet_filter.shields_up() == deferred.shields_up
+                && self.peerapi_port == deferred.peerapi_port
+            {
+                let mut by_peer: HashMap<ts_tunnel::PeerId, Vec<PacketMut>> = HashMap::new();
+                for (peer, packet) in deferred.rejects_to_send {
+                    by_peer
+                        .entry(ts_tunnel::PeerId(peer.0))
+                        .or_default()
+                        .push(packet);
+                }
+                let ts_tunnel::SendResult { to_peers: sealed } = self.wireguard.send(by_peer);
+                for (peer, packets) in sealed {
+                    to_peers.entry(peer).or_default().extend(packets);
+                }
+            } else {
+                for (_, pkt) in deferred.rejects_to_send {
+                    ts_packet::pool::recycle_packet(pkt);
+                }
             }
         }
-        if !deferred.priority_to_send.is_empty() {
+        if !deferred.sessions_established.is_empty()
+            && let Some(advert) = self.disco_advertisement.clone()
+        {
             let mut priority: HashMap<ts_tunnel::PeerId, Vec<PacketMut>> = HashMap::new();
-            for (peer, msg) in deferred.priority_to_send {
+            for peer in deferred.sessions_established {
+                let Some(msg) = advert.advertisement_for(PeerId(peer.0)) else {
+                    continue;
+                };
                 tracing::debug!(peer_id = ?peer, "advertising our disco key over TSMP");
                 for (peer, packets) in self.wireguard.send_priority_message(peer, &msg).to_peers {
                     priority.entry(peer).or_default().extend(packets);

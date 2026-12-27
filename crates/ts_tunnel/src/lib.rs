@@ -21,8 +21,8 @@ pub use crate::{
     config::{PeerConfig, PeerId, Psk},
     endpoint::{
         Endpoint, Event, EventResult, FastRecvResult, InboundFrameKind,
-        MAX_PRIORITY_MESSAGE_CONTENT_SIZE, PreparedBatchJob, PreparedRecvSingle,
-        PreparedSendSingle, RecvResult, SendResult, prefilter_inbound_packet,
+        MAX_PRIORITY_MESSAGE_CONTENT_SIZE, PreparedBatchJob, PreparedRecvBucket,
+        PreparedRecvSingle, PreparedSendSingle, RecvResult, SendResult, prefilter_inbound_packet,
     },
     macs::MACReceiver,
     session::{ReceiveSession, TransmitSession},

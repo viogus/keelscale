@@ -257,6 +257,30 @@ pub(crate) fn compact_sealed(packets: &mut [PacketMut]) -> usize {
     write
 }
 
+/// Zeroize all packet slices in `packets` before returning them and their container `Vec` to
+/// [`ts_packet::pool`]. Must be used whenever `packets` may contain unencrypted or decrypted plaintext.
+#[inline]
+pub(crate) fn zeroize_and_recycle_vec(mut packets: Vec<PacketMut>) {
+    for pkt in &mut packets {
+        pkt.as_mut().zeroize();
+        pkt.truncate(0);
+    }
+    ts_packet::pool::recycle_packet_vec(packets);
+}
+
+/// Zeroize and recycle trailing packets `packets[from..]` in place before returning buffers to
+/// [`ts_packet::pool`].
+#[inline]
+pub(crate) fn zeroize_and_recycle_tail(packets: &mut Vec<PacketMut>, from: usize) {
+    if from < packets.len() {
+        for pkt in &mut packets[from..] {
+            pkt.as_mut().zeroize();
+            pkt.truncate(0);
+        }
+        ts_packet::pool::recycle_batch(packets.drain(from..));
+    }
+}
+
 /// Established session that can only send.
 pub struct TransmitSession {
     cipher: TransportCipher,
@@ -299,11 +323,7 @@ impl TransmitSession {
         packets: &mut Vec<PacketMut>,
     ) {
         if self.is_revoked() {
-            for p in packets.iter_mut() {
-                p.as_mut().zeroize();
-                p.truncate(0);
-            }
-            ts_packet::pool::recycle_batch(packets.drain(..));
+            zeroize_and_recycle_tail(packets, 0);
             return;
         }
         let clamped = count.min(packets.len());
@@ -317,11 +337,7 @@ impl TransmitSession {
         let sealed = self.seal_reserved_slice(start_nonce, &mut packets[..clamped]);
         packets.truncate(sealed);
         if self.is_revoked() {
-            for p in packets.iter_mut() {
-                p.as_mut().zeroize();
-                p.truncate(0);
-            }
-            ts_packet::pool::recycle_batch(packets.drain(..));
+            zeroize_and_recycle_tail(packets, 0);
         }
     }
 
@@ -677,19 +693,9 @@ impl ReceiveSession {
             }
         }
 
-        if write < packets.len() {
-            for pkt in &mut packets[write..] {
-                pkt.as_mut().zeroize();
-                pkt.truncate(0);
-            }
-            ts_packet::pool::recycle_batch(packets.drain(write..));
-        }
+        zeroize_and_recycle_tail(&mut packets, write);
         if self.is_revoked() {
-            for pkt in &mut packets {
-                pkt.as_mut().zeroize();
-                pkt.truncate(0);
-            }
-            ts_packet::pool::recycle_packet_vec(packets);
+            zeroize_and_recycle_vec(packets);
             return Vec::new();
         }
         packets
@@ -726,9 +732,7 @@ impl ReceiveSession {
                 write += 1;
             }
         }
-        if write < packets.len() {
-            ts_packet::pool::recycle_batch(packets.drain(write..));
-        }
+        zeroize_and_recycle_tail(&mut packets, write);
         packets
     }
 
@@ -854,9 +858,7 @@ impl ReceiveSession {
             }
         }
         drop(state);
-        if write < packets.len() {
-            ts_packet::pool::recycle_batch(packets.drain(write..));
-        }
+        zeroize_and_recycle_tail(packets, write);
     }
 
     fn decrypt_parallel_with_state(
@@ -928,9 +930,7 @@ impl ReceiveSession {
         if scratch.capacity() <= MAX_RETAINED_SCRATCH_STATES {
             win_state.scratch_states = scratch;
         }
-        if write < packets.len() {
-            ts_packet::pool::recycle_batch(packets.drain(write..));
-        }
+        zeroize_and_recycle_tail(&mut packets, write);
         packets
     }
 
@@ -1628,5 +1628,82 @@ mod tests {
             assert_eq!(out_huge.len(), 540);
             assert_eq!(recv.inner.get_mut().unwrap().scratch_states.capacity(), 0);
         }
+    }
+
+    #[test]
+    fn duplicate_and_revoked_plaintext_zeroized_before_pool_recycle() {
+        let marker = b"SECRET_KEY_MATERIAL_DO_NOT_LEAK!";
+        let key: [u8; 32] = [0x5Au8; 32];
+        let id = SessionId::from(91);
+        let now = Instant::now();
+        let send = TransmitSession::new(key.into(), id, now);
+        let mut recv = ReceiveSession::new(key.into(), id, now);
+
+        // Allocate standard-pool packets (`0..(32 + 512)` initialized) and fill with secret marker.
+        let mut src_batch = Vec::new();
+        ts_packet::pool::acquire_batch_with_space(&mut src_batch, 16, 32, 512, 32);
+        for pkt in &mut src_batch {
+            for chunk in pkt.as_mut().chunks_exact_mut(marker.len()) {
+                chunk.copy_from_slice(marker);
+            }
+        }
+        assert_eq!(send.encrypt_slice(&mut src_batch), 16);
+
+        // Create an intra-batch duplicate copy inside another pooled buffer (`0..592` initialized)
+        // so Phase B decrypts the duplicate into plaintext and Phase C rejects & recycles it!
+        let mut dup_holder = Vec::new();
+        ts_packet::pool::acquire_batch_with_space(
+            &mut dup_holder,
+            1,
+            32,
+            src_batch[0].len(),
+            32,
+        );
+        let mut dup_pkt = dup_holder.pop().unwrap();
+        let dup_base_addr = dup_pkt.as_ref().as_ptr() as usize - 32;
+        let dup_init_end = 32 + src_batch[0].len();
+        dup_pkt.as_mut().copy_from_slice(src_batch[0].as_ref());
+        src_batch.push(dup_pkt);
+
+        let accepted = recv.decrypt(src_batch);
+        assert_eq!(accepted.len(), 16);
+
+        // Also test `zeroize_and_recycle_vec` directly on the 16 decrypted plaintexts (mirroring
+        // `commit_recv_single_session` revocation drop).
+        let revoked_base_addr = accepted[0].as_ref().as_ptr() as usize - 32;
+        let revoked_init_end = 32 + accepted[0].len();
+        zeroize_and_recycle_vec(accepted);
+
+        let mut raw_popped = Vec::new();
+        ts_packet::pool::acquire_raw_batch(
+            &mut raw_popped,
+            ts_packet::pool::MAX_POOLED_BUFFERS,
+            ts_packet::pool::DEFAULT_BUF_CAP,
+        );
+        let mut checked = 0usize;
+        for b in &raw_popped {
+            let addr = b.as_ptr() as usize;
+            if addr == dup_base_addr {
+                // SAFETY: `acquire_batch_with_space` initialized `0..dup_init_end` via `BytesMut::resize`
+                // on this exact backing allocation (`b.capacity() >= dup_init_end`).
+                let bytes = unsafe { core::slice::from_raw_parts(b.as_ptr(), dup_init_end) };
+                assert!(
+                    !bytes.windows(marker.len()).any(|w| w == marker),
+                    "duplicate decrypted packet must be zeroized before recycling to pool"
+                );
+                checked += 1;
+            }
+            if addr == revoked_base_addr {
+                // SAFETY: `acquire_batch_with_space` + `seal_one` initialized `0..revoked_init_end`
+                // on this exact backing allocation (`b.capacity() >= revoked_init_end`).
+                let bytes = unsafe { core::slice::from_raw_parts(b.as_ptr(), revoked_init_end) };
+                assert!(
+                    !bytes.windows(marker.len()).any(|w| w == marker),
+                    "revoked decrypted packet must be zeroized before recycling to pool"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 2, "both recycled pooled buffers must be inspected");
     }
 }

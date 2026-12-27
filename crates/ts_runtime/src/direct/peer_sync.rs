@@ -178,6 +178,14 @@ async fn handoff_received_inline(
         };
         let chunk = remaining;
 
+        if dp.is_halted() {
+            ts_packet::pool::recycle_packet_vec(chunk);
+            if let Some(tail) = more {
+                ts_packet::pool::recycle_packet_vec(tail);
+            }
+            return false;
+        }
+
         // CRITICAL: inspect encrypted WireGuard frame header BEFORE in-place AEAD decryption!
         to_dataplane.note_activity(peer_id, &chunk);
 

@@ -188,6 +188,7 @@ struct LinuxRxOffload {
     orig_buf: Vec<u8>,
     raw_slots: Vec<BytesMut>,
     slot_len: usize,
+    last_used: Instant,
 }
 
 #[cfg(target_os = "linux")]
@@ -200,6 +201,7 @@ impl LinuxRxOffload {
             orig_buf: Vec::new(),
             raw_slots: Vec::new(),
             slot_len,
+            last_used: Instant::now(),
         }
     }
 
@@ -421,16 +423,35 @@ impl AsyncTunTransport {
     pub async fn trim_idle_buffers(&self) -> Option<std::time::Duration> {
         #[cfg(target_os = "linux")]
         {
+            let mut next_rx: Option<Duration> = None;
             if let Some(rx_lock) = &self.rx_offload
                 && let Ok(mut rx) = rx_lock.try_lock()
+                && !rx.raw_slots.is_empty()
             {
-                rx.raw_slots.clear();
-                rx.raw_slots.shrink_to_fit();
+                let now = Instant::now();
+                let age = now.saturating_duration_since(rx.last_used);
+                if age >= WARM_GRO_IDLE_TRIM {
+                    rx.raw_slots.clear();
+                    rx.raw_slots.shrink_to_fit();
+                } else {
+                    next_rx = Some(
+                        WARM_GRO_IDLE_TRIM
+                            .saturating_sub(age)
+                            .max(Duration::from_millis(1)),
+                    );
+                }
             }
-            if let Some(tx_lock) = &self.tx_offload {
-                return tx_lock.lock().await.maybe_trim_idle();
-            }
+            let next_tx = if let Some(tx_lock) = &self.tx_offload {
+                tx_lock.lock().await.maybe_trim_idle()
+            } else {
+                ts_packet::pool::maybe_trim_idle()
+            };
+            return match (next_rx, next_tx) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
         }
+        #[cfg(not(target_os = "linux"))]
         ts_packet::pool::maybe_trim_idle()
     }
 
@@ -488,6 +509,7 @@ impl AsyncTunTransport {
                         break;
                     }
                     Ok(Ok(raw_len)) => {
+                        rx.last_used = Instant::now();
                         let needed =
                             estimate_rx_slots(&rx.orig_buf[..raw_len], MAX_RX_OFFLOAD_SLOTS);
                         rx.prepare_raw_slots(needed);
@@ -495,6 +517,7 @@ impl AsyncTunTransport {
                             orig_buf,
                             raw_slots,
                             slot_len,
+                            ..
                         } = &mut *rx;
                         let max_seg_cap = if needed > INITIAL_STD_OFFLOAD_SLOTS {
                             (*slot_len).max(SMALL_GSO_SLOT_LEN)

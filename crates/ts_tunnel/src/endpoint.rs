@@ -1399,6 +1399,21 @@ pub enum PreparedRecvSingle {
     Completed(FastRecvResult),
 }
 
+/// Validated per-session transport-data batch ready for unlocked [`ReceiveSession::decrypt_shared`].
+pub struct PreparedRecvBucket {
+    pub target_peer_id: PeerId,
+    pub session: Arc<ReceiveSession>,
+    pub tentative: bool,
+    pub packets: Vec<PacketMut>,
+}
+
+/// Maximum `CookieReply` (`type == 3`, 64 bytes) frames processed in a single mixed inbound batch
+/// so forged 64-byte type-3 floods cannot burn 128 XChaCha20-Poly1305 opens under `Endpoint`.
+const MAX_COOKIE_REPLIES_PER_BATCH: usize = 2;
+
+/// Minimum wire length of a WireGuard `TransportData` packet (`16 B` header + `16 B` Poly1305 tag).
+const MIN_TRANSPORT_DATA_WIRE_LEN: usize = 32;
+
 /// Lock-free wire classification of an inbound WireGuard datagram before acquiring [`Endpoint`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InboundFrameKind {
@@ -1416,7 +1431,11 @@ pub enum InboundFrameKind {
 pub fn prefilter_inbound_packet(mac_receiver: &MACReceiver, pkt: &[u8]) -> InboundFrameKind {
     match Message::try_from(pkt) {
         Ok(Message::TransportDataHeader(hdr)) => {
-            InboundFrameKind::TransportData(hdr.receiver_id.into())
+            if pkt.len() < MIN_TRANSPORT_DATA_WIRE_LEN {
+                InboundFrameKind::Drop
+            } else {
+                InboundFrameKind::TransportData(hdr.receiver_id.into())
+            }
         }
         Ok(Message::HandshakeInitiation(init)) => {
             if mac_receiver.verify_macs(init.as_bytes()) {
@@ -1674,7 +1693,7 @@ impl Endpoint {
     ) -> PreparedSendSingle {
         let Some(peer) = self.peers.get_mut(&peer_id) else {
             tracing::warn!(?peer_id, "no peer stored for id");
-            ts_packet::pool::recycle_packet_vec(packets);
+            crate::session::zeroize_and_recycle_vec(packets);
             return PreparedSendSingle::Immediate(Vec::new());
         };
         if let SessionState::Active { send, .. } = &peer.session
@@ -1707,15 +1726,15 @@ impl Endpoint {
         now: Instant,
     ) {
         if session.is_revoked() {
-            ts_packet::pool::recycle_batch(packets.drain(..));
+            crate::session::zeroize_and_recycle_tail(packets, 0);
             return;
         }
         let Some(peer) = self.peers.get_mut(&peer_id) else {
-            ts_packet::pool::recycle_batch(packets.drain(..));
+            crate::session::zeroize_and_recycle_tail(packets, 0);
             return;
         };
         if !peer.session.has_live_send_arc(session, now) {
-            ts_packet::pool::recycle_batch(packets.drain(..));
+            crate::session::zeroize_and_recycle_tail(packets, 0);
             return;
         }
         if !packets.is_empty() {
@@ -1759,7 +1778,7 @@ impl Endpoint {
         for (batch_idx, (peer_id, pkts)) in batches.iter_mut().enumerate() {
             let Some(peer) = self.peers.get_mut(peer_id) else {
                 tracing::warn!(?peer_id, "no peer stored for id");
-                ts_packet::pool::recycle_batch(pkts.drain(..));
+                crate::session::zeroize_and_recycle_tail(pkts, 0);
                 continue;
             };
             match &mut peer.session {
@@ -1844,6 +1863,7 @@ impl Endpoint {
                     let job = &jobs[job_cursor];
                     job_cursor += 1;
                     if job.session.is_revoked() {
+                        crate::session::zeroize_and_recycle_tail(pkts, 0);
                         continue;
                     }
                     let send: &TransmitSession = &job.session;
@@ -1876,6 +1896,7 @@ impl Endpoint {
                     let job = &jobs[job_cursor];
                     job_cursor += 1;
                     if job.session.is_revoked() {
+                        crate::session::zeroize_and_recycle_tail(pkts, 0);
                         continue;
                     }
                     let send: &TransmitSession = &job.session;
@@ -1897,11 +1918,7 @@ impl Endpoint {
             for job in jobs {
                 let pkts = &mut batches[job.batch_idx].1;
                 if job.session.is_revoked() {
-                    for p in pkts.iter_mut() {
-                        p.as_mut().zeroize();
-                        p.truncate(0);
-                    }
-                    ts_packet::pool::recycle_batch(pkts.drain(..));
+                    crate::session::zeroize_and_recycle_tail(pkts, 0);
                     continue;
                 }
                 let sealed = job
@@ -1930,7 +1947,7 @@ impl Endpoint {
         for job in jobs.drain(..) {
             let pkts = &mut batches[job.batch_idx].1;
             if job.session.is_revoked() {
-                ts_packet::pool::recycle_batch(pkts.drain(..));
+                crate::session::zeroize_and_recycle_tail(pkts, 0);
                 continue;
             }
             if parallel_ran && any_err {
@@ -1938,11 +1955,11 @@ impl Endpoint {
                 pkts.truncate(sealed);
             }
             let Some(peer) = self.peers.get_mut(&job.peer_id) else {
-                ts_packet::pool::recycle_batch(pkts.drain(..));
+                crate::session::zeroize_and_recycle_tail(pkts, 0);
                 continue;
             };
             if !peer.session.has_live_send_arc(&job.session, now) {
-                ts_packet::pool::recycle_batch(pkts.drain(..));
+                crate::session::zeroize_and_recycle_tail(pkts, 0);
                 continue;
             }
             if !pkts.is_empty() {
@@ -2024,11 +2041,11 @@ impl Endpoint {
     ) -> FastRecvResult {
         let mut ret = FastRecvResult::default();
         if decrypted.is_empty() || session.is_revoked() {
-            ts_packet::pool::recycle_packet_vec(decrypted);
+            crate::session::zeroize_and_recycle_vec(decrypted);
             return ret;
         }
         let Some(peer) = self.peers.get_mut(&target_peer_id) else {
-            ts_packet::pool::recycle_packet_vec(decrypted);
+            crate::session::zeroize_and_recycle_vec(decrypted);
             return ret;
         };
         if tentative
@@ -2038,11 +2055,189 @@ impl Endpoint {
             return ret;
         }
         if !peer.session.has_live_recv_arc(session, now) {
-            ts_packet::pool::recycle_packet_vec(decrypted);
+            crate::session::zeroize_and_recycle_vec(decrypted);
             return ret;
         }
         peer.finish_authenticated_transport_recv(&mut self.state, decrypted, now, &mut ret);
         ret
+    }
+
+    /// Phase 1 of lock-split mixed/multi-session RX: under a single [`Endpoint`] lock, cap
+    /// `CookieReply` frames, run any `ControlAllowed` frames first (so a mid-batch
+    /// `HandshakeResponse` activates its new session immediately), and validate/group only live
+    /// transport-data sessions into [`PreparedRecvBucket`]s while recycling unknown/expired/forged
+    /// `receiver_id` frames with zero bucket allocations.
+    pub fn prepare_recv_mixed(
+        &mut self,
+        from: Option<PeerId>,
+        authenticated_origin: bool,
+        mut packets: Vec<PacketMut>,
+        kinds: &[InboundFrameKind],
+        now: Instant,
+    ) -> (FastRecvResult, Vec<PreparedRecvBucket>) {
+        const INLINE_DATA_SIDS: usize = 128;
+        let surviving = packets.len().min(kinds.len());
+        let mut control_pkts: Vec<PacketMut> = Vec::new();
+        let mut cookie_replies = 0usize;
+        let mut data_pkts: Vec<PacketMut> = Vec::new();
+        let mut stack_sids = [0u32; INLINE_DATA_SIDS];
+        let mut heap_sids: Vec<u32> = if surviving > INLINE_DATA_SIDS {
+            Vec::with_capacity(surviving)
+        } else {
+            Vec::new()
+        };
+        let mut data_count = 0usize;
+
+        for (pkt, &kind) in packets.drain(..surviving).zip(kinds[..surviving].iter()) {
+            match kind {
+                InboundFrameKind::ControlAllowed => {
+                    let is_cookie = pkt.len() == 64 && pkt.as_ref().starts_with(&[3, 0, 0, 0]);
+                    if is_cookie {
+                        if cookie_replies >= MAX_COOKIE_REPLIES_PER_BATCH {
+                            ts_packet::pool::recycle_packet(pkt);
+                            continue;
+                        }
+                        cookie_replies += 1;
+                    }
+                    if control_pkts.is_empty() {
+                        control_pkts = ts_packet::pool::acquire_packet_vec(4);
+                    }
+                    control_pkts.push(pkt);
+                }
+                InboundFrameKind::TransportData(raw_sid) => {
+                    if data_pkts.is_empty() {
+                        data_pkts = ts_packet::pool::acquire_packet_vec(surviving.min(64));
+                    }
+                    if surviving <= INLINE_DATA_SIDS {
+                        stack_sids[data_count] = raw_sid;
+                    } else {
+                        heap_sids.push(raw_sid);
+                    }
+                    data_pkts.push(pkt);
+                    data_count += 1;
+                }
+                InboundFrameKind::Drop => {
+                    ts_packet::pool::recycle_packet(pkt);
+                }
+            }
+        }
+        if !packets.is_empty() {
+            ts_packet::pool::recycle_batch(packets.drain(..));
+        }
+        ts_packet::pool::recycle_packet_vec(packets);
+
+        let control_res = if !control_pkts.is_empty() {
+            self.recv_from_origin_fast(from, authenticated_origin, control_pkts)
+        } else {
+            FastRecvResult::default()
+        };
+
+        if data_count == 0 {
+            if !data_pkts.is_empty() {
+                ts_packet::pool::recycle_packet_vec(data_pkts);
+            }
+            return (control_res, Vec::new());
+        }
+
+        let sids: &[u32] = if surviving <= INLINE_DATA_SIDS {
+            &stack_sids[..data_count]
+        } else {
+            &heap_sids[..data_count]
+        };
+
+        let mut buckets: Vec<PreparedRecvBucket> = Vec::new();
+        let mut sid_cache: [(u32, Option<usize>); 4] = [(0, None); 4];
+        let mut sid_cache_valid = [false; 4];
+        let mut sid_cache_pos = 0usize;
+
+        for (pkt, &raw_sid) in data_pkts.drain(..).zip(sids.iter()) {
+            let mut cached_res: Option<Option<usize>> = None;
+            for i in 0..4 {
+                if sid_cache_valid[i] && sid_cache[i].0 == raw_sid {
+                    cached_res = Some(sid_cache[i].1);
+                    break;
+                }
+            }
+            let resolved_idx = match cached_res {
+                Some(entry) => entry,
+                None => {
+                    let session_id = SessionId::from(raw_sid);
+                    let idx = if let Some(existing_idx) =
+                        buckets.iter().position(|b| b.session.id() == session_id)
+                    {
+                        Some(existing_idx)
+                    } else if let Some(&target_peer_id) =
+                        self.state.ids.get_by_session_id(&session_id)
+                        && !(authenticated_origin
+                            && from.is_some_and(|origin_id| origin_id != target_peer_id))
+                        && let Some(peer) = self.peers.get_mut(&target_peer_id)
+                    {
+                        if let Some(session) = peer.session.get_recv_arc_at(session_id, now) {
+                            let new_idx = buckets.len();
+                            buckets.push(PreparedRecvBucket {
+                                target_peer_id,
+                                session,
+                                tentative: false,
+                                packets: ts_packet::pool::acquire_packet_vec(8),
+                            });
+                            Some(new_idx)
+                        } else if let Some(session) =
+                            peer.handshake.tentative_recv_arc_at(session_id, now)
+                        {
+                            let new_idx = buckets.len();
+                            buckets.push(PreparedRecvBucket {
+                                target_peer_id,
+                                session,
+                                tentative: true,
+                                packets: ts_packet::pool::acquire_packet_vec(8),
+                            });
+                            Some(new_idx)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    sid_cache[sid_cache_pos] = (raw_sid, idx);
+                    sid_cache_valid[sid_cache_pos] = true;
+                    sid_cache_pos = (sid_cache_pos + 1) & 3;
+                    idx
+                }
+            };
+
+            if let Some(bucket_idx) = resolved_idx {
+                buckets[bucket_idx].packets.push(pkt);
+            } else {
+                ts_packet::pool::recycle_packet(pkt);
+            }
+        }
+        ts_packet::pool::recycle_packet_vec(data_pkts);
+        (control_res, buckets)
+    }
+
+    /// Phase 3 of lock-split mixed/multi-session RX: commit all decrypted transport-data buckets
+    /// under a single [`Endpoint`] lock.
+    pub fn commit_recv_mixed(
+        &mut self,
+        decrypted_buckets: Vec<(PeerId, Arc<ReceiveSession>, bool, Vec<PacketMut>)>,
+        now: Instant,
+    ) -> FastRecvResult {
+        let mut merged = FastRecvResult::default();
+        for (target_peer_id, session, tentative, decrypted) in decrypted_buckets {
+            if decrypted.is_empty() {
+                crate::session::zeroize_and_recycle_vec(decrypted);
+                continue;
+            }
+            let part = self.commit_recv_single_session(
+                target_peer_id,
+                &session,
+                tentative,
+                decrypted,
+                now,
+            );
+            merged.merge(part);
+        }
+        merged
     }
 
     /// Replace this endpoint's static WireGuard keypair in-place (mirroring `wireguard-go`
@@ -2317,7 +2512,7 @@ impl Endpoint {
         for (batch_idx, (peer_id, pkts)) in batches.iter_mut().enumerate() {
             let Some(peer) = self.peers.get_mut(peer_id) else {
                 tracing::warn!(?peer_id, "no peer stored for id");
-                ts_packet::pool::recycle_batch(pkts.drain(..));
+                crate::session::zeroize_and_recycle_tail(pkts, 0);
                 continue;
             };
             tracing::debug!(
