@@ -15,6 +15,7 @@ Usage: keel path [OPTIONS] <TARGET>
 
 Options:
       --probe            Wake an idle peer and run live direct / dual-relay 2-hop probing first
+                         (padded 1200 B MTU_OK / MTU_BLACKHOLE probes run automatically on active data flows)
       --json             Print machine-readable JSON
       --socket <SOCKET>
   -h, --help
@@ -219,12 +220,12 @@ fn print_path_diag(d: &PathDiagPayload) {
                 .effective_score_ms
                 .map(|s| format!("score={s}ms"))
                 .unwrap_or_else(|| "score=-".to_string());
-            let flags = match (c.is_best_trusted, c.is_degraded) {
-                (true, true) => " [TRUSTED, DEGRADED]",
-                (true, false) => " [TRUSTED]",
-                (false, true) => " [DEGRADED]",
-                (false, false) => "",
-            };
+            let flags = format_direct_candidate_flags(
+                c.is_best_trusted,
+                c.is_degraded,
+                c.mtu_verified,
+                c.mtu_blackhole,
+            );
             println!(
                 " {mark} {:<30} {:<8} {rtt:<22} loss={:>3}% ({}/8) {score}{flags}",
                 clean_term(&c.addr),
@@ -305,5 +306,66 @@ fn print_path_diag(d: &PathDiagPayload) {
                 clean_term(&c.status)
             );
         }
+    }
+}
+
+pub(crate) fn format_direct_candidate_flags(
+    is_best_trusted: bool,
+    is_degraded: bool,
+    mtu_verified: bool,
+    mtu_blackhole: bool,
+) -> &'static str {
+    match (
+        is_best_trusted,
+        is_degraded,
+        mtu_blackhole,
+        mtu_verified && !mtu_blackhole,
+    ) {
+        (true, true, true, _) => " [TRUSTED, DEGRADED, MTU_BLACKHOLE]",
+        (true, false, true, _) => " [TRUSTED, MTU_BLACKHOLE]",
+        (true, true, false, true) => " [TRUSTED, DEGRADED, MTU_OK]",
+        (true, true, false, false) => " [TRUSTED, DEGRADED]",
+        (true, false, false, true) => " [TRUSTED, MTU_OK]",
+        (true, false, false, false) => " [TRUSTED]",
+        (false, true, true, _) => " [DEGRADED, MTU_BLACKHOLE]",
+        (false, false, true, _) => " [MTU_BLACKHOLE]",
+        (false, true, false, true) => " [DEGRADED, MTU_OK]",
+        (false, true, false, false) => " [DEGRADED]",
+        (false, false, false, true) => " [MTU_OK]",
+        (false, false, false, false) => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_candidate_flags_render_mtu_blackhole_and_mtu_ok_states() {
+        assert_eq!(
+            format_direct_candidate_flags(true, false, true, false),
+            " [TRUSTED, MTU_OK]"
+        );
+        assert_eq!(
+            format_direct_candidate_flags(true, false, false, true),
+            " [TRUSTED, MTU_BLACKHOLE]"
+        );
+        assert_eq!(
+            format_direct_candidate_flags(true, true, false, true),
+            " [TRUSTED, DEGRADED, MTU_BLACKHOLE]"
+        );
+        assert_eq!(
+            format_direct_candidate_flags(false, false, false, true),
+            " [MTU_BLACKHOLE]"
+        );
+        assert_eq!(
+            format_direct_candidate_flags(false, false, true, false),
+            " [MTU_OK]"
+        );
+        assert_eq!(
+            format_direct_candidate_flags(true, false, true, true),
+            " [TRUSTED, MTU_BLACKHOLE]",
+            "mtu_blackhole must always take precedence over mtu_verified"
+        );
     }
 }

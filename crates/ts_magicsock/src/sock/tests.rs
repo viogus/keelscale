@@ -11912,7 +11912,7 @@ async fn confirmed_refresh_diag_rival_addr_wake_and_local_send_err_failover_beha
         "live confirmed slot must NEVER report is_degraded=true during a routine pre-expiry refresh RTT"
     );
     // Complete the refresh ping so trust stays clean, then let faster rival `addr_b` (10ms < 60ms)
-    // supersede `addr_a` (`c.addr = addr_b`, while `answered_addr` remains `Some(addr_a)`).
+    // supersede `addr_a` (`c.addr = addr_b`, updating `answered_addr = Some(addr_b)`).
     let mut refresh_ping = expect_relay_frame(&refresh_wire, fx.vni, false);
     let tx_refresh = match disco::open(&fx.peer, &mut refresh_ping).unwrap() {
         Inbound::Ping { tx_id, .. } => tx_id,
@@ -12151,5 +12151,541 @@ async fn fill_receive_ordinary_fallback_drops_oversized_and_cmsg_truncated_frame
         RECV_BUF + 1,
         "non-GRO ordinary_buffer must size to RECV_BUF + 1 (1601 B)"
     );
+}
+
+#[tokio::test]
+async fn inbound_padded_direct_ping_pongs_up_to_1472b_while_oversized_non_ping_and_relay_disco_drop()
+ {
+    let our_disco = DiscoPrivateKey::random();
+    let sock = Arc::new(
+        MagicSock::bind(
+            localhost(),
+            our_disco.clone(),
+            ts_keys::NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all())
+        .with_member_verifier(Arc::new(|_| true))
+        .with_peer_cap_version(all_relay_capable()),
+    );
+    sock.allow_loopback_relay();
+    let mut sends = sock.tap_relay_sends();
+    let peer_disco = DiscoPrivateKey::random();
+    let peer_node = ts_keys::NodePrivateKey::random().public_key();
+    let peer_ep = UdpSocket::bind(localhost()).await.unwrap();
+    let peer_addr = peer_ep.local_addr().unwrap();
+
+    // 1. 1200 B padded MTU Ping, 1444 B Go `peermtu` Ping, and the exact inclusive 1472 B
+    // (`MAX_DIRECT_UDP_DISCO_FRAME_LEN`) boundary over direct UDP must all open and elicit 110 B
+    // Disco Pongs.
+    for padding in [disco::MTU_PROBE_PADDING_LEN, 1444 - 124, 1472 - 124] {
+        let tx_id = disco::random_tx_id();
+        let wire = disco::seal_ping_padded(
+            &peer_disco,
+            peer_node,
+            &sock.our_disco_pub,
+            tx_id,
+            padding,
+        )
+        .unwrap();
+        assert_eq!(wire.len(), 124 + padding);
+        assert!(
+            sock.demux_datagram(crate::receive_batch::Datagram::plain(
+                PacketMut::from(wire.as_slice()),
+                peer_addr,
+            ))
+            .await
+            .unwrap()
+            .is_none()
+        );
+        let mut reply = [0u8; 256];
+        let (n, _) = tokio::time::timeout(Duration::from_millis(200), peer_ep.recv_from(&mut reply))
+            .await
+            .expect("padded direct UDP Ping must receive Pong")
+            .unwrap();
+        match disco::open(&peer_disco, &mut reply[..n]).unwrap() {
+            Inbound::Pong { tx_id: got_tx, .. } => assert_eq!(got_tx, tx_id),
+            other => panic!("expected Pong, got {other:?}"),
+        }
+    }
+
+    // 2. `seal_ping_padded` must refuse padding above `1472 - 124 = 1348` (`[RT-M5]`), and raw
+    // oversized > 1472 B direct Ping (`1473 B`) plus oversized > 512 B non-Ping (`513 B` Pong)
+    // must be dropped through `demux_datagram` without emitting any Pong (`[A-M3]`).
+    assert!(
+        disco::seal_ping_padded(
+            &peer_disco,
+            peer_node,
+            &sock.our_disco_pub,
+            disco::random_tx_id(),
+            1473 - 124,
+        )
+        .is_err(),
+        "seal_ping_padded must reject padding producing frames > 1472 B"
+    );
+    let mut over_1472 = vec![0u8; 1473];
+    let pkt_1473 = ts_disco_protocol::Packet::init_raw_message(
+        &mut over_1472,
+        ts_disco_protocol::MessageType::Ping,
+        |body| {
+            body[..12].copy_from_slice(&[0x33; 12]);
+            body[12..44].copy_from_slice(&peer_node.to_bytes());
+        },
+    )
+    .unwrap();
+    pkt_1473
+        .encrypt_in_place(&peer_disco, &sock.our_disco_pub, [0x66; 24])
+        .unwrap();
+    let pongs_before_drops = crate::metrics::metrics().disco_pong_sent.value();
+    assert!(
+        sock.demux_datagram(crate::receive_batch::Datagram::plain(
+            PacketMut::from(over_1472.as_slice()),
+            peer_addr,
+        ))
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    let mut padded_pong_513 = vec![0u8; 513];
+    let pkt = ts_disco_protocol::Packet::init_raw_message(
+        &mut padded_pong_513,
+        ts_disco_protocol::MessageType::Pong,
+        |body| {
+            body[..12].copy_from_slice(&[0x55; 12]);
+        },
+    )
+    .unwrap();
+    pkt.encrypt_in_place(&peer_disco, &sock.our_disco_pub, [0x77; 24])
+        .unwrap();
+    assert_eq!(padded_pong_513.len(), 513);
+    assert!(
+        sock.open_udp_disco_prechecked_with_nonce(&mut padded_pong_513.clone(), peer_addr)
+            .is_none(),
+        "direct UDP non-Ping Disco frame > 512 B (513 B) must be rejected"
+    );
+    assert!(
+        sock.demux_datagram(crate::receive_batch::Datagram::plain(
+            PacketMut::from(padded_pong_513.as_slice()),
+            peer_addr,
+        ))
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(
+        crate::metrics::metrics().disco_pong_sent.value(),
+        pongs_before_drops
+    );
+
+    // 3. Geneve-relayed Disco Ping > 512 B (`1200 B`) must remain rejected on the relay leg.
+    let fx = RelayFixture::new(991);
+    confirm_relay_path(&sock, &fx, &our_disco, &mut sends).await;
+    let before_pongs = crate::metrics::metrics().disco_pong_sent.value();
+    let mut relay_big = disco::seal_ping_padded(
+        &fx.peer,
+        fx.peer_node,
+        &sock.our_disco_pub,
+        disco::random_tx_id(),
+        disco::MTU_PROBE_PADDING_LEN,
+    )
+    .unwrap();
+    sock.handle_relay_disco(&mut relay_big, fx.addr, fx.vni, false)
+        .await;
+    assert_eq!(
+        crate::metrics::metrics().disco_pong_sent.value(),
+        before_pongs,
+        "Geneve relay Disco frames > 512 B must remain rejected"
+    );
+
+    // 4. Byte-weighted pre-verifier bucket: 1200 B frames (> 1024 B) cost 3 tokens (3_000 mt)
+    // each against the 128-token per-source burst, capping back-to-back 1200 B frames at <= 42
+    // instead of 128 so raising MAX_DIRECT_UDP_DISCO_FRAME_LEN never inflates pre-AEAD byte budget.
+    let burst_src: IpAddr = "198.51.100.251".parse().unwrap();
+    let mut admitted_1200 = 0usize;
+    for _ in 0..60 {
+        if sock.try_take_udp_pre_verifier_token_for_len(
+            burst_src,
+            crate::relay::PreAeadAddrTier::ConfirmedAddr,
+            disco::MTU_PROBE_UDP_PAYLOAD_LEN,
+        ) {
+            admitted_1200 += 1;
+        }
+    }
+    assert_eq!(
+        admitted_1200, 42,
+        "1200 B direct Disco frames must debit 3x pre-verifier tokens (128 / 3 = 42 burst)"
+    );
+}
+
+async fn recv_nonblock_async(sock: &std::net::UdpSocket, out: &mut Vec<Vec<u8>>) {
+    out.clear();
+    let mut tmp = [0u8; 2048];
+    for attempt in 0..10 {
+        while let Ok((len, _)) = sock.recv_from(&mut tmp) {
+            out.push(tmp[..len].to_vec());
+        }
+        if !out.is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+        // Under `tokio::time::pause()`, `tokio::time::sleep` advances simulated time without
+        // waiting for kernel loopback UDP socket delivery; if yielding did not drain the OS queue,
+        // wait 200us of wall-clock time without advancing Tokio's paused clock.
+        if attempt >= 1 {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_mtu_blackhole_triggers_relay_standby_shifts_auto_leg_to_peer_relay_and_heals_on_recovery_pong()
+ {
+    tokio::time::pause();
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(992);
+    let peer = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    let peer_sock = std::net::UdpSocket::bind(localhost()).unwrap();
+    peer_sock.set_nonblocking(true).unwrap();
+    let direct_ep = peer_sock.local_addr().unwrap();
+    a.add_peer_endpoints_unfiltered(peer, [direct_ep]);
+
+    // 1. Confirm fast 5ms direct path FIRST (with NO relay slot allocated yet!) and verify
+    // `wants_relay_standby` is `false` while direct is healthy (`[A-I2]`).
+    let t0 = MagicSock::clock_now();
+    a.note_peer_activity(&peer, t0);
+    a.send_pings_at(t0).await.unwrap();
+    let mut frames = Vec::new();
+    recv_nonblock_async(&peer_sock, &mut frames).await;
+    assert_eq!(frames.len(), 1);
+    assert_eq!(
+        frames[0].len(),
+        124,
+        "initial discovery ping must be unpadded 124B"
+    );
+    let tx_init = match disco::open(&fx.peer, &mut frames[0]).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected Ping, got {other:?}"),
+    };
+    tokio::time::advance(Duration::from_millis(5)).await;
+    let pong_init =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_init, direct_ep).unwrap();
+    a.demux_datagram(crate::receive_batch::Datagram::plain(
+        PacketMut::from(pong_init.as_slice()),
+        direct_ep,
+    ))
+    .await
+    .unwrap();
+
+    assert!(matches!(
+        a.select_udp_leg(&peer, MagicSock::clock_now()),
+        Some(SelectedUdpLeg::Direct { addr, .. }) if addr == direct_ep
+    ));
+    assert!(
+        !a.wants_relay_standby(&peer, MagicSock::clock_now()),
+        "healthy 5ms direct leg must not request standby PeerRelay allocation"
+    );
+
+    // 2. Empty 32-byte WireGuard keepalive AND non-transport WireGuard handshake/cookie frames
+    // (`type 1` 148 B, `type 2` 92 B, `type 3` 64 B) must NOT trigger `1200 B` padded MTU probes
+    // (`[B-M3]`, `[B2-M1]`, `[RT2-M1]`).
+    let mut wg_hs_init = [0u8; 148];
+    wg_hs_init[0] = 1;
+    let mut wg_hs_resp = [0u8; 92];
+    wg_hs_resp[0] = 2;
+    a.send_wireguard(&peer, &[4u8; 32]).await.unwrap();
+    a.send_wireguard(&peer, &wg_hs_init).await.unwrap();
+    a.send_wireguard(&peer, &wg_hs_resp).await.unwrap();
+    recv_nonblock_async(&peer_sock, &mut frames).await;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    a.send_pings_at(MagicSock::clock_now()).await.unwrap();
+    recv_nonblock_async(&peer_sock, &mut frames).await;
+    assert!(
+        frames
+            .iter()
+            .all(|f| f.len() != disco::MTU_PROBE_UDP_PAYLOAD_LEN),
+        "keepalives and WireGuard handshake frames must not schedule 1200B padded MTU probes"
+    );
+    for mut frame in frames.drain(..) {
+        if frame.len() == 124
+            && let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx.peer, &mut frame)
+        {
+            let pong =
+                disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, direct_ep).unwrap();
+            a.demux_datagram(crate::receive_batch::Datagram::plain(
+                PacketMut::from(pong.as_slice()),
+                direct_ep,
+            ))
+            .await
+            .unwrap();
+        }
+    }
+
+    // 3. Start real WireGuard application data sends (`> 32 B` marks `last_data_tx_at`).
+    a.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
+    recv_nonblock_async(&peer_sock, &mut frames).await;
+
+    // Simulate broken direct PMTU: peer answers every 124B small Ping in 5ms, but drops every
+    // 1200B padded MTU Ping across 3 consecutive 2s pinger ticks!
+    let mut saw_padded = 0usize;
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let tick_now = MagicSock::clock_now();
+        a.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
+        a.send_pings_at(tick_now).await.unwrap();
+        recv_nonblock_async(&peer_sock, &mut frames).await;
+        for mut frame in frames.drain(..) {
+            if frame.len() == 124 {
+                if let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx.peer, &mut frame) {
+                    tokio::time::advance(Duration::from_millis(5)).await;
+                    let pong =
+                        disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, direct_ep)
+                            .unwrap();
+                    a.demux_datagram(crate::receive_batch::Datagram::plain(
+                        PacketMut::from(pong.as_slice()),
+                        direct_ep,
+                    ))
+                    .await
+                    .unwrap();
+                }
+            } else if frame.len() == disco::MTU_PROBE_UDP_PAYLOAD_LEN {
+                saw_padded += 1;
+                // Silently drop 1200B padded Ping!
+            }
+        }
+    }
+    assert_eq!(saw_padded, 3, "must have emitted 3 padded 1200B MTU probes");
+
+    // Advance one more 2s tick so the 3rd padded probe times out and transitions `mtu_blackhole`.
+    let standby_notify = a.relay_standby_notify();
+    let _ = tokio::time::timeout(Duration::ZERO, standby_notify.notified()).await;
+    let standby_waiter = tokio::spawn(async move {
+        standby_notify.notified().await;
+    });
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    a.send_pings_at(MagicSock::clock_now()).await.unwrap();
+    tokio::time::timeout(Duration::from_millis(100), standby_waiter)
+        .await
+        .expect("mtu_blackhole transition must signal relay_standby_notify")
+        .unwrap();
+
+    // Before PeerRelay is allocated, `wants_relay_standby` must flip `true` AND `select_udp_leg`
+    // must keep `Direct` (never blackholing all traffic when no relay exists yet)!
+    assert!(
+        a.wants_relay_standby(&peer, MagicSock::clock_now()),
+        "mtu_blackhole on 5ms direct leg must immediately flip wants_relay_standby=true"
+    );
+    assert!(matches!(
+        a.select_udp_leg(&peer, MagicSock::clock_now()),
+        Some(SelectedUdpLeg::Direct { addr, .. }) if addr == direct_ep
+    ));
+
+    // Now allocate/confirm the PeerRelay leg (as `relay_driver` does upon `relay_standby_notify`)
+    // and verify `Auto` immediately shifts from 5ms MTU-blackholed Direct onto PeerRelay!
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+
+    assert!(
+        matches!(
+            a.select_udp_leg(&peer, MagicSock::clock_now()),
+            Some(SelectedUdpLeg::PeerRelay { .. })
+        ),
+        "Auto policy must shift from 5ms MTU-blackholed Direct onto healthy PeerRelay"
+    );
+    let diag = a.peer_path_diagnostic(&peer);
+    assert!(diag.direct_candidates[0].mtu_blackhole);
+    assert!(
+        diag.decision_reason.contains("MTU blackhole"),
+        "decision_reason must explain MTU blackhole failover, got: {}",
+        diag.decision_reason
+    );
+
+    // Drain any pending frames, then advance 30s (`MTU_RECOVERY_PROBE_INTERVAL`) while keeping
+    // small heartbeats and data TX active; 1st recovery 1200B Pong must keep `PeerRelay` active
+    // (`[RT-I1]`), and 2nd confirming recovery 1200B Pong 2s later must heal back to `Direct`!
+    recv_nonblock_async(&peer_sock, &mut frames).await;
+    let mut recovery_tx: Option<disco::TxId> = None;
+    for _ in 0..16 {
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let t_loop = MagicSock::clock_now();
+        a.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
+        a.send_pings_at(t_loop).await.unwrap();
+        recv_nonblock_async(&peer_sock, &mut frames).await;
+        for mut frame in frames.drain(..) {
+            if frame.len() == 124 {
+                if let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx.peer, &mut frame) {
+                    let pong =
+                        disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, direct_ep)
+                            .unwrap();
+                    a.demux_datagram(crate::receive_batch::Datagram::plain(
+                        PacketMut::from(pong.as_slice()),
+                        direct_ep,
+                    ))
+                    .await
+                    .unwrap();
+                }
+            } else if frame.len() == disco::MTU_PROBE_UDP_PAYLOAD_LEN
+                && let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx.peer, &mut frame)
+            {
+                recovery_tx = Some(tx_id);
+            }
+        }
+        while let Ok((to, wire)) = sends.try_recv() {
+            if let Some((vni, GeneveKind::Disco { control: false }, off)) =
+                disco::geneve_prefix(&wire)
+            {
+                let mut inner = wire[off..].to_vec();
+                if let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx.peer, &mut inner) {
+                    let mut rpong =
+                        disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, to).unwrap();
+                    a.handle_relay_disco(&mut rpong, to, vni, false).await;
+                }
+            }
+        }
+        if recovery_tx.is_some() {
+            break;
+        }
+    }
+    let rec_tx1 = recovery_tx.expect("30s background recovery padded MTU probe #1 must fire");
+    tokio::time::advance(Duration::from_millis(5)).await;
+    let rec_pong1 =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), rec_tx1, direct_ep).unwrap();
+    a.demux_datagram(crate::receive_batch::Datagram::plain(
+        PacketMut::from(rec_pong1.as_slice()),
+        direct_ep,
+    ))
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            a.select_udp_leg(&peer, MagicSock::clock_now()),
+            Some(SelectedUdpLeg::PeerRelay { .. })
+        ),
+        "1st recovery Pong alone must stay on PeerRelay until 2nd confirming probe passes"
+    );
+
+    // 2s later, confirming recovery probe #2 fires and answers -> heals `mtu_blackhole`!
+    tokio::time::advance(Duration::from_secs(2)).await;
+    a.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
+    a.send_pings_at(MagicSock::clock_now()).await.unwrap();
+    recv_nonblock_async(&peer_sock, &mut frames).await;
+    let mut rec_tx2 = None;
+    for mut frame in frames.drain(..) {
+        if frame.len() == 124 {
+            if let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx.peer, &mut frame) {
+                let pong =
+                    disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, direct_ep).unwrap();
+                a.demux_datagram(crate::receive_batch::Datagram::plain(
+                    PacketMut::from(pong.as_slice()),
+                    direct_ep,
+                ))
+                .await
+                .unwrap();
+            }
+        } else if frame.len() == disco::MTU_PROBE_UDP_PAYLOAD_LEN
+            && let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx.peer, &mut frame)
+        {
+            rec_tx2 = Some(tx_id);
+        }
+    }
+    let rec_tx2 = rec_tx2.expect("2nd confirming 1200B recovery probe must fire 2s after 1st");
+    tokio::time::advance(Duration::from_millis(5)).await;
+    let rec_pong2 =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), rec_tx2, direct_ep).unwrap();
+    a.demux_datagram(crate::receive_batch::Datagram::plain(
+        PacketMut::from(rec_pong2.as_slice()),
+        direct_ep,
+    ))
+    .await
+    .unwrap();
+
+    assert!(
+        matches!(
+            a.select_udp_leg(&peer, MagicSock::clock_now()),
+            Some(SelectedUdpLeg::Direct { addr, .. }) if addr == direct_ep
+        ),
+        "2nd consecutive 1200B recovery Pong must heal mtu_blackhole and return traffic to 5ms Direct"
+    );
+    let healed_diag = a.peer_path_diagnostic(&peer);
+    assert!(!healed_diag.direct_candidates[0].mtu_blackhole);
+    assert!(
+        !healed_diag.direct_candidates[0].mtu_verified,
+        "freshly healed candidate must stay unverified until post-heal bulk probe succeeds"
+    );
+
+    // Next 2s tick under real bulk data sends re-verifies 1200B and sets `mtu_verified = true`.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    a.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
+    a.send_pings_at(MagicSock::clock_now()).await.unwrap();
+    recv_nonblock_async(&peer_sock, &mut frames).await;
+    for mut frame in frames.drain(..) {
+        if let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx.peer, &mut frame) {
+            let pong =
+                disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, direct_ep).unwrap();
+            a.demux_datagram(crate::receive_batch::Datagram::plain(
+                PacketMut::from(pong.as_slice()),
+                direct_ep,
+            ))
+            .await
+            .unwrap();
+        }
+    }
+    let verified_diag = a.peer_path_diagnostic(&peer);
+    assert!(verified_diag.direct_candidates[0].mtu_verified);
+    assert!(!verified_diag.direct_candidates[0].mtu_blackhole);
+}
+
+#[tokio::test]
+async fn unsent_mtu_probe_on_transient_send_error_cancels_inflight_without_phantom_blackhole() {
+    tokio::time::pause();
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(993);
+    let peer = fx.peer.public_key();
+    let (a, _sends) = relay_client(&our_disco).await;
+    let direct_ep: SocketAddr = "127.0.0.1:41993".parse().unwrap();
+    a.add_peer_endpoints_unfiltered(peer, [direct_ep]);
+
+    // Confirm `direct_ep` and simulate 3 rounds where small 124B Pings succeed while local
+    // `emit_disco_pings_with_padding(..., MTU_PROBE_PADDING_LEN)` encounters a transient local
+    // socket send failure (`a.unreachable`, non-`EMSGSIZE`) or oversized/unsealable refusal (`[A2-I2]`).
+    let mut now = MagicSock::clock_now();
+    for round in 0..3u8 {
+        now += Duration::from_secs(2);
+        let small_tx = [round + 1; 12];
+        let mtu_tx = [round + 101; 12];
+        {
+            let mut paths = lock(&a.paths);
+            let pp = a.peer_paths_entry(&mut paths, peer);
+            pp.note_active(now);
+            pp.note_data_tx(now);
+            pp.prune_expired_pings(now);
+            pp.note_ping_sent(small_tx, direct_ep, now);
+            pp.note_mtu_probe_sent(mtu_tx, direct_ep, now);
+            pp.note_pong(small_tx, direct_ep, now + Duration::from_millis(5));
+        }
+        lock(&a.unreachable).insert(direct_ep);
+        let sent = a
+            .emit_disco_pings_with_padding(
+                vec![(peer, direct_ep, None, mtu_tx)],
+                disco::MTU_PROBE_PADDING_LEN,
+            )
+            .await
+            .unwrap();
+        lock(&a.unreachable).remove(&direct_ep);
+        assert_eq!(sent, 0);
+    }
+    now += Duration::from_secs(2);
+    {
+        let mut paths = lock(&a.paths);
+        let pp = paths.get_mut(&peer).unwrap();
+        pp.prune_expired_pings(now);
+        assert!(
+            !pp.is_best_mtu_blackholed(now),
+            "unsent padded MTU probes on transient non-EMSGSIZE send errors must cancel tx_id without flagging mtu_blackhole"
+        );
+    }
 }
 

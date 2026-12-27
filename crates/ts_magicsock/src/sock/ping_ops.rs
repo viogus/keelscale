@@ -68,7 +68,10 @@ impl MagicSock {
             // Snapshot the work to do without holding the lock across awaits.
             let mut to_ping: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)> =
                 Vec::new();
+            let mut to_mtu_ping: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)> =
+                Vec::new();
             let mut any_trust_lapsed = false;
+            let mut any_mtu_changed = false;
             {
                 let mut paths = lock(&self.paths);
                 let mut expired_pending = false;
@@ -80,12 +83,30 @@ impl MagicSock {
                         any_trust_lapsed = true;
                     }
                     pp.prune_expired_pings(now);
+                    if pp.take_mtu_state_changed() {
+                        any_mtu_changed = true;
+                    }
                     // Apply Go's cadence gates (heartbeat only while active, 5s discovery floor on
                     // non-best candidates, good-enough quiet-down, 60s upgrade re-probe) so the on-wire
                     // ping rate matches a stock client rather than pinging every candidate every 2s
                     // tick. The confirmed best of an active peer is always included so its trust still
                     // refreshes on the `REFRESH_BEFORE_EXPIRY` schedule.
-                    let addrs = pp.pings_due(now);
+                    let mut addrs = pp.pings_due(now);
+                    let mtu_addrs = pp.mtu_probes_due(now);
+                    let trusted_best = pp.best_addr(now);
+                    for mtu_addr in mtu_addrs {
+                        if pp.needs_companion_small_ping(mtu_addr, now)
+                            && !addrs.contains(&mtu_addr)
+                        {
+                            addrs.push(mtu_addr);
+                        }
+                        let local_ip = (trusted_best == Some(mtu_addr))
+                            .then(|| pp.candidate_local_ip(mtu_addr))
+                            .flatten();
+                        let mtu_tx = disco::random_tx_id();
+                        pp.note_mtu_probe_sent(mtu_tx, mtu_addr, now);
+                        to_mtu_ping.push((peer, mtu_addr, local_ip, mtu_tx));
+                    }
                     Self::queue_candidate_pings(peer, None, pp, addrs, now, &mut to_ping);
                 }
                 if expired_pending {
@@ -100,11 +121,17 @@ impl MagicSock {
                         .store(false, Ordering::Release);
                 }
             }
-            if any_trust_lapsed {
+            if any_trust_lapsed || any_mtu_changed {
                 self.path_confirmed_notify.notify_one();
                 self.relay_standby_notify.notify_one();
             }
-            self.emit_disco_pings(to_ping).await?
+            let mut sent = self.emit_disco_pings_with_padding(to_ping, 0).await?;
+            if !to_mtu_ping.is_empty() {
+                sent += self
+                    .emit_disco_pings_with_padding(to_mtu_ping, disco::MTU_PROBE_PADDING_LEN)
+                    .await?;
+            }
+            sent
         } else {
             0
         };
@@ -132,6 +159,7 @@ impl MagicSock {
         let mut next_wait: Option<Duration> = None;
         let mut any_expired = false;
         let mut any_degraded = false;
+        let mut any_mtu_changed = false;
         {
             let mut paths = lock(&self.paths);
             let mut any_armed = false;
@@ -156,6 +184,7 @@ impl MagicSock {
                         let local_ip = pp.candidate_local_ip(best);
                         let tx_id = disco::random_tx_id();
                         pp.note_fast_probe_sent(tx_id, best, now);
+                        any_mtu_changed |= pp.take_mtu_state_changed();
                         to_ping.push((peer, best, local_ip, tx_id));
                     }
                     crate::path::FastFailoverAction::ExpiredBest { discovery_addrs } => {
@@ -169,6 +198,7 @@ impl MagicSock {
                             now,
                             &mut to_ping,
                         );
+                        any_mtu_changed |= pp.take_mtu_state_changed();
                     }
                 }
             }
@@ -178,10 +208,10 @@ impl MagicSock {
             }
         }
 
-        if any_expired {
+        if any_expired || any_mtu_changed {
             self.path_confirmed_notify.notify_one();
         }
-        if any_degraded {
+        if any_degraded || any_mtu_changed {
             self.relay_standby_notify.notify_one();
         }
         if !to_ping.is_empty() {
@@ -286,7 +316,7 @@ impl MagicSock {
         }
         let mut to_ping: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)> =
             Vec::new();
-        {
+        let mtu_changed = {
             let mut paths = lock(&self.paths);
             let Some(pp) = paths.get_mut(peer) else {
                 return Ok(0);
@@ -296,6 +326,11 @@ impl MagicSock {
             }
             let addrs = pp.candidates_to_ping(now);
             Self::queue_candidate_pings(*peer, None, pp, addrs, now, &mut to_ping);
+            pp.take_mtu_state_changed()
+        };
+        if mtu_changed {
+            self.path_confirmed_notify.notify_one();
+            self.relay_standby_notify.notify_one();
         }
 
         self.emit_disco_pings(to_ping).await
@@ -330,7 +365,7 @@ impl MagicSock {
 
         let mut to_ping: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)> =
             Vec::new();
-        {
+        let mtu_changed = {
             let mut paths = lock(&self.paths);
             let Some(pp) = paths.get_mut(path_owner) else {
                 return Ok(0);
@@ -345,6 +380,11 @@ impl MagicSock {
                 .collect();
             let extra_seal = (*seal_to != *path_owner).then_some(*seal_to);
             Self::queue_candidate_pings(*path_owner, extra_seal, pp, addrs, now, &mut to_ping);
+            pp.take_mtu_state_changed()
+        };
+        if mtu_changed {
+            self.path_confirmed_notify.notify_one();
+            self.relay_standby_notify.notify_one();
         }
 
         self.emit_disco_pings(to_ping).await
@@ -369,18 +409,52 @@ impl MagicSock {
         &self,
         to_ping: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)>,
     ) -> Result<usize, Error> {
+        self.emit_disco_pings_with_padding(to_ping, 0).await
+    }
+
+    pub(super) async fn emit_disco_pings_with_padding(
+        &self,
+        to_ping: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)>,
+        padding_len: usize,
+    ) -> Result<usize, Error> {
         let mut sent = 0;
         let mut failed = 0;
         let mut last_error = None;
         let m = crate::metrics::metrics();
         let our_node_key = self.node_key();
+        let cancel_padded =
+            |peer: DiscoPublicKey, tx_id: disco::TxId, keep_blackholed_cand_stamp: bool| {
+                if padding_len > 0
+                    && let Some(pp) = lock(&self.paths).get_mut(&peer)
+                {
+                    pp.cancel_inflight_ping(&tx_id, keep_blackholed_cand_stamp);
+                }
+            };
+        let is_local_emsgsize = |err: &Error| -> bool {
+            #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
+            {
+                matches!(err, Error::Io(io_err) if io_err.raw_os_error() == Some(libc::EMSGSIZE))
+            }
+            #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd")))]
+            {
+                let _ = err;
+                false
+            }
+        };
         for (peer, addr, local_ip, tx_id) in to_ping {
             let Some(bx) = self.get_or_cache_disco_box(peer, false, None) else {
+                cancel_padded(peer, tx_id, true);
                 tracing::debug!(%peer, %addr, "skipping disco ping with unsealable peer key");
                 continue;
             };
-            let Ok(wire) = disco::seal_ping_with_box(self.our_disco_pub, our_node_key, &bx, tx_id)
-            else {
+            let Ok(wire) = disco::seal_ping_with_box_padded(
+                self.our_disco_pub,
+                our_node_key,
+                &bx,
+                tx_id,
+                padding_len,
+            ) else {
+                cancel_padded(peer, tx_id, true);
                 tracing::debug!(%peer, %addr, "skipping disco ping with unsealable peer key");
                 continue;
             };
@@ -390,15 +464,20 @@ impl MagicSock {
             // attempt before `sendDiscoMessage` decides); with no pong it simply expires.
             match self.send_udp_for_peer(&peer, &wire, addr, local_ip).await {
                 Ok(true) => {
-                    tracing::trace!(%peer, %addr, ?local_ip, ?tx_id, "magicsock: disco ping sent");
+                    tracing::trace!(%peer, %addr, ?local_ip, ?tx_id, padding_len, "magicsock: disco ping sent");
                     m.disco_ping_sent.inc();
                     sent += 1;
                 }
-                Ok(false) => {}
+                Ok(false) => {
+                    cancel_padded(peer, tx_id, false);
+                }
                 Err(e) => {
+                    if !is_local_emsgsize(&e) {
+                        cancel_padded(peer, tx_id, true);
+                    }
                     // The candidate's `last_ping` was already stamped by the caller; aborting here
                     // would starve the rest of the sweep again on every subsequent round.
-                    tracing::debug!(error = %e, %peer, %addr, "sending disco ping; continuing discovery");
+                    tracing::debug!(error = %e, %peer, %addr, padding_len, "sending disco ping; continuing discovery");
                     failed += 1;
                     last_error = Some(e);
                 }
@@ -407,6 +486,7 @@ impl MagicSock {
 
         if let Some(error) = last_error
             && sent == 0
+            && padding_len == 0
         {
             tracing::warn!(
                 failed,
@@ -530,7 +610,7 @@ impl MagicSock {
             },
         }
 
-        let plan = {
+        let (plan, mtu_changed) = {
             let mut paths = lock(&self.paths);
             let Some(pp) = paths.get_mut(peer) else {
                 return Ok(None);
@@ -545,7 +625,7 @@ impl MagicSock {
             if best.is_none() && cands.is_empty() {
                 return Ok(None);
             }
-            match best {
+            let out_plan = match best {
                 None => {
                     let mut planned =
                         Vec::with_capacity(cands.len() * if inactive.is_some() { 2 } else { 1 });
@@ -574,8 +654,13 @@ impl MagicSock {
                         None => PingPlan::ConfirmedOnly(primary),
                     }
                 }
-            }
+            };
+            (out_plan, pp.take_mtu_state_changed())
         };
+        if mtu_changed {
+            self.path_confirmed_notify.notify_one();
+            self.relay_standby_notify.notify_one();
+        }
 
         match plan {
             PingPlan::Unconfirmed(planned) | PingPlan::ConfirmedOnly(planned) => {
@@ -591,7 +676,7 @@ impl MagicSock {
                     return Ok(None);
                 };
                 let now_fb = Instant::now();
-                let fallback: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)> = {
+                let (fallback, fb_mtu_changed) = {
                     let mut paths = lock(&self.paths);
                     let Some(pp) = paths.get_mut(peer) else {
                         return Ok(None);
@@ -605,17 +690,23 @@ impl MagicSock {
                     if live_cands.is_empty() {
                         return Ok(None);
                     }
-                    live_cands
-                        .into_iter()
-                        .map(|addr| {
-                            // Primary path already timed out: let the kernel pick the active WAN route.
-                            let local_ip = None;
-                            let tx_id = disco::random_tx_id();
-                            pp.note_ping_sent_tracked(tx_id, addr, now_fb, false);
-                            (live_alt, addr, local_ip, tx_id)
-                        })
-                        .collect()
+                    let out: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)> =
+                        live_cands
+                            .into_iter()
+                            .map(|addr| {
+                                // Primary path already timed out: let the kernel pick the active WAN route.
+                                let local_ip = None;
+                                let tx_id = disco::random_tx_id();
+                                pp.note_ping_sent_tracked(tx_id, addr, now_fb, false);
+                                (live_alt, addr, local_ip, tx_id)
+                            })
+                            .collect();
+                    (out, pp.take_mtu_state_changed())
                 };
+                if fb_mtu_changed {
+                    self.path_confirmed_notify.notify_one();
+                    self.relay_standby_notify.notify_one();
+                }
                 self.ping_now_planned(fallback, rem).await
             }
         }

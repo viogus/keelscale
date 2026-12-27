@@ -413,6 +413,10 @@ pub struct DirectCandPayload {
     pub effective_score_ms: Option<u64>,
     pub is_degraded: bool,
     pub gso_disabled: bool,
+    #[serde(default)]
+    pub mtu_verified: bool,
+    #[serde(default)]
+    pub mtu_blackhole: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -752,5 +756,26 @@ mod tests {
             IpcResponse::Ok(payload)
                 if matches!(*payload, ResponsePayload::AclDrops(ref p) if *p == drops_payload)
         ));
+    }
+
+    #[test]
+    fn direct_cand_payload_deserializes_legacy_json_without_mtu_fields() {
+        let legacy_json = r#"{
+            "addr": "203.0.113.9:41641",
+            "source": "netmap",
+            "local_ip": null,
+            "is_best_trusted": true,
+            "last_rtt_ms": 8,
+            "ewma_rtt_ms": 8,
+            "loss_pct": 0,
+            "sample_count": 4,
+            "effective_score_ms": 8,
+            "is_degraded": false,
+            "gso_disabled": false
+        }"#;
+        let parsed: DirectCandPayload =
+            serde_json::from_str(legacy_json).expect("legacy DirectCandPayload JSON must parse");
+        assert!(!parsed.mtu_verified);
+        assert!(!parsed.mtu_blackhole);
     }
 }

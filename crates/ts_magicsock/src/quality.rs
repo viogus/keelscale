@@ -159,6 +159,17 @@ impl ProbeQuality {
         self.probe_samples = (self.probe_samples + 1).min(8);
     }
 
+    /// Replace stored RTT from a padded recovery probe without shifting `outcomes_bits` /
+    /// `probe_samples`, preserving recent small-packet loss history when `quality_at` is fresh.
+    pub fn refresh_rtt_preserving_loss(&mut self, rtt: Duration) {
+        if self.probe_samples == 0 {
+            self.record_pong(rtt);
+            return;
+        }
+        let sample_us = u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX / 4);
+        self.ewma_rtt_us = Some(sample_us);
+    }
+
     /// Record a timed-out probe that received no pong within the probe window.
     pub fn record_loss(&mut self) {
         self.outcomes_bits <<= 1;
@@ -227,6 +238,34 @@ pub fn choose_udp_leg(
     relay_quality: Option<ProbeQuality>,
     previous: Option<ActiveUdpLeg>,
 ) -> Option<ActiveUdpLeg> {
+    choose_udp_leg_with_mtu(
+        policy,
+        relay_cost_override_permille,
+        direct_quality,
+        false,
+        relay_quality,
+        previous,
+    )
+}
+
+/// Choose between an available `Direct` leg and an available `PeerRelay` leg, accounting for
+/// differential large-packet / MTU blackhole state on the direct path.
+pub fn choose_udp_leg_with_mtu(
+    policy: PathPolicy,
+    relay_cost_override_permille: Option<u32>,
+    direct_quality: Option<ProbeQuality>,
+    direct_mtu_blackhole: bool,
+    relay_quality: Option<ProbeQuality>,
+    previous: Option<ActiveUdpLeg>,
+) -> Option<ActiveUdpLeg> {
+    if matches!(policy, PathPolicy::Auto | PathPolicy::RelayPreferred)
+        && direct_mtu_blackhole
+        && let Some(rq) = relay_quality
+        && rq.sample_count() > 0
+        && rq.loss_pct() < 50
+    {
+        return Some(ActiveUdpLeg::PeerRelay);
+    }
     match policy {
         PathPolicy::RelayOnly => relay_quality.map(|_| ActiveUdpLeg::PeerRelay),
         PathPolicy::DirectFirst => {
@@ -330,6 +369,133 @@ mod tests {
             ),
             Some(ActiveUdpLeg::Direct),
             "healthy low-loss direct line ('线路机') must win over peer-relay"
+        );
+    }
+
+    #[test]
+    fn choose_udp_leg_with_mtu_covers_all_policies_and_fallback_guards() {
+        let mut fast_direct = ProbeQuality::default();
+        fast_direct.record_pong(Duration::from_millis(4));
+
+        let mut healthy_relay = ProbeQuality::default();
+        healthy_relay.record_pong(Duration::from_millis(45));
+
+        // 1. Auto & RelayPreferred shift to healthy (< 50% loss) PeerRelay on `direct_mtu_blackhole`,
+        // overriding incumbent Direct hysteresis.
+        for policy in [PathPolicy::Auto, PathPolicy::RelayPreferred] {
+            assert_eq!(
+                choose_udp_leg_with_mtu(
+                    policy,
+                    None,
+                    Some(fast_direct),
+                    true,
+                    Some(healthy_relay),
+                    Some(ActiveUdpLeg::Direct),
+                ),
+                Some(ActiveUdpLeg::PeerRelay),
+                "{policy:?} must fail over to healthy PeerRelay when direct_mtu_blackhole is true"
+            );
+            // When no PeerRelay exists (`None`), keep Direct rather than blackholing all traffic!
+            assert_eq!(
+                choose_udp_leg_with_mtu(
+                    policy,
+                    None,
+                    Some(fast_direct),
+                    true,
+                    None,
+                    Some(ActiveUdpLeg::Direct),
+                ),
+                Some(ActiveUdpLeg::Direct),
+                "{policy:?} must never drop Direct when no PeerRelay leg exists"
+            );
+        }
+
+        // 2. Unmeasured `ProbeQuality::default()` (`sample_count() == 0`) must NOT trigger the
+        // `direct_mtu_blackhole` override (`[A2-M1]`); `< 50%` measured loss (`3/7 = 42%`) still
+        // shifts to PeerRelay, whereas `>= 50%` loss (`1/2 = 50%`) falls back to normal scoring.
+        assert_eq!(
+            choose_udp_leg_with_mtu(
+                PathPolicy::Auto,
+                None,
+                Some(fast_direct),
+                true,
+                Some(ProbeQuality::default()),
+                Some(ActiveUdpLeg::Direct),
+            ),
+            Some(ActiveUdpLeg::Direct),
+            "unmeasured ProbeQuality::default() relay must never preempt Direct"
+        );
+
+        let mut moderate_loss_relay = ProbeQuality::default();
+        for _ in 0..4 {
+            moderate_loss_relay.record_pong(Duration::from_millis(35));
+        }
+        for _ in 0..3 {
+            moderate_loss_relay.record_loss();
+        }
+        assert_eq!(moderate_loss_relay.loss_pct(), 42);
+        assert_eq!(
+            choose_udp_leg_with_mtu(
+                PathPolicy::Auto,
+                None,
+                Some(fast_direct),
+                true,
+                Some(moderate_loss_relay),
+                Some(ActiveUdpLeg::Direct),
+            ),
+            Some(ActiveUdpLeg::PeerRelay)
+        );
+
+        let mut lossy_relay = ProbeQuality::default();
+        lossy_relay.record_pong(Duration::from_millis(80));
+        lossy_relay.record_loss();
+        assert_eq!(lossy_relay.loss_pct(), 50);
+        assert_eq!(
+            choose_udp_leg_with_mtu(
+                PathPolicy::Auto,
+                None,
+                Some(fast_direct),
+                true,
+                Some(lossy_relay),
+                Some(ActiveUdpLeg::Direct),
+            ),
+            Some(ActiveUdpLeg::Direct),
+            "Auto must not force MTU-blackholed Direct onto a >=50%-loss PeerRelay"
+        );
+
+        // 3. DirectFirst unconditionally keeps Direct; RelayOnly never selects Direct.
+        assert_eq!(
+            choose_udp_leg_with_mtu(
+                PathPolicy::DirectFirst,
+                None,
+                Some(fast_direct),
+                true,
+                Some(healthy_relay),
+                Some(ActiveUdpLeg::PeerRelay),
+            ),
+            Some(ActiveUdpLeg::Direct)
+        );
+        assert_eq!(
+            choose_udp_leg_with_mtu(
+                PathPolicy::RelayOnly,
+                None,
+                Some(fast_direct),
+                false,
+                Some(healthy_relay),
+                Some(ActiveUdpLeg::Direct),
+            ),
+            Some(ActiveUdpLeg::PeerRelay)
+        );
+        assert_eq!(
+            choose_udp_leg_with_mtu(
+                PathPolicy::RelayOnly,
+                None,
+                Some(fast_direct),
+                true,
+                None,
+                Some(ActiveUdpLeg::Direct),
+            ),
+            None
         );
     }
 

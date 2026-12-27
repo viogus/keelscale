@@ -83,6 +83,7 @@ impl MagicSock {
             remembered_direct_score_ms,
             remembered_direct_degraded,
             direct_best_q,
+            direct_mtu_blackhole,
             direct_candidates,
         ) = {
             let paths = lock(&self.paths);
@@ -98,21 +99,25 @@ impl MagicSock {
                     };
                     let rem_score =
                         rem_q.and_then(|q| q.effective_score_ms(DEFAULT_DIRECT_COST_PERMILLE, 0));
-                    let rem_deg = rem_q.is_some_and(|q| policy == PathPolicy::Auto && q.is_degraded());
+                    let rem_deg = policy == PathPolicy::Auto
+                        && (pp.remembered_direct_mtu_blackholed(now)
+                            || rem_q.is_some_and(|q| q.is_degraded()));
                     let best_q = if policy.allows_direct() {
                         pp.best_quality(now)
                     } else {
                         None
                     };
+                    let mtu_bh = policy.allows_direct() && pp.is_best_mtu_blackholed(now);
                     (
                         act_ms,
                         rem_score,
                         rem_deg,
                         best_q,
+                        mtu_bh,
                         pp.direct_candidates_diag(now),
                     )
                 }
-                None => (None, None, false, None, Vec::new()),
+                None => (None, None, false, None, false, Vec::new()),
             }
         };
         let skip_cold_start_grace = remembered_direct_degraded
@@ -211,6 +216,7 @@ impl MagicSock {
             }),
             direct_score,
             direct_best_q.is_some_and(|q| q.is_degraded()),
+            direct_mtu_blackhole,
             relay_score,
             &relay_slots,
         );
@@ -249,6 +255,7 @@ fn explain_path_decision(
     chosen: Option<ActiveUdpLeg>,
     direct_score: Option<u64>,
     direct_degraded: bool,
+    direct_mtu_blackhole: bool,
     relay_score: Option<u64>,
     relay_slots: &[RelaySlotDiag],
 ) -> String {
@@ -257,9 +264,20 @@ fn explain_path_decision(
     }
     match chosen {
         Some(ActiveUdpLeg::Direct) => match (policy, direct_score, relay_score) {
+            (PathPolicy::DirectFirst, Some(ds), _) if direct_mtu_blackhole => {
+                format!(
+                    "direct UDP preferred unconditionally under direct-first (score {ds}ms; large-packet/MTU blackhole detected)"
+                )
+            }
             (PathPolicy::DirectFirst, Some(ds), _) => {
                 format!("direct UDP preferred unconditionally under direct-first (score {ds}ms)")
             }
+            (_, Some(ds), None) if direct_mtu_blackhole => format!(
+                "direct UDP active (score {ds}ms, large-packet/MTU blackhole detected; probing peer-relay candidates in background)"
+            ),
+            (_, Some(ds), Some(rs)) if direct_mtu_blackhole => format!(
+                "direct UDP retained despite large-packet/MTU blackhole (direct {ds}ms; peer-relay {rs}ms has >=50% probe loss)"
+            ),
             (_, Some(ds), Some(rs)) => format!(
                 "direct UDP won quality/cost comparison (direct {ds}ms vs weighted peer-relay {rs}ms)"
             ),
@@ -281,6 +299,9 @@ fn explain_path_decision(
             match (policy, direct_score, relay_score) {
                 (PathPolicy::RelayOnly, _, Some(rs)) => format!(
                     "peer-relay enforced by relay-only policy (weighted score {rs}ms{rival_note})"
+                ),
+                (_, Some(ds), Some(rs)) if direct_mtu_blackhole => format!(
+                    "peer-relay selected due to direct UDP large-packet/MTU blackhole (direct small-ping {ds}ms -> weighted relay {rs}ms{rival_note})"
                 ),
                 (_, Some(ds), Some(rs)) => format!(
                     "peer-relay outperformed direct UDP (weighted relay {rs}ms < direct {ds}ms{rival_note})"

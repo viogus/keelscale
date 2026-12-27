@@ -181,7 +181,7 @@ impl MagicSock {
         if self.only_tcp_443() {
             return;
         }
-        if frame.len() > Self::MAX_UDP_DISCO_FRAME_LEN {
+        if frame.len() > Self::MAX_RELAY_DISCO_FRAME_LEN {
             return;
         }
         let Some(claimed_sender) = disco::peek_sender_pub(frame) else {
@@ -1104,7 +1104,8 @@ impl MagicSock {
     pub(super) const MAX_DISCO_AUX_ENTRIES: usize = 4096;
     pub(super) const MAX_KEY_COFACTORS: usize = 65_536;
     pub(super) const MAX_DISCO_FRAME_LEN: usize = 4096;
-    pub(super) const MAX_UDP_DISCO_FRAME_LEN: usize = 512;
+    pub(super) const MAX_DIRECT_UDP_DISCO_FRAME_LEN: usize = disco::MAX_DIRECT_UDP_DISCO_FRAME_LEN;
+    pub(super) const MAX_RELAY_DISCO_FRAME_LEN: usize = 512;
 
     /// Populate `cached_self_ips` from ALL up host interface IPs (unfiltered) plus any advertised
     /// endpoints so wildcard-bound `is_own_bound_endpoint` blocks self-hairpinning immediately at
@@ -1902,12 +1903,16 @@ impl MagicSock {
                     // probe directly on the owner: `note_ping_sent_tracked` records only the
                     // in-flight probe (it never creates a candidate; see 2B-2), staying inert for
                     // attribution until a pong proves the path.
-                    let armed = {
+                    let (armed, contested_mtu_changed) = {
                         let mut paths = lock(&self.paths);
                         let pp = self.peer_paths_entry(&mut paths, path_owner);
                         pp.note_ping_sent_tracked(probe_tx, canon_from, probe_now, false);
-                        true
+                        (true, pp.take_mtu_state_changed())
                     };
+                    if contested_mtu_changed {
+                        self.path_confirmed_notify.notify_one();
+                        self.relay_standby_notify.notify_one();
+                    }
                     if armed
                         && let Some(bx) = self.get_or_cache_disco_box(sender, false, None)
                         && let Ok(probe_wire) = disco::seal_ping_with_box(
@@ -1971,7 +1976,7 @@ impl MagicSock {
                     return Ok(());
                 }
                 let local_ip = self.sanitize_local_ip(local_ip);
-                let (latency, newly_confirmed, confirmed_target) = {
+                let (latency, newly_confirmed, mtu_state_changed, confirmed_target) = {
                     let now = Self::clock_now();
                     let mut clear_urgent = false;
                     let mut paths = lock(&self.paths);
@@ -1981,7 +1986,10 @@ impl MagicSock {
                         let was_armed = pp.has_unanswered_direct_tx();
                         let res = pp
                             .note_pong_from_with_local_ip(tx_id, from, local_ip, now, sender)
-                            .map(|rtt| (rtt, !had_best, target.map(|t| (sender, t))));
+                            .map(|rtt| {
+                                let mtu_chg = pp.take_mtu_state_changed();
+                                (rtt, !had_best, mtu_chg, target.map(|t| (sender, t)))
+                            });
                         if res.is_some() {
                             if was_armed && !paths.has_any_unanswered_direct_tx() {
                                 clear_urgent = true;
@@ -1993,7 +2001,7 @@ impl MagicSock {
                         None
                     };
                     let out = match direct_hit {
-                        Some((rtt, newly, tgt)) => (Some(rtt), newly, tgt),
+                        Some((rtt, newly, mtu_chg, tgt)) => (Some(rtt), newly, mtu_chg, tgt),
                         // Also check entries carrying `sender` in their inactive slot: before a
                         // promoted key moves `PeerPaths`, outbound probes to `inactive_disco`
                         // live on the active key's `PeerPaths`.
@@ -2007,24 +2015,26 @@ impl MagicSock {
                                         tx_id, from, local_ip, now, sender,
                                     )
                                     .map(|rtt| {
+                                        let mtu_chg = pp.take_mtu_state_changed();
                                         (
                                             active,
                                             was_armed,
                                             Some(rtt),
                                             !had_best,
+                                            mtu_chg,
                                             target.map(|t| (active, t)),
                                         )
                                     })
                                 },
                             );
-                            if let Some((active, was_armed, rtt, newly, tgt)) = res {
+                            if let Some((active, was_armed, rtt, newly, mtu_chg, tgt)) = res {
                                 if was_armed && !paths.has_any_unanswered_direct_tx() {
                                     clear_urgent = true;
                                 }
                                 paths.sync_peer_candidates(active);
-                                (rtt, newly, tgt)
+                                (rtt, newly, mtu_chg, tgt)
                             } else {
-                                (None, false, None)
+                                (None, false, false, None)
                             }
                         }
                     };
@@ -2140,8 +2150,11 @@ impl MagicSock {
                             }
                         }
                     }
-                    if newly_confirmed {
+                    if newly_confirmed || mtu_state_changed {
                         self.path_confirmed_notify.notify_one();
+                    }
+                    if mtu_state_changed {
+                        self.relay_standby_notify.notify_one();
                     }
                     if self.disco_sender_is_member(&sender) {
                         self.note_reflexive(src, ReflexiveSource::PeerPong);

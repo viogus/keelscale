@@ -269,26 +269,41 @@ impl MagicSock {
         from_ip: IpAddr,
         tier: crate::relay::PreAeadAddrTier,
     ) -> bool {
+        self.try_take_udp_pre_verifier_token_for_len(
+            from_ip,
+            tier,
+            Self::MAX_RELAY_DISCO_FRAME_LEN,
+        )
+    }
+
+    pub(super) fn try_take_udp_pre_verifier_token_for_len(
+        &self,
+        from_ip: IpAddr,
+        tier: crate::relay::PreAeadAddrTier,
+        frame_len: usize,
+    ) -> bool {
         const GLOBAL_BURST_MT: u64 = 1_024_000;
         const GLOBAL_REFILL_PER_SEC: u64 = 512;
+        let chunks = frame_len.max(1).div_ceil(Self::MAX_RELAY_DISCO_FRAME_LEN) as u64;
+        let cost_mt = chunks.saturating_mul(1_000);
         let now = Instant::now();
         let slot = self.disco_src_slot(from_ip);
         let mut buckets = lock(&self.udp_pre_verifier_src_buckets);
         let src = &mut buckets[slot];
         Self::refill_mt(src, now, 128_000, 64);
-        if src.0 < 1_000 {
+        if src.0 < cost_mt {
             return false;
         }
         if tier == crate::relay::PreAeadAddrTier::Unknown {
             let mut global = lock(&self.udp_pre_verifier_global_bucket);
             Self::refill_mt(&mut global, now, GLOBAL_BURST_MT, GLOBAL_REFILL_PER_SEC);
-            if global.0 < 1_000 {
+            if global.0 < cost_mt {
                 return false;
             }
-            src.0 -= 1_000;
-            global.0 -= 1_000;
+            src.0 -= cost_mt;
+            global.0 -= cost_mt;
         } else {
-            src.0 -= 1_000;
+            src.0 -= cost_mt;
         }
         true
     }
@@ -693,7 +708,8 @@ impl MagicSock {
         from: SocketAddr,
     ) -> Option<(Inbound, [u8; 24])> {
         use crate::relay::PreAeadAddrTier;
-        if datagram.len() > Self::MAX_UDP_DISCO_FRAME_LEN || datagram.len() < 62 {
+        let frame_len = datagram.len();
+        if !(62..=Self::MAX_DIRECT_UDP_DISCO_FRAME_LEN).contains(&frame_len) {
             return None;
         }
         let claimed_sender = disco::peek_sender_pub(datagram)?;
@@ -731,7 +747,7 @@ impl MagicSock {
         // Charge the per-source pre-verifier bucket only after the membership pre-DH gate, so
         // off-tailnet traffic cannot drain the shared global bucket (2A-1). Unknown addresses also
         // charge the global bucket; known/confirmed paths only charge their own source bucket.
-        if !self.try_take_udp_pre_verifier_token(from_ip, tier) {
+        if !self.try_take_udp_pre_verifier_token_for_len(from_ip, tier, frame_len) {
             return None;
         }
         // Always defer `disco_boxes` promotion and bucket charges until strictly AFTER AEAD
@@ -745,6 +761,10 @@ impl MagicSock {
                 return None;
             }
         };
+        // Only direct UDP `Ping` frames legitimately carry trailing MTU probe padding (> 512 B).
+        if frame_len > Self::MAX_RELAY_DISCO_FRAME_LEN && !matches!(msg, Inbound::Ping { .. }) {
+            return None;
+        }
         if self.has_seen_disco_nonce(claimed_sender, rx_nonce) {
             return None;
         }

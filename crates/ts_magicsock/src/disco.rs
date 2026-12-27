@@ -62,6 +62,20 @@ pub fn looks_like_disco(buf: &[u8]) -> bool {
     is_disco_message(buf)
 }
 
+/// Maximum direct-UDP Disco frame size (`1472 B`, standard non-jumbo `1500 B` Ethernet IPv4 max
+/// UDP payload), accommodating `1200 B` `keelscaled` padded MTU probes and standard upstream Go
+/// `tailscaled` `peermtu` probes (`1264..=1444 B`).
+pub const MAX_DIRECT_UDP_DISCO_FRAME_LEN: usize = 1472;
+
+/// Target UDP payload size (`1200 B`) for padded direct-UDP MTU probes (`1248 B` outer IPv6 packet,
+/// safely within RFC 8200 `1280 B` minimum IPv6 link MTU and `1492 B` PPPoE underlay MTU).
+pub const MTU_PROBE_UDP_PAYLOAD_LEN: usize = 1200;
+
+/// Zero-padding byte count (`1076 B`) added to a `124 B` Disco [`Ping`] to reach
+/// [`MTU_PROBE_UDP_PAYLOAD_LEN`].
+pub const MTU_PROBE_PADDING_LEN: usize =
+    MTU_PROBE_UDP_PAYLOAD_LEN - Packet::size_for_message(Ping::size_with_padding(0));
+
 /// Serialize and seal a disco [`Ping`] addressed to `receiver`.
 ///
 /// The returned bytes are ready to be written to the socket. `our_node_key` is embedded so
@@ -72,7 +86,26 @@ pub fn seal_ping(
     receiver: &DiscoPublicKey,
     tx_id: TxId,
 ) -> Result<Vec<u8>, DiscoError> {
-    let mut buf = vec![0u8; Packet::size_for_message(Ping::size_with_padding(0))];
+    seal_ping_padded(our_disco, our_node_key, receiver, tx_id, 0)
+}
+
+/// Hard upper bound (`1348 B`) on outbound Disco `Ping` zero-padding bytes so sealed `Ping` frames
+/// never exceed [`MAX_DIRECT_UDP_DISCO_FRAME_LEN`] (`1472 B`).
+const MAX_PING_PADDING_LEN: usize =
+    MAX_DIRECT_UDP_DISCO_FRAME_LEN - Packet::size_for_message(Ping::size_with_padding(0));
+
+/// Serialize and seal a padded disco [`Ping`] with `padding_len` trailing zero bytes.
+pub fn seal_ping_padded(
+    our_disco: &DiscoPrivateKey,
+    our_node_key: NodePublicKey,
+    receiver: &DiscoPublicKey,
+    tx_id: TxId,
+    padding_len: usize,
+) -> Result<Vec<u8>, DiscoError> {
+    if padding_len > MAX_PING_PADDING_LEN {
+        return Err(DiscoError::Malformed);
+    }
+    let mut buf = vec![0u8; Packet::size_for_message(Ping::size_with_padding(padding_len))];
 
     let pkt = Packet::init_from_bytes::<Ping>(&mut buf, |ping| {
         ping.tx_id = tx_id;
@@ -91,7 +124,22 @@ pub fn seal_ping_with_box(
     bx: &SalsaBox,
     tx_id: TxId,
 ) -> Result<Vec<u8>, DiscoError> {
-    let mut buf = vec![0u8; Packet::size_for_message(Ping::size_with_padding(0))];
+    seal_ping_with_box_padded(our_pub, our_node_key, bx, tx_id, 0)
+}
+
+/// Serialize and seal a padded disco [`Ping`] using a precomputed [`SalsaBox`] and `padding_len`
+/// trailing zero bytes.
+pub fn seal_ping_with_box_padded(
+    our_pub: DiscoPublicKey,
+    our_node_key: NodePublicKey,
+    bx: &SalsaBox,
+    tx_id: TxId,
+    padding_len: usize,
+) -> Result<Vec<u8>, DiscoError> {
+    if padding_len > MAX_PING_PADDING_LEN {
+        return Err(DiscoError::Malformed);
+    }
+    let mut buf = vec![0u8; Packet::size_for_message(Ping::size_with_padding(padding_len))];
 
     let pkt = Packet::init_from_bytes::<Ping>(&mut buf, |ping| {
         ping.tx_id = tx_id;
@@ -1446,6 +1494,52 @@ mod tests {
                 assert_eq!(got, endpoint);
             }
             other => panic!("expected allocate response, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn padded_mtu_ping_roundtrips_at_1200b_and_go_peermtu_1444b() {
+        let (a_sk, a_pk) = keypair();
+        let (b_sk, b_pk) = keypair();
+        let node_key = ts_keys::NodePrivateKey::random().public_key();
+        let tx_1200 = random_tx_id();
+        let tx_1444 = random_tx_id();
+
+        let mut wire_1200 =
+            seal_ping_padded(&a_sk, node_key, &b_pk, tx_1200, MTU_PROBE_PADDING_LEN).unwrap();
+        assert_eq!(wire_1200.len(), MTU_PROBE_UDP_PAYLOAD_LEN);
+        assert!(looks_like_disco(&wire_1200));
+        match open(&b_sk, &mut wire_1200).expect("1200B padded ping must open") {
+            Inbound::Ping {
+                sender,
+                claimed_node_key,
+                tx_id,
+            } => {
+                assert_eq!(sender, a_pk);
+                assert_eq!(claimed_node_key, Some(node_key));
+                assert_eq!(tx_id, tx_1200);
+            }
+            other => panic!("expected Inbound::Ping, got {other:?}"),
+        }
+
+        // Go `peermtu` top tier: 1472 B IPv4 packet -> 1444 B UDP payload (`1320 B` padding).
+        let bx = precompute_box(&a_sk, &b_pk);
+        let mut wire_1444 =
+            seal_ping_with_box_padded(a_pk, node_key, &bx, tx_1444, 1444 - 124).unwrap();
+        assert_eq!(wire_1444.len(), 1444);
+        assert!(looks_like_disco(&wire_1444));
+        let rev_bx = precompute_box(&b_sk, &a_pk);
+        match open_with_box(&rev_bx, &mut wire_1444).expect("1444B Go peermtu ping must open") {
+            Inbound::Ping {
+                sender,
+                claimed_node_key,
+                tx_id,
+            } => {
+                assert_eq!(sender, a_pk);
+                assert_eq!(claimed_node_key, Some(node_key));
+                assert_eq!(tx_id, tx_1444);
+            }
+            other => panic!("expected Inbound::Ping, got {other:?}"),
         }
     }
 }

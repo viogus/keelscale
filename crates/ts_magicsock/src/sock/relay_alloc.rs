@@ -15,7 +15,7 @@ use super::*;
 use crate::{
     quality::{
         ActiveUdpLeg, DEFAULT_DIRECT_COST_PERMILLE, DEFAULT_RELAY_COST_PERMILLE,
-        DEFAULT_RELAY_HOP_OVERHEAD_MS, PathPolicy, ProbeQuality, choose_udp_leg,
+        DEFAULT_RELAY_HOP_OVERHEAD_MS, PathPolicy, ProbeQuality, choose_udp_leg_with_mtu,
     },
     relay::MAX_RELAY_SLOTS_PER_PEER,
     relay_server::UdpRelayServer,
@@ -500,30 +500,41 @@ impl MagicSock {
     /// Select which confirmed UDP leg (`Direct` vs `PeerRelay`) should carry WireGuard packets for
     /// `peer` as of `now`, updating anti-flap hysteresis state.
     pub fn select_udp_leg(&self, peer: &DiscoPublicKey, now: Instant) -> Option<SelectedUdpLeg> {
-        self.select_udp_leg_inner(peer, now, false)
+        self.select_udp_leg_inner(peer, now, false, false)
             .map(|(leg, _)| leg)
     }
 
     /// Outbound WireGuard send variant of [`select_udp_leg`](Self::select_udp_leg): arms rapid
     /// blackhole monitoring on the leading edge when a direct path is chosen while no recent
     /// inbound direct packet was seen (`0` extra locks in steady-state bidirectional traffic).
+    #[cfg(test)]
     pub(super) fn select_udp_leg_for_send(
         &self,
         peer: &DiscoPublicKey,
         now: Instant,
     ) -> Option<SelectedUdpLeg> {
-        self.select_udp_leg_inner(peer, now, true)
+        self.select_udp_leg_for_data_send(peer, now, true)
+    }
+
+    pub(super) fn select_udp_leg_for_data_send(
+        &self,
+        peer: &DiscoPublicKey,
+        now: Instant,
+        mark_mtu_data: bool,
+    ) -> Option<SelectedUdpLeg> {
+        self.select_udp_leg_inner(peer, now, true, mark_mtu_data)
             .map(|(leg, _)| leg)
     }
 
-    /// Variant of [`select_udp_leg_for_send`](Self::select_udp_leg_for_send) also returning
-    /// `relay_allow_gso` from the same `relay_paths` lock acquisition (`0` extra locks).
+    /// Variant of [`select_udp_leg_for_data_send`](Self::select_udp_leg_for_data_send) also
+    /// returning `relay_allow_gso` from the same `relay_paths` lock acquisition (`0` extra locks).
     pub(super) fn select_udp_leg_for_send_with_gso(
         &self,
         peer: &DiscoPublicKey,
         now: Instant,
+        mark_mtu_data: bool,
     ) -> Option<(SelectedUdpLeg, bool)> {
-        self.select_udp_leg_inner(peer, now, true)
+        self.select_udp_leg_inner(peer, now, true, mark_mtu_data)
     }
 
     fn select_udp_leg_inner(
@@ -531,6 +542,7 @@ impl MagicSock {
         peer: &DiscoPublicKey,
         now: Instant,
         mark_tx: bool,
+        mark_mtu_data: bool,
     ) -> Option<(SelectedUdpLeg, bool)> {
         let epoch_before = self.leg_memory_epoch.load(Ordering::Acquire);
         let policy = self.path_policy();
@@ -540,13 +552,14 @@ impl MagicSock {
         let relay_cost_override = self.relay_cost_permille();
 
         let mut needs_tx_arm = false;
-        let direct_snap: Option<(SocketAddr, Option<IpAddr>, bool, ProbeQuality)> =
+        let direct_snap: Option<(SocketAddr, Option<IpAddr>, bool, ProbeQuality, bool)> =
             if policy.allows_direct() {
-                let paths = lock(&self.paths);
-                paths.get(peer).and_then(|pp| {
-                    let (addr, local_ip) = pp.best_addr_and_local_ip(now)?;
-                    let allow_gso = !pp.candidate_gso_disabled(addr);
-                    let quality = pp.best_quality(now).unwrap_or_default();
+                let mut paths = lock(&self.paths);
+                paths.get_mut(peer).and_then(|pp| {
+                    if mark_mtu_data {
+                        pp.note_data_tx(now);
+                    }
+                    let snap = pp.best_tx_snapshot(now)?;
                     if mark_tx
                         && !pp.is_heartbeat_disabled()
                         && !pp.has_unanswered_direct_tx()
@@ -554,7 +567,7 @@ impl MagicSock {
                     {
                         needs_tx_arm = true;
                     }
-                    Some((addr, local_ip, allow_gso, quality))
+                    Some(snap)
                 })
             } else {
                 None
@@ -578,10 +591,11 @@ impl MagicSock {
                 return None;
             }
             let prev = legs.active.get(peer).map(|e| e.leg);
-            let chosen = choose_udp_leg(
+            let chosen = choose_udp_leg_with_mtu(
                 policy,
                 relay_cost_override,
-                direct_snap.map(|(_, _, _, q)| q),
+                direct_snap.map(|(_, _, _, q, _)| q),
+                direct_snap.is_some_and(|(_, _, _, _, bh)| bh),
                 relay_snap.map(|(_, _, _, q)| q),
                 prev,
             );
@@ -628,7 +642,7 @@ impl MagicSock {
                 if !self.path_policy().allows_direct() {
                     return None;
                 }
-                let (addr, local_ip, allow_gso, _) = direct_snap?;
+                let (addr, local_ip, allow_gso, _, _) = direct_snap?;
                 if needs_tx_arm {
                     let armed = lock(&self.paths)
                         .get_mut(peer)
@@ -664,15 +678,11 @@ impl MagicSock {
             return None;
         }
         let relay_cost_override = self.relay_cost_permille();
-        let direct_snap: Option<(SocketAddr, Option<IpAddr>, bool, ProbeQuality)> =
+        let direct_snap: Option<(SocketAddr, Option<IpAddr>, bool, ProbeQuality, bool)> =
             if policy.allows_direct() {
-                let paths = lock(&self.paths);
-                paths.get(peer).and_then(|pp| {
-                    let (addr, local_ip) = pp.best_addr_and_local_ip(now)?;
-                    let allow_gso = !pp.candidate_gso_disabled(addr);
-                    let quality = pp.best_quality(now).unwrap_or_default();
-                    Some((addr, local_ip, allow_gso, quality))
-                })
+                lock(&self.paths)
+                    .get(peer)
+                    .and_then(|pp| pp.best_tx_snapshot(now))
             } else {
                 None
             };
@@ -685,16 +695,17 @@ impl MagicSock {
             })
         };
         let prev = lock(&self.udp_legs).active.get(peer).map(|e| e.leg);
-        let chosen = choose_udp_leg(
+        let chosen = choose_udp_leg_with_mtu(
             policy,
             relay_cost_override,
-            direct_snap.map(|(_, _, _, q)| q),
+            direct_snap.map(|(_, _, _, q, _)| q),
+            direct_snap.is_some_and(|(_, _, _, _, bh)| bh),
             relay_snap.map(|(_, _, q)| q),
             prev,
         )?;
         match chosen {
             ActiveUdpLeg::Direct => {
-                let (addr, local_ip, allow_gso, _) = direct_snap?;
+                let (addr, local_ip, allow_gso, _, _) = direct_snap?;
                 Some(SelectedUdpLeg::Direct {
                     addr,
                     local_ip,
@@ -830,10 +841,12 @@ impl MagicSock {
                 // If a healthy non-degraded direct path already exists under Auto/DirectFirst,
                 // `select_udp_leg` will already prefer Direct without needing a new relay allocation.
                 if !policy.always_wants_relay_standby() {
-                    let has_healthy_direct = lock(&self.paths)
-                        .get(peer)
-                        .and_then(|pp| pp.best_quality(now))
-                        .is_some_and(|dq| policy == PathPolicy::DirectFirst || !dq.is_degraded());
+                    let has_healthy_direct = lock(&self.paths).get(peer).is_some_and(|pp| {
+                        let mtu_bh = pp.is_best_mtu_blackholed(now);
+                        pp.best_quality(now).is_some_and(|dq| {
+                            policy == PathPolicy::DirectFirst || (!dq.is_degraded() && !mtu_bh)
+                        })
+                    });
                     if has_healthy_direct {
                         return false;
                     }
@@ -849,14 +862,19 @@ impl MagicSock {
                 let allow_upgrade_race = match policy {
                     PathPolicy::DirectFirst => false,
                     PathPolicy::RelayPreferred | PathPolicy::RelayOnly => true,
-                    PathPolicy::Auto => match lock(&self.udp_legs).active.get(peer).map(|e| e.leg) {
-                        Some(ActiveUdpLeg::PeerRelay) => true,
-                        Some(ActiveUdpLeg::Direct) => lock(&self.paths)
-                            .get(peer)
-                            .and_then(|pp| pp.best_quality(now))
-                            .is_some_and(|dq| dq.is_degraded()),
-                        None => true,
-                    },
+                    PathPolicy::Auto => {
+                        let active_leg = lock(&self.udp_legs).active.get(peer).map(|e| e.leg);
+                        match active_leg {
+                            Some(ActiveUdpLeg::PeerRelay) => true,
+                            Some(ActiveUdpLeg::Direct) => {
+                                lock(&self.paths).get(peer).is_some_and(|pp| {
+                                    pp.is_best_mtu_blackholed(now)
+                                        || pp.best_quality(now).is_some_and(|dq| dq.is_degraded())
+                                })
+                            }
+                            None => true,
+                        }
+                    }
                 };
                 if !allow_upgrade_race {
                     return false;
@@ -879,23 +897,27 @@ impl MagicSock {
         if policy.always_wants_relay_standby() {
             return true;
         }
-        let (direct_q, has_cands, active_dur, remembered_q) = {
+        let (direct_q, direct_mtu_bh, has_cands, active_dur, remembered_q, remembered_mtu_bh) = {
             let paths = lock(&self.paths);
             match paths.get(peer) {
                 Some(pp) => (
                     pp.best_quality(now),
+                    pp.is_best_mtu_blackholed(now),
                     pp.has_candidates(),
                     pp.active_duration(now),
                     pp.remembered_direct_quality(now),
+                    pp.remembered_direct_mtu_blackholed(now),
                 ),
-                None => (None, false, None, None),
+                None => (None, false, false, None, None, false),
             }
         };
         let direct_wants_relay = match direct_q {
-            Some(q) => policy == PathPolicy::Auto && q.is_degraded(),
+            Some(q) => policy == PathPolicy::Auto && (q.is_degraded() || direct_mtu_bh),
             None => {
-                let remembered_degraded =
-                    remembered_q.is_some_and(|q| policy == PathPolicy::Auto && q.is_degraded());
+                let remembered_degraded = policy == PathPolicy::Auto
+                    && (direct_mtu_bh
+                        || remembered_mtu_bh
+                        || remembered_q.is_some_and(|q| q.is_degraded()));
                 let remembered_relay_won = policy == PathPolicy::Auto
                     && self.peek_remembered_udp_leg(peer, now) == Some(ActiveUdpLeg::PeerRelay);
                 let skip_cold_start_grace = remembered_degraded || remembered_relay_won;

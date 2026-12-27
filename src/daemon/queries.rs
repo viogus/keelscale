@@ -727,6 +727,12 @@ fn parse_icmp_ping_ms(stdout: &str) -> Option<f64> {
     num.parse::<f64>().ok()
 }
 
+fn is_probed_direct_leg_ready(diag: &ts_magicsock::PeerPathDiag) -> bool {
+    diag.direct_candidates.iter().any(|c| {
+        c.is_best_trusted && !c.is_degraded && !c.mtu_blackhole && c.sample_count >= 1
+    })
+}
+
 pub(super) async fn handle_path_diag(
     ctx: &Arc<DaemonCtx>,
     target: &str,
@@ -756,11 +762,7 @@ pub(super) async fn handle_path_diag(
             };
             match diag.selected_leg {
                 Some(keelscale_engine::SelectedUdpLeg::Direct { .. }) => {
-                    let best_healthy = diag
-                        .direct_candidates
-                        .iter()
-                        .any(|c| c.is_best_trusted && !c.is_degraded && c.sample_count >= 1);
-                    if best_healthy {
+                    if is_probed_direct_leg_ready(diag) {
                         break;
                     }
                 }
@@ -901,6 +903,8 @@ pub(super) async fn handle_path_diag(
             effective_score_ms: c.effective_score_ms,
             is_degraded: c.is_degraded,
             gso_disabled: c.gso_disabled,
+            mtu_verified: c.mtu_verified,
+            mtu_blackhole: c.mtu_blackhole,
         })
         .collect();
 
@@ -969,4 +973,57 @@ pub(super) async fn handle_path_diag(
         relay_slots,
         candidate_relays,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use ts_magicsock::{DirectCandidateDiag, PathPolicy, PeerPathDiag, SelectedUdpLeg};
+
+    #[test]
+    fn is_probed_direct_leg_ready_waits_when_best_direct_is_mtu_blackholed() {
+        let addr = "203.0.113.44:41641".parse().unwrap();
+        let mut diag = PeerPathDiag {
+            path_policy: PathPolicy::Auto,
+            effective_relay_cost_permille: 1000,
+            relay_hop_overhead_ms: 8,
+            allow_private_relay_addrs: false,
+            only_tcp_443: false,
+            session_active: true,
+            active_duration_ms: Some(1500),
+            cold_start_grace_ms: 2500,
+            wants_relay_standby: true,
+            selected_leg: Some(SelectedUdpLeg::Direct {
+                addr,
+                local_ip: None,
+                allow_gso: true,
+            }),
+            selected_score_ms: Some(5),
+            decision_reason: "test".into(),
+            remembered_direct_score_ms: Some(5),
+            direct_candidates: vec![DirectCandidateDiag {
+                addr,
+                source: "netmap",
+                local_ip: None,
+                is_best_trusted: true,
+                last_rtt: Some(Duration::from_millis(5)),
+                ewma_rtt: Some(Duration::from_millis(5)),
+                loss_pct: 0,
+                sample_count: 4,
+                effective_score_ms: Some(5),
+                is_degraded: false,
+                gso_disabled: false,
+                mtu_verified: false,
+                mtu_blackhole: true,
+            }],
+            relay_slots: Vec::new(),
+        };
+        assert!(
+            !is_probed_direct_leg_ready(&diag),
+            "keel path --probe must not stop early on an MTU-blackholed direct leg"
+        );
+        diag.direct_candidates[0].mtu_blackhole = false;
+        assert!(is_probed_direct_leg_ready(&diag));
+    }
 }

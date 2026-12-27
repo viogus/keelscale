@@ -1887,3 +1887,809 @@ fn fast_failover_respects_high_rtt_satellite_links_without_false_loss() {
         assert_eq!(p.best_addr(t_pong), Some(sat));
     }
 }
+
+#[test]
+fn differential_mtu_blackhole_requires_small_pongs_demotes_broken_v6_to_v4_and_recovers() {
+    let v6_ep: SocketAddr = "[2001:db8::1]:41641".parse().unwrap();
+    let v4_ep: SocketAddr = "203.0.113.10:41641".parse().unwrap();
+    let mut p = PeerPaths::default();
+    p.add_netmap_candidates([v6_ep, v4_ep]);
+    let t0 = Instant::now();
+
+    // 1. Confirm `v6_ep` at 4ms (`<= GOOD_ENOUGH_LATENCY = 5ms` and `+10` IPv6 bonus) and `v4_ep`
+    // at 12ms. Without data TX, `mtu_probes_due` must stay empty (`0` idle/control chatter).
+    p.note_active(t0);
+    let initial = p.pings_due(t0);
+    assert_eq!(initial.len(), 2);
+    p.note_ping_sent(tx(1), v6_ep, t0);
+    p.note_ping_sent(tx(2), v4_ep, t0);
+    p.note_pong(tx(1), v6_ep, t0 + Duration::from_millis(4));
+    p.note_pong(tx(2), v4_ep, t0 + Duration::from_millis(12));
+    assert_eq!(p.best_addr(t0 + Duration::from_millis(20)), Some(v6_ep));
+    assert!(
+        p.mtu_probes_due(t0 + Duration::from_millis(20)).is_empty(),
+        "no padded MTU probes may fire before outbound WireGuard data TX"
+    );
+
+    // 2. Total link outage test: send a padded MTU probe WITHOUT a matching small pong `>= sent`.
+    // Timeout must NOT falsely flag `mtu_blackhole` when small pings also fail!
+    let t1 = t0 + Duration::from_millis(100);
+    p.note_data_tx(t1);
+    assert_eq!(p.mtu_probes_due(t1), vec![v6_ep]);
+    p.note_mtu_probe_sent(tx(10), v6_ep, t1);
+    assert!(
+        p.mtu_probes_due(t1 + Duration::from_millis(200)).is_empty(),
+        "must not overlap a second MTU probe while one is already in flight"
+    );
+    for round in 0..4u8 {
+        let t_out = t1 + Duration::from_secs(2 * u64::from(round + 1));
+        p.note_data_tx(t_out);
+        p.prune_expired_pings(t_out);
+        assert!(
+            !p.is_best_mtu_blackholed(t_out),
+            "unanswered MTU probe without small-ping differential confirmation must not flag mtu_blackhole"
+        );
+        // Keep `v6_ep` trusted ONLY before sending the next MTU probe so `sent` has no `small_pong >= sent`.
+        if round < 3 {
+            p.note_ping_sent(tx(20 + round), v6_ep, t_out - Duration::from_millis(50));
+            p.note_pong(
+                tx(20 + round),
+                v6_ep,
+                t_out - Duration::from_millis(46),
+            );
+            p.note_mtu_probe_sent(tx(30 + round), v6_ep, t_out);
+        }
+    }
+
+    // 3. True differential MTU blackhole: 3 consecutive rounds where small 124B Ping succeeds
+    // (`small_pong >= mtu_sent`) while 1200B padded MTU Ping times out!
+    let mut now = t0 + Duration::from_secs(12);
+    for round in 0..3u8 {
+        p.note_active(now);
+        p.note_data_tx(now);
+        p.prune_expired_pings(now);
+        assert_eq!(p.mtu_probes_due(now), vec![v6_ep]);
+        p.note_ping_sent(tx(50 + round), v6_ep, now);
+        p.note_mtu_probe_sent(tx(60 + round), v6_ep, now);
+        // Small 124B Pong arrives in 4ms; 1200B padded Ping is dropped by broken tunnel MTU!
+        p.note_pong(tx(50 + round), v6_ep, now + Duration::from_millis(4));
+        now += Duration::from_secs(2);
+    }
+    p.prune_expired_pings(now);
+    assert!(
+        p.is_best_mtu_blackholed(now),
+        "3 consecutive differential padded timeouts with healthy small pongs must flag mtu_blackhole"
+    );
+    assert!(p.take_mtu_state_changed());
+    assert_eq!(
+        p.best_quality(now).unwrap().loss_pct(),
+        0,
+        "MTU probe timeouts must not pollute small-packet ProbeQuality loss_pct"
+    );
+
+    // 4. Even though `v6_ep` has 4ms (`<= GOOD_ENOUGH_LATENCY`), `mtu_blackhole` wakes full
+    // candidate discovery so `v4_ep` is probed and immediately supersedes broken-MTU `v6_ep`!
+    let due_after_bh = p.candidates_to_ping(now + Duration::from_secs(6));
+    assert!(
+        due_after_bh.contains(&v4_ep),
+        "mtu_blackhole on <=5ms IPv6 best must un-quiet discovery of alternate IPv4 candidate"
+    );
+    let t_v4 = now + Duration::from_secs(6);
+    p.note_ping_sent(tx(70), v4_ep, t_v4);
+    p.note_pong(tx(70), v4_ep, t_v4 + Duration::from_millis(12));
+    assert_eq!(
+        p.best_addr(t_v4 + Duration::from_millis(20)),
+        Some(v4_ep),
+        "working 12ms IPv4 candidate must supersede MTU-blackholed 4ms IPv6 best"
+    );
+    assert!(!p.is_best_mtu_blackholed(t_v4 + Duration::from_millis(20)));
+
+    // Confirm `v4_ep` passes its 1200B MTU probe (`mtu_verified = true`).
+    let t_v4_mtu = t_v4 + Duration::from_millis(50);
+    p.note_data_tx(t_v4_mtu);
+    assert_eq!(p.mtu_probes_due(t_v4_mtu), vec![v4_ep]);
+    p.note_mtu_probe_sent(tx(71), v4_ep, t_v4_mtu);
+    p.note_pong(tx(71), v4_ep, t_v4_mtu + Duration::from_millis(13));
+    let diag = p.direct_candidates_diag(t_v4_mtu + Duration::from_millis(20));
+    let v4_diag = diag.iter().find(|d| d.addr == v4_ep).unwrap();
+    let v6_diag = diag.iter().find(|d| d.addr == v6_ep).unwrap();
+    assert!(v4_diag.mtu_verified && !v4_diag.mtu_blackhole);
+    assert!(v6_diag.mtu_blackhole && !v6_diag.mtu_verified);
+
+    // 5. After 30s (`MTU_RECOVERY_PROBE_INTERVAL`) while active `v4_ep` keeps refreshing its
+    // normal `TRUST_DURATION` heartbeat, background recovery re-probes blackholed `v6_ep`; a
+    // SINGLE recovery Pong must NOT prematurely exit `mtu_blackhole` (`[RT-I1]`), while a 2nd
+    // consecutive confirming recovery Pong 2s later clears `mtu_blackhole` keeping
+    // `mtu_verified == false` so the very next 2s tick immediately re-validates under bulk load!
+    let t_hb = t_v4_mtu + Duration::from_secs(25);
+    p.note_active(t_hb);
+    p.note_ping_sent(tx(75), v4_ep, t_hb);
+    p.note_pong(tx(75), v4_ep, t_hb + Duration::from_millis(12));
+
+    let t_rec = t_v4_mtu + Duration::from_secs(31);
+    p.note_active(t_rec);
+    p.note_data_tx(t_rec);
+    let rec_due = p.mtu_probes_due(t_rec);
+    assert!(
+        rec_due.contains(&v6_ep),
+        "blackholed candidate must be re-probed after 30s recovery interval"
+    );
+    p.note_mtu_probe_sent(tx(80), v6_ep, t_rec);
+    p.note_pong(tx(80), v6_ep, t_rec + Duration::from_millis(4));
+    assert!(
+        !p.take_mtu_state_changed(),
+        "1st recovery Pong alone must not exit mtu_blackhole (anti-oscillation hysteresis)"
+    );
+    assert_eq!(
+        p.best_addr(t_rec + Duration::from_millis(10)),
+        Some(v4_ep),
+        "v4_ep must stay best until 2nd consecutive recovery Pong confirms v6_ep"
+    );
+
+    let t_rec2 = t_rec + Duration::from_secs(2);
+    p.note_active(t_rec2);
+    p.note_data_tx(t_rec2);
+    let rec_due2 = p.mtu_probes_due(t_rec2);
+    assert!(
+        rec_due2.contains(&v6_ep),
+        "2nd confirming recovery probe must schedule promptly after 2s"
+    );
+    p.note_mtu_probe_sent(tx(81), v6_ep, t_rec2);
+    p.note_pong(tx(81), v6_ep, t_rec2 + Duration::from_millis(4));
+    assert!(p.take_mtu_state_changed());
+    assert_eq!(
+        p.best_addr(t_rec2 + Duration::from_millis(10)),
+        Some(v6_ep),
+        "healed 4ms IPv6 candidate must reclaim best after 2nd consecutive 1200B recovery Pong"
+    );
+    assert!(!p.is_best_mtu_blackholed(t_rec2 + Duration::from_millis(10)));
+    let post_heal_v6 = p
+        .direct_candidates_diag(t_rec2 + Duration::from_millis(10))
+        .into_iter()
+        .find(|d| d.addr == v6_ep)
+        .unwrap();
+    assert!(
+        !post_heal_v6.mtu_verified,
+        "freshly healed candidate must stay mtu_verified=false so next 2s tick re-validates under bulk traffic"
+    );
+    let t_verify = t_rec2 + Duration::from_secs(2);
+    p.note_data_tx(t_verify);
+    assert!(
+        p.mtu_probes_due(t_verify).contains(&v6_ep),
+        "healed candidate must immediately re-probe 2s later under real bulk load instead of sleeping 15s"
+    );
+    p.note_mtu_probe_sent(tx(82), v6_ep, t_verify);
+    p.note_pong(tx(82), v6_ep, t_verify + Duration::from_millis(4));
+    let verified_v6 = p
+        .direct_candidates_diag(t_verify + Duration::from_millis(10))
+        .into_iter()
+        .find(|d| d.addr == v6_ep)
+        .unwrap();
+    assert!(verified_v6.mtu_verified && !verified_v6.mtu_blackhole);
+}
+
+#[test]
+fn mtu_blackhole_recovery_refreshes_stale_latency_and_quality_and_backs_off_on_repeated_flaps() {
+    let v6_ep: SocketAddr = "[2001:db8::2]:41641".parse().unwrap();
+    let v4_ep: SocketAddr = "203.0.113.20:41641".parse().unwrap();
+    let mut p = PeerPaths::default();
+    p.add_netmap_candidates([v6_ep, v4_ep]);
+    let mut now = Instant::now();
+
+    // Confirm `v6_ep` at 4ms and `v4_ep` at 12ms (`v6_ep` wins `best`).
+    p.note_active(now);
+    p.note_ping_sent(tx(1), v6_ep, now);
+    p.note_ping_sent(tx(2), v4_ep, now);
+    p.note_pong(tx(1), v6_ep, now + Duration::from_millis(4));
+    p.note_pong(tx(2), v4_ep, now + Duration::from_millis(12));
+    now += Duration::from_millis(50);
+
+    // Put `v6_ep` into `mtu_blackhole` (episode 1 -> 30s backoff) and promote `v4_ep` (at 4ms so
+    // `want_full_ping` is quieted and `v6_ep` receives no small pings for > 60s!).
+    for r in 0..3u8 {
+        p.note_active(now);
+        p.note_data_tx(now);
+        p.prune_expired_pings(now);
+        p.note_ping_sent(tx(10 + r), v6_ep, now);
+        p.note_mtu_probe_sent(tx(20 + r), v6_ep, now);
+        p.note_pong(tx(10 + r), v6_ep, now + Duration::from_millis(4));
+        now += Duration::from_secs(2);
+    }
+    p.prune_expired_pings(now);
+    assert!(p.is_best_mtu_blackholed(now));
+    assert!(p.remembered_direct_mtu_blackholed(now));
+
+    p.note_ping_sent(tx(30), v4_ep, now);
+    p.note_pong(tx(30), v4_ep, now + Duration::from_millis(4));
+    assert_eq!(p.best_addr(now + Duration::from_millis(10)), Some(v4_ep));
+    assert!(
+        !p.remembered_direct_mtu_blackholed(now + Duration::from_millis(10)),
+        "healthy non-blackholed best must clear remembered_direct_mtu_blackholed"
+    );
+
+    // Advance 65s (> REMEMBERED_QUALITY_MAX_AGE = 60s), keeping only `v4_ep` trusted.
+    for step in 0..7u8 {
+        now += Duration::from_secs(10);
+        p.note_active(now);
+        p.note_ping_sent(tx(40 + step), v4_ep, now);
+        p.note_pong(tx(40 + step), v4_ep, now + Duration::from_millis(12));
+    }
+    p.note_data_tx(now);
+    assert!(p.mtu_probes_due(now).contains(&v6_ep));
+
+    // Partial recovery flap: 1st recovery Pong succeeds at regressed 150ms, 2nd confirming probe
+    // times out (`small_ok` via companion small Pong) -> stays `mtu_blackhole` and backs off to 60s!
+    p.note_mtu_probe_sent(tx(60), v6_ep, now);
+    p.note_pong(tx(60), v6_ep, now + Duration::from_millis(150));
+    now += Duration::from_secs(2);
+    p.note_active(now);
+    p.note_data_tx(now);
+    assert!(p.mtu_probes_due(now).contains(&v6_ep));
+    p.note_ping_sent(tx(61), v6_ep, now);
+    p.note_mtu_probe_sent(tx(62), v6_ep, now);
+    p.note_pong(tx(61), v6_ep, now + Duration::from_millis(150));
+    now += Duration::from_secs(2);
+    p.prune_expired_pings(now);
+    let v6_still_bh = p
+        .direct_candidates_diag(now)
+        .into_iter()
+        .find(|d| d.addr == v6_ep)
+        .unwrap();
+    assert!(v6_still_bh.mtu_blackhole);
+
+    // At +35s (< 60s episode-2 backoff), `v6_ep` must NOT be due for recovery yet!
+    let t_35 = now + Duration::from_secs(35);
+    p.note_active(t_35);
+    p.note_data_tx(t_35);
+    assert!(
+        !p.mtu_probes_due(t_35).contains(&v6_ep),
+        "failed recovery confirmation must double backoff from 30s to 60s"
+    );
+
+    // At +61s (>= 60s backoff), `v6_ep` answers 2 consecutive recovery probes at regressed 150ms
+    // WITHOUT any recent small Pong (> 60s stale). `v6_ep` must refresh `latency = 150ms` and
+    // `quality_at`, so 12ms `v4_ep` stays `best` instead of stale pre-blackhole 4ms winning (`[A-I1]`)!
+    now += Duration::from_secs(61);
+    p.note_active(now);
+    p.note_data_tx(now);
+    p.note_ping_sent(tx(70), v4_ep, now);
+    p.note_pong(tx(70), v4_ep, now + Duration::from_millis(12));
+    assert!(p.mtu_probes_due(now).contains(&v6_ep));
+    p.note_mtu_probe_sent(tx(71), v6_ep, now);
+    p.note_pong(tx(71), v6_ep, now + Duration::from_millis(150));
+    now += Duration::from_secs(2);
+    p.note_active(now);
+    p.note_data_tx(now);
+    p.note_mtu_probe_sent(tx(72), v6_ep, now);
+    p.note_pong(tx(72), v6_ep, now + Duration::from_millis(150));
+    assert_eq!(
+        p.best_addr(now + Duration::from_millis(200)),
+        Some(v4_ep),
+        "regressed 150ms recovery Pong on v6_ep must NOT beat 12ms v4_ep using stale 4ms RTT"
+    );
+
+    // Single-candidate stale `quality_at > 60s` recovery check: `best_quality(now)` must be
+    // refreshed (`Some`) immediately on recovery Pong so `select_udp_leg` never sees `None`.
+    let mut single = PeerPaths::default();
+    single.add_netmap_candidates([v6_ep]);
+    let mut ts = Instant::now();
+    single.note_active(ts);
+    single.note_ping_sent(tx(90), v6_ep, ts);
+    single.note_pong(tx(90), v6_ep, ts + Duration::from_millis(5));
+    for r in 0..3u8 {
+        ts += Duration::from_secs(2);
+        single.note_active(ts);
+        single.note_data_tx(ts);
+        single.prune_expired_pings(ts);
+        single.note_ping_sent(tx(91 + r), v6_ep, ts);
+        single.note_mtu_probe_sent(tx(95 + r), v6_ep, ts);
+        single.note_pong(tx(91 + r), v6_ep, ts + Duration::from_millis(5));
+    }
+    ts += Duration::from_secs(2);
+    single.prune_expired_pings(ts);
+    assert!(single.is_best_mtu_blackholed(ts));
+    ts += Duration::from_secs(65);
+    single.note_active(ts);
+    single.note_data_tx(ts);
+    single.note_mtu_probe_sent(tx(100), v6_ep, ts);
+    single.note_pong(tx(100), v6_ep, ts + Duration::from_millis(9));
+    ts += Duration::from_secs(2);
+    single.note_active(ts);
+    single.note_data_tx(ts);
+    single.note_mtu_probe_sent(tx(101), v6_ep, ts);
+    single.note_pong(tx(101), v6_ep, ts + Duration::from_millis(9));
+    let refreshed_q = single
+        .best_quality(ts + Duration::from_millis(20))
+        .expect("healed candidate with >60s old small pong must have fresh ProbeQuality");
+    assert_eq!(refreshed_q.ewma_rtt(), Some(Duration::from_millis(9)));
+}
+
+#[test]
+fn high_small_ping_loss_and_idle_gaps_reset_partial_mtu_failures_and_invalidation_clears_all_mtu_state()
+ {
+    let ep: SocketAddr = "203.0.113.30:41641".parse().unwrap();
+    let mut p = PeerPaths::default();
+    p.add_netmap_candidates([ep]);
+    let mut now = Instant::now();
+
+    // 1. Seed > 25% small-packet loss (2 losses out of 4 small probes = 50% loss > 25% cap).
+    p.note_active(now);
+    p.note_ping_sent(tx(1), ep, now);
+    p.note_pong(tx(1), ep, now + Duration::from_millis(10));
+    for loss_round in 0..2u8 {
+        now += Duration::from_secs(6);
+        p.note_active(now);
+        p.note_ping_sent(tx(2 + loss_round), ep, now);
+        now += Duration::from_secs(6);
+        p.prune_expired_pings(now);
+    }
+    now += Duration::from_millis(50);
+    p.note_active(now);
+    p.note_ping_sent(tx(5), ep, now);
+    p.note_pong(tx(5), ep, now + Duration::from_millis(10));
+    assert!(p.best_quality(now + Duration::from_millis(20)).unwrap().loss_pct() > 25);
+
+    // Even 4 consecutive padded timeouts with contemporary small Pongs must NOT flag `mtu_blackhole`
+    // while small-packet loss exceeds 25% (`MTU_DIFFERENTIAL_MAX_SMALL_LOSS_PCT`)!
+    for r in 0..4u8 {
+        now += Duration::from_secs(2);
+        p.note_active(now);
+        p.note_data_tx(now);
+        p.prune_expired_pings(now);
+        // Keep loss > 25% by alternating one lost tracked ping when needed.
+        if r % 2 == 1 {
+            p.note_ping_sent(tx(10 + r), ep, now - Duration::from_secs(6));
+            p.prune_expired_pings(now);
+        }
+        p.note_ping_sent(tx(20 + r), ep, now);
+        p.note_mtu_probe_sent(tx(30 + r), ep, now);
+        p.note_pong(tx(20 + r), ep, now + Duration::from_millis(10));
+    }
+    now += Duration::from_secs(2);
+    p.prune_expired_pings(now);
+    assert!(
+        !p.is_best_mtu_blackholed(now),
+        "general packet loss > 25% on small Pings must suppress differential mtu_blackhole"
+    );
+
+    // 2. Restore 0% small-packet loss (8 consecutive small Pongs), accumulate 2 partial MTU
+    // failures, then idle > 60s (`REMEMBERED_QUALITY_MAX_AGE`). A single post-idle drop must NOT
+    // combine with stale partial failures to trigger `mtu_blackhole` on 1 probe!
+    for r in 0..8u8 {
+        now += Duration::from_millis(100);
+        p.note_ping_sent(tx(40 + r), ep, now);
+        p.note_pong(tx(40 + r), ep, now + Duration::from_millis(10));
+    }
+    assert_eq!(p.best_quality(now + Duration::from_millis(20)).unwrap().loss_pct(), 0);
+    for r in 0..2u8 {
+        now += Duration::from_secs(2);
+        p.note_active(now);
+        p.note_data_tx(now);
+        p.prune_expired_pings(now);
+        p.note_ping_sent(tx(60 + r), ep, now);
+        p.note_mtu_probe_sent(tx(70 + r), ep, now);
+        p.note_pong(tx(60 + r), ep, now + Duration::from_millis(10));
+    }
+    now += Duration::from_secs(2);
+    p.prune_expired_pings(now);
+    assert!(!p.is_best_mtu_blackholed(now));
+
+    // Idle > 60s, then wake and drop 1 padded probe -> must stay `!mtu_blackhole`!
+    now += Duration::from_secs(65);
+    p.note_active(now);
+    p.note_data_tx(now);
+    p.note_ping_sent(tx(80), ep, now);
+    p.note_pong(tx(80), ep, now + Duration::from_millis(10));
+    p.note_mtu_probe_sent(tx(81), ep, now);
+    p.note_ping_sent(tx(82), ep, now + Duration::from_millis(5));
+    p.note_pong(tx(82), ep, now + Duration::from_millis(15));
+    now += Duration::from_secs(2);
+    p.prune_expired_pings(now);
+    assert!(
+        !p.is_best_mtu_blackholed(now),
+        "idle gap > 60s must decay partial mtu_probe_failures so 1 post-idle drop does not trigger blackhole"
+    );
+
+    // 3. Drive to `mtu_blackhole = true`, then verify both `invalidate_best()` and
+    // `invalidate_disco_path()` clear all MTU state cleanly.
+    for r in 0..2u8 {
+        p.note_active(now);
+        p.note_data_tx(now);
+        p.note_ping_sent(tx(90 + r), ep, now);
+        p.note_mtu_probe_sent(tx(95 + r), ep, now);
+        p.note_pong(tx(90 + r), ep, now + Duration::from_millis(10));
+        now += Duration::from_secs(2);
+        p.prune_expired_pings(now);
+    }
+    assert!(p.is_best_mtu_blackholed(now));
+    assert!(p.invalidate_best());
+    let d1 = &p.direct_candidates_diag(now)[0];
+    assert!(!d1.mtu_blackhole && !d1.mtu_verified);
+
+    // Verify `mtu_verified = true` is also cleared by `invalidate_disco_path()`.
+    p.note_active(now);
+    p.note_data_tx(now);
+    p.note_ping_sent(tx(110), ep, now);
+    p.note_pong(tx(110), ep, now + Duration::from_millis(10));
+    p.note_mtu_probe_sent(tx(111), ep, now);
+    p.note_pong(tx(111), ep, now + Duration::from_millis(10));
+    assert!(p.direct_candidates_diag(now + Duration::from_millis(20))[0].mtu_verified);
+    p.invalidate_disco_path();
+    let d2 = &p.direct_candidates_diag(now + Duration::from_millis(20))[0];
+    assert!(!d2.mtu_verified && !d2.mtu_blackhole);
+}
+
+#[test]
+fn recovery_progress_expires_across_idle_gaps_and_preserves_fresh_small_packet_loss() {
+    let ep: SocketAddr = "203.0.113.55:41641".parse().unwrap();
+    let mut p = PeerPaths::default();
+    p.add_netmap_candidates([ep]);
+    let mut now = Instant::now();
+
+    // 1. Exact 25% vs 37% (`2/8` vs `3/8`) differential small-loss boundary (`[A2-M6]`):
+    // Seed 4 pongs + 3 losses + 1 fresh pong = 3/8 (37% > 25%) with active `trust_until` -> 3
+    // padded timeouts must NOT flag `mtu_blackhole`.
+    p.note_active(now);
+    for i in 0..4u8 {
+        now += Duration::from_millis(20);
+        p.note_ping_sent(tx(i), ep, now);
+        p.note_pong(tx(i), ep, now + Duration::from_millis(5));
+    }
+    for i in 0..3u8 {
+        now += Duration::from_secs(6);
+        p.note_active(now);
+        p.note_ping_sent(tx(10 + i), ep, now);
+        now += Duration::from_secs(6);
+        p.prune_expired_pings(now);
+    }
+    now += Duration::from_millis(20);
+    p.note_ping_sent(tx(4), ep, now);
+    p.note_pong(tx(4), ep, now + Duration::from_millis(5));
+    assert_eq!(p.best_quality(now + Duration::from_millis(10)).unwrap().loss_pct(), 37);
+    for i in 0..3u8 {
+        now += Duration::from_secs(2);
+        p.note_active(now);
+        p.note_data_tx(now);
+        p.prune_expired_pings(now);
+        if i == 1 {
+            // Keep rolling 8-probe window at 3/8 = 37% loss (`> 25%`).
+            p.note_ping_sent(tx(15 + i), ep, now - Duration::from_secs(6));
+            p.prune_expired_pings(now);
+        }
+        p.note_ping_sent(tx(20 + i), ep, now);
+        p.note_mtu_probe_sent(tx(25 + i), ep, now);
+        p.note_pong(tx(20 + i), ep, now + Duration::from_millis(5));
+    }
+    now += Duration::from_secs(2);
+    p.prune_expired_pings(now);
+    assert!(
+        !p.is_best_mtu_blackholed(now),
+        "37% (3/8) small-packet loss must suppress mtu_blackhole"
+    );
+
+    // Seed `[P, P, P, L, L, P, P, P]` so the rolling 8-probe window stays at exact `2/8 = 25%`
+    // across all 3 consecutive MTU probe expirations -> MUST flag `mtu_blackhole`!
+    let mut p25 = PeerPaths::default();
+    p25.add_netmap_candidates([ep]);
+    let mut t25 = now;
+    p25.note_active(t25);
+    for i in 0..3u8 {
+        t25 += Duration::from_millis(20);
+        p25.note_ping_sent(tx(30 + i), ep, t25);
+        p25.note_pong(tx(30 + i), ep, t25 + Duration::from_millis(5));
+    }
+    for i in 0..2u8 {
+        t25 += Duration::from_secs(6);
+        p25.note_active(t25);
+        p25.note_ping_sent(tx(35 + i), ep, t25);
+        t25 += Duration::from_secs(6);
+        p25.prune_expired_pings(t25);
+    }
+    for i in 0..3u8 {
+        t25 += Duration::from_millis(20);
+        p25.note_ping_sent(tx(37 + i), ep, t25);
+        p25.note_pong(tx(37 + i), ep, t25 + Duration::from_millis(5));
+    }
+    assert_eq!(p25.best_quality(t25 + Duration::from_millis(10)).unwrap().loss_pct(), 25);
+    for i in 0..3u8 {
+        t25 += Duration::from_secs(2);
+        p25.note_active(t25);
+        p25.note_data_tx(t25);
+        p25.prune_expired_pings(t25);
+        p25.note_ping_sent(tx(40 + i), ep, t25);
+        p25.note_mtu_probe_sent(tx(45 + i), ep, t25);
+        p25.note_pong(tx(40 + i), ep, t25 + Duration::from_millis(5));
+    }
+    assert_eq!(p25.best_quality(t25 + Duration::from_millis(10)).unwrap().loss_pct(), 25);
+    t25 += Duration::from_secs(2);
+    p25.prune_expired_pings(t25);
+    assert!(
+        p25.is_best_mtu_blackholed(t25),
+        "exact 25% (2/8) small-packet loss must still permit differential mtu_blackhole"
+    );
+
+    // 2. `[A2-I1]`: Advance `p25` to episode 3 (`120s` backoff) by failing two recovery confirmations,
+    // then record 1 passing recovery Pong (`mtu_recovery_successes = 1`) and go idle for `65s` (> 60s).
+    // Waking at `+65s` (< 120s backoff) must NOT bypass the 120s backoff, and at `+125s` a single
+    // post-idle recovery Pong must NOT clear `mtu_blackhole` on 1 probe!
+    for ep_bump in 0..2u8 {
+        let wait_secs = if ep_bump == 0 { 31 } else { 61 };
+        t25 += Duration::from_secs(wait_secs);
+        p25.note_active(t25);
+        p25.note_data_tx(t25);
+        p25.note_ping_sent(tx(120 + ep_bump), ep, t25);
+        p25.note_pong(tx(120 + ep_bump), ep, t25 + Duration::from_millis(5));
+        assert_eq!(p25.mtu_probes_due(t25), vec![ep]);
+        p25.note_mtu_probe_sent(tx(130 + ep_bump), ep, t25);
+        p25.note_pong(tx(130 + ep_bump), ep, t25 + Duration::from_millis(5));
+        t25 += Duration::from_secs(2);
+        p25.note_active(t25);
+        p25.note_data_tx(t25);
+        p25.note_mtu_probe_sent(tx(140 + ep_bump), ep, t25);
+        t25 += Duration::from_secs(2);
+        p25.prune_expired_pings(t25);
+    }
+    // Episode 3 (`120s` backoff): wait 121s, get 1st recovery Pong (`mtu_recovery_successes = 1`),
+    // then go idle for `65s` (`> 60s`, `< 120s`)!
+    t25 += Duration::from_secs(121);
+    p25.note_active(t25);
+    p25.note_data_tx(t25);
+    p25.note_ping_sent(tx(150), ep, t25);
+    p25.note_pong(tx(150), ep, t25 + Duration::from_millis(5));
+    assert_eq!(p25.mtu_probes_due(t25), vec![ep]);
+    p25.note_mtu_probe_sent(tx(151), ep, t25);
+    p25.note_pong(tx(151), ep, t25 + Duration::from_millis(5));
+
+    // Idle 65s (> 60s): `mtu_recovery_successes` has expired, AND `65s < 120s` episode-3 backoff!
+    let t_idle_wake = t25 + Duration::from_secs(65);
+    p25.note_active(t_idle_wake);
+    p25.note_data_tx(t_idle_wake);
+    p25.note_ping_sent(tx(152), ep, t_idle_wake);
+    p25.note_pong(tx(152), ep, t_idle_wake + Duration::from_millis(5));
+    assert!(
+        p25.mtu_probes_due(t_idle_wake).is_empty(),
+        "expired mtu_recovery_successes after >60s idle gap must not bypass 120s episode-3 backoff"
+    );
+
+    // At +125s (>= 120s backoff), 1st fresh post-idle recovery Pong must NOT exit `mtu_blackhole` alone!
+    let t_after_125 = t25 + Duration::from_secs(125);
+    p25.note_active(t_after_125);
+    p25.note_data_tx(t_after_125);
+    p25.note_ping_sent(tx(153), ep, t_after_125);
+    p25.note_pong(tx(153), ep, t_after_125 + Duration::from_millis(5));
+    assert_eq!(p25.mtu_probes_due(t_after_125), vec![ep]);
+    p25.note_mtu_probe_sent(tx(154), ep, t_after_125);
+    p25.note_pong(tx(154), ep, t_after_125 + Duration::from_millis(5));
+    assert!(
+        p25.is_best_mtu_blackholed(t_after_125 + Duration::from_millis(20)),
+        "single post-idle recovery Pong must not combine with pre-idle progress to clear mtu_blackhole"
+    );
+
+    // 3. `[A2-I3]`: Inject fresh 40% small-packet loss (2 fresh losses out of 5 probes -> >= 37% loss)
+    // right before the 2nd confirming recovery Pong lands; clearing `mtu_blackhole` must preserve
+    // the fresh small-packet loss bits instead of resetting `loss_pct()` to 0%!
+    for l in 0..2u8 {
+        let tl = t_after_125 + Duration::from_millis(100 * u64::from(l + 1));
+        p25.note_ping_sent(tx(160 + l), ep, tl - Duration::from_secs(6));
+        p25.prune_expired_pings(tl);
+    }
+    let loss_before_heal = p25
+        .best_quality(t_after_125 + Duration::from_millis(300))
+        .unwrap()
+        .loss_pct();
+    assert!(loss_before_heal >= 25, "expected elevated small-packet loss, got {loss_before_heal}%");
+
+    let t_confirm = t_after_125 + Duration::from_secs(2);
+    p25.note_active(t_confirm);
+    p25.note_data_tx(t_confirm);
+    assert_eq!(p25.mtu_probes_due(t_confirm), vec![ep]);
+    p25.note_mtu_probe_sent(tx(170), ep, t_confirm);
+    p25.note_pong(tx(170), ep, t_confirm + Duration::from_millis(18));
+    assert!(!p25.is_best_mtu_blackholed(t_confirm + Duration::from_millis(30)));
+    let healed_q = p25
+        .best_quality(t_confirm + Duration::from_millis(30))
+        .unwrap();
+    assert_eq!(
+        healed_q.loss_pct(),
+        loss_before_heal,
+        "healing mtu_blackhole while quality_at is fresh must NOT wipe small-packet loss history"
+    );
+    assert!(healed_q.is_degraded());
+}
+
+#[test]
+fn same_tick_best_cancel_preserves_peer_recovery_throttle_and_silent_disco_cleans_inflight() {
+    let v4_best: SocketAddr = "203.0.113.60:41641".parse().unwrap();
+    let v6_a: SocketAddr = "[2001:db8::61]:41641".parse().unwrap();
+    let v6_b: SocketAddr = "[2001:db8::62]:41641".parse().unwrap();
+    let mut p = PeerPaths::default();
+    p.add_netmap_candidates([v4_best, v6_a, v6_b]);
+    let mut now = Instant::now();
+
+    // Put both `v6_a` and `v6_b` into `mtu_blackhole = true`, then promote healthy `v4_best`.
+    for (idx, ep) in [v6_a, v6_b].into_iter().enumerate() {
+        for r in 0..3u8 {
+            now += Duration::from_secs(2);
+            p.note_active(now);
+            p.note_data_tx(now);
+            p.prune_expired_pings(now);
+            let base = (idx as u8) * 20 + r;
+            p.note_ping_sent(tx(base), ep, now);
+            p.note_mtu_probe_sent(tx(base + 10), ep, now);
+            p.note_pong(tx(base), ep, now + Duration::from_millis(4));
+        }
+        now += Duration::from_secs(2);
+        p.prune_expired_pings(now);
+        // Let trust on `ep` expire so the next candidate promotes cleanly.
+        now += Duration::from_secs(16);
+    }
+
+    // Confirm `v4_best` (unverified MTU, `!mtu_blackhole`) after > 30s so on `now` BOTH `v4_best`
+    // and `v6_a` are due in `mtu_probes_due(now)`.
+    now += Duration::from_secs(31);
+    p.note_active(now);
+    p.note_data_tx(now);
+    p.note_ping_sent(tx(90), v4_best, now);
+    p.note_pong(tx(90), v4_best, now + Duration::from_millis(10));
+    let tick = now + Duration::from_millis(20);
+    p.note_data_tx(tick);
+    let due = p.mtu_probes_due(tick);
+    assert_eq!(due, vec![v4_best, v6_a]);
+
+    // Stamp both `tx_v4` (non-blackholed `best`) and `tx_v6a` (demoted recovery) at `tick`, then
+    // cancel `tx_v4` (simulating transient local send error on `v4_best` while `tx_v6a` succeeded).
+    // Peer-level `30s` recovery throttle stamped by `tx_v6a` MUST remain intact so `v6_b` is NOT
+    // prematurely probed 2s later (`[A3-I1]`)!
+    p.note_mtu_probe_sent(tx(91), v4_best, tick);
+    p.note_mtu_probe_sent(tx(92), v6_a, tick);
+    p.cancel_inflight_ping(&tx(91), false);
+
+    let next_tick = tick + Duration::from_secs(2);
+    p.note_active(next_tick);
+    p.note_data_tx(next_tick);
+    let next_due = p.mtu_probes_due(next_tick);
+    assert!(
+        !next_due.contains(&v6_b),
+        "cancelling non-recovery best probe must not clobber peer-level 30s recovery throttle set by v6_a"
+    );
+
+    // Conversely, if `tx_v6a` itself failed locally with a non-`EMSGSIZE` error (`ENETUNREACH`,
+    // `keep_blackholed_cand_stamp = true`), peer-level throttle rolls back while `v6_a` keeps its
+    // 30s cooldown so sibling `v6_b` rotates onto the next tick instead of being starved (`[RT3-M2]`)!
+    p.cancel_inflight_ping(&tx(92), true);
+    let rotated_due = p.mtu_probes_due(next_tick);
+    assert!(
+        rotated_due.contains(&v6_b) && !rotated_due.contains(&v6_a),
+        "local ENETUNREACH on v6_a must rotate fairly to sibling blackholed candidate v6_b"
+    );
+
+    // `[I-1]`: Even when `v6_b` has ALREADY received its 1st recovery Pong (`mtu_recovery_successes = 1`),
+    // if confirming probe #2 hits a local non-`EMSGSIZE` error (`cancel_inflight_ping(..., true)`),
+    // `v6_b` MUST drop back to its `30s..=300s` cooldown (NOT loop every `2s`!) and let `v6_a`
+    // take its turn once `v6_a`'s 30s interval elapses!
+    p.note_mtu_probe_sent(tx(94), v6_b, next_tick);
+    p.note_pong(tx(94), v6_b, next_tick + Duration::from_millis(5));
+    let confirm_tick = next_tick + Duration::from_secs(2);
+    p.note_active(confirm_tick);
+    p.note_data_tx(confirm_tick);
+    assert!(p.mtu_probes_due(confirm_tick).contains(&v6_b));
+    p.note_mtu_probe_sent(tx(95), v6_b, confirm_tick);
+    p.cancel_inflight_ping(&tx(95), true);
+
+    let after_err_2s = confirm_tick + Duration::from_secs(2);
+    p.note_active(after_err_2s);
+    p.note_data_tx(after_err_2s);
+    assert!(
+        !p.mtu_probes_due(after_err_2s).contains(&v6_b),
+        "local ENETUNREACH on confirming recovery probe #2 must reset recovery progress and back off 30s instead of looping every 2s"
+    );
+    let after_31s = confirm_tick + Duration::from_secs(29);
+    p.note_active(after_31s);
+    p.note_data_tx(after_31s);
+    p.note_ping_sent(tx(96), v4_best, after_31s);
+    p.note_pong(tx(96), v4_best, after_31s + Duration::from_millis(10));
+    let sib_due = p.mtu_probes_due(after_31s);
+    assert!(
+        sib_due.contains(&v6_a) && !sib_due.contains(&v6_b),
+        "sibling v6_a (older last_mtu_probe_at) must not be starved by v6_b after v6_b's confirming probe hit ENETUNREACH"
+    );
+
+    // Non-vacuous `set_heartbeat_disabled(true)` verification (`[A4-M3]`): ensure `tx(97)` is
+    // actually removed from `in_flight` (`note_pong` returns `None` after re-enabling heartbeat).
+    p.note_mtu_probe_sent(tx(97), v4_best, after_31s);
+    p.set_heartbeat_disabled(true);
+    p.set_heartbeat_disabled(false);
+    assert!(
+        p.note_pong(tx(97), v4_best, after_31s + Duration::from_millis(5))
+            .is_none(),
+        "set_heartbeat_disabled(true) must purge in-flight MTU probes"
+    );
+}
+
+#[test]
+fn prune_expired_pings_evaluates_small_ping_losses_before_mtu_probes_deterministically() {
+    let ep: SocketAddr = "203.0.113.77:41641".parse().unwrap();
+    // Run across 24 distinct `(small_tx, mtu_tx)` pairs so HashMap SipHash bucket ordering visits
+    // both `small_before_mtu` and `mtu_before_small` if `prune_expired_pings` were single-pass.
+    for seed in 0..24u8 {
+        let mut p = PeerPaths::default();
+        p.add_netmap_candidates([ep]);
+        let mut t = Instant::now();
+        p.note_active(t);
+
+        // Seed `[L, L, P, P, P, P, P, P]` (`2/8 = 25%` loss) so 1 more expired small ping shifts
+        // `loss_pct()` to `3/8 = 37% > 25%`.
+        p.note_ping_sent(tx(1), ep, t);
+        p.note_pong(tx(1), ep, t + Duration::from_millis(5));
+        for l in 0..2u8 {
+            t += Duration::from_secs(6);
+            p.note_active(t);
+            p.note_ping_sent(tx(2 + l), ep, t);
+            t += Duration::from_secs(6);
+            p.prune_expired_pings(t);
+        }
+        for ok in 0..6u8 {
+            t += Duration::from_millis(20);
+            p.note_ping_sent(tx(10 + ok), ep, t);
+            p.note_pong(tx(10 + ok), ep, t + Duration::from_millis(5));
+        }
+        assert_eq!(p.best_quality(t + Duration::from_millis(5)).unwrap().loss_pct(), 25);
+
+        // Pre-seed 2 partial MTU failures (`mtu_probe_failures = 2`, 1 away from `mtu_blackhole`!).
+        for r in 0..2u8 {
+            t += Duration::from_secs(2);
+            p.note_active(t);
+            p.note_data_tx(t);
+            p.prune_expired_pings(t);
+            p.note_ping_sent(tx(30 + r), ep, t);
+            p.note_mtu_probe_sent(tx(40 + r), ep, t);
+            p.note_pong(tx(30 + r), ep, t + Duration::from_millis(5));
+        }
+        t += Duration::from_secs(2);
+        p.prune_expired_pings(t);
+        assert!(!p.is_best_mtu_blackholed(t));
+
+        // Re-seed exact `[P, P, L, L, P, P, P, P]` (`2/8 = 25%`) without clearing `mtu_probe_failures == 2`
+        // so that answering `tx(200)` keeps `[P, L, L, P, P, P, P, P]` (`25%`), and expiring
+        // `small_expired_tx` shifts to `[L, L, P, P, P, P, P, L]` (`3/8 = 37% > 25%`)!
+        for ok in 0..2u8 {
+            t += Duration::from_millis(20);
+            p.note_ping_sent(tx(45 + ok), ep, t);
+            p.note_pong(tx(45 + ok), ep, t + Duration::from_millis(5));
+        }
+        for l in 0..2u8 {
+            t += Duration::from_secs(6);
+            p.note_active(t);
+            p.note_ping_sent(tx(50 + l), ep, t);
+            t += Duration::from_secs(6);
+            p.prune_expired_pings(t);
+        }
+        for ok in 0..4u8 {
+            t += Duration::from_millis(20);
+            p.note_ping_sent(tx(60 + ok), ep, t);
+            p.note_pong(tx(60 + ok), ep, t + Duration::from_millis(5));
+        }
+        assert_eq!(p.best_quality(t + Duration::from_millis(5)).unwrap().loss_pct(), 25);
+
+        // Now dispatch a tracked small ping `S` at `t` (`PING_TIMEOUT = 5s`), and at `t + 4s`
+        // dispatch an MTU probe `M` (`timeout = 1.5s`) + answered companion small ping (untracked
+        // so the window is still `2/8 = 25%` right until `S` expires at `t + 5s`!).
+        let small_expired_tx = [seed.wrapping_mul(17).wrapping_add(3); 12];
+        let mtu_expired_tx = [seed.wrapping_mul(31).wrapping_add(9); 12];
+        p.note_ping_sent(small_expired_tx, ep, t);
+        let t_mtu = t + Duration::from_secs(4);
+        p.note_active(t_mtu);
+        p.note_data_tx(t_mtu);
+        p.note_ping_sent_tracked(tx(200), ep, t_mtu, false);
+        p.note_mtu_probe_sent(mtu_expired_tx, ep, t_mtu);
+        p.note_pong(tx(200), ep, t_mtu + Duration::from_millis(5));
+
+        // At `t + 6s`, BOTH `small_expired_tx` (`6s >= 5s`) AND `mtu_expired_tx` (`2s >= 1.5s`)
+        // expire in the same `prune_expired_pings(t + 6s)` call!
+        p.prune_expired_pings(t + Duration::from_secs(6));
+        assert!(
+            !p.is_best_mtu_blackholed(t + Duration::from_secs(6)),
+            "seed {seed}: simultaneous small-ping loss pushing loss_pct to 37% (>25%) must deterministically suppress mtu_blackhole"
+        );
+    }
+}

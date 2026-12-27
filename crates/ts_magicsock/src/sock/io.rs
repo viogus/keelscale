@@ -16,6 +16,11 @@ async fn recv_opt_connected(
 }
 
 #[inline]
+fn is_non_keepalive_wg_transport(pkt: &[u8]) -> bool {
+    pkt.len() > 32 && pkt.first() == Some(&4)
+}
+
+#[inline]
 fn peer_queue_hint(peer: &DiscoPublicKey) -> usize {
     let b = peer.to_bytes();
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as usize
@@ -49,7 +54,11 @@ impl MagicSock {
         }
         let m = crate::metrics::metrics();
         let leg = self
-            .select_udp_leg_for_send(peer, Self::clock_now())
+            .select_udp_leg_for_data_send(
+                peer,
+                Self::clock_now(),
+                is_non_keepalive_wg_transport(data),
+            )
             .ok_or(Error::NoPath)?;
         match leg {
             SelectedUdpLeg::Direct { addr, local_ip, .. } => {
@@ -121,8 +130,11 @@ impl MagicSock {
         if self.only_tcp_443() || pkts.is_empty() {
             return Ok(());
         }
+        let has_data_payload = pkts
+            .iter()
+            .any(|p| is_non_keepalive_wg_transport(p.as_ref()));
         let mut rest = pkts;
-        match self.select_udp_leg_for_send_with_gso(peer, Self::clock_now()) {
+        match self.select_udp_leg_for_send_with_gso(peer, Self::clock_now(), has_data_payload) {
             Some((
                 SelectedUdpLeg::Direct {
                     addr,
