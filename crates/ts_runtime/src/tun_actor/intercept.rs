@@ -628,8 +628,19 @@ async fn flush_outbound_batch(
     }
     let batch = core::mem::replace(outbound, ts_packet::pool::acquire_packet_vec(64));
 
+    let send_via_channel = |batch: Vec<ts_packet::PacketMut>| match up.send(batch) {
+        Ok(()) => {
+            arm_idle_trim(idle_trim_armed, idle_trim_notify);
+            true
+        }
+        Err(tokio::sync::mpsc::error::SendError(dropped)) => {
+            ts_packet::pool::zeroize_and_recycle_packet_vec(dropped);
+            false
+        }
+    };
+
     let Some(bridge) = up.direct_bridge().filter(|b| b.is_inline_enabled()) else {
-        return up.send(batch).is_ok();
+        return send_via_channel(batch);
     };
     if up.is_closed() {
         ts_packet::pool::zeroize_and_recycle_packet_vec(batch);
@@ -641,7 +652,7 @@ async fn flush_outbound_batch(
         dp = inline_tx.dp_weak.as_ref().and_then(std::sync::Weak::upgrade);
     }
     let Some(dp) = dp else {
-        return up.send(batch).is_ok();
+        return send_via_channel(batch);
     };
 
     let cur_ur_gen = bridge.underlay_gen();

@@ -183,6 +183,8 @@ impl DirectDatapathBridge {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Configure inline zero-channel-hop execution at transport startup before worker pumps begin
+    /// (toggling live during active traffic could reorder one transition burst across paths).
     #[inline]
     #[allow(dead_code)]
     pub(crate) fn set_inline_enabled(&self, enabled: bool) {
@@ -360,7 +362,7 @@ impl OverlayToDataplane {
                     n_packets = dropped.len(),
                     "overlay->dataplane queue full; tail-dropping batch"
                 );
-                ts_packet::pool::recycle_packet_vec(dropped);
+                ts_packet::pool::zeroize_and_recycle_packet_vec(dropped);
                 self.activity.note_send();
                 Ok(())
             }
