@@ -4,7 +4,7 @@ A Sans-I/O WireGuard session and handshake packet engine (Cargo package `keelsca
 
 ## Role in Keelscale
 
-Within Keelscale, `ts_tunnel` handles encrypted session framing, Noise handshakes, replay counters, and cookie/MAC1 verification. Cryptokey routing, inbound ACL enforcement (`ts_packetfilter`), peer endpoint tracking, and underlay roaming are provided by `ts_router`, `ts_dataplane`, and `ts_magicsock`. Keelscale adds the lock-free cache-line-isolated multi-core `ring::aead` pool (`parallel_aead`, verified under Miri and AddressSanitizer) and the `wireguard_handshake` libFuzzer target.
+Within Keelscale, `ts_tunnel` handles encrypted session framing, Noise handshakes, replay counters, and cookie/MAC1 verification (`CookieReply._reserved == [0; 3]` validation and $O(1)$ `recent_init_set` handshake deduplication). Cryptokey routing, inbound ACL enforcement (`ts_packetfilter`), peer endpoint tracking, and underlay roaming are provided by `ts_router`, `ts_dataplane`, and `ts_magicsock`. Keelscale adds the work-aware lock-free cache-line-isolated multi-core `ring::aead` pool (`parallel_aead`, verified under Miri and AddressSanitizer), the 3-phase lock-free receive pipeline (`prepare_recv_mixed` counter pre-check -> shared `&ReceiveSession::decrypt_shared` parallel AEAD open -> single-lock `commit_recv_mixed` replay-window & tentative-responder commit), `send_prev` session-revocation tracking across rekeys, and the `wireguard_handshake` libFuzzer target.
 
 ## Upstream scope notes
 

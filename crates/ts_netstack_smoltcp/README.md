@@ -1,6 +1,9 @@
 # ts_netstack_smoltcp
 
-Userspace netstack built as an opinionated wrapper around [`smoltcp`].
+Userspace netstack built as an opinionated, high-throughput wrapper around [`smoltcp`] (`#![deny(unsafe_code)]`).
+
+- Pools transient TCP, UDP, and `WakingPipe` payload buffers across an 8-way sharded 3-tier (`320 B` / `2,048 B` / `65,536 B`) `KIND_ARC` `BytesMut` slab pool (`netcore::buf_pool`, `#[forbid(unsafe_code)]`) and eliminates per-command channel allocations via a Miri-verified lock-free `ReplyPool`.
+- Supports bounded `InjectIngress` cold-port packet replay and `targeted_replay` (`aborted_tcp_reap`-safe selective ingress replay) for multi-core sharded `ts_forwarder` subnet-router and exit-node forwarding.
 
 # Example
 

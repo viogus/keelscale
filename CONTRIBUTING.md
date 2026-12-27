@@ -42,6 +42,11 @@ Thank you for contributing to Keelscale!
      sh scripts/e2e/run.sh
    ```
    Never enable `e2e-insecure` or set `KEELSCALE_ALLOW_INSECURE_BUILD=1` on release or production builds.
+6. **Zero-Allocation & Interleaved A/B Performance Gate**: Hot-path changes across `ts_packet`, `ts_packetfilter`, `ts_bart`, `ts_router`, `ts_tunnel`, `ts_dataplane`, `ts_transport`, `ts_magicsock`, `ts_netstack_smoltcp`, `ts_forwarder`, `ts_runtime`, or `keel-control` must pass the zero-allocation smoke gate and interleaved A/B latency regression suite:
+   ```sh
+   sh scripts/ci-bench.sh --smoke
+   sh scripts/ci-bench.sh --base main --rounds 7 --max-regression-pct 15
+   ```
 
 ## Pull Request Expectations
 

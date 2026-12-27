@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_keys"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "crypto_box",
  "thiserror",
@@ -322,16 +322,17 @@ dependencies = [
 
 [[package]]
 name = "keelscale_packet"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "bytes",
  "crypto_box",
  "heapless",
+ "zeroize",
 ]
 
 [[package]]
 name = "keelscale_tunnel"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "aead",
  "blake2",

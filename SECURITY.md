@@ -14,10 +14,11 @@ Please include:
 
 ## Supported Versions
 
-Only the latest tagged `0.8.x` release and `main` branch receive security updates.
+Only the latest tagged `0.9.x` release and `main` branch receive security updates.
 
 ## Security Model Notes
 
 - **Control & TLS verification**: Release builds verify control-plane, DERP, and DoH TLS certificates strictly against `webpki-roots` (plus optional user-configured `KEEL_EXTRA_CA_PEM` roots, capped at 1 MiB). The `e2e-insecure` Cargo feature relaxes control `/key` fetching solely for the local Docker E2E harness (`scripts/e2e/run.sh`) and is rejected by `build.rs` unless `KEELSCALE_ALLOW_INSECURE_BUILD=1` is explicitly set.
 - **DERP relay admission (`keel-derper`)**: Production relays should always configure `--authorized-keys-file` (`nodekey:<hex>`) and/or `--verify-socket`; running with neither triggers a startup warning because any client can connect. TLS certificate/key paths reject symlinks and reload safely via regular-file checks.
 - **Routing kill-switch & ACLs**: When an exit node is active on Linux, `table 5280` and RPDB `5267` enforce fail-closed IPv6 blackhole/unreachable rules while allowing LAN exceptions only when explicitly permitted via `--exit-node-allow-lan-access`. Peer traffic passes through `ts_packetfilter` (`LockdownFilter` / BART rules) before delivery.
+- **Multi-queue `SO_REUSEPORT` isolation & plaintext zeroization**: On Linux TUN nodes, `MagicSock` binds multi-queue `SO_REUSEPORT` UDP sockets without `SO_REUSEADDR` and holds a network-namespace + effective-UID-scoped abstract `AF_UNIX` lock (`\0keelscale-udp-port:{euid}:{port}`) for the socket group's lifetime (preventing concurrent same-UID `keelscaled` TOCTOU races and cross-UID port squatting; deployments running untrusted third-party code under the same non-root UID as `keelscaled` can set `KEEL_UDP_QUEUES=1` to bind a single non-`SO_REUSEPORT` socket). Outbound and decrypted inbound plaintext packet buffers are wiped via `zeroize::Zeroize` across normal recycling, queue tail-drops, idle trims, future cancellation, and task aborts.

@@ -416,9 +416,9 @@ impl TransmitSession {
     }
 
     /// Encrypt a contiguous slice of packets in place, using the multi-core AEAD pool when the
-    /// batch meets [`PARALLEL_AEAD_THRESHOLD`].
+    /// batch meets `PARALLEL_AEAD_THRESHOLD`.
     ///
-    /// Any trailing packet past the [`REJECT_AFTER_MESSAGES`] nonce ceiling is zeroized and
+    /// Any trailing packet past the `REJECT_AFTER_MESSAGES` nonce ceiling is zeroized and
     /// truncated in place rather than left as plaintext. Returns the number of packets sealed.
     pub fn encrypt_slice(&self, packets: &mut [PacketMut]) -> usize {
         let (start, count) = self.reserve_nonces(packets.len());
@@ -477,8 +477,8 @@ impl TransmitSession {
             || self.nonce.count() >= REKEY_AFTER_MESSAGES
     }
 
-    /// Whether this session must no longer send — TIME past [`REJECT_AFTER_TIME`] (180s) OR the
-    /// message count at/over the hard [`REJECT_AFTER_MESSAGES`] ceiling (wireguard-go parity). Past
+    /// Whether this session must no longer send — TIME past `REJECT_AFTER_TIME` (180s) OR the
+    /// message count at/over the hard `REJECT_AFTER_MESSAGES` ceiling (wireguard-go parity). Past
     /// this the caller drops the send session and triggers a fresh handshake.
     pub fn expired(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.created) > REJECT_AFTER_TIME
@@ -486,7 +486,7 @@ impl TransmitSession {
     }
 
     /// Whether this keypair is old enough to warrant a receive-path rekey
-    /// ([`REKEY_AFTER_TIME_RECEIVING`] = 165s; Go `keepKeyFreshReceiving`). The send and receive
+    /// (`REKEY_AFTER_TIME_RECEIVING` = 165s; Go `keepKeyFreshReceiving`). The send and receive
     /// sessions of a pair share a `created` instant, so the transmit session's age is the keypair
     /// age the receive-rekey decision needs. The caller additionally gates on being the initiator
     /// and a once-per-keypair guard.
@@ -581,8 +581,8 @@ impl ReceiveSession {
     /// Decrypt wireguard transport data messages in place.
     ///
     /// Returns the packets which successfully decrypted. When the batch meets
-    /// [`PARALLEL_AEAD_THRESHOLD`] and byte/warmth thresholds on a multi-core pool, AEAD opens run
-    /// in parallel while [`ReplayWindow`] validation and updates remain strictly sequential in
+    /// `PARALLEL_AEAD_THRESHOLD` and byte/warmth thresholds on a multi-core pool, AEAD opens run
+    /// in parallel while `ReplayWindow` validation and updates remain strictly sequential in
     /// batch order.
     pub fn decrypt(&mut self, packets: Vec<PacketMut>) -> Vec<PacketMut> {
         if self.is_revoked() {
@@ -1015,9 +1015,9 @@ impl ReceiveSession {
     }
 
     /// Whether this receive session is too old to accept inbound transport data. Uses
-    /// [`REJECT_AFTER_TIME_RECV`], which now equals `REJECT_AFTER_TIME` (180s) — matching the
+    /// `REJECT_AFTER_TIME_RECV`, which now equals `REJECT_AFTER_TIME` (180s) — matching the
     /// transmit side and the WireGuard spec, once the receive-triggered rekey (#26) made the
-    /// previously-lenient 240s bound unnecessary. See [`REJECT_AFTER_TIME_RECV`].
+    /// previously-lenient 240s bound unnecessary.
     pub fn expired(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.created) > REJECT_AFTER_TIME_RECV
     }

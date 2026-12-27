@@ -1873,7 +1873,7 @@ impl Endpoint {
     }
 
     /// Phase 2 of lock-split multi-peer TX: seal all prepared peer batches completely outside the
-    /// [`Endpoint`] lock, flattening multi-peer AEAD work across [`CryptoPool`].
+    /// [`Endpoint`] lock, flattening multi-peer AEAD work across `CryptoPool`.
     pub fn seal_prepared_batch(
         batches: &mut [(PeerId, Vec<PacketMut>)],
         jobs: &[PreparedBatchJob],

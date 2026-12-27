@@ -11,10 +11,10 @@ Pure-Rust Tailscale / Headscale-compatible node daemon (`keelscaled`), CLI (`kee
   - Includes [scripts/keelscale-switch.sh](scripts/keelscale-switch.sh) for clean migration and rollback alongside Go `tailscaled`, plus `keel migrate-state` for read-only Go `tailscaled.state` key/preference import.
 - **Userspace WireGuard Data Plane & Low-Memory Architecture**:
   - Tiered release profile (`lto = "fat"`, cold CLI/control/TLS/HTTP crates `opt-level = "z"`, hot packet/crypto crates `opt-level = 3`, musl `.eh_frame` stripping via [scripts/linker/discard-eh-frame.ld](scripts/linker/discard-eh-frame.ld)), single-threaded CLI runtime, `512 KiB` daemon worker stacks, `PR_SET_THP_DISABLE`, and lazy dual `smoltcp` netstack initialization.
-  - Pure-Rust/asm `ring::aead` paired with a work-aware warm/cold lock-free multi-core AEAD worker pool supporting single-session, cross-peer outbound, and cross-session inbound parallel batching (`crates/ts_tunnel`), Linux `IFF_VNET_HDR` TUN GSO/GRO offload (`crates/ts_transport`), two-tier MTU/ACK + batch-container LIFO packet pooling (`crates/ts_packet`), exact-hash + bounded-wildcard indexed `BartFilter` (`crates/ts_packetfilter`), zero-`HashMap` single-peer and multi-peer outbound routing (`crates/ts_router`), intrusive slab LRU flow tracking & `128`-packet batching (`crates/ts_dataplane`), zero-alloc pooled `smoltcp` command replies, safe `KIND_ARC` `BytesMut` slab pooling, 16-datagram pooled UDP reply-burst draining & zero-wait `PortSpec::All` first-packet ingress replay (`crates/ts_netstack_smoltcp`, `crates/ts_forwarder`), Linux `UDP_GRO`/`UDP_SEGMENT` + scatter-gather `recvmmsg`/`sendmmsg` batching (`crates/ts_magicsock`), and pure-Tokio actors (`crates/ts_runtime`).
+  - Pure-Rust/asm `ring::aead` paired with a work-aware warm/cold lock-free multi-core AEAD worker pool and 3-phase lock-free `ReceiveSession::decrypt_shared` (`crates/ts_tunnel`), Linux `IFF_MULTI_QUEUE` multi-queue (`1..=8`) + `IFF_VNET_HDR` TUN GSO/GRO offload with CSPRNG-seeded inner-flow hashing and `WarmHead` deferred zeroization (`crates/ts_transport`), two-tier MTU/ACK + batch-container LIFO packet pooling & DSE-immune plaintext zeroization (`crates/ts_packet`), exact-hash + bounded-wildcard indexed `BartFilter` (`crates/ts_packetfilter`), zero-`HashMap` single-peer and multi-peer outbound routing (`crates/ts_router`), TX/RX lock-split full-duplex `DataPlane` with `Weak<dyn Filter>` generation-fenced slab LRU `FlowCache` & `128`-packet batching (`crates/ts_dataplane`), multi-core flow-hashed `smoltcp + ts_forwarder` sharding (`1..=8` lazy shards with two-tier per-source port/slot budgets, `CopyPolicy::LINUX_TUNED` zero-alloc splice/batch, and `targeted_replay`), Linux `SO_REUSEPORT` multi-queue UDP (`1..=8` sockets guarded by netns + `euid`-scoped `PortLockGuard`) + lazy `MSG_PEEK` `1.0 MiB`-capped `GroSlotBudget` + end-to-end Geneve `UDP_SEGMENT`/`UDP_GRO` batching (`crates/ts_magicsock`), and `Weak`-only `DirectDatapathBridge` 3-stage multi-core pipelines (`crates/ts_runtime`).
 - **Direct NAT Traversal, Built-in Geneve UDP Peer Relay & Private DERP (`keel-derper`)**:
   - Dual-slot `inactive_disco` probing, TSMP hot switchover, rolling 8-probe EWMA RTT + packet-loss + cost smart path selection (`--path-policy <auto|direct-first|relay-preferred|relay-only>`, `--relay-cost <permille|auto>`), and Tier-1 private DERP preference (`region_id >= 900` prioritized ahead of public regions when healthy, with automatic failover/failback).
-  - Built-in Geneve UDP Peer Relay server (`--relay-server-port`, `--relay-server-static-endpoints`, `--allow-private-relay-addrs`, compatible with Headscale `tailscale.com/cap/relay` ACL grants): 3-way Disco `0x04`→`0x05`→`0x06` Geneve challenge-response bind + zero-re-encryption UDP forwarding (`0x7A11` Disco, `0x7A12` WireGuard) with dual-stack sticky `IP_PKTINFO`/`IP_SENDSRCADDR`/`IPV6_PKTINFO` replies.
+  - Built-in Geneve UDP Peer Relay server (`--relay-server-port`, `--relay-server-static-endpoints`, `--allow-private-relay-addrs`, compatible with Headscale `tailscale.com/cap/relay` ACL grants): 3-way Disco `0x04`→`0x05`→`0x06` Geneve challenge-response bind + zero-re-encryption scatter-gather `UDP_SEGMENT` (GSO) & bounded `UDP_GRO` UDP forwarding (`0x7A11` Disco, `0x7A12` WireGuard, `27.14 Gbps` 2-hop relay microbenchmark / `4.46 Gbps` full-stack peak) with dual-stack sticky `IP_PKTINFO`/`IP_SENDSRCADDR`/`IPV6_PKTINFO` replies and multi-queue TX socket affinity.
   - Embedded pure-Rust Tailscale DERP v2 (`:8443` `rustls` HTTP/1.1 upgrade) + RFC 5389 STUN (`:3478/udp`) relay server with priority-preserving coalesced TLS record flushes (`<= 32` frames / `16 KiB`), 64-shard rate limiting, `routing_epoch`-validated lock-free peer route caching, non-symlink TLS certificate/key reload (`SIGHUP` and 30s poll), and fail-closed client admission via `--authorized-keys-file` (`nodekey:<hex>`) and/or `--verify-socket`—paired with coalesced node-side DERP TLS send/recv batching (`<= 32` frames), `PACKET_POOL` buffer reuse, and epoch-cached `PeerDb` lookups (`crates/ts_derp`, `crates/ts_runtime`).
 - **Standalone Zero-Database Declarative (GitOps) TS2021 Control Plane (`keel-control`)**:
   - Pure-Rust TS2021 `Noise_IK` + HTTP/2 coordination server (`#[forbid(unsafe_code)]` across protocol/policy/CLI/TLS/persistence modules) driven by a single declarative HuJSON manifest (`tailnet.hujson` — zero SQLite/Postgres): static pinned `nodes`, secret-free SHA-256 `bootstrap_keys` (`sha256:<64hex>`) for new-node onboarding & `--force-reauth` key rotation (atomically persisted to `0600` `control-state.json` across `keel-control` restarts and reconciled against `tailnet.hujson`, or `--state-file none` for pure in-memory restart-ephemeral mode), `derp_map`, `dns` (DoH + split-DNS `routes` + `extra_records`), `autoApprovers`, `acls`, `grants` (including `tailscale.com/cap/relay` + `relay-target` synthesis), and embedded `BartFilter` `tests`.
@@ -34,14 +34,14 @@ keelscale/
 ├── crates/
 │   ├── keel-control/           # Standalone zero-DB declarative TS2021 control-plane binary (`keel-control`)
 │   ├── keelscale-engine/       # High-level engine lifecycle, config, and status orchestration
-│   ├── ts_runtime/             # Pure-Tokio actor runtime, direct manager, multiderp, tun_actor, peerapi / DoH
-│   ├── ts_magicsock/           # UDP_GRO/UDP_SEGMENT, recvmmsg/sendmmsg batching, PKTINFO, Disco & STUN
-│   ├── ts_dataplane/           # WireGuard dataplane loop & 128-packet coalescing
-│   ├── ts_tunnel/              # Noise/WireGuard handshake, replay protection, ring-aead & multi-core AEAD
+│   ├── ts_runtime/             # Pure-Tokio actor runtime, Weak DirectDatapathBridge, multi-queue TUN/UDP pipelines, PeerAPI / DoH
+│   ├── ts_magicsock/           # SO_REUSEPORT multi-queue UDP, Geneve GSO/GRO PeerRelay, recvmmsg/sendmmsg, PKTINFO, Disco & STUN
+│   ├── ts_dataplane/           # TX/RX lock-split full-duplex WireGuard dataplane & 128-packet coalescing
+│   ├── ts_tunnel/              # Noise/WireGuard handshake, 3-phase lock-free AEAD & replay protection, multi-core CryptoPool
 │   ├── ts_host_net/            # Pure-Rust Linux RTNETLINK routes, table 5280 rules, IPv6 blackhole & Split-DNS
-│   ├── ts_router/              # Overlay & underlay packet routers (BART + peer map)
-│   ├── ts_forwarder/           # Marked outbound exit-node TCP/UDP forwarder
-│   ├── ts_transport/           # Async TUN (`tun` feature, Linux IFF_VNET_HDR) & batch transport
+│   ├── ts_router/              # Overlay & underlay zero-HashMap packet routers & generation-fenced slab FlowCache
+│   ├── ts_forwarder/           # Flow-hashed multi-core sharded subnet-router & marked exit-node TCP/UDP forwarder
+│   ├── ts_transport/           # Async TUN (`tun` feature, Linux IFF_MULTI_QUEUE + IFF_VNET_HDR GSO/GRO, FreeBSD/Darwin)
 │   └── ts_*                    # Packet pool, control-plane client, HTTP/TLS/DoH utilities, BART packetfilter, DERP
 ├── packaging/
 │   ├── freebsd/                # FreeBSD 14/15 & OPNsense rc.d services (`keelscaled`, `keel_control`)
@@ -120,7 +120,7 @@ KEELSCALED_BIN=target/x86_64-unknown-linux-musl/release/keelscaled \
 sh scripts/package-openwrt.sh \
   --bin target/aarch64-unknown-linux-musl/release/keelscaled \
   --arch aarch64_cortex-a53 \
-  --version 0.9.5 \
+  --version 0.9.6 \
   --release 1 \
   --out-dir dist
 ```
@@ -147,6 +147,21 @@ keelscaled \
 - Exit-node LAN exemptions (`--exit-node-allow-lan-access=true`): While an exit node is active, RPDB rule `5260` is never installed (preventing TunnelVision / DHCP Option 121 `main`-table bypasses). Setting `--exit-node-allow-lan-access=true` instead installs `RTN_THROW` routes in table `5280` for RFC1918/link-local ranges and oper-up non-tailnet attached interface prefixes (`8 <= prefixlen < 32`, including directly attached public `/24` segments).
 - State directory permissions (`--state-dir`, `keel migrate-state --to`): Shared system directories (`/etc`, `/var/lib`, `/tmp`, etc.) are refused; newly created directories and existing directories whose name contains `keelscale` or `tailscale` are tightened to `0700` (`fchmod`), whereas pre-existing custom-named directories keep their existing mode (`state.json` itself is always written `0600`).
 - Private DERP priority: Custom DERP regions with `region_id >= 900` are prioritized as Tier-1 relays when reachable.
+- **Multi-Core Data-Plane Tuning Environment Variables (Optional)**:
+  - `KEEL_TUN_QUEUES` (`1..=8`, Linux TUN mode): Target `IFF_MULTI_QUEUE` kernel TUN queue count. Defaults to `clamp(available_parallelism, 1, 4)` on Linux (automatically falling back to `1` on non-Linux or if the kernel/sandbox refuses `IFF_MULTI_QUEUE`).
+  - `KEEL_UDP_QUEUES` (`1..=8`, Linux underlay): Target `SO_REUSEPORT` UDP underlay socket count sharing the single bound port under a netns + `euid`-scoped abstract `AF_UNIX` lock (`\0keelscale-udp-port:{euid}:{port}`). Defaults to matching `KEEL_TUN_QUEUES` in TUN builds (`1..=4`) and `1` in pure-userspace netstack builds (`--no-default-features`). Set `KEEL_UDP_QUEUES=1` to force a single non-`SO_REUSEPORT` socket when running untrusted third-party processes under the same non-root UID.
+  - `KEEL_NETSTACK_SHARDS` (`1..=8`): Flow-hashed userspace `smoltcp + ts_forwarder` shard count for SNAT subnet-router and exit-node forwarding. Defaults to `clamp(available_parallelism, 1, 4)`; shards instantiate lazily on first routed packet (`0` shards allocated on pure peer-to-peer nodes).
+  - `KEEL_DISABLE_TUN_OFFLOAD=1`: Disables Linux `IFF_VNET_HDR` TUN GSO/GRO offload (for debugging or non-standard virtualized TUN drivers).
+  - `KEEL_INLINE_SINGLE_QUEUE=1`: Opts single-queue TUN (`KEEL_TUN_QUEUES=1`) into inline zero-channel-hop TX/RX execution (off by default on single-queue TUN so 3-stage multi-core coalescing stays active; automatically disabled whenever `KEEL_TUN_QUEUES > 1`).
+
+**Reference Data-Plane Benchmarks (`v0.9.6` static `aarch64-unknown-linux-musl` `--release` on Linux 6.8)**:
+
+| Workload | Median Throughput / Metric | Resource / Latency Notes |
+|---|---|---|
+| Direct Kernel TUN (`keel0`, 4 queues) Full-Duplex `4 TX + 4 RX` | **`5,133 Mbps`** (`6,120 Mbps` peak) | `15.29 MiB` post-load `VmRSS`, `161.9 us` `24 x 512B` UDP burst (`100%` delivery) |
+| Direct Kernel TUN (`keel0`) Unidirectional `1` / `8` Streams | **`3,834 Mbps`** (`1s`) / **`5,177 Mbps`** (`8s`) | `159.0 us` TCP 64B `p50` RTT, zero steady-state hot-path heap allocations |
+| SNAT Subnet-Router Gateway (`4` shards + `4` queues) Full-Duplex `4+4` | **`4,254 Mbps`** (`3,851 Mbps` 4s unidir) | `195.7 us` SNAT TCP 64B `p99` RTT, `27.90 MiB` active 4-shard gateway `VmRSS` |
+| Built-in 2-Hop Geneve `PeerRelay` (`UDP_SEGMENT` + `UDP_GRO`) | **`3,664 Mbps`** full-stack (`4,458 Mbps` peak) | **`27.14 Gbps`** (`2.59 Mpps`) pure relay forwarding microbenchmark |
 
 ### `keel` (Control CLI)
 
