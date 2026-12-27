@@ -97,6 +97,9 @@ fn set_fd_nonblocking(fd: RawFd, nonblocking: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Upper bound on concurrent kernel TUN queues attached to a single interface (`IFF_MULTI_QUEUE`).
+pub const MAX_TUN_QUEUES: usize = 8;
+
 /// Synchronous Unix TUN device handle backed by a kernel file descriptor.
 pub struct SyncTunDevice {
     fd: mem::ManuallyDrop<OwnedFd>,
@@ -135,6 +138,38 @@ impl SyncTunDevice {
             )));
         }
         platform::open_tun(name, mtu, offload, prefix, prefix_v6)
+    }
+
+    /// Opens `1..=MAX_TUN_QUEUES` synchronous TUN queue descriptors attached to the same interface.
+    ///
+    /// On Linux when `queues > 1`, creates an `IFF_MULTI_QUEUE` TUN interface and attaches up to
+    /// `queues` independent file descriptors with identical `IFF_VNET_HDR` / `TUNSETOFFLOAD`
+    /// capabilities (falling back gracefully to a single-queue TUN if the kernel rejects
+    /// `IFF_MULTI_QUEUE`). On non-Linux platforms, always returns a 1-element vector.
+    pub fn open_queues(
+        name: Option<&str>,
+        mtu: u16,
+        offload: bool,
+        prefix: Option<ipnet::IpNet>,
+        prefix_v6: Option<ipnet::Ipv6Net>,
+        queues: usize,
+    ) -> Result<alloc::vec::Vec<Self>, Error> {
+        if mtu == 0 {
+            return Err(Error::IoError(io::Error::new(
+                ErrorKind::InvalidInput,
+                "TUN MTU must be non-zero",
+            )));
+        }
+        let queues = queues.clamp(1, MAX_TUN_QUEUES);
+        #[cfg(target_os = "linux")]
+        {
+            platform::open_tun_queues(name, mtu, offload, prefix, prefix_v6, queues)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = queues;
+            Self::open(name, mtu, offload, prefix, prefix_v6).map(|dev| alloc::vec![dev])
+        }
     }
 
     /// Convenience constructor opening a plain TUN interface with an IPv4 CIDR address.
@@ -228,6 +263,27 @@ impl AsyncTunDevice {
     ) -> Result<Self, Error> {
         let sync = SyncTunDevice::open(name, mtu, offload, prefix, prefix_v6)?;
         Self::from_sync(sync).map_err(Error::IoError)
+    }
+
+    /// Opens `1..=MAX_TUN_QUEUES` async Tokio TUN queue handles attached to the same interface.
+    ///
+    /// Performs all privileged synchronous device opens first via [`SyncTunDevice::open_queues`]
+    /// before registering descriptors with the ambient Tokio reactor so unprivileged callers
+    /// deterministically receive [`Error::RootUserRequired`] even outside a runtime.
+    pub fn open_queues(
+        name: Option<&str>,
+        mtu: u16,
+        offload: bool,
+        prefix: Option<ipnet::IpNet>,
+        prefix_v6: Option<ipnet::Ipv6Net>,
+        queues: usize,
+    ) -> Result<alloc::vec::Vec<Self>, Error> {
+        let sync_devs = SyncTunDevice::open_queues(name, mtu, offload, prefix, prefix_v6, queues)?;
+        let mut out = alloc::vec::Vec::with_capacity(sync_devs.len());
+        for sync in sync_devs {
+            out.push(Self::from_sync(sync).map_err(Error::IoError)?);
+        }
+        Ok(out)
     }
 
     /// Convenience constructor opening an async plain TUN interface with an IPv4 CIDR address.
@@ -391,13 +447,10 @@ mod platform {
         .map_err(map_open_err)
     }
 
-    pub(super) fn open_tun(
-        name: Option<&str>,
-        mtu: u16,
-        offload: bool,
-        prefix: Option<ipnet::IpNet>,
-        prefix_v6: Option<ipnet::Ipv6Net>,
-    ) -> Result<SyncTunDevice, Error> {
+    /// Linux UAPI `<linux/if_tun.h>` `IFF_MULTI_QUEUE` flag (`0x0100`, stable since Linux 3.8).
+    const LINUX_IFF_MULTI_QUEUE: libc::c_int = 0x0100;
+
+    fn open_tun_char_fd() -> Result<OwnedFd, Error> {
         let open_flags = libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW;
         // SAFETY: the path is a NUL-terminated C-string literal valid for the call, and no
         // `O_CREAT`/`O_TMPFILE` is passed so the variadic `mode` argument is not read.
@@ -421,15 +474,35 @@ mod platform {
         // SAFETY: `raw_fd` was just returned >= 0 by `libc::open`.
         let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
         verify_chr_device(fd.as_raw_fd(), "/dev/net/tun")?;
+        Ok(fd)
+    }
+
+    fn open_tun_primary(
+        name: Option<&str>,
+        mtu: u16,
+        offload: bool,
+        prefix: Option<ipnet::IpNet>,
+        prefix_v6: Option<ipnet::Ipv6Net>,
+        multiqueue: bool,
+    ) -> Result<SyncTunDevice, Error> {
+        // Validate any caller-supplied interface name upfront so `InvalidInput` is never misread
+        // as an `IFF_MULTI_QUEUE` kernel capability error.
+        let requested_ifname = match name.filter(|s| !s.is_empty()) {
+            Some(req_name) => Some(copy_ifname(req_name)?.0),
+            None => None,
+        };
+
+        let fd = open_tun_char_fd()?;
 
         // SAFETY: zero-initialized `libc::ifreq` is valid before setting `ifr_name`/`ifru_flags`.
         let mut req: libc::ifreq = unsafe { mem::zeroed() };
-        if let Some(req_name) = name.filter(|s| !s.is_empty()) {
-            let (buf, _) = copy_ifname(req_name)?;
+        if let Some(buf) = requested_ifname {
             req.ifr_name = buf;
         }
         let vnet_flag = if offload { libc::IFF_VNET_HDR } else { 0 };
-        req.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI | vnet_flag) as libc::c_short;
+        let mq_flag = if multiqueue { LINUX_IFF_MULTI_QUEUE } else { 0 };
+        req.ifr_ifru.ifru_flags =
+            (libc::IFF_TUN | libc::IFF_NO_PI | vnet_flag | mq_flag) as libc::c_short;
 
         // SAFETY: `fd` is `/dev/net/tun` and `req` points to an initialized `ifreq`.
         check_ret(unsafe {
@@ -543,6 +616,126 @@ mod platform {
             vnet_hdr,
             udp_gso,
         })
+    }
+
+    fn open_tun_sibling(
+        assigned_name: &str,
+        mtu: u16,
+        vnet_hdr: bool,
+        udp_gso: bool,
+    ) -> Result<SyncTunDevice, Error> {
+        let (ifname_buf, _) = copy_ifname(assigned_name)?;
+        let fd = open_tun_char_fd()?;
+
+        // SAFETY: zero-initialized `libc::ifreq` is valid before setting `ifr_name`/`ifru_flags`.
+        let mut req: libc::ifreq = unsafe { mem::zeroed() };
+        req.ifr_name = ifname_buf;
+        let vnet_flag = if vnet_hdr { libc::IFF_VNET_HDR } else { 0 };
+        req.ifr_ifru.ifru_flags =
+            (libc::IFF_TUN | libc::IFF_NO_PI | LINUX_IFF_MULTI_QUEUE | vnet_flag) as libc::c_short;
+
+        // SAFETY: `fd` is `/dev/net/tun` and `req` attaches a sibling queue to `assigned_name`.
+        check_ret(unsafe {
+            libc::ioctl(
+                fd.as_raw_fd(),
+                libc::TUNSETIFF as libc::Ioctl,
+                (&raw mut req).cast::<libc::c_void>(),
+            )
+        })
+        .map_err(map_open_err)?;
+
+        if vnet_hdr {
+            let mut mask = libc::TUN_F_CSUM | libc::TUN_F_TSO4 | libc::TUN_F_TSO6;
+            if udp_gso {
+                mask |= libc::TUN_F_USO4 | libc::TUN_F_USO6;
+            }
+            // SAFETY: `fd` has `IFF_VNET_HDR` enabled; enforce identical offload flags as queue 0.
+            check_ret(unsafe {
+                libc::ioctl(
+                    fd.as_raw_fd(),
+                    libc::TUNSETOFFLOAD as libc::Ioctl,
+                    mask as libc::c_ulong,
+                )
+            })
+            .map_err(map_open_err)?;
+        } else {
+            // SAFETY: `fd` is an open TUN descriptor; `TUNSETOFFLOAD` takes its mask by value.
+            let _ = unsafe {
+                libc::ioctl(
+                    fd.as_raw_fd(),
+                    libc::TUNSETOFFLOAD as libc::Ioctl,
+                    0 as libc::c_ulong,
+                )
+            };
+        }
+
+        Ok(SyncTunDevice {
+            fd: mem::ManuallyDrop::new(fd),
+            name: String::from(assigned_name),
+            mtu,
+            vnet_hdr,
+            udp_gso,
+        })
+    }
+
+    pub(super) fn open_tun(
+        name: Option<&str>,
+        mtu: u16,
+        offload: bool,
+        prefix: Option<ipnet::IpNet>,
+        prefix_v6: Option<ipnet::Ipv6Net>,
+    ) -> Result<SyncTunDevice, Error> {
+        open_tun_primary(name, mtu, offload, prefix, prefix_v6, false)
+    }
+
+    pub(super) fn open_tun_queues(
+        name: Option<&str>,
+        mtu: u16,
+        offload: bool,
+        prefix: Option<ipnet::IpNet>,
+        prefix_v6: Option<ipnet::Ipv6Net>,
+        queues: usize,
+    ) -> Result<alloc::vec::Vec<SyncTunDevice>, Error> {
+        if queues <= 1 {
+            return open_tun(name, mtu, offload, prefix, prefix_v6).map(|dev| alloc::vec![dev]);
+        }
+        if let Some(req_name) = name.filter(|s| !s.is_empty()) {
+            validate_tun_ifname(req_name)?;
+        }
+        let primary = match open_tun_primary(name, mtu, offload, prefix, prefix_v6, true) {
+            Ok(dev) => dev,
+            Err(Error::RootUserRequired) => return Err(Error::RootUserRequired),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    requested_queues = queues,
+                    "TUN IFF_MULTI_QUEUE setup failed; falling back to single-queue TUN"
+                );
+                return open_tun(name, mtu, offload, prefix, prefix_v6)
+                    .map(|dev| alloc::vec![dev]);
+            }
+        };
+        let assigned_name = primary.name.clone();
+        let vnet_hdr = primary.vnet_hdr;
+        let udp_gso = primary.udp_gso;
+        let mut devs = alloc::vec::Vec::with_capacity(queues);
+        devs.push(primary);
+        for _ in 1..queues {
+            match open_tun_sibling(&assigned_name, mtu, vnet_hdr, udp_gso) {
+                Ok(sib) => devs.push(sib),
+                Err(err) => {
+                    tracing::warn!(
+                        tun = %assigned_name,
+                        attached_queues = devs.len(),
+                        requested_queues = queues,
+                        error = %err,
+                        "attaching additional IFF_MULTI_QUEUE TUN fd failed; continuing with attached queues"
+                    );
+                    break;
+                }
+            }
+        }
+        Ok(devs)
     }
 
     pub(super) fn destroy_on_drop(_name: &str) {}
@@ -1629,5 +1822,56 @@ mod ifname_tests {
                 "{bad:?} must be rejected"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_open_queues_attaches_multiqueue_fds_when_privileged() {
+        use std::os::fd::AsRawFd as _;
+        use super::{Error, SyncTunDevice};
+
+        let prefix = "100.64.99.7/32".parse::<ipnet::IpNet>().unwrap();
+        let devs = match SyncTunDevice::open_queues(
+            Some("keelmqtest0"),
+            1280,
+            true,
+            Some(prefix),
+            None,
+            4,
+        ) {
+            Ok(d) => d,
+            Err(Error::RootUserRequired) => return,
+            Err(Error::IoError(e)) => {
+                std::eprintln!("skipping privileged Linux IFF_MULTI_QUEUE test: {e}");
+                return;
+            }
+        };
+        assert_eq!(devs.len(), 4, "Linux 6.x must attach all 4 IFF_MULTI_QUEUE fds");
+        let name = alloc::string::String::from(devs[0].name());
+        let vnet0 = devs[0].vnet_hdr();
+        let uso0 = devs[0].udp_gso();
+        for (idx, dev) in devs.iter().enumerate() {
+            assert_eq!(dev.name(), name);
+            assert_eq!(dev.vnet_hdr(), vnet0, "queue {idx} vnet_hdr mismatch");
+            assert_eq!(dev.udp_gso(), uso0, "queue {idx} udp_gso mismatch");
+            // Verify O_NONBLOCK and FD_CLOEXEC on every attached queue fd.
+            // SAFETY: `dev` owns a live open fd.
+            let fl = unsafe { libc::fcntl(dev.as_raw_fd(), libc::F_GETFL) };
+            assert!(fl >= 0 && (fl & libc::O_NONBLOCK) != 0);
+            // SAFETY: `dev` owns a live open fd.
+            let fd_flags = unsafe { libc::fcntl(dev.as_raw_fd(), libc::F_GETFD) };
+            assert!(fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0);
+        }
+        for q in 0..4 {
+            assert!(
+                std::path::Path::new(&alloc::format!("/sys/class/net/{name}/queues/tx-{q}")).exists(),
+                "missing kernel sysfs tx-{q} queue for {name}"
+            );
+            assert!(
+                std::path::Path::new(&alloc::format!("/sys/class/net/{name}/queues/rx-{q}")).exists(),
+                "missing kernel sysfs rx-{q} queue for {name}"
+            );
+        }
+        drop(devs);
     }
 }

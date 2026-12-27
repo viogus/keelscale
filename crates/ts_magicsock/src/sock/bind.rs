@@ -27,7 +27,7 @@ pub(super) type LastActivityRing = (
 );
 
 pub(super) struct ReceiveState {
-    pub(super) connected: mpsc::Receiver<crate::connected::Received>,
+    pub(super) connected: Option<mpsc::Receiver<crate::connected::Received>>,
     pub(super) pending: VecDeque<crate::receive_batch::Datagram>,
     /// Reusable flat buffer populated directly by non-blocking kernel `recvmmsg` burst drains,
     /// avoiding `Vec<Datagram>` -> `VecDeque<Datagram>` double-copying on the steady-state hot path.
@@ -38,7 +38,7 @@ pub(super) struct ReceiveState {
     /// Kernel recv syscall error encountered AFTER datagrams already staged into `batch_scratch`.
     pub(super) pending_recv_error: Option<Error>,
     pub(super) receiver: Option<crate::receive_batch::Receiver>,
-    /// Reused watch subscription for `MagicSock::sock` (avoids per-batch `watch::subscribe()`
+    /// Reused watch subscription for this queue's `UdpSocket` (avoids per-batch `watch::subscribe()`
     /// while never retaining a cloned `Arc<UdpSocket>` across calls, preserving rebind semantics).
     pub(super) rebound: tokio::sync::watch::Receiver<Option<Arc<UdpSocket>>>,
     /// 16-slot ring throttling `record_pending_udp_rx_with_local_ip` (`self.paths` lock) to once
@@ -51,8 +51,35 @@ pub(super) struct ReceiveState {
         allow(dead_code)
     )]
     pub(super) connected_streak: u8,
+    pub(super) sock_gro: Arc<AtomicBool>,
     pub(super) udp_gro: bool,
     pub(super) ordinary_buffer: Vec<u8>,
+}
+
+impl ReceiveState {
+    pub(super) fn new(
+        connected: Option<mpsc::Receiver<crate::connected::Received>>,
+        rebound: tokio::sync::watch::Receiver<Option<Arc<UdpSocket>>>,
+        sock_gro: Arc<AtomicBool>,
+        udp_gro: bool,
+    ) -> Self {
+        Self {
+            connected,
+            pending: VecDeque::new(),
+            batch_scratch: Vec::new(),
+            ready: VecDeque::new(),
+            pending_error: None,
+            pending_recv_error: None,
+            udp_gro,
+            ordinary_buffer: Vec::new(),
+            receiver: crate::receive_batch::enabled()
+                .then(|| crate::receive_batch::Receiver::with_gro(udp_gro)),
+            rebound,
+            last_activity: ([None; 16], 0),
+            connected_streak: 0,
+            sock_gro,
+        }
+    }
 }
 
 pub(super) const SILENT_DISCO_ACTIVITY_THROTTLE: Duration = Duration::from_millis(250);
@@ -480,18 +507,19 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Bind a fresh underlay UDP socket for [`MagicSock::rebind`], preferring `prefer_port` (so the
-/// advertised endpoint stays stable across a link change) and falling back to an ephemeral port if
-/// it's taken. Honors the same family rule as the original bind: IPv4-only `0.0.0.0` by default
-/// (the sacred privacy-proxy invariant), or dual-stack `[::]` with an inert IPv4 fallback when
-/// `want_v6`. Never widens past what the original bind would have chosen.
-pub(super) async fn rebind_socket(
+/// Bind a fresh underlay UDP socket group (`1..=MAX_UDP_QUEUES`) for [`MagicSock::rebind`],
+/// preferring `prefer_port` (so the advertised endpoint stays stable across a link change) and
+/// falling back to an ephemeral port if it's taken. Honors the same family rule as the original
+/// bind: IPv4-only `0.0.0.0` by default (the sacred privacy-proxy invariant), or dual-stack `[::]`
+/// with an inert IPv4 fallback when `want_v6`.
+pub(super) async fn rebind_socket_group(
     prefer_port: u16,
     want_v6: bool,
-    reuse_port: bool,
-) -> std::io::Result<(UdpSocket, bool)> {
+    connected_reuse_port: bool,
+    queues: usize,
+) -> std::io::Result<Vec<(UdpSocket, bool)>> {
     use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-    let bind = |a| bind_underlay(a, reuse_port);
+    let bind = |a| bind_underlay_group(a, connected_reuse_port, queues);
 
     // IPv4-only default — byte-for-byte the historical family.
     if !want_v6 {
@@ -578,6 +606,23 @@ pub(crate) fn try_set_so_mark(s: &socket2::Socket) {
 #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 pub(crate) fn try_set_so_mark(_s: &socket2::Socket) {}
 
+/// Verify that an explicit non-zero `addr` is not already occupied by ANY socket (including an
+/// existing same-UID `SO_REUSEPORT` group) before opening a new multi-queue `SO_REUSEPORT` group.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn probe_exclusive_udp_port(addr: SocketAddr) -> std::io::Result<()> {
+    if addr.port() == 0 {
+        return Ok(());
+    }
+    let domain = socket2::Domain::for_address(addr);
+    let s = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    if addr.is_ipv6() {
+        s.set_only_v6(false)?;
+    }
+    s.set_nonblocking(true)?;
+    s.bind(&addr.into())?;
+    Ok(())
+}
+
 /// Bind an underlay socket; with `reuse_port` (connected sockets enabled) it is created
 /// `SO_REUSEPORT` so connected per-path sockets can share its port. Returns `(socket, udp_gro)`.
 pub(super) async fn bind_underlay(
@@ -601,6 +646,70 @@ pub(super) async fn bind_underlay(
     crate::pktinfo::enable_pktinfo(&udp, addr.is_ipv6());
     let udp_gro = !reuse_port && crate::pktinfo::enable_udp_gro(&udp);
     Ok((udp, udp_gro))
+}
+
+/// Bind `1..=MAX_UDP_QUEUES` underlay UDP sockets sharing a single `(IP, port)` via Linux
+/// `SO_REUSEPORT` (falling back to a single socket on non-Linux or when `connected_reuse_port` is
+/// active). Every socket in the group receives `SO_MARK`, `IP_PKTINFO`/`IPV6_PKTINFO`, `UDP_GRO`,
+/// and `SOCKET_BUFFER_SIZE` tuning.
+pub(super) async fn bind_underlay_group(
+    addr: SocketAddr,
+    connected_reuse_port: bool,
+    requested_queues: usize,
+) -> std::io::Result<Vec<(UdpSocket, bool)>> {
+    let effective_queues = if cfg!(target_os = "linux") && !connected_reuse_port {
+        requested_queues.clamp(1, MAX_UDP_QUEUES)
+    } else {
+        1
+    };
+    if effective_queues <= 1 {
+        let (sock, gro) = bind_underlay(addr, connected_reuse_port).await?;
+        tune_socket_buffers(&sock);
+        return Ok(vec![(sock, gro)]);
+    }
+
+    // Refuse to silently join an already-running same-UID `SO_REUSEPORT` group when `port != 0`.
+    probe_exclusive_udp_port(addr)?;
+
+    let primary = UdpSocket::from_std(crate::connected::reuse_port_socket(addr)?.into())?;
+    let bound_addr = primary.local_addr()?;
+    crate::pktinfo::enable_pktinfo(&primary, bound_addr.is_ipv6());
+    let gro0 = crate::pktinfo::enable_udp_gro(&primary);
+    tune_socket_buffers(&primary);
+
+    let mut out = Vec::with_capacity(effective_queues);
+    out.push((primary, gro0));
+
+    for _ in 1..effective_queues {
+        let sib_res = crate::connected::reuse_port_socket(bound_addr)
+            .and_then(|s| UdpSocket::from_std(s.into()));
+        match sib_res {
+            Ok(sib) => {
+                if sib.local_addr().ok() != Some(bound_addr) {
+                    tracing::warn!(
+                        %bound_addr,
+                        "magicsock: sibling SO_REUSEPORT socket bound unexpected address; dropping sibling"
+                    );
+                    break;
+                }
+                crate::pktinfo::enable_pktinfo(&sib, bound_addr.is_ipv6());
+                let gro = crate::pktinfo::enable_udp_gro(&sib);
+                tune_socket_buffers(&sib);
+                out.push((sib, gro));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %bound_addr,
+                    attached_queues = out.len(),
+                    requested_queues = effective_queues,
+                    error = %err,
+                    "magicsock: attaching additional SO_REUSEPORT queue failed; continuing with attached sockets"
+                );
+                break;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Underlay socket buffer size, both directions (Go magicsock's `socketBufferSize`).

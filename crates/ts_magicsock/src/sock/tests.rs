@@ -10894,3 +10894,204 @@ async fn rebind_notifies_path_confirmed_when_active_direct_or_relay_invalidated(
         .expect("rebind must wake path_confirmed_notify when active UDP paths are invalidated")
         .unwrap();
 }
+
+#[tokio::test]
+async fn multiqueue_bind_resolves_single_shared_port_and_receives_across_queues() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let sock = Arc::new(
+        MagicSock::bind_with_queues(localhost(), our_disco, our_node, 4)
+            .await
+            .expect("multiqueue bind must succeed"),
+    );
+    if cfg!(target_os = "linux") {
+        assert_eq!(sock.udp_queue_count(), 4);
+    } else {
+        assert_eq!(sock.udp_queue_count(), 1);
+    }
+    let bound = sock.local_addr().unwrap();
+    assert_ne!(bound.port(), 0);
+
+    let peer_disco = DiscoPrivateKey::random().public_key();
+    let mut senders = Vec::with_capacity(16);
+    for _ in 0..16 {
+        let s = UdpSocket::bind(localhost()).await.unwrap();
+        let src = s.local_addr().unwrap();
+        sock.addr_to_disco.lock().unwrap().insert(src, peer_disco);
+        senders.push(s);
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u8>();
+    let mut readers = tokio::task::JoinSet::new();
+    for q in 0..sock.udp_queue_count() {
+        let sock_q = Arc::clone(&sock);
+        let tx_q = tx.clone();
+        readers.spawn(async move {
+            let mut batch = Vec::new();
+            loop {
+                sock_q
+                    .recv_data_batch_queue_into(q, &mut batch)
+                    .await
+                    .unwrap();
+                for item in batch.drain(..) {
+                    let _ = tx_q.send(item.data.as_ref()[16]);
+                }
+            }
+        });
+    }
+    drop(tx);
+
+    for (idx, s) in senders.iter().enumerate() {
+        let mut wg = [0u8; 40];
+        wg[0] = 4;
+        wg[16] = idx as u8;
+        s.send_to(&wg, bound).await.unwrap();
+    }
+
+    let mut received = std::collections::BTreeSet::new();
+    while received.len() < senders.len() {
+        let tag = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("all 16 datagrams must be delivered across UDP queues")
+            .unwrap();
+        assert!(received.insert(tag), "duplicate datagram {tag} delivered");
+    }
+    readers.abort_all();
+}
+
+#[tokio::test]
+async fn multiqueue_pinned_port_rejects_already_bound_reuseport_holder() {
+    let first = MagicSock::bind_with_queues(
+        localhost(),
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+        4,
+    )
+    .await
+    .expect("first multiqueue bind must succeed");
+    let occupied = first.local_addr().unwrap();
+
+    let second = MagicSock::bind_with_queues(
+        occupied,
+        DiscoPrivateKey::random(),
+        ts_keys::NodePrivateKey::random().public_key(),
+        4,
+    )
+    .await;
+    assert!(
+        second.is_err(),
+        "second MagicSock binding occupied port {occupied} must fail with AddrInUse, never join first's SO_REUSEPORT group"
+    );
+    drop(first);
+}
+
+#[tokio::test]
+async fn multiqueue_rebind_swaps_entire_socket_group_and_delivers_across_queues() {
+    let peer_disco = DiscoPrivateKey::random();
+    let peer_pub = peer_disco.public_key();
+    let our_disco = DiscoPrivateKey::random();
+    let our_pub = our_disco.public_key();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+
+    let sock = Arc::new(
+        MagicSock::bind_with_queues(localhost(), our_disco, our_node, 4)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(move |d, _| *d == peer_pub))
+            .with_member_verifier(Arc::new(move |d| *d == peer_pub)),
+    );
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let mut readers = tokio::task::JoinSet::new();
+    for q in 0..sock.udp_queue_count() {
+        let sock_q = Arc::clone(&sock);
+        let tx_q = tx.clone();
+        readers.spawn(async move {
+            let mut batch = Vec::new();
+            loop {
+                if sock_q
+                    .recv_data_batch_queue_into(q, &mut batch)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                for item in batch.drain(..) {
+                    drop(tx_q.send(item.data.as_ref().to_vec()));
+                }
+            }
+        });
+    }
+    drop(tx);
+    tokio::task::yield_now().await;
+
+    // Rebind while all queue readers are parked; must cleanly release and rebind the entire group.
+    sock.rebind().await.expect("multiqueue rebind must succeed");
+    let rebound_port = sock.local_addr().unwrap().port();
+    let dst_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), rebound_port);
+
+    // Confirm a direct path from `peer_sock` over the rebound socket group via a solicited wire
+    // Disco Pong (`rebind` re-binds to `0.0.0.0:<port>`, where unsolicited loopback Ping replies
+    // are suppressed by `pong_reply_target_allowed`).
+    let peer_sock = UdpSocket::bind(localhost()).await.unwrap();
+    let peer_addr = peer_sock.local_addr().unwrap();
+    let tx_id = disco::random_tx_id();
+    sock.addr_to_disco.lock().unwrap().insert(peer_addr, peer_pub);
+    lock(&sock.paths)
+        .entry_or_insert_with(peer_pub, PeerPaths::default)
+        .note_ping_sent(tx_id, peer_addr, MagicSock::clock_now());
+    let reply_pong = disco::seal_pong(&peer_disco, &our_pub, tx_id, dst_addr).unwrap();
+    peer_sock.send_to(&reply_pong, dst_addr).await.unwrap();
+
+    let mut pong_buf = [0u8; 256];
+
+    // Wait briefly for one of the queue readers to demux the pong and confirm `best_addr`.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while sock.best_addr(&peer_pub).is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "direct path must confirm after rebind"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    for q in 0..4 {
+        let mut pkt_a = [0u8; 40];
+        let mut pkt_b = [0u8; 40];
+        pkt_a[0] = 4;
+        pkt_b[0] = 4;
+        pkt_a[16] = (q * 2) as u8;
+        pkt_b[16] = (q * 2 + 1) as u8;
+        let batch = [&pkt_a[..], &pkt_b[..]];
+        sock.send_wireguard_batch_on_queue(q, &peer_pub, &batch)
+            .await
+            .unwrap();
+        for expected in [pkt_a[16], pkt_b[16]] {
+            let (rn, from) =
+                tokio::time::timeout(Duration::from_secs(2), peer_sock.recv_from(&mut pong_buf))
+                    .await
+                    .expect("outbound multiqueue send must arrive")
+                    .unwrap();
+            assert_eq!(
+                from.port(),
+                rebound_port,
+                "every queue socket must egress from the single bound port"
+            );
+            assert_eq!(rn, 40);
+            assert_eq!(pong_buf[16], expected);
+        }
+    }
+
+    // Inbound WireGuard data after rebind must also arrive cleanly.
+    let mut in_wg = [0u8; 40];
+    in_wg[0] = 4;
+    in_wg[16] = 0xee;
+    peer_sock.send_to(&in_wg, dst_addr).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("inbound data after multiqueue rebind must arrive")
+        .unwrap();
+    assert_eq!(got[16], 0xee);
+
+    readers.abort_all();
+}

@@ -5,6 +5,22 @@ use ts_transport::{BatchRecvIter, BatchSendIter, UnderlayTransport};
 
 use super::*;
 
+#[inline]
+async fn recv_opt_connected(
+    rx: &mut Option<mpsc::Receiver<crate::connected::Received>>,
+) -> Option<crate::connected::Received> {
+    match rx.as_mut() {
+        Some(r) => r.recv().await,
+        None => core::future::pending().await,
+    }
+}
+
+#[inline]
+fn peer_queue_hint(peer: &DiscoPublicKey) -> usize {
+    let b = peer.to_bytes();
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as usize
+}
+
 impl MagicSock {
     /// Send a WireGuard datagram to a peer over its confirmed direct path, else over a confirmed
     /// **peer-relay** path.
@@ -18,6 +34,16 @@ impl MagicSock {
     /// caller keeps the peer on DERP rather than leaking via a host dial. Both legs go out of the
     /// one bound socket, so neither is a second egress.
     pub async fn send_wireguard(&self, peer: &DiscoPublicKey, data: &[u8]) -> Result<(), Error> {
+        self.send_wireguard_on_queue(peer_queue_hint(peer), peer, data)
+            .await
+    }
+
+    async fn send_wireguard_on_queue(
+        &self,
+        queue_hint: usize,
+        peer: &DiscoPublicKey,
+        data: &[u8],
+    ) -> Result<(), Error> {
         if self.only_tcp_443() {
             return Ok(());
         }
@@ -27,7 +53,10 @@ impl MagicSock {
             .ok_or(Error::NoPath)?;
         match leg {
             SelectedUdpLeg::Direct { addr, local_ip, .. } => {
-                match self.send_udp_for_peer(peer, data, addr, local_ip).await {
+                match self
+                    .send_udp_for_peer_on_queue(queue_hint, peer, data, addr, local_ip)
+                    .await
+                {
                     Ok(true) => {
                         m.send_udp.inc();
                         m.send_udp_bytes.add(data.len() as i64);
@@ -70,6 +99,19 @@ impl MagicSock {
     /// handled (the batch is dropped, the peer stays on DERP).
     pub async fn send_wireguard_batch<P: AsRef<[u8]>>(
         &self,
+        peer: &DiscoPublicKey,
+        pkts: &[P],
+    ) -> Result<(), Error> {
+        self.send_wireguard_batch_on_queue(peer_queue_hint(peer), peer, pkts)
+            .await
+    }
+
+    /// Send a batch of WireGuard datagrams to `peer` using queue socket `queue_hint % udp_queue_count()`
+    /// (all sockets in the `SO_REUSEPORT` group share the exact same bound local `(IP, port)` and
+    /// `SO_MARK`, avoiding kernel `sk_lock` contention across concurrent multi-queue TX lanes).
+    pub async fn send_wireguard_batch_on_queue<P: AsRef<[u8]>>(
+        &self,
+        queue_hint: usize,
         peer: &DiscoPublicKey,
         pkts: &[P],
     ) -> Result<(), Error> {
@@ -124,7 +166,7 @@ impl MagicSock {
                     }
                     rest = &pkts[sent..];
                 } else if crate::batch::unconnected_usable() {
-                    let sock = self.try_sock().await?;
+                    let sock = self.try_sock_for_queue(queue_hint).await?;
                     if self.only_tcp_443() {
                         return Ok(());
                     }
@@ -183,7 +225,7 @@ impl MagicSock {
                 let test_bypass = false;
 
                 if !test_bypass {
-                    let sock = self.try_sock().await?;
+                    let sock = self.try_sock_for_queue(queue_hint).await?;
                     if self.only_tcp_443() {
                         return Ok(());
                     }
@@ -234,7 +276,10 @@ impl MagicSock {
             _ => {}
         }
         for p in rest {
-            match self.send_wireguard(peer, p.as_ref()).await {
+            match self
+                .send_wireguard_on_queue(queue_hint, peer, p.as_ref())
+                .await
+            {
                 Ok(()) => {}
                 // No direct path: drop, fail-closed; the route layer keeps the peer on DERP.
                 Err(Error::NoPath) => {
@@ -247,13 +292,24 @@ impl MagicSock {
         Ok(())
     }
 
-    /// Receive the next WireGuard datagram, handling any disco traffic inline.
+    /// Receive the next WireGuard datagram on queue `0`, handling any disco traffic inline.
     ///
     /// This loops internally: disco pings are answered with pongs, disco pongs update path
     /// state, and the first non-disco (WireGuard) datagram is returned. Returns `Ok(None)`
     /// only if the socket is closed.
     pub async fn recv_data(&self) -> Result<Option<ReceivedData>, Error> {
-        let mut state = self.connected_rx.lock().await;
+        self.recv_data_on_queue(0).await
+    }
+
+    /// Receive the next WireGuard datagram on `queue_idx` (`0..self.udp_queue_count()`), handling
+    /// any disco traffic inline without cross-queue `ReceiveState` lock contention.
+    pub async fn recv_data_on_queue(&self, queue_idx: usize) -> Result<Option<ReceivedData>, Error> {
+        let q = queue_idx % self.udp_queue_count();
+        let mut state = if q == 0 {
+            self.connected_rx.lock().await
+        } else {
+            self.extra_rx[q - 1].lock().await
+        };
         loop {
             if let Some(data) = state.ready.pop_front() {
                 return Ok(Some(data));
@@ -289,8 +345,23 @@ impl MagicSock {
     /// Receive at most one kernel/pump batch directly into caller-owned `out` (cleared on entry),
     /// avoiding a ~20 KiB `Vec<ReceivedData>` `mmap`/`munmap` round-trip on every burst wakeup.
     pub async fn recv_data_batch_into(&self, out: &mut Vec<ReceivedData>) -> Result<(), Error> {
+        self.recv_data_batch_queue_into(0, out).await
+    }
+
+    /// Receive at most one kernel/pump batch on `queue_idx` (`0..self.udp_queue_count()`) directly
+    /// into caller-owned `out` (cleared on entry) without cross-queue `ReceiveState` contention.
+    pub async fn recv_data_batch_queue_into(
+        &self,
+        queue_idx: usize,
+        out: &mut Vec<ReceivedData>,
+    ) -> Result<(), Error> {
         out.clear();
-        let mut state = self.connected_rx.lock().await;
+        let q = queue_idx % self.udp_queue_count();
+        let mut state = if q == 0 {
+            self.connected_rx.lock().await
+        } else {
+            self.extra_rx[q - 1].lock().await
+        };
         if state.ready.is_empty()
             && let Some(error) = state.pending_error.take()
         {
@@ -551,14 +622,15 @@ impl MagicSock {
             loop {
                 if self.connected_sockets
                     && state.connected_streak < MAX_CONNECTED_STREAK
-                    && let Ok(batch) = state.connected.try_recv()
+                    && let Some(conn_rx) = state.connected.as_mut()
+                    && let Ok(batch) = conn_rx.try_recv()
                 {
                     state.connected_streak = state.connected_streak.saturating_add(1);
                     state.pending.extend(batch);
                     return Ok(());
                 }
                 let sock = Self::bound_socket(&mut state.rebound).await;
-                let want_gro = self.udp_gro_active.load(Ordering::Acquire);
+                let want_gro = state.sock_gro.load(Ordering::Acquire);
                 state.udp_gro = want_gro;
                 let Some(receiver) = state.receiver.as_mut() else {
                     unreachable!();
@@ -602,7 +674,8 @@ impl MagicSock {
                     return Ok(());
                 }
                 if self.connected_sockets
-                    && let Ok(batch) = state.connected.try_recv()
+                    && let Some(conn_rx) = state.connected.as_mut()
+                    && let Ok(batch) = conn_rx.try_recv()
                 {
                     state.connected_streak = 1;
                     state.pending.extend(batch);
@@ -615,7 +688,7 @@ impl MagicSock {
                 // selection between connected sockets and shared socket readability.
                 tokio::select! {
                     _ = state.rebound.changed() => return Ok(()),
-                    Some(batch) = state.connected.recv() => {
+                    Some(batch) = recv_opt_connected(&mut state.connected) => {
                         state.connected_streak = 1;
                         state.pending.extend(batch);
                         return Ok(());
@@ -644,7 +717,7 @@ impl MagicSock {
             return Ok(());
         }
         let sock = Self::bound_socket(&mut state.rebound).await;
-        let want_gro = self.udp_gro_active.load(Ordering::Acquire);
+        let want_gro = state.sock_gro.load(Ordering::Acquire);
         state.udp_gro = want_gro;
         if let Some(receiver) = &mut state.receiver {
             receiver.set_gro(want_gro);
@@ -652,7 +725,7 @@ impl MagicSock {
         if let Some(receiver) = &mut state.receiver {
             let (batch, shared) = tokio::select! {
                 r = receiver.recv(&sock, None) => (crate::receive_batch::Received::Batch(r?), true),
-                Some(batch) = state.connected.recv() => (batch, false),
+                Some(batch) = recv_opt_connected(&mut state.connected) => (batch, false),
                 _ = state.rebound.changed() => return Ok(()),
             };
             if shared {
@@ -697,7 +770,7 @@ impl MagicSock {
                     };
                     (rx, true)
                 },
-                Some(batch) = state.connected.recv() => (batch, false),
+                Some(batch) = recv_opt_connected(&mut state.connected) => (batch, false),
                 _ = state.rebound.changed() => return Ok(()),
             };
             if shared {

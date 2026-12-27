@@ -4,9 +4,9 @@ mod config;
 mod offload;
 mod sys;
 
-pub use async_tokio::AsyncTunTransport;
+pub use async_tokio::{AsyncTunTransport, select_tun_tx_queue};
 pub use config::Config;
-pub use sys::{AsyncTunDevice, SyncTunDevice};
+pub use sys::{AsyncTunDevice, MAX_TUN_QUEUES, SyncTunDevice};
 
 /// Errors that may be encountered during tun operations.
 #[derive(Debug, thiserror::Error)]

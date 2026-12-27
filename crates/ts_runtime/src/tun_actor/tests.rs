@@ -3813,3 +3813,105 @@ fn post_641447d_replayed_syn_after_fin_clears_validated_slot() {
         PeerApiDatapathAction::Divert
     );
 }
+
+#[test]
+fn multiqueue_tun_and_udp_queue_env_overrides_clamp_safely() {
+    use crate::tun_actor::resolve_linux_queue_count;
+
+    // Default (`None` or invalid string) clamps `avail_parallelism` to `1..=4` (within `max`).
+    assert_eq!(resolve_linux_queue_count(None, 0, 8), 1);
+    assert_eq!(resolve_linux_queue_count(None, 1, 8), 1);
+    assert_eq!(resolve_linux_queue_count(None, 2, 8), 2);
+    assert_eq!(resolve_linux_queue_count(None, 4, 8), 4);
+    assert_eq!(resolve_linux_queue_count(None, 16, 8), 4);
+    assert_eq!(resolve_linux_queue_count(Some(""), 8, 8), 4);
+    assert_eq!(resolve_linux_queue_count(Some("not-a-num"), 8, 8), 4);
+
+    // Explicit env overrides clamp strictly to `1..=max`.
+    assert_eq!(resolve_linux_queue_count(Some("0"), 8, 8), 1);
+    assert_eq!(resolve_linux_queue_count(Some("1"), 8, 8), 1);
+    assert_eq!(resolve_linux_queue_count(Some(" 6 "), 2, 8), 6);
+    assert_eq!(resolve_linux_queue_count(Some("99"), 8, 8), 8);
+}
+
+#[tokio::test]
+async fn multiqueue_shared_dns_tcp_service_initializes_at_most_once_under_concurrent_queues() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::tun_actor::intercept::SharedDnsTcpService;
+
+    let svc = SharedDnsTcpService::new();
+    let inits = Arc::new(AtomicUsize::new(0));
+    let (rx_sink_tx, mut rx_sink_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+
+    let mut callers = tokio::task::JoinSet::new();
+    for tag in 0..8u8 {
+        let svc_q = Arc::clone(&svc);
+        let inits_q = Arc::clone(&inits);
+        let sink_q = rx_sink_tx.clone();
+        callers.spawn(async move {
+            svc_q
+                .send_with_init(&[0x45, tag], || {
+                    let inits_inner = Arc::clone(&inits_q);
+                    let sink_inner = sink_q.clone();
+                    async move {
+                        let mut joinset = tokio::task::JoinSet::new();
+                        inits_inner.fetch_add(1, Ordering::SeqCst);
+                        tokio::task::yield_now().await;
+                        let (mut pipe_peer, pipe_caller) =
+                            netstack::WakingPipe::ingress_bounded(64, 64 * 1024);
+                        joinset.spawn(async move {
+                            while let Some(pkt) = pipe_peer.rx.recv_async().await {
+                                drop(sink_inner.send(pkt.to_vec()));
+                            }
+                        });
+                        (pipe_caller.tx, joinset)
+                    }
+                })
+                .await;
+        });
+    }
+    drop(rx_sink_tx);
+    while let Some(res) = callers.join_next().await {
+        res.unwrap();
+    }
+    assert_eq!(
+        inits.load(Ordering::SeqCst),
+        1,
+        "concurrent multi-queue quad-100 TCP/53 segments must initialize at most 1 service netstack"
+    );
+    let mut tags = std::collections::BTreeSet::new();
+    while tags.len() < 8 {
+        let pkt = tokio::time::timeout(std::time::Duration::from_secs(1), rx_sink_rx.recv())
+            .await
+            .expect("all 8 segments must reach the shared DNS-over-TCP pipe")
+            .unwrap();
+        assert_eq!(pkt[0], 0x45);
+        assert!(tags.insert(pkt[1]));
+    }
+}
+
+#[test]
+fn multiqueue_plaintext_lane_try_send_zeroizes_on_full_and_closed() {
+    use crate::tun_actor::intercept::{
+        drain_and_zeroize_lane_rx, per_queue_lane_cap, per_queue_max_forwards,
+        try_send_plaintext_lane,
+    };
+
+    // Global channel & forward caps divide across `N` queues instead of multiplying by `N`.
+    assert!(per_queue_lane_cap(4) * 4 <= ts_dataplane::async_tokio::DATAPLANE_CHANNEL_CAP);
+    assert!(per_queue_max_forwards(4) * 4 <= 256);
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<ts_packet::PacketMut>>(1);
+    let pkt1 = ts_packet::PacketMut::from(&b"secret-1"[..]);
+    let pkt2 = ts_packet::PacketMut::from(&b"secret-2"[..]);
+    assert!(try_send_plaintext_lane(&tx, vec![pkt1]));
+    // Channel full (cap = 1): must tail-drop cleanly (returning `true`) and zeroize/recycle `pkt2`.
+    assert!(try_send_plaintext_lane(&tx, vec![pkt2]));
+
+    drain_and_zeroize_lane_rx(&mut rx);
+    drop(rx);
+
+    let pkt3 = ts_packet::PacketMut::from(&b"secret-3"[..]);
+    // Channel closed: must return `false` and zeroize/recycle `pkt3`.
+    assert!(!try_send_plaintext_lane(&tx, vec![pkt3]));
+}

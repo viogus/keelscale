@@ -131,6 +131,41 @@ impl EndpointAdvertisement {
 #[cfg(test)]
 const BIND_ADDR: &str = "0.0.0.0:0";
 
+/// Pure parser computing an active multi-queue count (`1..=max_queues`) from an optional env
+/// override (`"1"..="8"`) or `avail_parallelism` (defaulting to `clamp(avail_parallelism, 1, 4)`).
+#[cfg_attr(
+    not(any(target_os = "linux", all(test, feature = "tun"))),
+    allow(dead_code)
+)]
+pub(crate) fn resolve_linux_queue_count(
+    env_override: Option<&str>,
+    avail_parallelism: usize,
+    max_queues: usize,
+) -> usize {
+    let cap = max_queues.max(1);
+    if let Some(raw) = env_override
+        && let Ok(parsed) = raw.trim().parse::<usize>()
+    {
+        return parsed.clamp(1, cap);
+    }
+    avail_parallelism.clamp(1, 4).min(cap)
+}
+
+fn configured_udp_queues() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        let env_val = std::env::var("KEEL_UDP_QUEUES").ok();
+        let avail = std::thread::available_parallelism()
+            .map(core::num::NonZeroUsize::get)
+            .unwrap_or(1);
+        resolve_linux_queue_count(env_val.as_deref(), avail, ts_magicsock::MAX_UDP_QUEUES)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        1
+    }
+}
+
 /// Bind a [`MagicSock`] to the given UNSPECIFIED-address family at `listen_port`, falling back to an
 /// OS-chosen ephemeral port (`:0`) if `listen_port` is non-zero and already taken.
 ///
@@ -146,13 +181,14 @@ async fn bind_unspecified_with_fallback(
     our_disco: &ts_keys::DiscoPrivateKey,
     our_node_key: NodePublicKey,
 ) -> Result<MagicSock, ts_magicsock::Error> {
+    let queues = configured_udp_queues();
     let pinned = SocketAddr::new(ip, listen_port);
     if listen_port == 0 {
-        return MagicSock::bind(pinned, our_disco.clone(), our_node_key).await;
+        return MagicSock::bind_with_queues(pinned, our_disco.clone(), our_node_key, queues).await;
     }
     const PINNED_BIND_ATTEMPTS: usize = 5;
     for attempt in 1..=PINNED_BIND_ATTEMPTS {
-        match MagicSock::bind(pinned, our_disco.clone(), our_node_key).await {
+        match MagicSock::bind_with_queues(pinned, our_disco.clone(), our_node_key, queues).await {
             Ok(sock) => return Ok(sock),
             Err(e) if attempt < PINNED_BIND_ATTEMPTS => {
                 tracing::debug!(
@@ -172,7 +208,8 @@ async fn bind_unspecified_with_fallback(
         attempts = PINNED_BIND_ATTEMPTS,
         "underlay bind on pinned port failed after retries; falling back to an ephemeral port",
     );
-    MagicSock::bind(SocketAddr::new(ip, 0), our_disco.clone(), our_node_key).await
+    MagicSock::bind_with_queues(SocketAddr::new(ip, 0), our_disco.clone(), our_node_key, queues)
+        .await
 }
 
 /// Choose the underlay UDP socket and the address it bound to, honoring the (default-off)
@@ -762,7 +799,7 @@ mod peer_sync;
 #[cfg(test)]
 use peer_sync::CachedDiscoToPeer;
 pub(crate) use peer_sync::CachedPeerToDisco;
-use peer_sync::{reconcile_peer_db_to_sock, run_direct_rx, verify_binding};
+use peer_sync::{reconcile_peer_db_to_sock, run_direct_rx_queue, verify_binding};
 
 /// Resolve a peer's advertised capability version (`tailcfg.Node.Cap`) from its node key.
 ///
@@ -1879,13 +1916,18 @@ impl Actor for DirectManager {
             peer_db_gen.clone(),
         );
 
-        tasks.spawn(run_direct_rx(
-            sock.clone(),
-            peer_db.clone(),
-            peer_db_gen.clone(),
-            to_dataplane,
-            env.shutdown.clone(),
-        ));
+        let rx_queues = sock.udp_queue_count();
+        for queue_idx in 0..rx_queues {
+            tasks.spawn(run_direct_rx_queue(
+                queue_idx,
+                sock.clone(),
+                peer_db.clone(),
+                peer_db_gen.clone(),
+                to_dataplane.clone(),
+                env.shutdown.clone(),
+            ));
+        }
+        drop(to_dataplane);
         tasks.spawn(run_direct_tx(
             sock.clone(),
             peer_db.clone(),

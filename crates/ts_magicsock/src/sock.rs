@@ -125,9 +125,14 @@ pub enum RelayedDisco {
 type PingWaiterMap =
     HashMap<disco::TxId, (SocketAddr, mpsc::UnboundedSender<(SocketAddr, Duration)>)>;
 
-/// A direct UDP transport over a single shared socket.
+/// Upper bound on Linux `SO_REUSEPORT` multi-queue UDP sockets bound to a [`MagicSock`]'s single
+/// local `(IP, port)`.
+pub const MAX_UDP_QUEUES: usize = 8;
+
+/// A direct UDP transport over a single shared socket (or a single-port Linux `SO_REUSEPORT`
+/// multi-queue socket group).
 ///
-/// Construct with [`MagicSock::bind`], then:
+/// Construct with [`MagicSock::bind`] or [`MagicSock::bind_with_queues`], then:
 /// - register peers with [`MagicSock::set_netmap_endpoints`] as the netmap provides them,
 /// - drive discovery with [`MagicSock::send_pings`] (periodically),
 /// - pump inbound traffic by calling [`MagicSock::recv_data`] in a loop (it handles disco
@@ -136,21 +141,13 @@ type PingWaiterMap =
 type CachedDiscoBox = (Arc<ts_disco_protocol::SalsaBox>, u64, [u8; 32]);
 
 pub struct MagicSock {
-    /// The underlay UDP socket, published through a watch channel so [`MagicSock::rebind`] can
-    /// swap in a freshly-bound socket on a network/link change (Wi-Fi switch, sleep/wake) without
-    /// recreating the `MagicSock` or disturbing peer/disco/path state. Readers take a cheap
-    /// clone via [`MagicSock::sock`] for the duration of a single send/recv.
-    ///
-    /// `None` only while a rebind is between closing the old socket and binding the new one, so
-    /// the old port can be bound again (`SO_REUSEPORT` aside, a port is free only once its socket
-    /// is closed). Go's `RebindingUDPConn` has the same gap under its lock: `bindSocket` closes
-    /// the old conn and then listens on the same port, a parked read errors out and re-reads the
-    /// current conn, a write during the gap waits on the lock and goes out of the new conn
-    /// (`rebinding_conn.go`). A `tokio::net::UdpSocket` cannot be closed while a clone is parked
-    /// on it, so instead the channel's change wakes the parked receive, which lets its clone go,
-    /// and [`sock`](Self::sock) waits for the new socket to be published. Datagrams that arrive in
-    /// the gap are lost, as in Go.
+    /// Primary underlay UDP socket (queue `0`), published through a watch channel so
+    /// [`MagicSock::rebind`] can swap in a freshly-bound socket on a network/link change (Wi-Fi
+    /// switch, sleep/wake) without recreating the `MagicSock` or disturbing peer/disco/path state.
     sock: tokio::sync::watch::Sender<Option<Arc<UdpSocket>>>,
+    /// Optional sibling Linux `SO_REUSEPORT` sockets (queues `1..N`) bound to the exact same
+    /// local `(IP, port)` and `SO_MARK` as `sock`, swapped atomically alongside `sock` on rebind.
+    extra_socks: Vec<tokio::sync::watch::Sender<Option<Arc<UdpSocket>>>>,
     /// The address `sock` is bound to, kept beside it so [`local_addr`](Self::local_addr) and
     /// [`sends_ipv6`](Self::sends_ipv6) answer without waiting out a rebind's gap (Go caches the
     /// port the same way, `RebindingUDPConn.port`). Updated by every publish of `sock`.
@@ -164,10 +161,14 @@ pub struct MagicSock {
     /// Whether connected sockets are on: `connected`'s fixed setting, readable without its lock,
     /// so the default mode takes no extra lock per send or receive.
     connected_sockets: bool,
-    /// Datagrams the connected sockets' receive pumps hand to [`MagicSock::recv_data`].
+    /// Queue `0` receive demux state (plus connected-socket channel when `connected_sockets` is on).
     connected_rx: tokio::sync::Mutex<ReceiveState>,
-    /// Tracks whether the active shared socket has kernel `UDP_GRO` enabled (updated on bind/rebind).
-    udp_gro_active: AtomicBool,
+    /// Sibling receive demux states for queues `1..N` (`SO_REUSEPORT` multi-queue on Linux).
+    extra_rx: Vec<tokio::sync::Mutex<ReceiveState>>,
+    /// Tracks whether queue `0` has kernel `UDP_GRO` enabled (updated on bind/rebind).
+    udp_gro_active: Arc<AtomicBool>,
+    /// Per-sibling `UDP_GRO` active flags for queues `1..N`.
+    extra_gro_active: Vec<Arc<AtomicBool>>,
     our_disco: DiscoPrivateKey,
     our_disco_pub: DiscoPublicKey,
     our_disco_cofactor_id: Option<[u8; 32]>,
@@ -481,58 +482,111 @@ impl MagicSock {
         our_disco: DiscoPrivateKey,
         our_node_key: NodePublicKey,
     ) -> Result<Self, Error> {
-        Self::bind_with(
+        Self::bind_with_settings_and_queues(
             bind_addr,
             our_disco,
             our_node_key,
             crate::connected::Settings::from_env(),
+            1,
+        )
+        .await
+    }
+
+    /// Bind a [`MagicSock`] with up to `queues` (`1..=MAX_UDP_QUEUES`) parallel Linux
+    /// `SO_REUSEPORT` UDP sockets sharing a single local `(IP, port)` (1 socket on non-Linux or
+    /// when `connected_sockets` is enabled).
+    ///
+    /// Callers configuring `queues > 1` must drain every queue `0..self.udp_queue_count()` via
+    /// [`Self::recv_data_batch_queue_into`].
+    pub async fn bind_with_queues(
+        bind_addr: SocketAddr,
+        our_disco: DiscoPrivateKey,
+        our_node_key: NodePublicKey,
+        queues: usize,
+    ) -> Result<Self, Error> {
+        Self::bind_with_settings_and_queues(
+            bind_addr,
+            our_disco,
+            our_node_key,
+            crate::connected::Settings::from_env(),
+            queues,
         )
         .await
     }
 
     /// [`bind`](Self::bind) with explicit connected-socket settings instead of the environment.
+    #[cfg(test)]
     pub(crate) async fn bind_with(
         bind_addr: SocketAddr,
         our_disco: DiscoPrivateKey,
         our_node_key: NodePublicKey,
         settings: crate::connected::Settings,
     ) -> Result<Self, Error> {
-        let (sock, udp_gro) = bind_underlay(bind_addr, settings.connected_sockets).await?;
-        tune_socket_buffers(&sock);
-        if settings != Default::default() || udp_gro {
-            tracing::info!(?settings, udp_gro, "magicsock: socket options configured");
+        Self::bind_with_settings_and_queues(bind_addr, our_disco, our_node_key, settings, 1).await
+    }
+
+    async fn bind_with_settings_and_queues(
+        bind_addr: SocketAddr,
+        our_disco: DiscoPrivateKey,
+        our_node_key: NodePublicKey,
+        settings: crate::connected::Settings,
+        queues: usize,
+    ) -> Result<Self, Error> {
+        let mut group =
+            bind_underlay_group(bind_addr, settings.connected_sockets, queues).await?;
+        let total_queues = group.len();
+        let (sock, udp_gro) = group.remove(0);
+        if settings != Default::default() || udp_gro || total_queues > 1 {
+            tracing::info!(
+                ?settings,
+                udp_gro,
+                udp_queues = total_queues,
+                "magicsock: socket options configured"
+            );
         }
         let (connected, connected_rx) = ConnectedSockets::new(settings);
         let bound_addr = sock.local_addr()?;
         let sock_tx = tokio::sync::watch::Sender::new(Some(Arc::new(sock)));
         let rebound = sock_tx.subscribe();
+        let udp_gro_active = Arc::new(AtomicBool::new(udp_gro));
+
+        let mut extra_socks = Vec::with_capacity(group.len());
+        let mut extra_gro_active = Vec::with_capacity(group.len());
+        let mut extra_rx = Vec::with_capacity(group.len());
+        for (sib_sock, sib_gro) in group {
+            let sib_tx = tokio::sync::watch::Sender::new(Some(Arc::new(sib_sock)));
+            let sib_rebound = sib_tx.subscribe();
+            let sib_gro_flag = Arc::new(AtomicBool::new(sib_gro));
+            extra_socks.push(sib_tx);
+            extra_gro_active.push(Arc::clone(&sib_gro_flag));
+            extra_rx.push(tokio::sync::Mutex::new(ReceiveState::new(
+                None,
+                sib_rebound,
+                sib_gro_flag,
+                sib_gro,
+            )));
+        }
+
         let initial_gen = (rand::rng().next_u32() & 0x00FF_FFFF).max(1);
         let now_init = Self::clock_now();
         let our_disco_pub = our_disco.public_key();
         let our_disco_cofactor_id = ts_keys::x25519_cofactor_id(&our_disco_pub.to_bytes());
         let ms = Self {
             sock: sock_tx,
+            extra_socks,
             bound_addr: Mutex::new(bound_addr),
             rebinding: tokio::sync::Mutex::new(()),
             connected: Mutex::new(connected),
             connected_sockets: settings.connected_sockets,
-            connected_rx: tokio::sync::Mutex::new(ReceiveState {
-                connected: connected_rx,
-                pending: VecDeque::new(),
-                batch_scratch: Vec::new(),
-                ready: VecDeque::new(),
-                pending_error: None,
-                pending_recv_error: None,
-                udp_gro,
-                // Lazily allocated only if batch receive is disabled or falls back to single recvmsg.
-                ordinary_buffer: Vec::new(),
-                receiver: crate::receive_batch::enabled()
-                    .then(|| crate::receive_batch::Receiver::with_gro(udp_gro)),
+            connected_rx: tokio::sync::Mutex::new(ReceiveState::new(
+                Some(connected_rx),
                 rebound,
-                last_activity: ([None; 16], 0),
-                connected_streak: 0,
-            }),
-            udp_gro_active: AtomicBool::new(udp_gro),
+                Arc::clone(&udp_gro_active),
+                udp_gro,
+            )),
+            extra_rx,
+            udp_gro_active,
+            extra_gro_active,
             our_disco,
             our_disco_pub,
             our_disco_cofactor_id,
@@ -660,6 +714,30 @@ impl MagicSock {
             .expect("wait_for returns only once a socket is published")
     }
 
+    /// Number of bound underlay UDP queue sockets sharing this [`MagicSock`]'s single local port (`>= 1`).
+    #[inline]
+    pub fn udp_queue_count(&self) -> usize {
+        1 + self.extra_socks.len()
+    }
+
+    /// Return the currently bound underlay socket for outbound sends on `queue_hint`, falling back
+    /// seamlessly to primary socket `0` (`try_sock`) during a rebind gap or partial sibling bind.
+    pub(super) async fn try_sock_for_queue(
+        &self,
+        queue_hint: usize,
+    ) -> Result<Arc<UdpSocket>, Error> {
+        let total = self.udp_queue_count();
+        if total > 1 {
+            let idx = queue_hint % total;
+            if idx > 0
+                && let Some(s) = self.extra_socks[idx - 1].borrow().clone()
+            {
+                return Ok(s);
+            }
+        }
+        self.try_sock().await
+    }
+
     /// Return the currently bound underlay socket for outbound sends: waits across an active
     /// `rebind()` swap gap via a state-based `watch` channel (no lost wakeups), and fails closed
     /// immediately with `NotConnected` if a prior `rebind()` failed (`[M-13]`, `[D-H02]`).
@@ -720,6 +798,16 @@ impl MagicSock {
         addr: SocketAddr,
         local_ip: Option<IpAddr>,
     ) -> Result<(bool, bool), Error> {
+        self.send_udp_from_on_queue(0, buf, addr, local_ip).await
+    }
+
+    async fn send_udp_from_on_queue(
+        &self,
+        queue_hint: usize,
+        buf: &[u8],
+        addr: SocketAddr,
+        local_ip: Option<IpAddr>,
+    ) -> Result<(bool, bool), Error> {
         if self.only_tcp_443() {
             return Ok((false, false));
         }
@@ -727,7 +815,7 @@ impl MagicSock {
         if lock(&self.unreachable).contains(&addr) {
             return Err(Error::Io(std::io::ErrorKind::HostUnreachable.into()));
         }
-        let sock = self.try_sock().await?;
+        let sock = self.try_sock_for_queue(queue_hint).await?;
         if self.only_tcp_443() {
             return Ok((false, false));
         }
@@ -770,14 +858,17 @@ impl MagicSock {
 
     /// Send to `addr` for `peer` with optional sticky `local_ip`, clearing `addr`'s cached
     /// `local_ip` if `sendmsg` reported it unusable and fell back to plain `send_to`.
-    async fn send_udp_for_peer(
+    pub(super) async fn send_udp_for_peer_on_queue(
         &self,
+        queue_hint: usize,
         peer: &DiscoPublicKey,
         buf: &[u8],
         addr: SocketAddr,
         local_ip: Option<IpAddr>,
     ) -> Result<bool, Error> {
-        let (sent, invalidated) = self.send_udp_from(buf, addr, local_ip).await?;
+        let (sent, invalidated) = self
+            .send_udp_from_on_queue(queue_hint, buf, addr, local_ip)
+            .await?;
         if invalidated {
             let mut paths = lock(&self.paths);
             if let Some(pp) = paths.get_mut(peer) {
@@ -788,6 +879,18 @@ impl MagicSock {
             }
         }
         Ok(sent)
+    }
+
+    #[allow(dead_code)]
+    async fn send_udp_for_peer(
+        &self,
+        peer: &DiscoPublicKey,
+        buf: &[u8],
+        addr: SocketAddr,
+        local_ip: Option<IpAddr>,
+    ) -> Result<bool, Error> {
+        self.send_udp_for_peer_on_queue(0, peer, buf, addr, local_ip)
+            .await
     }
 
     /// Whether the currently bound underlay socket is on loopback (unit-test localhost harnesses).
@@ -961,6 +1064,7 @@ impl MagicSock {
         let current_port = lock(&self.bound_addr).port();
         let want_v6 = self.enable_ipv6;
         let reuse_port = lock(&self.connected).enabled();
+        let desired_queues = self.udp_queue_count();
         struct RebindGapGuard<'a>(&'a MagicSock);
         impl Drop for RebindGapGuard<'_> {
             fn drop(&mut self) {
@@ -968,10 +1072,11 @@ impl MagicSock {
             }
         }
         let mut gap_guard: Option<RebindGapGuard<'_>> = None;
-        let (new_sock, udp_gro) = if reuse_port {
-            // `SO_REUSEPORT`: the same port binds beside the old socket, so the swap needs no gap
-            // and the old socket keeps serving until the new one is published.
-            match rebind_socket(current_port, want_v6, true).await {
+        let mut new_group = if reuse_port {
+            // `SO_REUSEPORT` (Apple connected sockets, 1 shared socket): the same port binds beside
+            // the old socket, so the swap needs no gap and the old socket keeps serving until the
+            // new one is published.
+            match rebind_socket_group(current_port, want_v6, true, 1).await {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::warn!(error = %e, "rebind: re-bind failed, keeping existing socket");
@@ -981,14 +1086,22 @@ impl MagicSock {
         } else {
             self.rebind_gap.send_replace(true);
             gap_guard = Some(RebindGapGuard(self));
-            // Two-phase, as Go's `bindSocket`: close the old socket, then listen on the same port.
-            if let Some(old) = self.sock.send_replace(None) {
-                self.wait_for_release(old).await;
+            // Two-phase, as Go's `bindSocket`: close all old queue sockets first under one shared
+            // release deadline so the port is completely free before binding the new group.
+            let mut old_socks = Vec::with_capacity(desired_queues);
+            if let Some(old0) = self.sock.send_replace(None) {
+                old_socks.push(old0);
             }
-            match rebind_socket(current_port, want_v6, false).await {
+            for tx in &self.extra_socks {
+                if let Some(old_q) = tx.send_replace(None) {
+                    old_socks.push(old_q);
+                }
+            }
+            self.wait_for_release_all(old_socks).await;
+            match rebind_socket_group(current_port, want_v6, false, desired_queues).await {
                 Ok(s) => s,
                 Err(e) => {
-                    // The old socket is already closed (`self.sock == None`): invalidate stale NAT
+                    // All old sockets are already closed (`self.sock == None`): invalidate stale NAT
                     // mappings and confirmed direct/relay paths immediately so peers fail closed to
                     // DERP instead of stranding traffic on an unbound socket (`[M-13]`).
                     self.invalidate_on_rebind();
@@ -1001,14 +1114,24 @@ impl MagicSock {
             }
         };
 
-        tune_socket_buffers(&new_sock);
+        let (new_sock, udp_gro) = new_group.remove(0);
 
-        // Publish the new socket BEFORE clearing `rebind_gap` (`[D-H02]`): every waiter woken by
-        // `sock` or `rebind_gap` sees `Some(new_sock)` immediately with zero spurious `NotConnected`.
+        // Publish the new socket group BEFORE clearing `rebind_gap` (`[D-H02]`): every waiter woken
+        // by `sock` or `rebind_gap` sees `Some(new_sock)` immediately with zero spurious `NotConnected`.
         if let Ok(addr) = new_sock.local_addr() {
             *lock(&self.bound_addr) = addr;
         }
         self.udp_gro_active.store(udp_gro, Ordering::Release);
+        let mut sib_iter = new_group.into_iter();
+        for (idx, tx) in self.extra_socks.iter().enumerate() {
+            if let Some((sib_sock, sib_gro)) = sib_iter.next() {
+                self.extra_gro_active[idx].store(sib_gro, Ordering::Release);
+                tx.send_replace(Some(Arc::new(sib_sock)));
+            } else {
+                self.extra_gro_active[idx].store(false, Ordering::Release);
+                tx.send_replace(None);
+            }
+        }
         self.sock.send_replace(Some(Arc::new(new_sock)));
         drop(gap_guard);
         self.invalidate_on_rebind();
@@ -1046,25 +1169,28 @@ impl MagicSock {
         }
     }
 
-    /// Wait until `old`, just taken out of the channel by [`rebind`](Self::rebind), is the last
-    /// clone of the old socket, then drop it so the socket closes and its port is free. The parked
-    /// receive lets go on its next poll and a send in flight on its own clone finishes at once, so
-    /// this normally returns within a scheduler tick. If a clone is still held after
-    /// [`REBIND_RELEASE_WAIT`] the port is not free; the same-port bind then fails and
-    /// `rebind_socket` falls back to an ephemeral port, as every rebind did before the two phases.
-    async fn wait_for_release(&self, old: Arc<UdpSocket>) {
+    /// Wait until every old socket taken out of the watch channels by [`rebind`](Self::rebind) is
+    /// the last `Arc` clone, using one shared [`REBIND_RELEASE_WAIT`] deadline across all queues
+    /// so multi-queue rebind never scales its release timeout by `N`.
+    async fn wait_for_release_all(&self, mut old_socks: Vec<Arc<UdpSocket>>) {
+        if old_socks.is_empty() {
+            return;
+        }
         let deadline = Instant::now() + REBIND_RELEASE_WAIT;
-        while Arc::strong_count(&old) > 1 {
+        loop {
+            old_socks.retain(|s| Arc::strong_count(s) > 1);
+            if old_socks.is_empty() {
+                return;
+            }
             if Instant::now() >= deadline {
                 tracing::warn!(
-                    "rebind: the old socket is still in use after {REBIND_RELEASE_WAIT:?}; its \
-                     port cannot be kept"
+                    remaining = old_socks.len(),
+                    "rebind: old socket(s) still in use after {REBIND_RELEASE_WAIT:?}; port cannot be kept"
                 );
-                break;
+                return;
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        drop(old);
     }
 
     /// Enable accepting IPv6 disco candidates on the tailnet overlay (default `false`).

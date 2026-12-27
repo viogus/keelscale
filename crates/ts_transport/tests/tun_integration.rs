@@ -90,6 +90,16 @@ fn unprivileged_open_maps_to_root_required_or_skips() {
             eprintln!("environment-specific TUN open error, skipping: {e}");
         }
     }
+
+    match AsyncTunTransport::new_with_queues(&config, 4) {
+        Err(Error::RootUserRequired) => {}
+        Ok(transport) => {
+            assert!(transport.queue_count() >= 1);
+        }
+        Err(Error::IoError(e)) => {
+            eprintln!("environment-specific multi-queue TUN open error, skipping: {e}");
+        }
+    }
 }
 
 /// Opens a **real** TUN device through the crate's public API.

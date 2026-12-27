@@ -12,7 +12,7 @@ use super::offload::{
     GroBuffer, GroTable, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN, estimate_rx_slots, handle_gro,
     handle_virtio_read_packets,
 };
-use super::{AsyncTunDevice, Error};
+use super::{AsyncTunDevice, Error, MAX_TUN_QUEUES};
 
 /// Leading headroom reserved on TUN reads so `ts_tunnel` can prepend the 16-byte WireGuard
 /// transport header (plus optional framing) in O(1) without shifting or reallocating.
@@ -33,13 +33,135 @@ const MAX_RX_OFFLOAD_SLOTS: usize = 1408;
 const SMALL_GSO_SLOT_LEN: usize = 512;
 #[cfg(target_os = "linux")]
 const GRO_BUF_CAP: usize = 2 * VIRTIO_NET_HDR_LEN + 65535;
-/// Maximum number of warm 64 KiB GRO head buffers retained across active batches (`<= 2 MiB`,
-/// trimmed back to zero after `WARM_GRO_IDLE_TRIM` of inactivity).
-#[cfg(target_os = "linux")]
+/// Global ceiling on warm 64 KiB GRO head buffers retained across all active queues of an
+/// [`AsyncTunTransport`] (`<= 2 MiB` total, trimmed back to zero after `WARM_GRO_IDLE_TRIM`).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 const MAX_WARM_GRO_HEADS: usize = 32;
 /// Idle timeout after which warm 64 KiB GRO head buffers are released back to the allocator.
 #[cfg(target_os = "linux")]
 const WARM_GRO_IDLE_TRIM: Duration = Duration::from_secs(10);
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[inline]
+pub(crate) const fn per_queue_max_warm_gro_heads(queue_count: usize) -> usize {
+    let q = if queue_count == 0 {
+        1
+    } else if queue_count > MAX_TUN_QUEUES {
+        MAX_TUN_QUEUES
+    } else {
+        queue_count
+    };
+    let div = MAX_WARM_GRO_HEADS / q;
+    if div < 4 { 4 } else { div }
+}
+
+/// Deterministic zero-allocation inner IP/L4 flow hash selecting a TUN TX queue in
+/// `0..queue_count`.
+///
+/// Maps non-fragmented TCP/UDP/SCTP packets by `(src_ip, dst_ip, proto, sport, dport)` and
+/// fragmented IPv4/IPv6 datagrams (including the first fragment carrying `MF=1` or an IPv6
+/// Fragment Extension Header) by `(src_ip, dst_ip, proto)` so all fragments of a datagram and
+/// all segments of a L4 flow land on the exact same TUN queue in FIFO order.
+#[inline]
+pub fn select_tun_tx_queue(pkt: &[u8], queue_count: usize) -> usize {
+    if queue_count <= 1 || pkt.len() < 20 {
+        return 0;
+    }
+
+    #[inline]
+    fn mix64(h: u64, x: u64) -> u64 {
+        (h ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    }
+
+    #[inline]
+    fn finish64(mut h: u64) -> u64 {
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^ (h >> 31)
+    }
+
+    let version = pkt[0] >> 4;
+    let mut h = 0x517c_c1b7_2722_0a95u64;
+    if version == 4 {
+        let ihl = usize::from(pkt[0] & 0x0f) * 4;
+        if ihl < 20 || pkt.len() < ihl {
+            return 0;
+        }
+        let flags_frag = u16::from_be_bytes([pkt[6], pkt[7]]);
+        // Co-locate BOTH first fragment (`MF = 0x2000, offset = 0`) and tail fragments (`offset > 0`)
+        // on the 3-tuple `(src, dst, proto)` without L4 ports.
+        let is_fragment = (flags_frag & 0x3fff) != 0;
+        let proto = pkt[9];
+        let src = u32::from_be_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
+        let dst = u32::from_be_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]);
+        let ports = if !is_fragment && matches!(proto, 6 | 17 | 132) && pkt.len() >= ihl + 4 {
+            u32::from_be_bytes([pkt[ihl], pkt[ihl + 1], pkt[ihl + 2], pkt[ihl + 3]])
+        } else {
+            0
+        };
+        h = mix64(h, (u64::from(src) << 32) | u64::from(dst));
+        h = mix64(h, (u64::from(proto) << 32) | u64::from(ports));
+        (finish64(h) as usize) % queue_count
+    } else if version == 6 && pkt.len() >= 40 {
+        let s0 = u64::from_be_bytes([
+            pkt[8], pkt[9], pkt[10], pkt[11], pkt[12], pkt[13], pkt[14], pkt[15],
+        ]);
+        let s1 = u64::from_be_bytes([
+            pkt[16], pkt[17], pkt[18], pkt[19], pkt[20], pkt[21], pkt[22], pkt[23],
+        ]);
+        let d0 = u64::from_be_bytes([
+            pkt[24], pkt[25], pkt[26], pkt[27], pkt[28], pkt[29], pkt[30], pkt[31],
+        ]);
+        let d1 = u64::from_be_bytes([
+            pkt[32], pkt[33], pkt[34], pkt[35], pkt[36], pkt[37], pkt[38], pkt[39],
+        ]);
+        h = mix64(h, s0);
+        h = mix64(h, s1);
+        h = mix64(h, d0);
+        h = mix64(h, d1);
+
+        let mut next_hdr = pkt[6];
+        let mut off = 40usize;
+        let mut is_fragment = false;
+        for _ in 0..4 {
+            match next_hdr {
+                // Hop-by-Hop (0), Routing (43), Destination Options (60)
+                0 | 43 | 60 => {
+                    if pkt.len() < off + 2 {
+                        break;
+                    }
+                    let ext_len = (usize::from(pkt[off + 1]) + 1) * 8;
+                    if pkt.len() < off + ext_len {
+                        break;
+                    }
+                    next_hdr = pkt[off];
+                    off += ext_len;
+                }
+                // IPv6 Fragment Header (fixed 8 bytes): omit L4 ports for all fragments!
+                44 => {
+                    is_fragment = true;
+                    if pkt.len() >= off + 8 {
+                        next_hdr = pkt[off];
+                        off += 8;
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let ports = if !is_fragment && matches!(next_hdr, 6 | 17 | 132) && pkt.len() >= off + 4 {
+            u32::from_be_bytes([pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]])
+        } else {
+            0
+        };
+        h = mix64(h, (u64::from(next_hdr) << 32) | u64::from(ports));
+        (finish64(h) as usize) % queue_count
+    } else {
+        0
+    }
+}
 
 /// Trim trailing WireGuard 16-byte AEAD zero-padding down to the exact IP header total length.
 ///
@@ -251,11 +373,11 @@ impl Drop for TxStagingGuard<'_> {
             .warm_heads
             .last()
             .map_or(now, |(_, last)| now.max(*last));
+        let max_warm_heads = self.0.max_warm_heads;
         for slot in self.0.staging.drain(..) {
             match slot.into_buf() {
                 GroSlotBuf::Coalesced(mut buf) => {
-                    if self.0.warm_heads.len() < MAX_WARM_GRO_HEADS && buf.capacity() >= GRO_BUF_CAP
-                    {
+                    if self.0.warm_heads.len() < max_warm_heads && buf.capacity() >= GRO_BUF_CAP {
                         buf.clear();
                         self.0.warm_heads.push((buf, ts));
                     }
@@ -280,16 +402,18 @@ struct LinuxTxOffload {
     staging: Vec<GroSlot>,
     recycle_scratch: Vec<PacketMut>,
     warm_heads: WarmHeads,
+    max_warm_heads: usize,
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxTxOffload {
-    fn new() -> Self {
+    fn new(max_warm_heads: usize) -> Self {
         Self {
             gro_table: GroTable::new(),
             staging: Vec::new(),
             recycle_scratch: Vec::new(),
             warm_heads: Vec::new(),
+            max_warm_heads,
         }
     }
 
@@ -306,46 +430,57 @@ impl LinuxTxOffload {
     }
 }
 
-/// Asynchronous TUN transport exposed as a network interface on the local machine.
-pub struct AsyncTunTransport {
+struct TunQueue {
     device: AsyncTunDevice,
-    mtu: usize,
-    /// Stashes the unused `WouldBlock`-terminating read buffer across `recv_many` calls.
+    /// Stashes the unused `WouldBlock`-terminating read buffer across plain `recv_many` calls.
     scratch: Mutex<Option<PacketMut>>,
-    #[cfg(target_os = "linux")]
-    offload: bool,
     #[cfg(target_os = "linux")]
     rx_offload: Option<tokio::sync::Mutex<LinuxRxOffload>>,
     #[cfg(target_os = "linux")]
     tx_offload: Option<tokio::sync::Mutex<LinuxTxOffload>>,
 }
 
+/// Asynchronous TUN transport exposed as a network interface on the local machine.
+///
+/// Supports `1..=MAX_TUN_QUEUES` independent kernel queues (`IFF_MULTI_QUEUE` on Linux), each
+/// owning disjoint `AsyncTunDevice`, `LinuxRxOffload`, and `LinuxTxOffload` state so concurrent
+/// multi-core readers and flow-hashed writers experience zero cross-queue lock contention.
+pub struct AsyncTunTransport {
+    queues: Vec<TunQueue>,
+    mtu: usize,
+    #[cfg(target_os = "linux")]
+    offload: bool,
+}
+
 impl fmt::Debug for AsyncTunTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AsyncTunTransport")
-            .field("device", &self.device.name())
+            .field("device", &self.queues[0].device.name())
+            .field("queues", &self.queues.len())
             .finish()
     }
 }
 
 #[cfg(target_os = "linux")]
-fn build_tun_device(
+fn build_tun_devices(
     config: &super::Config,
     try_offload: bool,
-) -> Result<(AsyncTunDevice, bool), Error> {
+    queues: usize,
+) -> Result<(Vec<AsyncTunDevice>, bool), Error> {
     let build_once = |with_offload: bool| {
-        AsyncTunDevice::open(
+        AsyncTunDevice::open_queues(
             Some(&config.name),
             config.mtu.get(),
             with_offload,
             Some(config.prefix),
             config.prefix_v6,
+            queues,
         )
     };
 
     if try_offload {
         match build_once(true) {
-            Ok(dev) => return Ok((dev, true)),
+            Ok(devs) => return Ok((devs, true)),
             Err(Error::RootUserRequired) => return Err(Error::RootUserRequired),
             Err(e) => {
                 tracing::warn!(
@@ -357,59 +492,99 @@ fn build_tun_device(
     }
 
     match build_once(false) {
-        Ok(dev) => Ok((dev, false)),
+        Ok(devs) => Ok((devs, false)),
         Err(e) => Err(e),
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn build_tun_device(
+fn build_tun_devices(
     config: &super::Config,
     _try_offload: bool,
-) -> Result<(AsyncTunDevice, bool), Error> {
-    let dev = AsyncTunDevice::open(
+    queues: usize,
+) -> Result<(Vec<AsyncTunDevice>, bool), Error> {
+    let devs = AsyncTunDevice::open_queues(
         Some(&config.name),
         config.mtu.get(),
         false,
         Some(config.prefix),
         config.prefix_v6,
+        queues,
     )?;
-    Ok((dev, false))
+    Ok((devs, false))
 }
 
 impl AsyncTunTransport {
-    /// Create a new async TUN transport on the local machine. Requires root permissions to call.
+    /// Create a new single-queue async TUN transport on the local machine. Requires root
+    /// permissions (`CAP_NET_ADMIN`) to call.
     pub fn new(config: &super::Config) -> Result<Self, Error> {
+        Self::new_with_queues(config, 1)
+    }
+
+    /// Create a new async TUN transport with up to `queues` (`1..=MAX_TUN_QUEUES`) parallel
+    /// kernel queues (`IFF_MULTI_QUEUE` on Linux; 1 queue on macOS/FreeBSD).
+    ///
+    /// Callers configuring `queues > 1` must drain every queue `0..self.queue_count()` via
+    /// [`Self::recv_batch_queue_into`] so kernel flow-hashed inbound packets on all queues are
+    /// serviced.
+    pub fn new_with_queues(config: &super::Config, queues: usize) -> Result<Self, Error> {
         let mtu = usize::from(config.mtu.get());
+        let requested_queues = queues.clamp(1, MAX_TUN_QUEUES);
         let want_offload = cfg!(target_os = "linux")
             && std::env::var("KEEL_DISABLE_TUN_OFFLOAD").as_deref() != Ok("1");
 
-        let (tun, offload) = build_tun_device(config, want_offload)?;
+        let (devs, offload) = build_tun_devices(config, want_offload, requested_queues)?;
+        debug_assert!(!devs.is_empty(), "open_queues always returns >= 1 device");
+        let actual_queues = devs.len();
+        #[cfg(target_os = "linux")]
+        let max_warm_heads = per_queue_max_warm_gro_heads(actual_queues);
         tracing::info!(
-            tun = %tun.name(),
+            tun = %devs[0].name(),
             mtu,
             offload,
+            queues = actual_queues,
             "TUN device initialized"
         );
         #[cfg(not(target_os = "linux"))]
         let _ = offload;
 
+        let mut tun_queues = Vec::with_capacity(actual_queues);
+        for dev in devs {
+            tun_queues.push(TunQueue {
+                device: dev,
+                scratch: Mutex::new(None),
+                #[cfg(target_os = "linux")]
+                rx_offload: offload.then(|| tokio::sync::Mutex::new(LinuxRxOffload::new(mtu))),
+                #[cfg(target_os = "linux")]
+                tx_offload: offload
+                    .then(|| tokio::sync::Mutex::new(LinuxTxOffload::new(max_warm_heads))),
+            });
+        }
+
         Ok(Self {
-            device: tun,
+            queues: tun_queues,
             mtu,
-            scratch: Mutex::new(None),
             #[cfg(target_os = "linux")]
             offload,
-            #[cfg(target_os = "linux")]
-            rx_offload: offload.then(|| tokio::sync::Mutex::new(LinuxRxOffload::new(mtu))),
-            #[cfg(target_os = "linux")]
-            tx_offload: offload.then(|| tokio::sync::Mutex::new(LinuxTxOffload::new())),
         })
+    }
+
+    /// Number of active kernel TUN queues (`>= 1`).
+    #[inline]
+    pub fn queue_count(&self) -> usize {
+        self.queues.len()
+    }
+
+    /// Deterministic zero-allocation inner IP/L4 flow hash selecting a TUN TX queue in
+    /// `0..self.queue_count()`.
+    #[inline]
+    pub fn select_tx_queue(&self, pkt: &[u8]) -> usize {
+        select_tun_tx_queue(pkt, self.queues.len())
     }
 
     /// Reports the name of the TUN device.
     pub fn name(&self) -> String {
-        let name = self.device.name();
+        let name = self.queues[0].device.name();
         if name.is_empty() {
             "<unnamed tun device>".into()
         } else {
@@ -418,60 +593,90 @@ impl AsyncTunTransport {
     }
 
     /// Releases idle warm GRO head buffers, leftover RX offload slots, and expired pooled packet
-    /// buffers back to the allocator. Returns the remaining duration until the next retained buffer
-    /// expires, or `None` when all pools are empty.
+    /// buffers across all queues back to the allocator. Returns the remaining duration until the
+    /// next retained buffer expires, or `None` when all pools are empty.
     pub async fn trim_idle_buffers(&self) -> Option<std::time::Duration> {
         #[cfg(target_os = "linux")]
         {
-            let mut next_rx: Option<Duration> = None;
-            if let Some(rx_lock) = &self.rx_offload {
-                match rx_lock.try_lock() {
-                    Ok(mut rx) if !rx.raw_slots.is_empty() => {
-                        let now = Instant::now();
-                        let age = now.saturating_duration_since(rx.last_used);
-                        if age >= WARM_GRO_IDLE_TRIM {
-                            rx.raw_slots.clear();
-                            rx.raw_slots.shrink_to_fit();
-                        } else {
-                            next_rx = Some(
-                                WARM_GRO_IDLE_TRIM
-                                    .saturating_sub(age)
-                                    .max(Duration::from_millis(1)),
-                            );
+            #[inline]
+            fn min_opt(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
+                match (a, b) {
+                    (Some(x), Some(y)) => Some(x.min(y)),
+                    (x, y) => x.or(y),
+                }
+            }
+
+            let mut next_due: Option<Duration> = None;
+            let mut trimmed_pool = false;
+            for q in &self.queues {
+                if let Some(rx_lock) = &q.rx_offload {
+                    match rx_lock.try_lock() {
+                        Ok(mut rx) if !rx.raw_slots.is_empty() => {
+                            let now = Instant::now();
+                            let age = now.saturating_duration_since(rx.last_used);
+                            if age >= WARM_GRO_IDLE_TRIM {
+                                rx.raw_slots.clear();
+                                rx.raw_slots.shrink_to_fit();
+                            } else {
+                                next_due = min_opt(
+                                    next_due,
+                                    Some(
+                                        WARM_GRO_IDLE_TRIM
+                                            .saturating_sub(age)
+                                            .max(Duration::from_millis(1)),
+                                    ),
+                                );
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            next_due = min_opt(next_due, Some(WARM_GRO_IDLE_TRIM));
                         }
                     }
-                    Ok(_) => {}
-                    Err(_) => {
-                        next_rx = Some(WARM_GRO_IDLE_TRIM);
+                }
+                if let Some(tx_lock) = &q.tx_offload {
+                    match tx_lock.try_lock() {
+                        Ok(mut tx) => {
+                            next_due = min_opt(next_due, tx.maybe_trim_idle());
+                            trimmed_pool = true;
+                        }
+                        Err(_) => {
+                            next_due = min_opt(next_due, Some(WARM_GRO_IDLE_TRIM));
+                        }
                     }
                 }
             }
-            let next_tx = if let Some(tx_lock) = &self.tx_offload {
-                tx_lock.lock().await.maybe_trim_idle()
-            } else {
-                ts_packet::pool::maybe_trim_idle()
-            };
-            return match (next_rx, next_tx) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            if !trimmed_pool {
+                next_due = min_opt(next_due, ts_packet::pool::maybe_trim_idle());
+            }
+            next_due
         }
         #[cfg(not(target_os = "linux"))]
         ts_packet::pool::maybe_trim_idle()
     }
 
-    /// Read a batch of TUN packets directly into caller-owned `out` without allocating an
-    /// intermediate `Vec<Result<PacketMut, Error>>`.
+    /// Read a batch of TUN packets from queue `0` directly into caller-owned `out`.
     pub async fn recv_batch_into(&self, out: &mut Vec<PacketMut>) -> Result<(), Error> {
+        self.recv_batch_queue_into(0, out).await
+    }
+
+    /// Read a batch of TUN packets from `queue_idx` (`0..self.queue_count()`) directly into
+    /// caller-owned `out` without cross-queue lock contention.
+    pub async fn recv_batch_queue_into(
+        &self,
+        queue_idx: usize,
+        out: &mut Vec<PacketMut>,
+    ) -> Result<(), Error> {
+        let queue = &self.queues[queue_idx % self.queues.len()];
         #[cfg(target_os = "linux")]
         if self.offload
-            && let Some(res) = self.recv_many_offload_into(out).await
+            && let Some(res) = Self::recv_many_offload_queue_into(queue, out).await
         {
             return res;
         }
         let start_len = out.len();
         let mut first_err: Option<Error> = None;
-        for item in self.recv_many().await {
+        for item in self.recv_many_queue(queue).await {
             match item {
                 Ok(pkt) => out.push(pkt),
                 Err(e) => {
@@ -491,12 +696,15 @@ impl AsyncTunTransport {
     }
 
     #[cfg(target_os = "linux")]
-    async fn recv_many_offload_into(&self, out: &mut Vec<PacketMut>) -> Option<Result<(), Error>> {
-        let rx_lock = self.rx_offload.as_ref()?;
+    async fn recv_many_offload_queue_into(
+        queue: &TunQueue,
+        out: &mut Vec<PacketMut>,
+    ) -> Option<Result<(), Error>> {
+        let rx_lock = queue.rx_offload.as_ref()?;
         let start_len = out.len();
         let mut pending_err: Option<Error> = None;
         loop {
-            let mut guard = match self.device.wait_ready_read().await {
+            let mut guard = match queue.device.wait_ready_read().await {
                 Ok(g) => g,
                 Err(e) => {
                     pending_err = Some(e.into());
@@ -586,16 +794,20 @@ impl AsyncTunTransport {
 
     #[cfg(target_os = "linux")]
     async fn recv_many_offload(&self) -> Option<std::vec::IntoIter<Result<PacketMut, Error>>> {
-        self.rx_offload.as_ref()?;
+        let queue = &self.queues[0];
+        queue.rx_offload.as_ref()?;
         let mut pkts = Vec::with_capacity(MAX_TUN_BATCH);
-        match self.recv_many_offload_into(&mut pkts).await? {
+        match Self::recv_many_offload_queue_into(queue, &mut pkts).await? {
             Ok(()) => Some(pkts.into_iter().map(Ok).collect::<Vec<_>>().into_iter()),
             Err(e) => Some(std::vec![Err(e)].into_iter()),
         }
     }
 
-    async fn recv_many(&self) -> impl Iterator<Item = Result<PacketMut, Error>> {
-        let mut guard = match self.device.wait_ready_read().await {
+    async fn recv_many_queue<'a>(
+        &'a self,
+        queue: &'a TunQueue,
+    ) -> impl Iterator<Item = Result<PacketMut, Error>> + 'a {
+        let mut guard = match queue.device.wait_ready_read().await {
             Ok(g) => Some(g),
             Err(e) => return TunPlainRecvIter::Err(Some(Err(e.into()))),
         };
@@ -611,7 +823,7 @@ impl AsyncTunTransport {
                     return None;
                 }
 
-                let mut buf = self
+                let mut buf = queue
                     .scratch
                     .lock()
                     .ok()
@@ -622,7 +834,7 @@ impl AsyncTunTransport {
                 match g.try_io(|fd_ref| fd_ref.get_ref().try_recv(buf.as_mut())) {
                     // A zero-length read carries no packet; stash the unused buffer and end batch.
                     Ok(Ok(0)) => {
-                        if let Ok(mut s) = self.scratch.lock() {
+                        if let Ok(mut s) = queue.scratch.lock() {
                             *s = Some(buf);
                         }
                         guard = None;
@@ -638,7 +850,7 @@ impl AsyncTunTransport {
                         Some(Err(e.into()))
                     }
                     Err(_would_block) => {
-                        if let Ok(mut s) = self.scratch.lock() {
+                        if let Ok(mut s) = queue.scratch.lock() {
                             *s = Some(buf);
                         }
                         guard = None;
@@ -712,15 +924,15 @@ fn is_skippable_tun_send_error(err: &std::io::Error) -> bool {
 }
 
 impl AsyncTunTransport {
-    async fn send_single_raw(&self, bytes: &[u8]) -> Result<(), Error> {
+    async fn send_single_raw_on(&self, queue: &TunQueue, bytes: &[u8]) -> Result<(), Error> {
         loop {
-            match self.device.try_send(bytes) {
+            match queue.device.try_send(bytes) {
                 Ok(bytes_sent) => {
                     tracing::trace!(transport = self.name(), bytes_sent, "sent TUN packet");
                     return Ok(());
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    self.device.writable().await?;
+                    queue.device.writable().await?;
                 }
                 Err(e) if is_skippable_tun_send_error(&e) => {
                     tracing::debug!(
@@ -735,29 +947,19 @@ impl AsyncTunTransport {
             }
         }
     }
-}
 
-impl crate::OverlayTransport for AsyncTunTransport {
-    type Error = Error;
-
-    async fn recv(&self) -> impl IntoIterator<Item = Result<PacketMut, Self::Error>> {
-        #[cfg(target_os = "linux")]
-        if self.offload
-            && let Some(offload_iter) = self.recv_many_offload().await
-        {
-            return TunRecvIter::Offload(offload_iter);
-        }
-        TunRecvIter::Plain(self.recv_many().await)
-    }
-
-    async fn send<Iter>(&self, packets: Iter) -> Result<(), Self::Error>
+    /// Write a batch of decrypted IP packets to TUN queue `queue_idx` (`0..self.queue_count()`),
+    /// using that queue's dedicated userspace GRO coalescing context (`LinuxTxOffload`) with zero
+    /// cross-queue lock contention.
+    pub async fn send_queue<Iter>(&self, queue_idx: usize, packets: Iter) -> Result<(), Error>
     where
         Iter: IntoIterator<Item = PacketMut> + Send,
         Iter::IntoIter: Send,
     {
+        let queue = &self.queues[queue_idx % self.queues.len()];
         #[cfg(target_os = "linux")]
         if self.offload
-            && let Some(tx_lock) = &self.tx_offload
+            && let Some(tx_lock) = &queue.tx_offload
         {
             let mut iter = packets.into_iter().filter_map(|mut p| {
                 trim_ip_padding(&mut p);
@@ -765,7 +967,7 @@ impl crate::OverlayTransport for AsyncTunTransport {
                 if (b.len() >= 20 && (b[0] >> 4) == 4) || (b.len() >= 40 && (b[0] >> 4) == 6) {
                     Some(p)
                 } else {
-                    ts_packet::pool::recycle_packet(p);
+                    ts_packet::pool::zeroize_and_recycle_packet(p);
                     None
                 }
             });
@@ -775,7 +977,7 @@ impl crate::OverlayTransport for AsyncTunTransport {
             let Some(second) = iter.next() else {
                 let mut pkt = first;
                 pkt.grow_front(VIRTIO_NET_HDR_LEN);
-                let res = self.send_single_raw(pkt.as_ref()).await;
+                let res = self.send_single_raw_on(queue, pkt.as_ref()).await;
                 if let Ok(mut tx) = tx_lock.try_lock() {
                     let _ = tx.maybe_trim_idle();
                 }
@@ -814,11 +1016,11 @@ impl crate::OverlayTransport for AsyncTunTransport {
                     &mut staging[..chunk_len],
                     VIRTIO_NET_HDR_LEN,
                     gro_table,
-                    self.device.udp_gso(),
+                    queue.device.udp_gso(),
                     warm_heads,
                 )?;
                 for &buf_idx in &guard.0.gro_table.to_write {
-                    self.send_single_raw(guard.0.staging[buf_idx].as_ref())
+                    self.send_single_raw_on(queue, guard.0.staging[buf_idx].as_ref())
                         .await?;
                 }
                 drop(guard);
@@ -832,14 +1034,70 @@ impl crate::OverlayTransport for AsyncTunTransport {
         for mut packet in packets {
             trim_ip_padding(&mut packet);
             if packet.is_empty() {
-                ts_packet::pool::recycle_packet(packet);
+                ts_packet::pool::zeroize_and_recycle_packet(packet);
                 continue;
             }
-            let res = self.send_single_raw(packet.as_ref()).await;
+            let res = self.send_single_raw_on(queue, packet.as_ref()).await;
             ts_packet::pool::recycle_packet(packet);
             res?;
         }
 
+        Ok(())
+    }
+}
+
+impl crate::OverlayTransport for AsyncTunTransport {
+    type Error = Error;
+
+    async fn recv(&self) -> impl IntoIterator<Item = Result<PacketMut, Self::Error>> {
+        #[cfg(target_os = "linux")]
+        if self.offload
+            && let Some(offload_iter) = self.recv_many_offload().await
+        {
+            return TunRecvIter::Offload(offload_iter);
+        }
+        TunRecvIter::Plain(self.recv_many_queue(&self.queues[0]).await)
+    }
+
+    async fn send<Iter>(&self, packets: Iter) -> Result<(), Self::Error>
+    where
+        Iter: IntoIterator<Item = PacketMut> + Send,
+        Iter::IntoIter: Send,
+    {
+        if self.queues.len() <= 1 {
+            return self.send_queue(0, packets).await;
+        }
+        struct BucketsRecycleGuard([Vec<PacketMut>; MAX_TUN_QUEUES]);
+        impl Drop for BucketsRecycleGuard {
+            fn drop(&mut self) {
+                for b in &mut self.0 {
+                    if !b.is_empty() {
+                        let taken = core::mem::take(b);
+                        ts_packet::pool::zeroize_and_recycle_packet_vec(taken);
+                    } else if b.capacity() > 0 {
+                        let taken = core::mem::take(b);
+                        ts_packet::pool::recycle_packet_vec(taken);
+                    }
+                }
+            }
+        }
+        let mut guard = BucketsRecycleGuard(core::array::from_fn(|_| Vec::new()));
+        let n_queues = self.queues.len();
+        for pkt in packets {
+            let q = select_tun_tx_queue(pkt.as_ref(), n_queues);
+            if guard.0[q].is_empty() {
+                guard.0[q] = ts_packet::pool::acquire_packet_vec(16);
+            }
+            guard.0[q].push(pkt);
+        }
+        for (q, slot) in guard.0.iter_mut().take(n_queues).enumerate() {
+            if !slot.is_empty() {
+                let mut batch = core::mem::take(slot);
+                let res = self.send_queue(q, batch.drain(..)).await;
+                ts_packet::pool::recycle_packet_vec(batch);
+                res?;
+            }
+        }
         Ok(())
     }
 }
@@ -894,5 +1152,107 @@ mod tests {
         let mut pkt_bad = PacketMut::from(bad.as_slice());
         trim_ip_padding(&mut pkt_bad);
         assert_eq!(pkt_bad.len(), 32);
+    }
+
+    #[test]
+    fn select_tx_queue_hashes_flows_deterministically_and_keeps_ip_fragments_colocated() {
+        fn build_ipv4_tcp(
+            src: [u8; 4],
+            dst: [u8; 4],
+            sport: u16,
+            dport: u16,
+            flags_frag: u16,
+        ) -> std::vec::Vec<u8> {
+            let mut p = vec![0u8; 44];
+            p[0] = 0x45;
+            p[2..4].copy_from_slice(&44u16.to_be_bytes());
+            p[6..8].copy_from_slice(&flags_frag.to_be_bytes());
+            p[9] = 6; // TCP
+            p[12..16].copy_from_slice(&src);
+            p[16..20].copy_from_slice(&dst);
+            p[20..22].copy_from_slice(&sport.to_be_bytes());
+            p[22..24].copy_from_slice(&dport.to_be_bytes());
+            p
+        }
+
+        // Single queue always selects 0.
+        let p0 = build_ipv4_tcp([100, 64, 0, 1], [100, 64, 0, 2], 40000, 5201, 0);
+        assert_eq!(select_tun_tx_queue(&p0, 1), 0);
+
+        // Identical 4-tuple deterministically selects the same queue across calls.
+        let q_a = select_tun_tx_queue(&p0, 4);
+        assert!(q_a < 4);
+        assert_eq!(select_tun_tx_queue(&p0, 4), q_a);
+
+        // Distinct client ephemeral ports fan out across multiple queues.
+        let mut seen = [false; 4];
+        for port in 40000..40032u16 {
+            let pkt = build_ipv4_tcp([100, 64, 0, 1], [100, 64, 0, 2], port, 5201, 0);
+            let q = select_tun_tx_queue(&pkt, 4);
+            assert!(q < 4);
+            seen[q] = true;
+        }
+        assert!(
+            seen.iter().filter(|&&x| x).count() >= 3,
+            "32 distinct TCP flows must spread across >= 3 of 4 TUN queues: {seen:?}"
+        );
+
+        // Fragmented IPv4 datagram: first fragment (MF=1, offset=0, carries L4 header) and
+        // non-zero offset fragment (MF=0, offset=185, no L4 ports) MUST hash to the exact same queue!
+        for dst_last in 2..18u8 {
+            let first_frag = build_ipv4_tcp(
+                [100, 64, 0, 1],
+                [100, 64, 0, dst_last],
+                55555,
+                9100,
+                0x2000, // MF = 1, frag_offset = 0
+            );
+            let mut tail_frag = build_ipv4_tcp(
+                [100, 64, 0, 1],
+                [100, 64, 0, dst_last],
+                0xdead, // payload bytes where L4 ports would have been
+                0xbeef,
+                185, // MF = 0, frag_offset = 185 * 8
+            );
+            tail_frag.truncate(28);
+            assert_eq!(
+                select_tun_tx_queue(&first_frag, 4),
+                select_tun_tx_queue(&tail_frag, 4),
+                "first and subsequent IPv4 fragments must always land on the same TUN queue"
+            );
+        }
+
+        // IPv6 TCP + IPv6 Fragment Extension Header (next_header = 44) co-location.
+        let mut v6_frag1 = vec![0u8; 56];
+        v6_frag1[0] = 0x60;
+        v6_frag1[4..6].copy_from_slice(&16u16.to_be_bytes());
+        v6_frag1[6] = 44; // IPv6 Fragment Header
+        v6_frag1[8..24].copy_from_slice(&[0xfd, 0x7a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        v6_frag1[24..40].copy_from_slice(&[0xfd, 0x7a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        v6_frag1[40] = 6; // inner TCP
+        v6_frag1[48..50].copy_from_slice(&12345u16.to_be_bytes());
+        v6_frag1[50..52].copy_from_slice(&443u16.to_be_bytes());
+
+        let mut v6_frag2 = v6_frag1.clone();
+        v6_frag2[42..44].copy_from_slice(&0x00b8u16.to_be_bytes()); // non-zero fragment offset
+        v6_frag2[48..52].copy_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+        assert_eq!(
+            select_tun_tx_queue(&v6_frag1, 4),
+            select_tun_tx_queue(&v6_frag2, 4),
+            "IPv6 fragments sharing (src, dst, inner_next_hdr) must land on the same TUN queue"
+        );
+    }
+
+    #[test]
+    fn warm_gro_head_budget_scales_inversely_with_queue_count() {
+        for queues in 1..=super::MAX_TUN_QUEUES {
+            let per_q = per_queue_max_warm_gro_heads(queues);
+            assert!(per_q >= 4);
+            assert!(
+                per_q * queues <= 32,
+                "total warm 64 KiB GRO heads across {queues} queues ({}) must never exceed 32 (2 MiB)",
+                per_q * queues
+            );
+        }
     }
 }

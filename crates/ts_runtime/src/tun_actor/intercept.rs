@@ -493,27 +493,125 @@ pub(super) fn plan_intercept_for(
     }
 }
 
-/// Write an authoritative MagicDNS reply (the fast path) back into the TUN inline. The synthesized
-/// IPv4+UDP packet goes straight back to the querier via `device` — no host loopback socket and no
-/// overlay egress for the DNS itself (anti-leak).
-pub(super) async fn send_dns_reply(
+pub(super) async fn send_dns_reply_on_queue(
     device: &Arc<AsyncTunTransport>,
+    queue_idx: usize,
     src: SocketAddrV4,
     response: &[u8],
 ) {
     if let Some(pkt) = build_dns_response(src, response) {
-        send_local_reply(device, pkt, "magic dns tun reply").await;
+        send_local_reply_on_queue(device, queue_idx, pkt, "magic dns tun reply").await;
     }
 }
 
 /// Write one locally-synthesized IP packet — a MagicDNS reply, or the RST answering an unserved
 /// quad-100 TCP port — back into the TUN. `what` names the packet in the failure log.
 pub(super) async fn send_local_reply(device: &Arc<AsyncTunTransport>, pkt: Vec<u8>, what: &str) {
+    let q = device.select_tx_queue(&pkt);
+    send_local_reply_on_queue(device, q, pkt, what).await;
+}
+
+pub(super) async fn send_local_reply_on_queue(
+    device: &Arc<AsyncTunTransport>,
+    queue_idx: usize,
+    pkt: Vec<u8>,
+    what: &str,
+) {
     if let Err(e) = device
-        .send(core::iter::once(ts_packet::PacketMut::from(pkt)))
+        .send_queue(queue_idx, core::iter::once(ts_packet::PacketMut::from(pkt)))
         .await
     {
         tracing::warn!(error = %e, what, "tun local reply send failed");
+    }
+}
+
+/// Global ceiling on concurrent in-flight MagicDNS forward tasks across all TUN queues.
+pub(super) const MAX_INFLIGHT_FORWARDS: usize = 256;
+
+/// Divide [`ts_dataplane::async_tokio::DATAPLANE_CHANNEL_CAP`] across `n_queues` so multi-queue
+/// TUN uplink/downlink lane channels never multiply global queued packet budget by `N`.
+#[inline]
+pub(super) const fn per_queue_lane_cap(n_queues: usize) -> usize {
+    let q = if n_queues == 0 { 1 } else { n_queues };
+    let div = ts_dataplane::async_tokio::DATAPLANE_CHANNEL_CAP / q;
+    if div < 16 { 16 } else { div }
+}
+
+/// Divide [`MAX_INFLIGHT_FORWARDS`] across `n_queues` so multi-queue TUN uplink pumps never
+/// multiply total concurrent DNS forward tasks by `N`.
+#[inline]
+pub(super) const fn per_queue_max_forwards(n_queues: usize) -> usize {
+    let q = if n_queues == 0 { 1 } else { n_queues };
+    let div = MAX_INFLIGHT_FORWARDS / q;
+    if div < 16 { 16 } else { div }
+}
+
+/// Non-blocking handoff onto a bounded plaintext lane channel: tail-drops and zeroizes on `Full`
+/// (returning `true` so the producer stays live without growing RSS), and zeroizes + returns
+/// `false` when the consumer has closed.
+#[inline]
+pub(super) fn try_send_plaintext_lane(
+    tx: &tokio::sync::mpsc::Sender<Vec<ts_packet::PacketMut>>,
+    batch: Vec<ts_packet::PacketMut>,
+) -> bool {
+    match tx.try_send(batch) {
+        Ok(()) => true,
+        Err(tokio::sync::mpsc::error::TrySendError::Full(dropped)) => {
+            ts_packet::pool::zeroize_and_recycle_packet_vec(dropped);
+            true
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(dropped)) => {
+            ts_packet::pool::zeroize_and_recycle_packet_vec(dropped);
+            false
+        }
+    }
+}
+
+/// Drain and zeroize any queued plaintext batches remaining in a shutting-down lane receiver.
+pub(super) fn drain_and_zeroize_lane_rx(
+    rx: &mut tokio::sync::mpsc::Receiver<Vec<ts_packet::PacketMut>>,
+) {
+    while let Ok(rem) = rx.try_recv() {
+        ts_packet::pool::zeroize_and_recycle_packet_vec(rem);
+    }
+}
+
+/// Actor-scoped lazy DNS-over-TCP service shared across `1..=N` multi-queue `up_pump` tasks so at
+/// most one `100.100.100.100:53` `smoltcp` service stack is ever instantiated, while idle nodes
+/// incur zero tasks and zero socket buffers.
+pub(super) struct SharedDnsTcpService {
+    inner: tokio::sync::Mutex<SharedDnsTcpInner>,
+}
+
+struct SharedDnsTcpInner {
+    tx: Option<netstack::WakingPipeSender>,
+    tasks: JoinSet<()>,
+}
+
+impl SharedDnsTcpService {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: tokio::sync::Mutex::new(SharedDnsTcpInner {
+                tx: None,
+                tasks: JoinSet::new(),
+            }),
+        })
+    }
+
+    pub(super) async fn send_with_init<F, Fut>(&self, pkt: &[u8], init: F)
+    where
+        F: FnOnce() -> Fut,
+        Fut: core::future::Future<Output = (netstack::WakingPipeSender, JoinSet<()>)>,
+    {
+        let mut guard = self.inner.lock().await;
+        if guard.tx.is_none() {
+            let (tx, tasks) = init().await;
+            guard.tasks = tasks;
+            guard.tx = Some(tx);
+        }
+        if let Some(tx) = guard.tx.as_ref() {
+            let _ = tx.try_send(pkt);
+        }
     }
 }
 
@@ -563,8 +661,9 @@ struct InlineTxState {
     underlay: Option<CachedDirectUnderlay>,
 }
 
-async fn send_one_direct_peer(
+async fn send_one_direct_peer_on_queue(
     sock: &ts_magicsock::MagicSock,
+    queue_hint: Option<usize>,
     underlay: &mut CachedDirectUnderlay,
     shutdown: &mut watch::Receiver<bool>,
     peer_id: ts_transport::PeerId,
@@ -572,9 +671,15 @@ async fn send_one_direct_peer(
 ) {
     if !*shutdown.borrow() {
         if let Some(disco_key) = underlay.lookup.resolve(peer_id) {
+            let send_fut = async {
+                match queue_hint {
+                    Some(q) => sock.send_wireguard_batch_on_queue(q, &disco_key, &pkts).await,
+                    None => sock.send_wireguard_batch(&disco_key, &pkts).await,
+                }
+            };
             tokio::select! {
                 biased;
-                res = sock.send_wireguard_batch(&disco_key, &pkts) => {
+                res = send_fut => {
                     if let Err(e) = res {
                         tracing::trace!(error = %e, "sending direct packet inline");
                     }
@@ -599,35 +704,16 @@ fn arm_idle_trim(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn flush_outbound_batch(
-    outbound: &mut Vec<ts_packet::PacketMut>,
+async fn execute_inline_outbound_batch(
+    batch: Vec<ts_packet::PacketMut>,
+    queue_hint: Option<usize>,
+    force_inline: bool,
     up: &OverlayToDataplane,
-    outbound_track: &Option<std::sync::Arc<std::sync::Mutex<PeerApiOutboundTable>>>,
     inline_tx: &mut InlineTxState,
     shutdown: &mut watch::Receiver<bool>,
     idle_trim_armed: &std::sync::atomic::AtomicBool,
     idle_trim_notify: &tokio::sync::Notify,
 ) -> bool {
-    if outbound.is_empty() {
-        return true;
-    }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let _ = outbound_track;
-    // Record locally-originated ephemeral flows so the PeerAPI datapath can reject spoofed
-    // stale SYNs targeting them ([3B-3], [RT3-4]). A poisoned table must never wedge the
-    // TUN uplink: packets still forward.
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    if let Some(outbound_track) = outbound_track.as_ref()
-        && let Ok(mut track) = outbound_track.lock()
-    {
-        let now = std::time::Instant::now();
-        for pkt in outbound.iter() {
-            track.record(pkt.as_ref(), now);
-        }
-    }
-    let batch = core::mem::replace(outbound, ts_packet::pool::acquire_packet_vec(64));
-
     let send_via_channel = |batch: Vec<ts_packet::PacketMut>| match up.send(batch) {
         Ok(()) => {
             arm_idle_trim(idle_trim_armed, idle_trim_notify);
@@ -639,7 +725,10 @@ async fn flush_outbound_batch(
         }
     };
 
-    let Some(bridge) = up.direct_bridge().filter(|b| b.is_inline_enabled()) else {
+    let Some(bridge) = up
+        .direct_bridge()
+        .filter(|b| force_inline || b.is_inline_enabled())
+    else {
         return send_via_channel(batch);
     };
     if up.is_closed() {
@@ -695,7 +784,7 @@ async fn flush_outbound_batch(
             if let Some(u) = inline_tx.underlay.as_mut()
                 && let Some(sock) = u.sock.upgrade()
             {
-                send_one_direct_peer(&sock, u, shutdown, peer_id, pkts).await;
+                send_one_direct_peer_on_queue(&sock, queue_hint, u, shutdown, peer_id, pkts).await;
             } else {
                 ts_packet::pool::recycle_packet_vec(pkts);
             }
@@ -722,7 +811,8 @@ async fn flush_outbound_batch(
                         halted_mid_send = true;
                         break;
                     }
-                    send_one_direct_peer(&sock, u, shutdown, peer_id, pkts).await;
+                    send_one_direct_peer_on_queue(&sock, queue_hint, u, shutdown, peer_id, pkts)
+                        .await;
                 }
             } else {
                 for (_, pkts) in peer_batches.drain(..) {
@@ -739,8 +829,197 @@ async fn flush_outbound_batch(
     true
 }
 
+pub(super) enum OutboundHandoff {
+    SingleQueue,
+    MultiQueueLane(tokio::sync::mpsc::Sender<Vec<ts_packet::PacketMut>>),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_outbound_batch(
+    outbound: &mut Vec<ts_packet::PacketMut>,
+    handoff: &OutboundHandoff,
+    up: &OverlayToDataplane,
+    outbound_track: &Option<std::sync::Arc<std::sync::Mutex<PeerApiOutboundTable>>>,
+    inline_tx: &mut InlineTxState,
+    shutdown: &mut watch::Receiver<bool>,
+    idle_trim_armed: &std::sync::atomic::AtomicBool,
+    idle_trim_notify: &tokio::sync::Notify,
+) -> bool {
+    if outbound.is_empty() {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let _ = outbound_track;
+    // Record locally-originated ephemeral flows so the PeerAPI datapath can reject spoofed
+    // stale SYNs targeting them ([3B-3], [RT3-4]). A poisoned table must never wedge the
+    // TUN uplink: packets still forward.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    if let Some(outbound_track) = outbound_track.as_ref()
+        && let Ok(mut track) = outbound_track.lock()
+    {
+        let now = std::time::Instant::now();
+        for pkt in outbound.iter() {
+            track.record(pkt.as_ref(), now);
+        }
+    }
+    let batch = core::mem::replace(outbound, ts_packet::pool::acquire_packet_vec(64));
+
+    match handoff {
+        OutboundHandoff::SingleQueue => {
+            execute_inline_outbound_batch(
+                batch,
+                None,
+                false,
+                up,
+                inline_tx,
+                shutdown,
+                idle_trim_armed,
+                idle_trim_notify,
+            )
+            .await
+        }
+        OutboundHandoff::MultiQueueLane(lane_tx) => {
+            if up.is_closed() {
+                ts_packet::pool::zeroize_and_recycle_packet_vec(batch);
+                return false;
+            }
+            if try_send_plaintext_lane(lane_tx, batch) {
+                arm_idle_trim(idle_trim_armed, idle_trim_notify);
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Parallel stage-2/3 TX worker for multi-queue TUN queue `queue_idx`: coalesces up to 128
+/// packets in strict FIFO order from `lane_rx`, runs lock-split `DataPlane::process_outbound_inline`,
+/// and sends direct UDP bursts on `MagicSock` queue `queue_idx`.
+pub(super) async fn tx_lane_worker(
+    queue_idx: usize,
+    mut lane_rx: tokio::sync::mpsc::Receiver<Vec<ts_packet::PacketMut>>,
+    up: OverlayToDataplane,
+    mut shutdown: watch::Receiver<bool>,
+    idle_trim_armed: Arc<std::sync::atomic::AtomicBool>,
+    idle_trim_notify: Arc<tokio::sync::Notify>,
+) {
+    const MAX_LANE_COALESCE: usize = 128;
+    let mut inline_tx = InlineTxState::default();
+    let mut pending: Option<Vec<ts_packet::PacketMut>> = None;
+    let mut fast_turns: u8 = 0;
+
+    loop {
+        if *shutdown.borrow() || up.is_closed() {
+            break;
+        }
+        let mut batch = if let Some(p) = pending.take() {
+            fast_turns = fast_turns.saturating_add(1);
+            if fast_turns >= 16 {
+                fast_turns = 0;
+                tokio::task::yield_now().await;
+            }
+            p
+        } else {
+            match lane_rx.try_recv() {
+                Ok(b) => {
+                    fast_turns = fast_turns.saturating_add(1);
+                    if fast_turns >= 16 {
+                        fast_turns = 0;
+                        tokio::task::yield_now().await;
+                    }
+                    b
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    fast_turns = 0;
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => break,
+                        res = lane_rx.recv() => match res {
+                            Some(b) => b,
+                            None => break,
+                        },
+                    }
+                }
+            }
+        };
+
+        while batch.len() < MAX_LANE_COALESCE {
+            match lane_rx.try_recv() {
+                Ok(mut more) => {
+                    let room = MAX_LANE_COALESCE - batch.len();
+                    if more.len() <= room {
+                        batch.append(&mut more);
+                        ts_packet::pool::recycle_packet_vec(more);
+                    } else {
+                        batch.extend(more.drain(..room));
+                        pending = Some(more);
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        if !execute_inline_outbound_batch(
+            batch,
+            Some(queue_idx),
+            true,
+            &up,
+            &mut inline_tx,
+            &mut shutdown,
+            &idle_trim_armed,
+            &idle_trim_notify,
+        )
+        .await
+        {
+            break;
+        }
+    }
+
+    if let Some(p) = pending.take() {
+        ts_packet::pool::zeroize_and_recycle_packet_vec(p);
+    }
+    drain_and_zeroize_lane_rx(&mut lane_rx);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn up_pump(
+    dev_up: Arc<AsyncTunTransport>,
+    up: OverlayToDataplane,
+    dns_view_rx: watch::Receiver<Arc<DnsView>>,
+    dns_channel: LazyForwarderChannel,
+    mtu: u16,
+    self_v4_rx: watch::Receiver<Vec<Ipv4Addr>>,
+    outbound_track: Option<std::sync::Arc<std::sync::Mutex<PeerApiOutboundTable>>>,
+    shutdown: watch::Receiver<bool>,
+    idle_trim_armed: Arc<std::sync::atomic::AtomicBool>,
+    idle_trim_notify: Arc<tokio::sync::Notify>,
+) {
+    up_pump_queue(
+        0,
+        OutboundHandoff::SingleQueue,
+        SharedDnsTcpService::new(),
+        dev_up,
+        up,
+        dns_view_rx,
+        dns_channel,
+        mtu,
+        self_v4_rx,
+        outbound_track,
+        shutdown,
+        idle_trim_armed,
+        idle_trim_notify,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn up_pump_queue(
+    queue_idx: usize,
+    handoff: OutboundHandoff,
+    shared_dns_tcp: Arc<SharedDnsTcpService>,
     dev_up: Arc<AsyncTunTransport>,
     up: OverlayToDataplane,
     dns_view_rx: watch::Receiver<Arc<DnsView>>,
@@ -752,34 +1031,13 @@ pub(super) async fn up_pump(
     idle_trim_armed: Arc<std::sync::atomic::AtomicBool>,
     idle_trim_notify: Arc<tokio::sync::Notify>,
 ) {
-    // In-flight MagicDNS forward tasks. The slow `Decision::Forward` overlay round-trip
-    // (bounded only by a ~5s timeout) is SPAWNED here rather than awaited inline, so one
-    // slow/hung upstream never head-of-line-blocks the ENTIRE TUN uplink (all application
-    // traffic, not just DNS). Mirrors the netstack serve loop's `JoinSet`
-    // (`magic_dns.rs:577,614-632`): spawn each forward, reap with `try_join_next`.
-    //
-    // CONCURRENCY BOUND: a `JoinSet` reaped with `try_join_next` matches `magic_dns.rs`
-    // for consistency (the pump owns the set across loop iterations, so no separate
-    // semaphore is needed). To avoid trading HOL-blocking for unbounded task growth under a
-    // DNS flood, in-flight forwards are capped at `MAX_INFLIGHT_FORWARDS`: at the cap we
-    // synchronously reap one completed forward (`join_next`) before spawning the next.
-    // Worst case is one forward's latency of back-pressure on *new DNS forwards only* — the
-    // non-DNS uplink and the authoritative/no-intercept fast paths are never blocked.
-    const MAX_INFLIGHT_FORWARDS: usize = 256;
+    let max_forwards = per_queue_max_forwards(dev_up.queue_count());
     let mut forwards: JoinSet<()> = JoinSet::new();
-    // Lazy DNS-over-TCP service netstack: started only upon receiving the first quad-100 TCP/53
-    // segment, keeping idle TUN nodes free of an extra `smoltcp` stack, TCP socket buffers, and
-    // three background tasks. Owned here so tasks abort automatically if `up_pump` exits.
-    let mut dns_tcp_tasks: JoinSet<()> = JoinSet::new();
-    let mut dns_tcp_tx: Option<netstack::WakingPipeSender> = None;
     let mut inline_tx = InlineTxState::default();
     let mut outbound: Vec<ts_packet::PacketMut> = ts_packet::pool::acquire_packet_vec(64);
     loop {
-        // Fast path: read directly into a pooled `Vec<PacketMut>` without an intermediate
-        // `Vec<Result<PacketMut, Error>>` allocation. When no packet in the batch targets the
-        // MagicDNS service IP, hand `outbound` straight to the dataplane.
-        if let Err(e) = dev_up.recv_batch_into(&mut outbound).await {
-            tracing::warn!(error = %e, "tun recv error");
+        if let Err(e) = dev_up.recv_batch_queue_into(queue_idx, &mut outbound).await {
+            tracing::warn!(error = %e, queue = queue_idx, "tun recv error");
         }
         if !outbound
             .iter()
@@ -787,6 +1045,7 @@ pub(super) async fn up_pump(
         {
             if !flush_outbound_batch(
                 &mut outbound,
+                &handoff,
                 &up,
                 &outbound_track,
                 &mut inline_tx,
@@ -811,11 +1070,6 @@ pub(super) async fn up_pump(
                 outbound.push(p);
                 continue;
             }
-            // Peel off quad-100/UDP/53 DNS queries and answer them in-process: an
-            // authoritative reply is written straight back into the TUN via `dev_up`
-            // (no overlay egress, no host socket) INLINE; a Forward (recursive /
-            // split-DNS) is SPAWNED so its overlay round-trip never blocks the pump.
-            // Everything else batches into `outbound` and flushes once to the dataplane.
             let plan = {
                 let allowed_src_v4 = self_v4_rx.borrow();
                 plan_intercept_for(
@@ -828,21 +1082,15 @@ pub(super) async fn up_pump(
                 Intercept::NotIntercepted => {
                     outbound.push(p);
                 }
-                // Malformed query: consumed but dropped silently; never forward to
-                // the overlay.
                 Intercept::Dropped => {
                     ts_packet::pool::recycle_packet(p);
                 }
-                // Quad-100, but not DNS. The service IP is ours; absorb it here so
-                // it never reaches the overlay router, where a selected exit node's
-                // `0.0.0.0/0` would match it and encrypt it to that peer. A TCP
-                // segment to an unserved port is answered with a RST inline so the
-                // host fails fast instead of retransmitting its SYN.
                 Intercept::Absorbed { reset } => {
                     ts_packet::pool::recycle_packet(p);
                     if let Some(reset) = reset {
                         if !flush_outbound_batch(
                             &mut outbound,
+                            &handoff,
                             &up,
                             &outbound_track,
                             &mut inline_tx,
@@ -855,16 +1103,19 @@ pub(super) async fn up_pump(
                             closed = true;
                             break;
                         }
-                        send_local_reply(&dev_up, reset, "service ip tcp reset").await;
+                        send_local_reply_on_queue(
+                            &dev_up,
+                            queue_idx,
+                            reset,
+                            "service ip tcp reset",
+                        )
+                        .await;
                     }
                 }
-                // DNS over TCP: hand the segment to the lazily-started service netstack, which
-                // owns the TCP state machine for `100.100.100.100:53`. Its replies come back out
-                // of that netstack's downlink and are written into the TUN there, so nothing is
-                // written back here. Never forwarded to the overlay.
                 Intercept::DnsStream => {
                     if !flush_outbound_batch(
                         &mut outbound,
+                        &handoff,
                         &up,
                         &outbound_track,
                         &mut inline_tx,
@@ -878,27 +1129,30 @@ pub(super) async fn up_pump(
                         closed = true;
                         break;
                     }
-                    let tx = match &dns_tcp_tx {
-                        Some(tx) => tx,
-                        None => dns_tcp_tx.insert(
-                            spawn_dns_tcp_service(
-                                &mut dns_tcp_tasks,
-                                dev_up.clone(),
+                    let dev_for_dns = dev_up.clone();
+                    let view_for_dns = dns_view_rx.clone();
+                    let chan_for_dns = dns_channel.clone();
+                    shared_dns_tcp
+                        .send_with_init(p.as_ref(), async move || {
+                            let mut tasks = JoinSet::new();
+                            let tx = spawn_dns_tcp_service(
+                                &mut tasks,
+                                dev_for_dns,
                                 mtu,
-                                dns_view_rx.clone(),
-                                dns_channel.clone(),
+                                view_for_dns,
+                                chan_for_dns,
                             )
-                            .await,
-                        ),
-                    };
-                    let _ = tx.try_send(p.as_ref());
+                            .await;
+                            (tx, tasks)
+                        })
+                        .await;
                     ts_packet::pool::recycle_packet(p);
                 }
-                // Authoritative reply (fast path): write it back into the TUN inline.
                 Intercept::Reply { response, src } => {
                     ts_packet::pool::recycle_packet(p);
                     if !flush_outbound_batch(
                         &mut outbound,
+                        &handoff,
                         &up,
                         &outbound_track,
                         &mut inline_tx,
@@ -911,10 +1165,8 @@ pub(super) async fn up_pump(
                         closed = true;
                         break;
                     }
-                    send_dns_reply(&dev_up, src, &response).await;
+                    send_dns_reply_on_queue(&dev_up, queue_idx, src, &response).await;
                 }
-                // Spawn the slow overlay round-trip; it writes the reply (or the
-                // servfail fallback) back into the TUN when it completes.
                 Intercept::Forward {
                     plan,
                     overlay_bind_v4,
@@ -926,6 +1178,7 @@ pub(super) async fn up_pump(
                     ts_packet::pool::recycle_packet(p);
                     if !flush_outbound_batch(
                         &mut outbound,
+                        &handoff,
                         &up,
                         &outbound_track,
                         &mut inline_tx,
@@ -938,13 +1191,11 @@ pub(super) async fn up_pump(
                         closed = true;
                         break;
                     }
-                    // Non-blockingly reap completed forwards before enforcing MAX_INFLIGHT_FORWARDS.
-                    // Never `.await` inside `up_pump`: dropping excess queries fails open for the
-                    // rest of `keel0` traffic without HOL blocking the interface.
                     while forwards.try_join_next().is_some() {}
-                    if forwards.len() >= MAX_INFLIGHT_FORWARDS {
+                    if forwards.len() >= max_forwards {
                         tracing::debug!(
-                            max = MAX_INFLIGHT_FORWARDS,
+                            max = max_forwards,
+                            queue = queue_idx,
                             "magic dns tun drop: at max in-flight forwards"
                         );
                         continue;
@@ -966,6 +1217,7 @@ pub(super) async fn up_pump(
         if closed
             || !flush_outbound_batch(
                 &mut outbound,
+                &handoff,
                 &up,
                 &outbound_track,
                 &mut inline_tx,
@@ -978,9 +1230,194 @@ pub(super) async fn up_pump(
             ts_packet::pool::recycle_packet_vec(outbound);
             return;
         }
-        // Reap finished forward tasks without blocking (mirrors `magic_dns.rs:632`).
         while forwards.try_join_next().is_some() {}
     }
+}
+
+/// Dedicated per-queue TUN TX worker (`0..device.queue_count()`): coalesces up to 128 flow-hashed
+/// packets in FIFO order and writes them to `TUN[queue_idx]` using its private `GroTable`.
+pub(super) async fn down_queue_worker(
+    queue_idx: usize,
+    dev_down: Arc<AsyncTunTransport>,
+    mut lane_rx: tokio::sync::mpsc::Receiver<Vec<ts_packet::PacketMut>>,
+) {
+    const MAX_DOWN_COALESCED_PKTS: usize = 128;
+    let mut pending: Option<Vec<ts_packet::PacketMut>> = None;
+    let mut fast_turns: u8 = 0;
+
+    loop {
+        let mut bufs = if let Some(p) = pending.take() {
+            fast_turns = fast_turns.saturating_add(1);
+            if fast_turns >= 16 {
+                fast_turns = 0;
+                tokio::task::yield_now().await;
+            }
+            p
+        } else {
+            match lane_rx.try_recv() {
+                Ok(b) => {
+                    fast_turns = fast_turns.saturating_add(1);
+                    if fast_turns >= 16 {
+                        fast_turns = 0;
+                        tokio::task::yield_now().await;
+                    }
+                    b
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    fast_turns = 0;
+                    let Some(b) = lane_rx.recv().await else {
+                        break;
+                    };
+                    b
+                }
+            }
+        };
+
+        while bufs.len() < MAX_DOWN_COALESCED_PKTS {
+            match lane_rx.try_recv() {
+                Ok(mut more) => {
+                    let room = MAX_DOWN_COALESCED_PKTS - bufs.len();
+                    if more.len() <= room {
+                        bufs.append(&mut more);
+                        ts_packet::pool::recycle_packet_vec(more);
+                    } else {
+                        bufs.extend(more.drain(..room));
+                        pending = Some(more);
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        let send_res = dev_down.send_queue(queue_idx, bufs.drain(..)).await;
+        ts_packet::pool::recycle_packet_vec(bufs);
+        if let Err(e) = send_res {
+            tracing::warn!(error = %e, queue = queue_idx, "tun multiqueue send error");
+        }
+    }
+
+    if let Some(p) = pending.take() {
+        ts_packet::pool::zeroize_and_recycle_packet_vec(p);
+    }
+    drain_and_zeroize_lane_rx(&mut lane_rx);
+}
+
+/// Demultiplex decrypted inbound batches from `OverlayFromDataplane` across `N` inner-flow-hashed
+/// TUN TX queues while driving periodic idle buffer trimming across all queues.
+pub(super) async fn down_dispatcher(
+    dev_down: Arc<AsyncTunTransport>,
+    mut down: OverlayFromDataplane,
+    lane_txs: Vec<tokio::sync::mpsc::Sender<Vec<ts_packet::PacketMut>>>,
+    idle_trim_armed: Arc<std::sync::atomic::AtomicBool>,
+    idle_trim_notify: Arc<tokio::sync::Notify>,
+) {
+    const MAX_DOWN_COALESCED_PKTS: usize = 128;
+    const IDLE_TRIM_AFTER: std::time::Duration = ts_packet::pool::POOL_IDLE_TRIM;
+    let n_queues = lane_txs.len();
+    let mut idle_wait: Option<std::time::Duration> = None;
+    let mut fast_turns: u8 = 0;
+
+    loop {
+        let mut bufs = match down.try_recv() {
+            Ok(bufs) => {
+                fast_turns = fast_turns.saturating_add(1);
+                if fast_turns >= 16 {
+                    fast_turns = 0;
+                    tokio::task::yield_now().await;
+                }
+                bufs
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                fast_turns = 0;
+                if let Some(wait) = idle_wait {
+                    match tokio::time::timeout(wait, down.recv()).await {
+                        Ok(Some(bufs)) => bufs,
+                        Ok(None) => break,
+                        Err(_elapsed) => {
+                            idle_trim_armed.store(false, std::sync::atomic::Ordering::Release);
+                            idle_wait = dev_down.trim_idle_buffers().await;
+                            continue;
+                        }
+                    }
+                } else if idle_trim_armed.load(std::sync::atomic::Ordering::Acquire) {
+                    idle_wait = Some(IDLE_TRIM_AFTER);
+                    continue;
+                } else {
+                    tokio::select! {
+                        res = down.recv() => {
+                            let Some(bufs) = res else {
+                                break;
+                            };
+                            bufs
+                        }
+                        () = idle_trim_notify.notified() => {
+                            idle_wait = Some(IDLE_TRIM_AFTER);
+                            continue;
+                        }
+                    }
+                }
+            }
+        };
+
+        while bufs.len() < MAX_DOWN_COALESCED_PKTS {
+            match down.try_recv() {
+                Ok(mut more) => {
+                    bufs.append(&mut more);
+                    ts_packet::pool::recycle_packet_vec(more);
+                }
+                Err(_) => break,
+            }
+        }
+
+        if bufs.is_empty() {
+            ts_packet::pool::recycle_packet_vec(bufs);
+            continue;
+        }
+
+        // Single-flow burst fast path: zero intermediate bucket moves when every packet in `bufs`
+        // maps to the same target TUN queue.
+        let q0 = dev_down.select_tx_queue(bufs[0].as_ref()) % n_queues;
+        if bufs[1..]
+            .iter()
+            .all(|p| dev_down.select_tx_queue(p.as_ref()) % n_queues == q0)
+        {
+            if !try_send_plaintext_lane(&lane_txs[q0], bufs) {
+                break;
+            }
+            idle_wait = Some(IDLE_TRIM_AFTER);
+            continue;
+        }
+
+        let mut buckets: [Vec<ts_packet::PacketMut>; ts_transport::tun::MAX_TUN_QUEUES] =
+            core::array::from_fn(|_| Vec::new());
+        for pkt in bufs.drain(..) {
+            let q = dev_down.select_tx_queue(pkt.as_ref()) % n_queues;
+            if buckets[q].is_empty() {
+                buckets[q] = ts_packet::pool::acquire_packet_vec(16);
+            }
+            buckets[q].push(pkt);
+        }
+        ts_packet::pool::recycle_packet_vec(bufs);
+
+        let mut any_closed = false;
+        for (tx, slot) in lane_txs.iter().zip(buckets.iter_mut()) {
+            if !slot.is_empty() {
+                let batch = core::mem::take(slot);
+                if !try_send_plaintext_lane(tx, batch) {
+                    any_closed = true;
+                }
+            }
+        }
+        if any_closed {
+            break;
+        }
+        idle_wait = Some(IDLE_TRIM_AFTER);
+    }
+
+    tracing::warn!("tun multiqueue downlink dispatcher shut down!");
 }
 
 pub(super) async fn run_forward(

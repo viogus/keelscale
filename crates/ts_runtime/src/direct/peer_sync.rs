@@ -309,9 +309,10 @@ async fn handoff_received_inline(
     true
 }
 
-/// Bridge packets received directly from [`MagicSock`] into the dataplane (zero-hop inline to TUN
-/// when available).
-pub(super) async fn run_direct_rx(
+/// Bridge packets received directly from [`MagicSock`] queue `queue_idx` (`0..udp_queue_count()`)
+/// into the dataplane (zero-hop inline to TUN when available).
+pub(super) async fn run_direct_rx_queue(
+    queue_idx: usize,
     sock: Arc<MagicSock>,
     peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>,
     peer_db_gen: Arc<AtomicU64>,
@@ -382,7 +383,7 @@ pub(super) async fn run_direct_rx(
         if batching {
             let received = tokio::select! {
                 biased;
-                res = sock.recv_data_batch_into(&mut rx_batch) => res,
+                res = sock.recv_data_batch_queue_into(queue_idx, &mut rx_batch) => res,
                 _ = shutdown.changed() => break,
             };
             match received {
@@ -467,7 +468,7 @@ pub(super) async fn run_direct_rx(
         } else {
             let received = tokio::select! {
                 biased;
-                res = sock.recv_data() => res,
+                res = sock.recv_data_on_queue(queue_idx) => res,
                 _ = shutdown.changed() => break,
             };
             match received {
