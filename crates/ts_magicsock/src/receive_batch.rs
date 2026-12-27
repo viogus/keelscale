@@ -37,6 +37,10 @@ pub(crate) const fn per_queue_gro_max_batch(queue_count: usize) -> usize {
 /// while allowing the first active socket to claim `16 - 2 * (M - 1)` slots (e.g. `10` slots at
 /// `M = 4` instead of `4` when peer-to-peer traffic hashes onto one `SO_REUSEPORT` 4-tuple).
 pub(crate) struct GroSlotBudget {
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "linux")),
+        allow(dead_code)
+    )]
     state: std::sync::Mutex<(usize, usize)>,
 }
 
@@ -48,6 +52,10 @@ impl GroSlotBudget {
         })
     }
 
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "linux")),
+        allow(dead_code)
+    )]
     pub(crate) fn claim_one_queue(&self) -> usize {
         let mut guard = self
             .state
@@ -490,10 +498,6 @@ impl Receiver {
         }
     }
 
-    #[cfg_attr(
-        not(any(target_vendor = "apple", target_os = "linux")),
-        allow(dead_code)
-    )]
     #[allow(dead_code)]
     pub(crate) fn with_slot_len(slot_len: usize) -> Self {
         Self::with_gro_slot_and_max_inner(false, GRO_MAX_BATCH, None, false, slot_len, usize::MAX)
@@ -1978,7 +1982,11 @@ mod tests {
         } = &mut receiver;
         sys::materialize_batch_bounded(buffers, &metas, *max_dgram_len, scratch_bufs, &mut out);
 
-        assert_eq!(out.len(), 64 + 16, "65_536-seg and 129-seg slots must be dropped");
+        assert_eq!(
+            out.len(),
+            64 + 16,
+            "65_536-seg and 129-seg slots must be dropped"
+        );
         for (i, d) in out.iter().enumerate().take(64) {
             assert_eq!(d.data.len(), 257);
             assert!(
@@ -2002,13 +2010,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn single_into_fallback_drops_oversized_and_releases_batch_buffers_and_set_gro_respects_max() {
+    async fn single_into_fallback_drops_oversized_and_releases_batch_buffers_and_set_gro_respects_max()
+     {
         let mut r_toggle = Receiver::with_gro_and_max_datagram(true, 4096);
         assert_eq!(r_toggle.slot_len, GRO_BUFFER_LEN);
         r_toggle.set_gro(false);
         assert_eq!(
-            r_toggle.slot_len,
-            4097,
+            r_toggle.slot_len, 4097,
             "set_gro(false) must preserve max_dgram_len + 1 rather than shrinking to 1600"
         );
 

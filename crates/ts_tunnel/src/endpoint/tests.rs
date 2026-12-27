@@ -3943,6 +3943,7 @@ fn bare_miri_endpoint(seed: u8) -> Endpoint {
             cross_peer_resp_mt: 32_000,
             cross_peer_resp_refill: None,
             recent_init_digests: Box::new([[0u8; 16]; 512]),
+            recent_init_set: std::collections::HashSet::new(),
             recent_init_digest_pos: 0,
             recent_init_digest_len: 0,
             my_key,
@@ -4015,6 +4016,7 @@ fn seed_direct_session_pair_at_for_miri(
             seed,
             SessionState::Active {
                 send: Arc::new(TransmitSession::new(k_gw_to_p, sid_on_p, now)),
+                send_prev: None,
                 recv: Arc::new(ReceiveSession::new(k_p_to_gw, sid_on_gw, now)),
                 recv_prev: None,
                 is_initiator: true,
@@ -4029,6 +4031,7 @@ fn seed_direct_session_pair_at_for_miri(
             seed,
             SessionState::Active {
                 send: Arc::new(TransmitSession::new(k_p_to_gw, sid_on_gw, now)),
+                send_prev: None,
                 recv: Arc::new(ReceiveSession::new(k_gw_to_p, sid_on_p, now)),
                 recv_prev: None,
                 is_initiator: false,
