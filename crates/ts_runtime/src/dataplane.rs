@@ -2351,7 +2351,7 @@ mod tests {
         assert!(!bridge.is_inline_enabled());
         assert_eq!(
             bridge.is_rx_inline_enabled(),
-            bridge.multiqueue_rx_inline_default
+            bridge.multiqueue_rx_inline_default()
         );
 
         // Transitioning back to single-queue must restore BOTH flags to single-queue defaults.
