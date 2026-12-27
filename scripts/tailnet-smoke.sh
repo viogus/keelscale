@@ -767,7 +767,21 @@ case "$MAX_BK_AGE" in
     ;;
 esac
 OFFSITE_BK_HOST="${SMOKE_OFFSITE_BACKUP_HOST:-$HS_STANDBY_INTL_HOST}"
-OFFSITE_BK_DIR="${HS_BACKUP_OFFSITE_DIR:-/var/backups/headscale}"
+if [ -n "$kc_leader" ] && [ "$OFFSITE_BK_HOST" = "$kc_leader" ] && [ -z "${SMOKE_OFFSITE_BACKUP_HOST:-}" ]; then
+  # Always verify a true off-host backup peer distinct from the active HA leader.
+  if [ "$HS_PRIMARY_HOST" != "$kc_leader" ]; then
+    OFFSITE_BK_HOST="$HS_PRIMARY_HOST"
+  else
+    OFFSITE_BK_HOST="$HS_STANDBY_CN_HOST"
+  fi
+fi
+if [ -n "${HS_BACKUP_OFFSITE_DIR:-}" ]; then
+  OFFSITE_BK_DIR="$HS_BACKUP_OFFSITE_DIR"
+elif [ -n "$kc_leader" ]; then
+  OFFSITE_BK_DIR="/var/backups/keel-control"
+else
+  OFFSITE_BK_DIR="/var/backups/headscale"
+fi
 case "$OFFSITE_BK_DIR" in
   /*) ;;
   *) echo "ERROR: Invalid HS_BACKUP_OFFSITE_DIR '$OFFSITE_BK_DIR'" >&2; exit 2 ;;
@@ -949,7 +963,14 @@ done 3<<EOF
 $DERP_ENDPOINTS
 EOF
 
-hs_exp=$(cert_exp_local "${HS_DOMAIN}:443" "$HS_DOMAIN")
+_hs_cert_target="${HS_DOMAIN}:443"
+if [ -n "$_kc_ip" ]; then
+  case "$_kc_ip" in
+    *:*) _hs_cert_target="[${_kc_ip}]:443" ;;
+    *)   _hs_cert_target="${_kc_ip}:443" ;;
+  esac
+fi
+hs_exp=$(cert_exp_local "$_hs_cert_target" "$HS_DOMAIN")
 hs_days=$(exp_to_days "$hs_exp" 2>/dev/null || true)
 if [ -n "$hs_days" ]; then
   [ "$hs_days" -ge 14 ] && ok "hs cert remaining" "${hs_days}d" || bad "hs cert remaining" "${hs_days}d"
