@@ -3668,6 +3668,20 @@ async fn metrics_listener_serves_prometheus_text_enforces_bearer_token_and_publi
         .await
         .expect("initial netmap")
         .expect("peer update");
+    // `AsyncControlClient::poll_connection` dispatches its initial non-streaming `Hostinfo`
+    // `MapRequest` (`RpcEndpoint::MapPoll`) concurrently alongside `stream.next()` inside
+    // `tokio::select!`; wait for that in-flight `MapPoll` to complete before scraping `/metrics`.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while handle.metrics.rpc_count(
+            super::metrics::RpcEndpoint::MapPoll,
+            super::metrics::RpcResult::Ok,
+        ) == 0
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("initial hostinfo map_poll recorded");
 
     handle
         .metrics

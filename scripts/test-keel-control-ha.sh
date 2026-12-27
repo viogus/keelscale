@@ -771,6 +771,31 @@ case "$_ph_flw_err" in
   *"not active HA leader state"*) ;;
   *) fail "expected 'not active HA leader state' on follower under ProtectHome=true, got: $_ph_flw_err" ;;
 esac
+# Exercise the `flock` lock_state/unlock_state branch on platforms without `/usr/bin/flock`
+# (e.g. macOS/FreeBSD): `unlock_state` closing fd 9 (`exec 9>&-`) must NEVER redirect fd 2
+# (`stderr`) to `/dev/null` in POSIX shells (`dash`/`sh`), or subsequent `warn`/`die` diagnostics vanish.
+mkdir -p "$TMP/fake-flock-bin"
+cat > "$TMP/fake-flock-bin/flock" <<'EOF_FFLOCK'
+#!/bin/sh
+# Minimal `flock -n <fd>` / `flock -u <fd>` shim backed by python3 fcntl.flock on inherited fd 9.
+op="$1"
+fd="$2"
+exec python3 - "$op" "$fd" <<'PY'
+import fcntl, sys
+op, fd = sys.argv[1], int(sys.argv[2])
+if op == "-n":
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+elif op == "-u":
+    fcntl.flock(fd, fcntl.LOCK_UN)
+PY
+EOF_FFLOCK
+chmod 0755 "$TMP/fake-flock-bin/flock"
+_ph_flock_err=$(PATH="$TMP/fake-flock-bin:$PATH" sh "$HA_SCRIPT" --env "$TMP/ha-protecthome.env" assert-leader-state 2>&1 || true)
+rm -rf "$TMP/fake-flock-bin"
+case "$_ph_flock_err" in
+  *"not active HA leader state"*) ;;
+  *) fail "flock unlock_state silenced stderr diagnostics (got: $_ph_flock_err)" ;;
+esac
 # Corrupt non-numeric HA_TERM in agent.state MUST fail closed (I1):
 sed 's/^HA_TERM=2$/HA_TERM=corrupt_term/' "$TMP/nodes/standby-cn/state/agent.state" > "$TMP/ph.bad"
 mv -f "$TMP/ph.bad" "$TMP/nodes/standby-cn/state/agent.state"

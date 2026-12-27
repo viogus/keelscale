@@ -149,6 +149,12 @@ impl ControlMetrics {
         self.rpc_totals[endpoint as usize][result as usize].fetch_add(1, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn rpc_count(&self, endpoint: RpcEndpoint, result: RpcResult) -> u64 {
+        self.rpc_totals[endpoint as usize][result as usize].load(Ordering::Relaxed)
+    }
+
     #[inline]
     pub fn record_initial_load_unix(&self, target: ReloadTarget, unix_secs: i64) {
         self.last_reload_success_unix[target as usize].store(unix_secs, Ordering::Release);

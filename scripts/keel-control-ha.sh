@@ -836,7 +836,7 @@ lock_state() {
       sleep 0.1 2>/dev/null || sleep 1
       _lk_attempts=$((_lk_attempts + 1))
     done
-    exec 9>&- 2>/dev/null || true
+    exec 9>&- || true
     return 1
   fi
   _attempts=0
@@ -912,7 +912,7 @@ lock_state() {
 unlock_state() {
   if [ "$LOCK_KIND" = "flock" ]; then
     flock -u 9 2>/dev/null || true
-    exec 9>&- 2>/dev/null || true
+    exec 9>&- || true
     LOCK_KIND=""
     return 0
   fi
