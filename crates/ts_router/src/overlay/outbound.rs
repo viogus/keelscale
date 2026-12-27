@@ -5,7 +5,7 @@ use std::{collections::HashMap, net::IpAddr, sync::Arc};
 use ts_bart::{RoutingTable, Table};
 use ts_packet::{
     PacketMut,
-    pool::{acquire_packet_vec, recycle_packet, recycle_packet_vec},
+    pool::{acquire_packet_vec, recycle_packet_vec},
 };
 use ts_transport::{OverlayTransportId, PeerId};
 
@@ -260,20 +260,18 @@ impl Router {
                 _ => {
                     let mut tail = acquire_packet_vec(len - idx);
                     tail.extend(packets.drain(idx..));
-                    for p in packets.drain(write..) {
-                        recycle_packet(p);
-                    }
+                    ts_packet::pool::zeroize_and_recycle_tail(&mut packets, write);
                     let mut last_wg_idx: Option<(PeerId, usize)> = if let Some(peer) = single_peer {
                         wg_out.push((peer, packets));
                         Some((peer, 0))
                     } else {
-                        recycle_packet_vec(packets);
+                        ts_packet::pool::zeroize_and_recycle_packet_vec(packets);
                         None
                     };
 
                     for packet in tail.drain(..) {
                         let Some(addr) = packet.get_dst_addr() else {
-                            recycle_packet(packet);
+                            ts_packet::pool::zeroize_and_recycle_packet(packet);
                             continue;
                         };
                         let hop = if cached_addr == Some(addr) {
@@ -315,7 +313,7 @@ impl Router {
                                 }
                             }
                             CachedHop::Drop => {
-                                recycle_packet(packet);
+                                ts_packet::pool::zeroize_and_recycle_packet(packet);
                             }
                         }
                     }
@@ -329,13 +327,11 @@ impl Router {
             }
         }
 
-        for p in packets.drain(write..) {
-            recycle_packet(p);
-        }
+        ts_packet::pool::zeroize_and_recycle_tail(&mut packets, write);
         match single_peer {
             Some(peer) if !packets.is_empty() => FastVecResult::SingleWireguard(peer, packets),
             _ => {
-                recycle_packet_vec(packets);
+                ts_packet::pool::zeroize_and_recycle_packet_vec(packets);
                 FastVecResult::Empty
             }
         }
@@ -380,7 +376,7 @@ impl Router {
     ) {
         for packet in iter {
             let Some(addr) = packet.get_dst_addr() else {
-                recycle_packet(packet);
+                ts_packet::pool::zeroize_and_recycle_packet(packet);
                 continue;
             };
             let hop = if *cached_addr == Some(addr) {
@@ -429,7 +425,7 @@ impl Router {
                         .push(packet);
                 }
                 CachedHop::Drop => {
-                    recycle_packet(packet);
+                    ts_packet::pool::zeroize_and_recycle_packet(packet);
                 }
             }
         }

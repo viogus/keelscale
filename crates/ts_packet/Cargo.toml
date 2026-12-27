@@ -19,6 +19,7 @@ name = "ts_packet"
 bytes.workspace = true
 crypto_box.workspace = true
 heapless.workspace = true
+zeroize.workspace = true
 
 [features]
 std = []

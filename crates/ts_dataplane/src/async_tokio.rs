@@ -248,6 +248,7 @@ pub struct TxInlineScratch {
     wg_send: Vec<(ts_tunnel::PeerId, Vec<PacketMut>)>,
     ur_out: Vec<((UnderlayTransportId, PeerId), Vec<PacketMut>)>,
     send_jobs: Vec<ts_tunnel::PreparedBatchJob>,
+    accepted_peers: Vec<ts_tunnel::PeerId>,
     direct_peers: Vec<(PeerId, Vec<PacketMut>)>,
     pending_flows: Vec<crate::PendingOutboundFlow>,
 }
@@ -329,9 +330,9 @@ pub struct DataPlane {
     /// Immutable routing/filter/transport snapshot read lock-free via `snap_gen` + [`SnapCache`].
     snapshot: std::sync::RwLock<Arc<AsyncDataplaneSnap>>,
     snap_gen: AtomicU64,
-    /// Monotonic generation bumped only when outbound security/routing policy (`or_out`,
-    /// `src_filter_out`, `packet_filter`, `set_node_key`) changes, so pure DERP <-> Direct
-    /// `ur_out` upgrades never drop in-flight encrypted TX batches.
+    /// Monotonic generation bumped when routing/security policy (`apply_peer_routes*`,
+    /// `set_node_key`, or `inner()` updates to `or_out` / `src_filter_*` / `packet_filter`)
+    /// mutates, while pure transport queue or activity-hook registrations leave it unchanged.
     outbound_policy_gen: AtomicU64,
 
     tx_poll: Mutex<TxPollState>,
@@ -569,6 +570,17 @@ impl DataPlane {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
+        }
+    }
+
+    #[inline]
+    fn refresh_snap_if_changed(&self, snap: &mut Arc<AsyncDataplaneSnap>) {
+        if self.snap_gen.load(Ordering::Acquire) != snap.version {
+            *snap = self
+                .snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
         }
     }
 
@@ -895,32 +907,22 @@ impl DataPlane {
         };
         let policy_gen = snap.outbound_policy_gen;
 
-        snap.dp
-            .filter_outbound_src(&mut packets, &mut scratch.pending_flows);
+        snap.dp.filter_outbound_src(&mut packets);
+        DataplaneSnap::clear_pending_flows_bounded(&mut scratch.pending_flows);
 
         match snap
             .dp
             .or_out
             .route_vec_into(packets, &mut scratch.or_wg, &mut scratch.or_loopback)
         {
-            or::outbound::FastVecResult::Empty => {
-                if !scratch.pending_flows.is_empty()
-                    && !self.is_checked_out()
-                    && self.outbound_policy_gen.load(Ordering::Acquire) == policy_gen
-                {
-                    snap.dp.commit_outbound_flows(&mut scratch.pending_flows);
-                } else {
-                    scratch.pending_flows.clear();
-                }
-                (
-                    FastOutboundResult {
-                        to_peers: FastUnderlayOut::Empty,
-                        loopback: FastOverlayIn::Empty,
-                        active_peers: InlinePeers::Empty,
-                    },
-                    snap,
-                )
-            }
+            or::outbound::FastVecResult::Empty => (
+                FastOutboundResult {
+                    to_peers: FastUnderlayOut::Empty,
+                    loopback: FastOverlayIn::Empty,
+                    active_peers: InlinePeers::Empty,
+                },
+                snap,
+            ),
             or::outbound::FastVecResult::SingleWireguard(peer, pkts) => {
                 let mut active_peers = if pkts.is_empty() {
                     InlinePeers::Empty
@@ -928,16 +930,19 @@ impl DataPlane {
                     InlinePeers::One(peer)
                 };
                 let wg_peer = ts_tunnel::PeerId(peer.0);
+                snap.dp
+                    .collect_outbound_flows(Some(wg_peer), &pkts, &mut scratch.pending_flows);
                 let now = Instant::now();
                 let (prepared, wake_imm) = self
                     .with_dp_mut(|dp| {
                         if self.outbound_policy_gen.load(Ordering::Acquire) != policy_gen {
-                            zeroize_and_recycle_packets(pkts);
+                            ts_packet::pool::zeroize_and_recycle_packet_vec(pkts);
                             return (None, false);
                         }
                         let prep = dp.wireguard.prepare_send_single(wg_peer, pkts, now);
                         let wake = match &prep {
-                            ts_tunnel::PreparedSendSingle::Immediate(_) => {
+                            ts_tunnel::PreparedSendSingle::Immediate(_)
+                            | ts_tunnel::PreparedSendSingle::Dropped => {
                                 self.update_next_event_locked(dp)
                             }
                             ts_tunnel::PreparedSendSingle::Ready { .. } => false,
@@ -949,7 +954,7 @@ impl DataPlane {
                     self.event_wake.notify_one();
                 }
                 let Some(prepared) = prepared else {
-                    scratch.pending_flows.clear();
+                    DataplaneSnap::clear_pending_flows_bounded(&mut scratch.pending_flows);
                     return (
                         FastOutboundResult {
                             to_peers: FastUnderlayOut::Empty,
@@ -959,11 +964,22 @@ impl DataPlane {
                         snap,
                     );
                 };
-                if !scratch.pending_flows.is_empty() {
-                    snap.dp.commit_outbound_flows(&mut scratch.pending_flows);
-                }
-                let encrypted = match prepared {
-                    ts_tunnel::PreparedSendSingle::Immediate(pkts) => pkts,
+                let (encrypted, commit_flows) = match prepared {
+                    ts_tunnel::PreparedSendSingle::Dropped => {
+                        active_peers = InlinePeers::Empty;
+                        (Vec::new(), false)
+                    }
+                    ts_tunnel::PreparedSendSingle::Immediate(pkts) => {
+                        let still_valid = !self.is_checked_out()
+                            && self.outbound_policy_gen.load(Ordering::Acquire) == policy_gen;
+                        if !still_valid {
+                            active_peers = InlinePeers::Empty;
+                            ts_packet::pool::recycle_packet_vec(pkts);
+                            (Vec::new(), false)
+                        } else {
+                            (pkts, true)
+                        }
+                    }
                     ts_tunnel::PreparedSendSingle::Ready {
                         session,
                         start_nonce,
@@ -973,31 +989,37 @@ impl DataPlane {
                         // Phase 2: AEAD seal runs completely unlocked in parallel with RX!
                         session.seal_prepared_slice(start_nonce, count, &mut packets);
                         let commit_now = Instant::now();
-                        let (policy_ok, wake_ev) = self
+                        let (committed_ok, wake_ev) = self
                             .with_dp_mut(|dp| {
                                 if self.outbound_policy_gen.load(Ordering::Acquire) != policy_gen {
-                                    zeroize_and_recycle_tail(&mut packets);
+                                    ts_packet::pool::zeroize_and_recycle_tail(&mut packets, 0);
                                     return (false, false);
                                 }
-                                dp.wireguard.commit_send_single(
+                                let live_ok = dp.wireguard.commit_send_single(
                                     wg_peer,
                                     &session,
                                     &mut packets,
                                     commit_now,
                                 );
-                                (true, self.update_next_event_locked(dp))
+                                (live_ok, self.update_next_event_locked(dp))
                             })
                             .await;
                         if wake_ev {
                             self.event_wake.notify_one();
                         }
-                        if !policy_ok {
+                        if !committed_ok {
                             active_peers = InlinePeers::Empty;
                         }
-                        packets
+                        (packets, committed_ok)
                     }
                 };
-                snap = self.latest_snap_if_changed(&snap);
+                if commit_flows {
+                    snap.dp
+                        .commit_outbound_flows(&mut scratch.pending_flows, None);
+                } else {
+                    DataplaneSnap::clear_pending_flows_bounded(&mut scratch.pending_flows);
+                }
+                self.refresh_snap_if_changed(&mut snap);
                 let to_peers = if encrypted.is_empty() {
                     ts_packet::pool::recycle_packet_vec(encrypted);
                     FastUnderlayOut::Empty
@@ -1018,15 +1040,24 @@ impl DataPlane {
             }
             or::outbound::FastVecResult::General => {
                 let mut active_peers = InlinePeers::from_wg_batches(&scratch.or_wg);
+                for (peer_id, pkts) in &scratch.or_wg {
+                    snap.dp.collect_outbound_flows(
+                        Some(ts_tunnel::PeerId(peer_id.0)),
+                        pkts,
+                        &mut scratch.pending_flows,
+                    );
+                }
+                for (_, pkts) in &scratch.or_loopback {
+                    snap.dp
+                        .collect_outbound_flows(None, pkts, &mut scratch.pending_flows);
+                }
+                scratch.accepted_peers.clear();
                 let mut policy_aborted = false;
                 let to_peers = if scratch.or_wg.is_empty() {
                     if self.is_checked_out()
                         || self.outbound_policy_gen.load(Ordering::Acquire) != policy_gen
                     {
                         policy_aborted = true;
-                        scratch.pending_flows.clear();
-                    } else if !scratch.pending_flows.is_empty() {
-                        snap.dp.commit_outbound_flows(&mut scratch.pending_flows);
                     }
                     FastUnderlayOut::Empty
                 } else {
@@ -1043,15 +1074,21 @@ impl DataPlane {
                     let now = Instant::now();
                     let wg_send = &mut scratch.wg_send;
                     let send_jobs = &mut scratch.send_jobs;
+                    let accepted_peers = &mut scratch.accepted_peers;
                     let (prep_res, wake_prep) = self
                         .with_dp_mut(|dp| {
                             if self.outbound_policy_gen.load(Ordering::Acquire) != policy_gen {
                                 for (_, pkts) in wg_send.iter_mut() {
-                                    zeroize_and_recycle_tail(pkts);
+                                    ts_packet::pool::zeroize_and_recycle_tail(pkts, 0);
                                 }
                                 return (Err(()), false);
                             }
-                            let res = dp.wireguard.prepare_send_batch(now, wg_send, send_jobs);
+                            let res = dp.wireguard.prepare_send_batch(
+                                now,
+                                wg_send,
+                                send_jobs,
+                                accepted_peers,
+                            );
                             // Always sync `cached_next_event_ns` after Phase 1 so cancelling
                             // before Phase 3 can never leave a newly-armed handshake timer hidden.
                             let wake = self.update_next_event_locked(dp);
@@ -1064,12 +1101,8 @@ impl DataPlane {
                     match prep_res {
                         Err(()) => {
                             policy_aborted = true;
-                            scratch.pending_flows.clear();
                         }
                         Ok(prep) => {
-                            if !scratch.pending_flows.is_empty() {
-                                snap.dp.commit_outbound_flows(&mut scratch.pending_flows);
-                            }
                             if let Some((total_pkts, total_work)) = prep {
                                 let (parallel_ran, any_err) =
                                     ts_tunnel::Endpoint::seal_prepared_batch(
@@ -1081,6 +1114,7 @@ impl DataPlane {
                                 let commit_now = Instant::now();
                                 let wg_send = &mut scratch.wg_send;
                                 let send_jobs = &mut scratch.send_jobs;
+                                let accepted_peers = &mut scratch.accepted_peers;
                                 let (commit_ok, wake_commit) = self
                                     .with_dp_mut(|dp| {
                                         if self.outbound_policy_gen.load(Ordering::Acquire)
@@ -1088,7 +1122,7 @@ impl DataPlane {
                                         {
                                             send_jobs.clear();
                                             for (_, pkts) in wg_send.iter_mut() {
-                                                zeroize_and_recycle_tail(pkts);
+                                                ts_packet::pool::zeroize_and_recycle_tail(pkts, 0);
                                             }
                                             return (false, false);
                                         }
@@ -1096,6 +1130,7 @@ impl DataPlane {
                                             commit_now,
                                             wg_send,
                                             send_jobs,
+                                            accepted_peers,
                                             parallel_ran,
                                             any_err,
                                         );
@@ -1120,14 +1155,14 @@ impl DataPlane {
                     }
                     if policy_aborted {
                         for (_, pkts) in scratch.wg_send.drain(..) {
-                            zeroize_and_recycle_packets(pkts);
+                            ts_packet::pool::zeroize_and_recycle_packet_vec(pkts);
                         }
                         if scratch.wg_send.capacity() > 256 {
                             scratch.wg_send = Vec::new();
                         }
                         FastUnderlayOut::Empty
                     } else {
-                        snap = self.latest_snap_if_changed(&snap);
+                        self.refresh_snap_if_changed(&mut snap);
                         let mut ur_batch = core::mem::take(&mut scratch.ur_out);
                         snap.dp.ur_out.route_into_vec(
                             scratch.wg_send.drain(..).map(|(k, v)| (PeerId(k.0), v)),
@@ -1150,13 +1185,23 @@ impl DataPlane {
                     }
                 };
                 if policy_aborted {
+                    DataplaneSnap::clear_pending_flows_bounded(&mut scratch.pending_flows);
                     active_peers = InlinePeers::Empty;
                     for (_, pkts) in scratch.or_loopback.drain(..) {
-                        zeroize_and_recycle_packets(pkts);
+                        ts_packet::pool::zeroize_and_recycle_packet_vec(pkts);
                     }
                     if scratch.or_loopback.capacity() > 256 {
                         scratch.or_loopback = Vec::new();
                     }
+                } else {
+                    snap.dp.commit_outbound_flows(
+                        &mut scratch.pending_flows,
+                        Some(&scratch.accepted_peers),
+                    );
+                }
+                scratch.accepted_peers.clear();
+                if scratch.accepted_peers.capacity() > 256 {
+                    scratch.accepted_peers = Vec::new();
                 }
                 let loopback = if scratch.or_loopback.is_empty() {
                     FastOverlayIn::Empty
@@ -1304,7 +1349,9 @@ impl DataPlane {
                     Some(prev) if prev != sid => is_homogeneous_data = false,
                     Some(_) => {}
                 },
-                ts_tunnel::InboundFrameKind::ControlAllowed => {
+                ts_tunnel::InboundFrameKind::HandshakeInitiation
+                | ts_tunnel::InboundFrameKind::HandshakeResponse(_)
+                | ts_tunnel::InboundFrameKind::CookieReply(_) => {
                     is_homogeneous_data = false;
                 }
                 ts_tunnel::InboundFrameKind::Drop => unreachable!(),
@@ -1393,15 +1440,10 @@ impl DataPlane {
         };
 
         // Reload `snap` (and wait if `inner()` is actively checked out) before post-decrypt filter!
-        snap = if self.is_checked_out() {
+        if self.is_checked_out() {
             let _gate = self.control_lock.lock().await;
-            self.snapshot
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-        } else {
-            self.latest_snap_if_changed(&snap)
-        };
+        }
+        self.refresh_snap_if_changed(&mut snap);
         let filter_snap_ver = snap.version;
         let filter_policy_gen = snap.outbound_policy_gen;
 
@@ -1410,38 +1452,72 @@ impl DataPlane {
         let (mut inbound_res, mut raw_to_peers, mut deferred_tsmp) =
             snap.dp.filter_and_route_inbound(authenticated, recv_res);
 
-        if self.is_checked_out() || self.snap_gen.load(Ordering::Acquire) != filter_snap_ver {
-            if self.is_checked_out() {
-                let _gate = self.control_lock.lock().await;
-            }
-            snap = self.latest_snap_if_changed(&snap);
-            if snap.outbound_policy_gen != filter_policy_gen {
+        let abort_inbound_outputs =
+            |inbound_res: &mut FastInboundResult,
+             raw_to_peers: &mut HashMap<ts_tunnel::PeerId, Vec<PacketMut>>,
+             deferred_tsmp: &mut Option<crate::DeferredInboundTsmp>| {
                 drop_fast_overlay(
                     core::mem::replace(&mut inbound_res.to_local, FastOverlayIn::Empty),
                     None,
                 );
                 inbound_res.learned_disco_keys.clear();
                 inbound_res.rejected_flows.clear();
+                inbound_res.handshake_responded_peers.clear();
+                inbound_res.authenticated_udp_peers = InlineAuthUdpPeers::Empty;
+                for (_, pkts) in raw_to_peers.drain() {
+                    ts_packet::pool::recycle_packet_vec(pkts);
+                }
                 if let Some(def) = deferred_tsmp.take() {
                     for (_, pkt) in def.rejects_to_send {
-                        ts_packet::pool::recycle_packet(pkt);
+                        ts_packet::pool::zeroize_and_recycle_packet(pkt);
                     }
                 }
+            };
+
+        if self.is_checked_out() || self.snap_gen.load(Ordering::Acquire) != filter_snap_ver {
+            if self.is_checked_out() {
+                let _gate = self.control_lock.lock().await;
+            }
+            self.refresh_snap_if_changed(&mut snap);
+            if snap.outbound_policy_gen != filter_policy_gen {
+                abort_inbound_outputs(&mut inbound_res, &mut raw_to_peers, &mut deferred_tsmp);
             }
         }
 
-        if let Some(deferred) = deferred_tsmp {
-            let wake_ev = self
+        if let Some(deferred) = deferred_tsmp.take() {
+            let (policy_ok, wake_ev) = self
                 .with_dp_mut(|dp| {
+                    if self.outbound_policy_gen.load(Ordering::Acquire) != filter_policy_gen {
+                        for (_, pkt) in deferred.rejects_to_send {
+                            ts_packet::pool::zeroize_and_recycle_packet(pkt);
+                        }
+                        return (false, false);
+                    }
                     dp.seal_deferred_inbound_tsmp(deferred, &mut raw_to_peers);
-                    self.update_next_event_locked(dp)
+                    (true, self.update_next_event_locked(dp))
                 })
                 .await;
             if wake_ev {
                 self.event_wake.notify_one();
             }
+            if !policy_ok
+                || self.is_checked_out()
+                || self.snap_gen.load(Ordering::Acquire) != snap.version
+            {
+                if self.is_checked_out() {
+                    let _gate = self.control_lock.lock().await;
+                }
+                self.refresh_snap_if_changed(&mut snap);
+                if !policy_ok || snap.outbound_policy_gen != filter_policy_gen {
+                    abort_inbound_outputs(&mut inbound_res, &mut raw_to_peers, &mut deferred_tsmp);
+                }
+            }
+        } else {
+            self.refresh_snap_if_changed(&mut snap);
+            if snap.outbound_policy_gen != filter_policy_gen {
+                abort_inbound_outputs(&mut inbound_res, &mut raw_to_peers, &mut deferred_tsmp);
+            }
         }
-        snap = self.latest_snap_if_changed(&snap);
         inbound_res.to_peers = snap.dp.route_inbound_underlay_replies(raw_to_peers);
         (inbound_res, snap)
     }
@@ -1457,7 +1533,7 @@ impl DataPlane {
         direct_underlay: Option<UnderlayTransportId>,
     ) -> Result<DirectPeerBatches, DataplaneHalted> {
         if self.is_halted() {
-            ts_packet::pool::recycle_packet_vec(packets);
+            ts_packet::pool::zeroize_and_recycle_packet_vec(packets);
             return Err(DataplaneHalted);
         }
         let initial_snap = self.load_snap(snap_cache).clone();
@@ -1511,6 +1587,9 @@ impl DataPlane {
                 } else if scratch.direct_peers.len() == 1
                     && let Some((peer, pkts)) = scratch.direct_peers.pop()
                 {
+                    if scratch.direct_peers.capacity() > 256 {
+                        scratch.direct_peers = Vec::new();
+                    }
                     DirectPeerBatches::Single(peer, pkts)
                 } else {
                     DirectPeerBatches::Many(core::mem::take(&mut scratch.direct_peers))
@@ -1534,6 +1613,9 @@ impl DataPlane {
                 } else if scratch.direct_peers.len() == 1
                     && let Some((peer, pkts)) = scratch.direct_peers.pop()
                 {
+                    if scratch.direct_peers.capacity() > 256 {
+                        scratch.direct_peers = Vec::new();
+                    }
                     DirectPeerBatches::Single(peer, pkts)
                 } else {
                     DirectPeerBatches::Many(core::mem::take(&mut scratch.direct_peers))
@@ -1559,24 +1641,36 @@ impl DataPlane {
         mut packets: Vec<PacketMut>,
         direct_overlay: Option<OverlayTransportId>,
     ) -> Result<Option<Vec<PacketMut>>, DataplaneHalted> {
+        /// Hard upper bound on unauthenticated wire packets accepted in a single direct
+        /// `process_inbound_inline` call so malformed oversized bursts cannot accumulate
+        /// unbounded decrypted plaintext across chunk `.await` boundaries.
+        const MAX_INLINE_INBOUND_CALL_PKTS: usize = 2048;
+
         if self.is_halted() {
             ts_packet::pool::recycle_packet_vec(packets);
             return Err(DataplaneHalted);
         }
         if packets.len() > MAX_COALESCED_PKTS {
+            if packets.len() > MAX_INLINE_INBOUND_CALL_PKTS {
+                ts_packet::pool::recycle_batch(packets.drain(MAX_INLINE_INBOUND_CALL_PKTS..));
+            }
+            let mut iter = packets.into_iter();
             let mut combined: Option<Vec<PacketMut>> = None;
-            loop {
-                let tail = if packets.len() > MAX_COALESCED_PKTS {
-                    Some(packets.split_off(MAX_COALESCED_PKTS))
-                } else {
-                    None
-                };
+            let mut first_chunk = true;
+            while iter.len() > 0 {
+                if !first_chunk {
+                    tokio::task::yield_now().await;
+                }
+                first_chunk = false;
+                let take = iter.len().min(MAX_COALESCED_PKTS);
+                let mut chunk = ts_packet::pool::acquire_packet_vec(take);
+                chunk.extend(iter.by_ref().take(take));
                 match self
                     .process_inbound_inline_chunk(
                         snap_cache,
                         peer_id,
                         authenticated,
-                        packets,
+                        chunk,
                         direct_overlay,
                     )
                     .await
@@ -1590,20 +1684,15 @@ impl DataPlane {
                     },
                     Ok(None) => {}
                     Err(DataplaneHalted) => {
-                        if let Some(rem) = tail {
-                            ts_packet::pool::recycle_packet_vec(rem);
-                        }
+                        ts_packet::pool::recycle_batch(iter);
                         if let Some(acc) = combined {
-                            zeroize_and_recycle_packets(acc);
+                            ts_packet::pool::zeroize_and_recycle_packet_vec(acc);
                         }
                         return Err(DataplaneHalted);
                     }
                 }
-                match tail {
-                    Some(next) => packets = next,
-                    None => return Ok(combined),
-                }
             }
+            return Ok(combined);
         }
         self.process_inbound_inline_chunk(
             snap_cache,
@@ -2080,6 +2169,7 @@ impl DataPlane {
                             packets,
                         }
                     }
+                    _ = self.event_wake.notified() => SelectResult::TransportsChanged,
                     _ = self.transports_changed.notified() => SelectResult::TransportsChanged,
                     _ = sleep_until_event(next_event.map(Into::into)) => SelectResult::Event,
                 }
@@ -2317,31 +2407,15 @@ fn dispatch_inbound_hooks(
     }
 }
 
-#[inline]
-fn zeroize_and_recycle_packets(mut packets: Vec<PacketMut>) {
-    for pkt in &mut packets {
-        pkt.as_mut().fill(0);
-        pkt.truncate(0);
-    }
-    ts_packet::pool::recycle_packet_vec(packets);
-}
-
-#[inline]
-fn zeroize_and_recycle_tail(packets: &mut Vec<PacketMut>) {
-    for pkt in packets.iter_mut() {
-        pkt.as_mut().fill(0);
-        pkt.truncate(0);
-    }
-    ts_packet::pool::recycle_batch(packets.drain(..));
-}
-
 fn drop_fast_overlay(out: FastOverlayIn, scratch: Option<&mut TxInlineScratch>) {
     match out {
         FastOverlayIn::Empty => {}
-        FastOverlayIn::Single(_, packets) => zeroize_and_recycle_packets(packets),
+        FastOverlayIn::Single(_, packets) => {
+            ts_packet::pool::zeroize_and_recycle_packet_vec(packets);
+        }
         FastOverlayIn::BatchVec(mut batches) => {
             for (_, packets) in batches.drain(..) {
-                zeroize_and_recycle_packets(packets);
+                ts_packet::pool::zeroize_and_recycle_packet_vec(packets);
             }
             if let Some(s) = scratch {
                 s.reclaim_loopback(batches);
@@ -2349,7 +2423,7 @@ fn drop_fast_overlay(out: FastOverlayIn, scratch: Option<&mut TxInlineScratch>) 
         }
         FastOverlayIn::Many(map) => {
             for (_, packets) in map {
-                zeroize_and_recycle_packets(packets);
+                ts_packet::pool::zeroize_and_recycle_packet_vec(packets);
             }
         }
     }
@@ -2383,15 +2457,15 @@ fn send_one_overlay(snap: &AsyncDataplaneSnap, id: OverlayTransportId, packets: 
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(dropped)) => {
                 tracing::trace!(overlay_id = ?id, n_packets = dropped.len(), "overlay queue full; tail-dropping batch");
-                ts_packet::pool::recycle_packet_vec(dropped);
+                ts_packet::pool::zeroize_and_recycle_packet_vec(dropped);
             }
             Err(mpsc::error::TrySendError::Closed(dropped)) => {
                 tracing::debug!(overlay_id = ?id, "overlay queue closed during send");
-                ts_packet::pool::recycle_packet_vec(dropped);
+                ts_packet::pool::zeroize_and_recycle_packet_vec(dropped);
             }
         }
     } else {
-        ts_packet::pool::recycle_packet_vec(packets);
+        ts_packet::pool::zeroize_and_recycle_packet_vec(packets);
     }
 }
 
@@ -3643,21 +3717,29 @@ mod tests {
             "short <32B TransportData frames must be dropped lock-free in prefilter"
         );
 
-        // 2. 128-packet mixed flood: 60 distinct random `receiver_id` 48B TransportData frames +
-        //    60 forged 64B `CookieReply` frames + 8 valid TransportData frames MUST acquire
+        // 2. 128-packet mixed flood: 40 distinct random `receiver_id` 48B TransportData frames +
+        //    40 forged `[3, 0, 0, 0]` CookieReply frames + 40 forged `[3, 1, 0, 0]` non-zero
+        //    reserved-byte CookieReply frames + 8 valid TransportData frames MUST acquire
         //    `fast_dp` at most 2 times (1 prepare + 1 commit) and deliver all 8 valid packets!
         let mut mixed_flood = Vec::with_capacity(128);
-        for i in 0..60u32 {
+        for i in 0..40u32 {
             let mut fake_td = [0u8; 48];
             fake_td[0] = 4;
             fake_td[4..8].copy_from_slice(&(0xbeef_0000 + i).to_le_bytes());
             mixed_flood.push(PacketMut::from(&fake_td[..]));
         }
-        for i in 0..60u32 {
+        for i in 0..40u32 {
             let mut fake_cookie = [0u8; 64];
             fake_cookie[0] = 3;
             fake_cookie[4..8].copy_from_slice(&(0xcafe_0000 + i).to_le_bytes());
             mixed_flood.push(PacketMut::from(&fake_cookie[..]));
+        }
+        for i in 0..40u32 {
+            let mut bad_res_cookie = [0u8; 64];
+            bad_res_cookie[0] = 3;
+            bad_res_cookie[1] = 1; // Non-zero `_reserved` byte (`[RevB-I-1]`)
+            bad_res_cookie[4..8].copy_from_slice(&(0xd00d_0000 + i).to_le_bytes());
+            mixed_flood.push(PacketMut::from(&bad_res_cookie[..]));
         }
         mixed_flood.extend(valid_wire);
         assert_eq!(mixed_flood.len(), 128);
@@ -3674,6 +3756,33 @@ mod tests {
             locks_used <= 2,
             "expected <= 2 fast_dp lock acquisitions for 128-pkt mixed flood, got {locks_used}"
         );
+
+        // 3. Oversized > 128-packet call (`200` packets) to `process_inbound_inline` chunks in O(N)
+        //    and delivers all valid packets cleanly (`[RT-I-5]`).
+        let big_valid: Vec<PacketMut> = (0..24u16).map(|i| make_udp(b_ip, a_ip, 50 + i)).collect();
+        let DirectPeerBatches::Single(_, big_wire) = dp_b
+            .process_outbound_inline(&mut scratch_b, &mut snap_b, big_valid, Some(ur_b_id))
+            .await
+            .unwrap()
+        else {
+            panic!("expected Single");
+        };
+        let mut oversized = Vec::with_capacity(200);
+        for i in 0..176u32 {
+            let mut bad_res_cookie = [0u8; 64];
+            bad_res_cookie[0] = 3;
+            bad_res_cookie[1] = 7;
+            bad_res_cookie[4..8].copy_from_slice(&i.to_le_bytes());
+            oversized.push(PacketMut::from(&bad_res_cookie[..]));
+        }
+        oversized.extend(big_wire);
+        assert_eq!(oversized.len(), 200);
+        let oversized_delivered = dp_a
+            .process_inbound_inline(&mut snap_a, peer_b, false, oversized, Some(ov_a_id))
+            .await
+            .unwrap()
+            .expect("oversized batch must deliver all 24 valid packets");
+        assert_eq!(oversized_delivered.len(), 24);
     }
 
     #[tokio::test]
@@ -3772,6 +3881,57 @@ mod tests {
         assert!(
             !flow_admitted,
             "aborted stale-policy TX batch must NOT populate FlowCache reverse pinhole"
+        );
+        drop(inner);
+
+        // Also verify unroutable (`FastVecResult::Empty`) and unknown-peer (`PreparedSendSingle::Dropped`)
+        // UDP packets NEVER populate `FlowCache` (`[RevA-I-1]`, `[RT-I-1]`)!
+        let unroutable_ip = Ipv4Addr::new(100, 64, 0, 99);
+        let unknown_peer_ip = Ipv4Addr::new(100, 64, 0, 100);
+        {
+            let mut inner = dp.inner().await;
+            let mut or_out = ts_bart::Table::default();
+            or_out.insert(
+                ipnet::IpNet::V4(ipnet::Ipv4Net::new(unknown_peer_ip, 32).unwrap()),
+                crate::or::outbound::RouteAction::Wireguard(PeerId(999)),
+            );
+            inner.or_out.replace(or_out);
+        }
+        let fresh_snap = dp.load_snap(&mut snap_cache).clone();
+        drop(
+            dp.execute_outbound_with_snap(
+                &fresh_snap,
+                &mut scratch,
+                vec![make_udp(a_ip, unroutable_ip, 6100, 8080)],
+            )
+            .await,
+        );
+        drop(
+            dp.execute_outbound_with_snap(
+                &fresh_snap,
+                &mut scratch,
+                vec![make_udp(a_ip, unknown_peer_ip, 6101, 8080)],
+            )
+            .await,
+        );
+        let mut inner = dp.inner().await;
+        assert!(
+            !inner.flows.admits_inbound_at(
+                ts_packetfilter::IpProto::UDP,
+                SocketAddr::new(IpAddr::V4(unroutable_ip), 8080),
+                SocketAddr::new(IpAddr::V4(a_ip), 6100),
+                Instant::now(),
+            ),
+            "or_out dropped UDP packet must not populate FlowCache"
+        );
+        assert!(
+            !inner.flows.admits_inbound_at(
+                ts_packetfilter::IpProto::UDP,
+                SocketAddr::new(IpAddr::V4(unknown_peer_ip), 8080),
+                SocketAddr::new(IpAddr::V4(a_ip), 6101),
+                Instant::now(),
+            ),
+            "unknown-peer dropped UDP packet must not populate FlowCache"
         );
     }
 }

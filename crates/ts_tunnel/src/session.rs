@@ -257,13 +257,43 @@ pub(crate) fn compact_sealed(packets: &mut [PacketMut]) -> usize {
     write
 }
 
+#[cfg(test)]
+type ZeroizeAuditEntries = Vec<(bool, Vec<u8>)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Opt-in thread-local audit log recording `(had_nonzero_pre_zeroize, post_zeroize_bytes)`
+    /// right before `truncate(0)` and `ts_packet::pool` return.
+    static ZEROIZE_AUDIT_LOG: core::cell::RefCell<Option<ZeroizeAuditEntries>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+#[inline]
+fn zeroize_one_pkt(pkt: &mut PacketMut) {
+    #[cfg(test)]
+    let had_nz = ZEROIZE_AUDIT_LOG.with(|log| {
+        log.borrow()
+            .as_ref()
+            .map(|_| pkt.as_ref().iter().any(|&b| b != 0))
+    });
+    pkt.as_mut().zeroize();
+    #[cfg(test)]
+    if let Some(nz) = had_nz {
+        ZEROIZE_AUDIT_LOG.with(|log| {
+            if let Some(entries) = log.borrow_mut().as_mut() {
+                entries.push((nz, pkt.as_ref().to_vec()));
+            }
+        });
+    }
+    pkt.truncate(0);
+}
+
 /// Zeroize all packet slices in `packets` before returning them and their container `Vec` to
 /// [`ts_packet::pool`]. Must be used whenever `packets` may contain unencrypted or decrypted plaintext.
 #[inline]
 pub(crate) fn zeroize_and_recycle_vec(mut packets: Vec<PacketMut>) {
     for pkt in &mut packets {
-        pkt.as_mut().zeroize();
-        pkt.truncate(0);
+        zeroize_one_pkt(pkt);
     }
     ts_packet::pool::recycle_packet_vec(packets);
 }
@@ -274,8 +304,7 @@ pub(crate) fn zeroize_and_recycle_vec(mut packets: Vec<PacketMut>) {
 pub(crate) fn zeroize_and_recycle_tail(packets: &mut Vec<PacketMut>, from: usize) {
     if from < packets.len() {
         for pkt in &mut packets[from..] {
-            pkt.as_mut().zeroize();
-            pkt.truncate(0);
+            zeroize_one_pkt(pkt);
         }
         ts_packet::pool::recycle_batch(packets.drain(from..));
     }
@@ -328,11 +357,7 @@ impl TransmitSession {
         }
         let clamped = count.min(packets.len());
         if clamped < packets.len() {
-            for p in &mut packets[clamped..] {
-                p.as_mut().zeroize();
-                p.truncate(0);
-            }
-            packets.truncate(clamped);
+            zeroize_and_recycle_tail(packets, clamped);
         }
         let sealed = self.seal_reserved_slice(start_nonce, &mut packets[..clamped]);
         packets.truncate(sealed);
@@ -1639,71 +1664,75 @@ mod tests {
         let send = TransmitSession::new(key.into(), id, now);
         let mut recv = ReceiveSession::new(key.into(), id, now);
 
-        // Allocate standard-pool packets (`0..(32 + 512)` initialized) and fill with secret marker.
-        let mut src_batch = Vec::new();
-        ts_packet::pool::acquire_batch_with_space(&mut src_batch, 16, 32, 512, 32);
-        for pkt in &mut src_batch {
+        // 1. Exercise 3-phase `decrypt_shared` directly: Phase B ALWAYS opens intra-batch
+        //    duplicates into plaintext regardless of `CryptoPool` byte thresholds, and Phase C
+        //    MUST zeroize the rejected duplicate plaintext before `truncate(0)` & pool recycle!
+        let mut shared_batch = Vec::new();
+        ts_packet::pool::acquire_batch_with_space(&mut shared_batch, 8, 32, 512, 32);
+        for pkt in &mut shared_batch {
             for chunk in pkt.as_mut().chunks_exact_mut(marker.len()) {
                 chunk.copy_from_slice(marker);
             }
         }
-        assert_eq!(send.encrypt_slice(&mut src_batch), 16);
+        assert_eq!(send.encrypt_slice(&mut shared_batch), 8);
+        let dup_wire = shared_batch[0].clone();
+        shared_batch.push(dup_wire);
 
-        // Create an intra-batch duplicate copy inside another pooled buffer (`0..592` initialized)
-        // so Phase B decrypts the duplicate into plaintext and Phase C rejects & recycles it!
-        let mut dup_holder = Vec::new();
-        ts_packet::pool::acquire_batch_with_space(
-            &mut dup_holder,
+        ZEROIZE_AUDIT_LOG.with(|log| *log.borrow_mut() = Some(Vec::new()));
+        let accepted = recv.decrypt_shared(shared_batch);
+        assert_eq!(accepted.len(), 8);
+
+        let dup_audit = ZEROIZE_AUDIT_LOG.with(|log| log.borrow_mut().take().unwrap());
+        assert_eq!(
+            dup_audit.len(),
             1,
-            32,
-            src_batch[0].len(),
-            32,
+            "Phase C of decrypt_shared must zeroize the 1 rejected duplicate plaintext"
         );
-        let mut dup_pkt = dup_holder.pop().unwrap();
-        let dup_base_addr = dup_pkt.as_ref().as_ptr() as usize - 32;
-        let dup_init_end = 32 + src_batch[0].len();
-        dup_pkt.as_mut().copy_from_slice(src_batch[0].as_ref());
-        src_batch.push(dup_pkt);
+        assert!(
+            dup_audit[0].0,
+            "rejected duplicate in decrypt_shared must have contained decrypted nonzero plaintext before zeroize"
+        );
+        assert_eq!(
+            dup_audit[0].1.len(),
+            512,
+            "rejected duplicate must have been AEAD-opened (header & 16B tag stripped) before Phase C zeroization"
+        );
+        assert!(
+            dup_audit[0].1.iter().all(|&b| b == 0),
+            "every byte of rejected duplicate plaintext must be zeroized prior to truncate & pool recycle"
+        );
 
-        let accepted = recv.decrypt(src_batch);
-        assert_eq!(accepted.len(), 16);
-
-        // Also test `zeroize_and_recycle_vec` directly on the 16 decrypted plaintexts (mirroring
-        // `commit_recv_single_session` revocation drop).
-        let revoked_base_addr = accepted[0].as_ref().as_ptr() as usize - 32;
-        let revoked_init_end = 32 + accepted[0].len();
+        // 2. Verify `zeroize_and_recycle_vec` (used on session revocation in `commit_recv_single_session`).
+        ZEROIZE_AUDIT_LOG.with(|log| *log.borrow_mut() = Some(Vec::new()));
         zeroize_and_recycle_vec(accepted);
+        let rev_audit = ZEROIZE_AUDIT_LOG.with(|log| log.borrow_mut().take().unwrap());
+        assert_eq!(rev_audit.len(), 8);
+        for (had_nz, zeroed) in &rev_audit {
+            assert!(*had_nz);
+            assert_eq!(zeroed.len(), 512);
+            assert!(zeroed.iter().all(|&b| b == 0));
+        }
 
-        let mut raw_popped = Vec::new();
-        ts_packet::pool::acquire_raw_batch(
-            &mut raw_popped,
-            ts_packet::pool::MAX_POOLED_BUFFERS,
-            ts_packet::pool::DEFAULT_BUF_CAP,
-        );
-        let mut checked = 0usize;
-        for b in &raw_popped {
-            let addr = b.as_ptr() as usize;
-            if addr == dup_base_addr {
-                // SAFETY: `acquire_batch_with_space` initialized `0..dup_init_end` via `BytesMut::resize`
-                // on this exact backing allocation (`b.capacity() >= dup_init_end`).
-                let bytes = unsafe { core::slice::from_raw_parts(b.as_ptr(), dup_init_end) };
-                assert!(
-                    !bytes.windows(marker.len()).any(|w| w == marker),
-                    "duplicate decrypted packet must be zeroized before recycling to pool"
-                );
-                checked += 1;
-            }
-            if addr == revoked_base_addr {
-                // SAFETY: `acquire_batch_with_space` + `seal_one` initialized `0..revoked_init_end`
-                // on this exact backing allocation (`b.capacity() >= revoked_init_end`).
-                let bytes = unsafe { core::slice::from_raw_parts(b.as_ptr(), revoked_init_end) };
-                assert!(
-                    !bytes.windows(marker.len()).any(|w| w == marker),
-                    "revoked decrypted packet must be zeroized before recycling to pool"
-                );
-                checked += 1;
+        // 3. Also exercise `recv.decrypt` above the 36 KiB parallel threshold (`36 * 1280 B > 36 KiB`
+        //    under both default and `ring-aead` builds) with an intra-batch duplicate.
+        let payload_len = if cfg!(miri) { 64 } else { 1280 };
+        let count = if cfg!(miri) { 4 } else { 36 };
+        let mut par_batch = Vec::new();
+        ts_packet::pool::acquire_batch_with_space(&mut par_batch, count, 32, payload_len, 32);
+        for pkt in &mut par_batch {
+            for chunk in pkt.as_mut().chunks_exact_mut(marker.len()) {
+                chunk.copy_from_slice(marker);
             }
         }
-        assert_eq!(checked, 2, "both recycled pooled buffers must be inspected");
+        assert_eq!(send.encrypt_slice(&mut par_batch), count);
+        let par_dup = par_batch[3].clone();
+        par_batch.push(par_dup);
+
+        ZEROIZE_AUDIT_LOG.with(|log| *log.borrow_mut() = Some(Vec::new()));
+        let par_accepted = recv.decrypt(par_batch);
+        assert_eq!(par_accepted.len(), count);
+        let par_audit = ZEROIZE_AUDIT_LOG.with(|log| log.borrow_mut().take().unwrap());
+        assert_eq!(par_audit.len(), 1);
+        assert!(par_audit[0].1.iter().all(|&b| b == 0));
     }
 }

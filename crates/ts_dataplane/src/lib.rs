@@ -2124,7 +2124,7 @@ impl DataPlane {
             }
         }
         if write < packets.len() {
-            ts_packet::pool::recycle_batch(packets.drain(write..));
+            ts_packet::pool::zeroize_and_recycle_tail(packets, write);
         }
 
         // Lazily sample `Instant::now()` only when an outbound UDP/SCTP packet actually needs
@@ -2860,6 +2860,7 @@ pub(crate) struct DataplaneSnap {
 }
 
 pub(crate) type PendingOutboundFlow = (
+    Option<ts_tunnel::PeerId>,
     ts_packetfilter::IpProto,
     std::net::SocketAddr,
     std::net::SocketAddr,
@@ -2874,12 +2875,15 @@ pub(crate) struct DeferredInboundTsmp {
 }
 
 impl DataplaneSnap {
-    pub(crate) fn filter_outbound_src(
-        &self,
-        packets: &mut Vec<PacketMut>,
-        pending_flows: &mut Vec<PendingOutboundFlow>,
-    ) {
+    #[inline]
+    pub(crate) fn clear_pending_flows_bounded(pending_flows: &mut Vec<PendingOutboundFlow>) {
         pending_flows.clear();
+        if pending_flows.capacity() > 256 {
+            *pending_flows = Vec::new();
+        }
+    }
+
+    pub(crate) fn filter_outbound_src(&self, packets: &mut Vec<PacketMut>) {
         if let Some(hook) = &self.capture {
             for p in packets.iter() {
                 hook(CapturePath::FromLocal, p.as_ref());
@@ -2922,13 +2926,16 @@ impl DataplaneSnap {
             }
         }
         if write < packets.len() {
-            for pkt in &mut packets[write..] {
-                pkt.as_mut().fill(0);
-                pkt.truncate(0);
-            }
-            ts_packet::pool::recycle_batch(packets.drain(write..));
+            ts_packet::pool::zeroize_and_recycle_tail(packets, write);
         }
+    }
 
+    pub(crate) fn collect_outbound_flows(
+        &self,
+        target_peer: Option<ts_tunnel::PeerId>,
+        packets: &[PacketMut],
+        pending_flows: &mut Vec<PendingOutboundFlow>,
+    ) {
         for p in packets.iter() {
             if let Some((proto, src, dst)) = outbound_udp_or_sctp_flow(p.as_ref()) {
                 let is_self_origin = if !self.local_flow_self_addrs.is_empty() {
@@ -2938,26 +2945,33 @@ impl DataplaneSnap {
                         .as_ref()
                         .is_some_and(|adv| adv.self_addrs.contains(&src.ip()))
                 };
-                pending_flows.push((proto, src, dst, is_self_origin));
+                pending_flows.push((target_peer, proto, src, dst, is_self_origin));
             }
         }
     }
 
-    pub(crate) fn commit_outbound_flows(&self, pending_flows: &mut Vec<PendingOutboundFlow>) {
+    pub(crate) fn commit_outbound_flows(
+        &self,
+        pending_flows: &mut Vec<PendingOutboundFlow>,
+        accepted_peers: Option<&[ts_tunnel::PeerId]>,
+    ) {
         if pending_flows.is_empty() {
             return;
         }
         // Sample `Instant::now()` outside `FlowCache`'s internal mutex (`[RevA-M-New-3]`).
         let ts = Instant::now();
         if let Some(mut g) = self.flows.lock_for_gen(self.filter_gen) {
-            for &(proto, src, dst, is_self_origin) in pending_flows.iter() {
-                g.record_outbound_classified_at(proto, src, dst, is_self_origin, ts);
+            for &(target_peer, proto, src, dst, is_self_origin) in pending_flows.iter() {
+                let peer_ok = match (target_peer, accepted_peers) {
+                    (None, _) | (Some(_), None) => true,
+                    (Some(pid), Some(accepted)) => accepted.contains(&pid),
+                };
+                if peer_ok {
+                    g.record_outbound_classified_at(proto, src, dst, is_self_origin, ts);
+                }
             }
         }
-        pending_flows.clear();
-        if pending_flows.capacity() > 256 {
-            *pending_flows = Vec::new();
-        }
+        Self::clear_pending_flows_bounded(pending_flows);
     }
 
     pub(crate) fn filter_and_route_inbound(
@@ -3172,7 +3186,7 @@ impl DataPlane {
     ) {
         if self.packet_filter.is_lockdown() {
             for (_, pkt) in deferred.rejects_to_send {
-                ts_packet::pool::recycle_packet(pkt);
+                ts_packet::pool::zeroize_and_recycle_packet(pkt);
             }
             return;
         }
@@ -3194,7 +3208,7 @@ impl DataPlane {
                 }
             } else {
                 for (_, pkt) in deferred.rejects_to_send {
-                    ts_packet::pool::recycle_packet(pkt);
+                    ts_packet::pool::zeroize_and_recycle_packet(pkt);
                 }
             }
         }

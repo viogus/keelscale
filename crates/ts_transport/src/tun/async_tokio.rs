@@ -424,21 +424,26 @@ impl AsyncTunTransport {
         #[cfg(target_os = "linux")]
         {
             let mut next_rx: Option<Duration> = None;
-            if let Some(rx_lock) = &self.rx_offload
-                && let Ok(mut rx) = rx_lock.try_lock()
-                && !rx.raw_slots.is_empty()
-            {
-                let now = Instant::now();
-                let age = now.saturating_duration_since(rx.last_used);
-                if age >= WARM_GRO_IDLE_TRIM {
-                    rx.raw_slots.clear();
-                    rx.raw_slots.shrink_to_fit();
-                } else {
-                    next_rx = Some(
-                        WARM_GRO_IDLE_TRIM
-                            .saturating_sub(age)
-                            .max(Duration::from_millis(1)),
-                    );
+            if let Some(rx_lock) = &self.rx_offload {
+                match rx_lock.try_lock() {
+                    Ok(mut rx) if !rx.raw_slots.is_empty() => {
+                        let now = Instant::now();
+                        let age = now.saturating_duration_since(rx.last_used);
+                        if age >= WARM_GRO_IDLE_TRIM {
+                            rx.raw_slots.clear();
+                            rx.raw_slots.shrink_to_fit();
+                        } else {
+                            next_rx = Some(
+                                WARM_GRO_IDLE_TRIM
+                                    .saturating_sub(age)
+                                    .max(Duration::from_millis(1)),
+                            );
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        next_rx = Some(WARM_GRO_IDLE_TRIM);
+                    }
                 }
             }
             let next_tx = if let Some(tx_lock) = &self.tx_offload {

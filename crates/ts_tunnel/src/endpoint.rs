@@ -13,7 +13,6 @@ use crate::scheduler::{Handle, Scheduler, TimeRange};
 use ts_keys::{NodeKeyPair, NodePublicKey};
 use ts_packet::PacketMut;
 use zerocopy::IntoBytes;
-use zeroize::Zeroize;
 
 mod load;
 use self::load::{HandshakeLoad, OriginPreDhBuckets, cookie_binding, refill_mt};
@@ -1371,8 +1370,10 @@ pub enum PreparedSendSingle {
         count: usize,
         packets: Vec<PacketMut>,
     },
-    /// Completed synchronously under lock (queued cold-start / handshake initiation / unknown peer).
+    /// Cold-start peer accepted/queued `packets` synchronously under lock (returning any emitted handshake).
     Immediate(Vec<PacketMut>),
+    /// Unknown peer: `packets` were zeroized and dropped without queueing.
+    Dropped,
 }
 
 /// Per-peer nonce reservation and [`TransmitSession`] handle for lock-free multi-peer sealing.
@@ -1411,16 +1412,26 @@ pub struct PreparedRecvBucket {
 /// so forged 64-byte type-3 floods cannot burn 128 XChaCha20-Poly1305 opens under `Endpoint`.
 const MAX_COOKIE_REPLIES_PER_BATCH: usize = 2;
 
+/// Maximum matching `HandshakeResponse` (`type == 2`, 92 bytes) frames processed per mixed batch.
+const MAX_HANDSHAKE_RESPONSES_PER_BATCH: usize = 4;
+
+/// Maximum non-replayed `HandshakeInitiation` (`type == 1`, 148 bytes) frames processed per mixed batch.
+const MAX_HANDSHAKE_INITS_PER_BATCH: usize = 16;
+
 /// Minimum wire length of a WireGuard `TransportData` packet (`16 B` header + `16 B` Poly1305 tag).
 const MIN_TRANSPORT_DATA_WIRE_LEN: usize = 32;
 
 /// Lock-free wire classification of an inbound WireGuard datagram before acquiring [`Endpoint`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InboundFrameKind {
-    /// Transport data frame (`type == 4`) carrying its 32-bit `receiver_id`.
+    /// Transport data frame (`type == 4`, `len >= 32`) carrying its 32-bit `receiver_id`.
     TransportData(u32),
-    /// Well-formed control frame (`HandshakeInitiation` / `HandshakeResponse` passing `mac1`, or `CookieReply`).
-    ControlAllowed,
+    /// `HandshakeInitiation` (`type == 1`, `148 B`) passing `mac1` verification.
+    HandshakeInitiation,
+    /// `HandshakeResponse` (`type == 2`, `92 B`) passing `mac1` verification, with its `receiver_id`.
+    HandshakeResponse(u32),
+    /// Well-formed `CookieReply` (`type == 3`, `64 B`, `_reserved == [0, 0, 0]`) with its `receiver_id`.
+    CookieReply(u32),
     /// Malformed WireGuard frame or `HandshakeInitiation` / `HandshakeResponse` failing `mac1`.
     Drop,
 }
@@ -1439,19 +1450,25 @@ pub fn prefilter_inbound_packet(mac_receiver: &MACReceiver, pkt: &[u8]) -> Inbou
         }
         Ok(Message::HandshakeInitiation(init)) => {
             if mac_receiver.verify_macs(init.as_bytes()) {
-                InboundFrameKind::ControlAllowed
+                InboundFrameKind::HandshakeInitiation
             } else {
                 InboundFrameKind::Drop
             }
         }
         Ok(Message::HandshakeResponse(resp)) => {
             if mac_receiver.verify_macs(resp.as_bytes()) {
-                InboundFrameKind::ControlAllowed
+                InboundFrameKind::HandshakeResponse(resp.receiver_id.into())
             } else {
                 InboundFrameKind::Drop
             }
         }
-        Ok(Message::CookieReply(_)) => InboundFrameKind::ControlAllowed,
+        Ok(Message::CookieReply(cookie)) => {
+            if cookie._reserved == [0, 0, 0] {
+                InboundFrameKind::CookieReply(cookie.receiver_id.into())
+            } else {
+                InboundFrameKind::Drop
+            }
+        }
         Err(()) => InboundFrameKind::Drop,
     }
 }
@@ -1513,6 +1530,7 @@ struct EndpointState {
     /// `(my_pub, ephemeral_pub, static_pub_sealed, timestamp_sealed)` — excluding malleable
     /// `sender_id` so exact replays with mutated `sender_id` are dropped pre-DH (`[H-06]`).
     recent_init_digests: Box<[[u8; 16]; 512]>,
+    recent_init_set: std::collections::HashSet<[u8; 16]>,
     recent_init_digest_pos: usize,
     recent_init_digest_len: usize,
     ids: IdMap,
@@ -1605,13 +1623,18 @@ impl EndpointState {
         out
     }
 
+    #[inline]
     fn seen_init_digest(&self, digest: &[u8; 16]) -> bool {
-        self.recent_init_digests[..self.recent_init_digest_len].contains(digest)
+        self.recent_init_set.contains(digest)
     }
 
     fn record_init_digest(&mut self, digest: [u8; 16]) {
-        if self.seen_init_digest(&digest) {
+        if !self.recent_init_set.insert(digest) {
             return;
+        }
+        if self.recent_init_digest_len == self.recent_init_digests.len() {
+            let evicted = self.recent_init_digests[self.recent_init_digest_pos];
+            self.recent_init_set.remove(&evicted);
         }
         self.recent_init_digests[self.recent_init_digest_pos] = digest;
         self.recent_init_digest_pos =
@@ -1621,6 +1644,7 @@ impl EndpointState {
     }
 
     fn clear_init_digests(&mut self) {
+        self.recent_init_set.clear();
         self.recent_init_digest_pos = 0;
         self.recent_init_digest_len = 0;
     }
@@ -1652,6 +1676,7 @@ impl Endpoint {
                 cross_peer_resp_mt: 32_000,
                 cross_peer_resp_refill: None,
                 recent_init_digests: Box::new([[0u8; 16]; 512]),
+                recent_init_set: std::collections::HashSet::with_capacity(512),
                 recent_init_digest_pos: 0,
                 recent_init_digest_len: 0,
                 ids: Default::default(),
@@ -1694,7 +1719,7 @@ impl Endpoint {
         let Some(peer) = self.peers.get_mut(&peer_id) else {
             tracing::warn!(?peer_id, "no peer stored for id");
             crate::session::zeroize_and_recycle_vec(packets);
-            return PreparedSendSingle::Immediate(Vec::new());
+            return PreparedSendSingle::Dropped;
         };
         if let SessionState::Active { send, .. } = &peer.session
             && !send.expired(now)
@@ -1718,24 +1743,25 @@ impl Endpoint {
 
     /// Phase 3 of lock-split single-peer TX: enforce revocation & live-ownership fence, update
     /// keepalive / `new_handshake` timers, and append a rotation handshake initiation if stale.
+    /// Returns `true` iff `session` was still live and accepted.
     pub fn commit_send_single(
         &mut self,
         peer_id: PeerId,
         session: &Arc<TransmitSession>,
         packets: &mut Vec<PacketMut>,
         now: Instant,
-    ) {
+    ) -> bool {
         if session.is_revoked() {
             crate::session::zeroize_and_recycle_tail(packets, 0);
-            return;
+            return false;
         }
         let Some(peer) = self.peers.get_mut(&peer_id) else {
             crate::session::zeroize_and_recycle_tail(packets, 0);
-            return;
+            return false;
         };
         if !peer.session.has_live_send_arc(session, now) {
             crate::session::zeroize_and_recycle_tail(packets, 0);
-            return;
+            return false;
         }
         if !packets.is_empty() {
             peer.cancel_keepalive();
@@ -1749,18 +1775,27 @@ impl Endpoint {
             };
             peer.start_handshake(&mut self.state, &mut out, false);
         }
+        true
     }
 
     /// Phase 1 of lock-split multi-peer TX: reserve nonces across all active peers into caller-owned
-    /// `jobs` (`Some((total_pkts, total_work))`), or complete inline (`None`) for `<= 1` / duplicate peers.
+    /// `jobs` (`Some((total_pkts, total_work))`), or complete inline (`None`) for `<= 1` / duplicate peers,
+    /// recording peers whose packets were accepted/queued inline into `accepted_peers`.
     pub fn prepare_send_batch(
         &mut self,
         now: Instant,
         batches: &mut [(PeerId, Vec<PacketMut>)],
         jobs: &mut Vec<PreparedBatchJob>,
+        accepted_peers: &mut Vec<PeerId>,
     ) -> Option<(usize, usize)> {
         jobs.clear();
+        accepted_peers.clear();
         if batches.len() <= 1 {
+            for (pid, _) in batches.iter() {
+                if self.peers.contains_key(pid) {
+                    accepted_peers.push(*pid);
+                }
+            }
             self.send_batch_at(now, batches);
             return None;
         }
@@ -1769,6 +1804,11 @@ impl Endpoint {
             .enumerate()
             .any(|(i, (pid, _))| batches[..i].iter().any(|(prev, _)| prev == pid));
         if has_dup_peers {
+            for (pid, _) in batches.iter() {
+                if self.peers.contains_key(pid) && !accepted_peers.contains(pid) {
+                    accepted_peers.push(*pid);
+                }
+            }
             self.send_batch_at(now, batches);
             return None;
         }
@@ -1783,6 +1823,7 @@ impl Endpoint {
             };
             match &mut peer.session {
                 SessionState::None(queue) => {
+                    accepted_peers.push(*peer_id);
                     queue.append_drain(pkts);
                     if !peer.handshake.is_active() && peer.session.needs_rotation_at(now) {
                         let mut out = PeerVecOut {
@@ -1794,6 +1835,7 @@ impl Endpoint {
                 }
                 SessionState::Active { send, .. } => {
                     if send.expired(now) || send.is_revoked() {
+                        accepted_peers.push(*peer_id);
                         peer.session.deactivate(&mut self.state);
                         let mut queue = Queue::default();
                         queue.append_drain(pkts);
@@ -1809,11 +1851,7 @@ impl Endpoint {
                     }
                     let (start_nonce, count) = send.reserve_nonces(pkts.len());
                     if count < pkts.len() {
-                        for p in &mut pkts[count..] {
-                            p.as_mut().zeroize();
-                            p.truncate(0);
-                        }
-                        pkts.truncate(count);
+                        crate::session::zeroize_and_recycle_tail(pkts, count);
                     }
                     total_pkts = total_pkts.saturating_add(count);
                     total_work = total_work.saturating_add(batch_effective_work(&pkts[..count]));
@@ -1937,6 +1975,7 @@ impl Endpoint {
         now: Instant,
         batches: &mut [(PeerId, Vec<PacketMut>)],
         jobs: &mut Vec<PreparedBatchJob>,
+        accepted_peers: &mut Vec<PeerId>,
         parallel_ran: bool,
         any_err: bool,
     ) {
@@ -1962,6 +2001,7 @@ impl Endpoint {
                 crate::session::zeroize_and_recycle_tail(pkts, 0);
                 continue;
             }
+            accepted_peers.push(job.peer_id);
             if !pkts.is_empty() {
                 peer.cancel_keepalive();
                 peer.arm_persistent_keepalive(&mut self.state.scheduler);
@@ -2079,6 +2119,8 @@ impl Endpoint {
         let surviving = packets.len().min(kinds.len());
         let mut control_pkts: Vec<PacketMut> = Vec::new();
         let mut cookie_replies = 0usize;
+        let mut handshake_resps = 0usize;
+        let mut handshake_inits = 0usize;
         let mut data_pkts: Vec<PacketMut> = Vec::new();
         let mut stack_sids = [0u32; INLINE_DATA_SIDS];
         let mut heap_sids: Vec<u32> = if surviving > INLINE_DATA_SIDS {
@@ -2090,19 +2132,73 @@ impl Endpoint {
 
         for (pkt, &kind) in packets.drain(..surviving).zip(kinds[..surviving].iter()) {
             match kind {
-                InboundFrameKind::ControlAllowed => {
-                    let is_cookie = pkt.len() == 64 && pkt.as_ref().starts_with(&[3, 0, 0, 0]);
-                    if is_cookie {
-                        if cookie_replies >= MAX_COOKIE_REPLIES_PER_BATCH {
-                            ts_packet::pool::recycle_packet(pkt);
-                            continue;
-                        }
-                        cookie_replies += 1;
+                InboundFrameKind::CookieReply(raw_sid) => {
+                    let sid = SessionId::from(raw_sid);
+                    let valid_cookie_target = cookie_replies < MAX_COOKIE_REPLIES_PER_BATCH
+                        && self
+                            .state
+                            .ids
+                            .get_by_session_id(&sid)
+                            .is_some_and(|&target_peer_id| {
+                                !from.is_some_and(|origin_id| origin_id != target_peer_id)
+                                    && self.peers.get(&target_peer_id).is_some_and(|p| {
+                                        p.handshake.mac1_for_cookie_reply(sid).is_some()
+                                    })
+                            });
+                    if !valid_cookie_target {
+                        ts_packet::pool::recycle_packet(pkt);
+                        continue;
                     }
+                    cookie_replies += 1;
                     if control_pkts.is_empty() {
                         control_pkts = ts_packet::pool::acquire_packet_vec(4);
                     }
                     control_pkts.push(pkt);
+                }
+                InboundFrameKind::HandshakeResponse(raw_sid) => {
+                    let sid = SessionId::from(raw_sid);
+                    let valid_resp_target = handshake_resps < MAX_HANDSHAKE_RESPONSES_PER_BATCH
+                        && self
+                            .state
+                            .ids
+                            .get_by_session_id(&sid)
+                            .is_some_and(|&target_peer_id| {
+                                !(authenticated_origin
+                                    && from.is_some_and(|origin_id| origin_id != target_peer_id))
+                                    && self.peers.get(&target_peer_id).is_some_and(|p| {
+                                        p.handshake.matches_initiated_id(sid)
+                                    })
+                            });
+                    if !valid_resp_target {
+                        ts_packet::pool::recycle_packet(pkt);
+                        continue;
+                    }
+                    handshake_resps += 1;
+                    if control_pkts.is_empty() {
+                        control_pkts = ts_packet::pool::acquire_packet_vec(4);
+                    }
+                    control_pkts.push(pkt);
+                }
+                InboundFrameKind::HandshakeInitiation => {
+                    if handshake_inits >= MAX_HANDSHAKE_INITS_PER_BATCH {
+                        ts_packet::pool::recycle_packet(pkt);
+                        continue;
+                    }
+                    if let Ok(Message::HandshakeInitiation(init)) = Message::try_from(pkt.as_ref())
+                    {
+                        let digest = self.state.init_replay_digest(init);
+                        if self.state.seen_init_digest(&digest) {
+                            ts_packet::pool::recycle_packet(pkt);
+                            continue;
+                        }
+                        handshake_inits += 1;
+                        if control_pkts.is_empty() {
+                            control_pkts = ts_packet::pool::acquire_packet_vec(4);
+                        }
+                        control_pkts.push(pkt);
+                    } else {
+                        ts_packet::pool::recycle_packet(pkt);
+                    }
                 }
                 InboundFrameKind::TransportData(raw_sid) => {
                     if data_pkts.is_empty() {
@@ -2434,7 +2530,7 @@ impl Endpoint {
                     peer.send_at(&mut self.state, now, pkts, &mut ret);
                 } else {
                     tracing::warn!(?peer_id, "no peer stored for id");
-                    ts_packet::pool::recycle_packet_vec(pkts);
+                    crate::session::zeroize_and_recycle_vec(pkts);
                 }
             }
             return ret;
@@ -2474,7 +2570,7 @@ impl Endpoint {
                 peer.send_at(&mut self.state, now, input, &mut out);
             } else {
                 tracing::warn!(?peer_id, "no peer stored for id");
-                ts_packet::pool::recycle_batch(pkts.drain(..));
+                crate::session::zeroize_and_recycle_tail(pkts, 0);
             }
             return;
         }
@@ -2496,7 +2592,7 @@ impl Endpoint {
                     peer.send_at(&mut self.state, now, input, &mut out);
                 } else {
                     tracing::warn!(?peer_id, "no peer stored for id");
-                    ts_packet::pool::recycle_batch(pkts.drain(..));
+                    crate::session::zeroize_and_recycle_tail(pkts, 0);
                 }
             }
             return;
@@ -2549,11 +2645,7 @@ impl Endpoint {
                     }
                     let (start_nonce, count) = send.reserve_nonces(pkts.len());
                     if count < pkts.len() {
-                        for p in &mut pkts[count..] {
-                            p.as_mut().zeroize();
-                            p.truncate(0);
-                        }
-                        pkts.truncate(count);
+                        crate::session::zeroize_and_recycle_tail(pkts, count);
                     }
                     total_pkts = total_pkts.saturating_add(count);
                     total_work = total_work.saturating_add(batch_effective_work(&pkts[..count]));
@@ -2697,7 +2789,7 @@ impl Endpoint {
     pub fn send_single(&mut self, peer_id: PeerId, packets: Vec<PacketMut>) -> Vec<PacketMut> {
         let Some(peer) = self.peers.get_mut(&peer_id) else {
             tracing::warn!(?peer_id, "no peer stored for id");
-            ts_packet::pool::recycle_packet_vec(packets);
+            crate::session::zeroize_and_recycle_vec(packets);
             return Vec::new();
         };
 

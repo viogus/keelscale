@@ -18,6 +18,7 @@ use std::{
 };
 
 use bytes::BytesMut;
+use zeroize::Zeroize;
 
 use crate::PacketMut;
 
@@ -601,6 +602,38 @@ pub fn acquire_packet_vec(capacity: usize) -> Vec<PacketMut> {
         return vec;
     }
     Vec::with_capacity(capacity)
+}
+
+/// Zeroize a single [`PacketMut`]'s active slice and return it to the recycle pool.
+///
+/// Use whenever `pkt` may contain unencrypted outbound or decrypted inbound plaintext.
+#[inline]
+pub fn zeroize_and_recycle_packet(mut pkt: PacketMut) {
+    pkt.as_mut().zeroize();
+    pkt.truncate(0);
+    recycle_packet(pkt);
+}
+
+/// Zeroize and recycle trailing packets `packets[from..]` in place.
+#[inline]
+pub fn zeroize_and_recycle_tail(packets: &mut Vec<PacketMut>, from: usize) {
+    if from < packets.len() {
+        for pkt in &mut packets[from..] {
+            pkt.as_mut().zeroize();
+            pkt.truncate(0);
+        }
+        recycle_batch(packets.drain(from..));
+    }
+}
+
+/// Zeroize every packet in `vec` before recycling both the packets and their `Vec` container.
+#[inline]
+pub fn zeroize_and_recycle_packet_vec(mut vec: Vec<PacketMut>) {
+    for pkt in &mut vec {
+        pkt.as_mut().zeroize();
+        pkt.truncate(0);
+    }
+    recycle_packet_vec(vec);
 }
 
 /// Return a `Vec<PacketMut>` to the batch-container pool. Any packets still inside it are

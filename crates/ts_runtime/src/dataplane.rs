@@ -270,6 +270,10 @@ impl DirectDatapathBridge {
 pub struct OverlayToDataplane {
     tx: mpsc::Sender<Vec<PacketMut>>,
     activity: DatapathActivity,
+    #[cfg_attr(
+        not(any(all(feature = "tun", any(target_os = "linux", target_os = "macos")), test)),
+        allow(dead_code)
+    )]
     id: Option<OverlayTransportId>,
     direct_bridge: Option<Arc<DirectDatapathBridge>>,
 }

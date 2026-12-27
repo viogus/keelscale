@@ -169,20 +169,56 @@ async fn handoff_received_inline(
         return handoff_received(to_dataplane, peer_id, packets, limit).await;
     };
 
-    let mut remaining = packets;
-    loop {
-        let more = if remaining.len() > limit {
-            Some(remaining.split_off(limit))
-        } else {
-            None
-        };
-        let chunk = remaining;
+    let chunk_cap = limit.clamp(1, 128);
+    enum ChunkSource {
+        Single(Option<Vec<ts_packet::PacketMut>>),
+        Multi(std::vec::IntoIter<ts_packet::PacketMut>),
+    }
+    impl ChunkSource {
+        #[inline]
+        fn next_chunk(&mut self, cap: usize) -> Option<Vec<ts_packet::PacketMut>> {
+            match self {
+                Self::Single(slot) => slot.take(),
+                Self::Multi(iter) => {
+                    let rem = iter.len();
+                    if rem == 0 {
+                        return None;
+                    }
+                    let take = rem.min(cap);
+                    let mut v = ts_packet::pool::acquire_packet_vec(take);
+                    v.extend(iter.by_ref().take(take));
+                    Some(v)
+                }
+            }
+        }
 
+        #[inline]
+        fn has_more(&self) -> bool {
+            match self {
+                Self::Single(slot) => slot.is_some(),
+                Self::Multi(iter) => iter.len() > 0,
+            }
+        }
+
+        fn recycle_remaining(self) {
+            match self {
+                Self::Single(Some(v)) => ts_packet::pool::recycle_packet_vec(v),
+                Self::Single(None) => {}
+                Self::Multi(iter) => ts_packet::pool::recycle_batch(iter),
+            }
+        }
+    }
+
+    let mut source = if packets.len() <= chunk_cap {
+        ChunkSource::Single(Some(packets))
+    } else {
+        ChunkSource::Multi(packets.into_iter())
+    };
+
+    while let Some(chunk) = source.next_chunk(chunk_cap) {
         if dp.is_halted() {
             ts_packet::pool::recycle_packet_vec(chunk);
-            if let Some(tail) = more {
-                ts_packet::pool::recycle_packet_vec(tail);
-            }
+            source.recycle_remaining();
             return false;
         }
 
@@ -210,19 +246,15 @@ async fn handoff_received_inline(
             .process_inbound_inline(&mut inline_rx.snap_cache, peer_id, false, chunk, direct_ov_id)
             .await
         else {
-            if let Some(tail) = more {
-                ts_packet::pool::recycle_packet_vec(tail);
-            }
+            source.recycle_remaining();
             return false;
         };
 
         #[cfg(feature = "tun")]
         if let Some(mut tun_pkts) = direct_tun_pkts {
             if dp.is_halted() {
-                ts_packet::pool::recycle_packet_vec(tun_pkts);
-                if let Some(tail) = more {
-                    ts_packet::pool::recycle_packet_vec(tail);
-                }
+                ts_packet::pool::zeroize_and_recycle_packet_vec(tun_pkts);
+                source.recycle_remaining();
                 return false;
             }
             if !tun_pkts.is_empty()
@@ -230,10 +262,8 @@ async fn handoff_received_inline(
                 && let Some(tun_dev) = ov.tun.upgrade()
             {
                 if *shutdown.borrow() {
-                    ts_packet::pool::recycle_packet_vec(tun_pkts);
-                    if let Some(tail) = more {
-                        ts_packet::pool::recycle_packet_vec(tail);
-                    }
+                    ts_packet::pool::zeroize_and_recycle_packet_vec(tun_pkts);
+                    source.recycle_remaining();
                     return false;
                 }
                 use ts_transport::OverlayTransport as _;
@@ -242,16 +272,14 @@ async fn handoff_received_inline(
                     res = tun_dev.send(tun_pkts.drain(..)) => Some(res),
                     _ = shutdown.changed() => None,
                 };
-                ts_packet::pool::recycle_packet_vec(tun_pkts);
+                ts_packet::pool::zeroize_and_recycle_packet_vec(tun_pkts);
                 match send_res {
                     Some(Ok(())) => {}
                     Some(Err(e)) => {
                         tracing::warn!(error = %e, "tun inline send error");
                     }
                     None => {
-                        if let Some(tail) = more {
-                            ts_packet::pool::recycle_packet_vec(tail);
-                        }
+                        source.recycle_remaining();
                         return false;
                     }
                 }
@@ -263,22 +291,19 @@ async fn handoff_received_inline(
                     notify.notify_one();
                 }
             } else {
-                ts_packet::pool::recycle_packet_vec(tun_pkts);
+                ts_packet::pool::zeroize_and_recycle_packet_vec(tun_pkts);
             }
         }
         #[cfg(not(feature = "tun"))]
         if let Some(tun_pkts) = direct_tun_pkts {
-            ts_packet::pool::recycle_packet_vec(tun_pkts);
+            ts_packet::pool::zeroize_and_recycle_packet_vec(tun_pkts);
         }
 
-        match more {
-            Some(tail) => {
-                remaining = tail;
-                tokio::task::yield_now().await;
-            }
-            None => return true,
+        if source.has_more() {
+            tokio::task::yield_now().await;
         }
     }
+    true
 }
 
 /// Bridge packets received directly from [`MagicSock`] into the dataplane (zero-hop inline to TUN
@@ -291,7 +316,9 @@ pub(super) async fn run_direct_rx(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let batching = receive_batching_enabled();
-    let handoff_limit = if cfg!(target_os = "linux") && batching {
+    let handoff_limit = if (cfg!(target_os = "linux") && batching)
+        || to_dataplane.direct_bridge().is_some()
+    {
         128
     } else {
         usize::MAX

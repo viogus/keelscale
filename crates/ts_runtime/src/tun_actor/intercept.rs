@@ -632,7 +632,7 @@ async fn flush_outbound_batch(
         return up.send(batch).is_ok();
     };
     if up.is_closed() {
-        ts_packet::pool::recycle_packet_vec(batch);
+        ts_packet::pool::zeroize_and_recycle_packet_vec(batch);
         return false;
     }
     let mut dp = inline_tx.dp_weak.as_ref().and_then(std::sync::Weak::upgrade);

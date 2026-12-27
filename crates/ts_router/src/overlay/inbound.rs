@@ -116,13 +116,11 @@ impl Router {
                 Some(_) => {
                     let mut out: Result = HashMap::new();
                     let mut tail = packets.split_off(idx);
-                    if write < packets.len() {
-                        ts_packet::pool::recycle_batch(packets.drain(write..));
-                    }
+                    ts_packet::pool::zeroize_and_recycle_tail(&mut packets, write);
                     let mut active = match single_target {
                         Some(id) => Some((id, packets)),
                         None => {
-                            recycle_packet_vec(packets);
+                            ts_packet::pool::zeroize_and_recycle_packet_vec(packets);
                             None
                         }
                     };
@@ -141,13 +139,11 @@ impl Router {
             }
         }
 
-        if write < packets.len() {
-            ts_packet::pool::recycle_batch(packets.drain(write..));
-        }
+        ts_packet::pool::zeroize_and_recycle_tail(&mut packets, write);
         match single_target {
             Some(id) if !packets.is_empty() => FastResult::Single(id, packets),
             _ => {
-                recycle_packet_vec(packets);
+                ts_packet::pool::zeroize_and_recycle_packet_vec(packets);
                 FastResult::Empty
             }
         }
@@ -192,7 +188,7 @@ impl Router {
     ) {
         for packet in iter {
             let Some(addr) = packet.get_dst_addr() else {
-                ts_packet::pool::recycle_packet(packet);
+                ts_packet::pool::zeroize_and_recycle_packet(packet);
                 continue;
             };
             let target = if *cached_addr == Some(addr) {
@@ -204,7 +200,7 @@ impl Router {
                 resolved
             };
             let Some(key) = target else {
-                ts_packet::pool::recycle_packet(packet);
+                ts_packet::pool::zeroize_and_recycle_packet(packet);
                 continue;
             };
             match active {

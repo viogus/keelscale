@@ -66,6 +66,7 @@ fn bare_endpoint_state() -> EndpointState {
         cross_peer_resp_mt: 32_000,
         cross_peer_resp_refill: None,
         recent_init_digests: Box::new([[0u8; 16]; 512]),
+        recent_init_set: std::collections::HashSet::new(),
         recent_init_digest_pos: 0,
         recent_init_digest_len: 0,
         my_key,
@@ -4851,7 +4852,8 @@ fn concurrent_tx_seal_and_rx_decrypt_preserve_nonces_and_replay_window() {
                         assert_eq!(packets.len(), 8);
                         sealed_batches.push(packets);
                     }
-                    crate::PreparedSendSingle::Immediate(_) => {
+                    crate::PreparedSendSingle::Immediate(_)
+                    | crate::PreparedSendSingle::Dropped => {
                         panic!("active session must enter two-phase Ready fast path");
                     }
                 }
