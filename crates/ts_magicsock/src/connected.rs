@@ -67,8 +67,9 @@ pub(crate) const MAX_SEND_FAILURES: u32 = 5;
 /// its address goes back to the shared socket. Longer than WireGuard's 10 s keepalive.
 pub(crate) const SILENT_REVERT: Duration = Duration::from_secs(30);
 
-/// Largest datagram a receive pump reads.
-const PUMP_BUF: usize = 65_535;
+/// Largest datagram buffer a connected-socket receive pump reads (`BUFFER_LEN + 1` so `> BUFFER_LEN`
+/// payloads are detected and dropped without allocating 64 KiB per connected socket).
+const PUMP_BUF: usize = crate::receive_batch::BUFFER_LEN + 1;
 
 /// A datagram received on a connected socket, handed to the shared demux.
 pub(crate) type Received = crate::receive_batch::Received<crate::receive_batch::Datagram>;
@@ -564,7 +565,12 @@ fn spawn_pump(
 ) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
         let batching = crate::receive_batch::enabled();
-        let mut receiver = batching.then(crate::receive_batch::Receiver::new);
+        let mut receiver = batching.then(|| {
+            crate::receive_batch::Receiver::with_gro_and_max_datagram(
+                false,
+                crate::receive_batch::BUFFER_LEN,
+            )
+        });
         let mut buf = if batching {
             Vec::new()
         } else {
@@ -579,28 +585,55 @@ fn spawn_pump(
         loop {
             let received = if let Some(receiver) = receiver.as_mut() {
                 receiver.recv(&sock, Some(remote)).await.map(|mut batch| {
-                    for d in &mut batch {
-                        if d.local_ip.is_none() && !d.cmsg_truncated {
-                            d.local_ip = fallback_lip;
+                    if batch.iter().any(|d| d.cmsg_truncated) {
+                        let mut kept = Vec::with_capacity(batch.len());
+                        for mut d in batch {
+                            if d.cmsg_truncated {
+                                ts_packet::pool::recycle_packet(d.data);
+                                continue;
+                            }
+                            if d.local_ip.is_none() {
+                                d.local_ip = fallback_lip;
+                            }
+                            kept.push(d);
                         }
+                        crate::receive_batch::Received::Batch(kept)
+                    } else {
+                        for d in &mut batch {
+                            if d.local_ip.is_none() {
+                                d.local_ip = fallback_lip;
+                            }
+                        }
+                        crate::receive_batch::Received::Batch(batch)
                     }
-                    crate::receive_batch::Received::Batch(batch)
                 })
             } else {
-                crate::pktinfo::recv_connected(&sock, &mut buf)
-                    .await
-                    .map(|(n, local_ip)| {
-                        crate::receive_batch::Received::One(crate::receive_batch::Datagram::new(
-                            ts_packet::PacketMut::from(
-                                &buf[..n.min(crate::receive_batch::BUFFER_LEN)],
-                            ),
-                            remote,
-                            local_ip,
+                match crate::pktinfo::recv_connected_cmsg_flags(&sock, &mut buf).await {
+                    Ok((n, info, cmsg_truncated, payload_truncated)) => {
+                        if cmsg_truncated
+                            || payload_truncated
+                            || n > crate::receive_batch::BUFFER_LEN
+                        {
+                            continue;
+                        }
+                        let local_ip = info.local_ip.or(fallback_lip);
+                        let pkt = if n <= crate::receive_batch::INPLACE_COPY_THRESHOLD {
+                            ts_packet::PacketMut::from(&buf[..n])
+                        } else {
+                            ts_packet::pool::acquire_from_slice(&buf[..n])
+                        };
+                        Ok(crate::receive_batch::Received::One(
+                            crate::receive_batch::Datagram::new(pkt, remote, local_ip),
                         ))
-                    })
+                    }
+                    Err(e) => Err(e),
+                }
             };
             match received {
                 Ok(batch) => {
+                    if batch.is_empty() {
+                        continue;
+                    }
                     heard.store(true, Ordering::Relaxed);
                     if to_demux.send(batch).await.is_err() {
                         return;

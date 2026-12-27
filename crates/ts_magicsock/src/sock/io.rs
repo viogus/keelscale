@@ -405,6 +405,10 @@ impl MagicSock {
                         break;
                     };
                     processed += 1;
+                    if dgram.cmsg_truncated {
+                        ts_packet::pool::recycle_packet(dgram.data);
+                        continue;
+                    }
                     dgram.data.truncate(RECV_BUF);
                     let bytes = dgram.data.as_ref();
                     if crate::stun::looks_like_stun_success(bytes) {
@@ -740,21 +744,28 @@ impl MagicSock {
             let need = if state.udp_gro {
                 crate::receive_batch::GRO_BUFFER_LEN
             } else {
-                RECV_BUF
+                RECV_BUF + 1
             };
             if state.ordinary_buffer.len() < need {
                 state.ordinary_buffer.resize(need, 0);
             }
-            let buf = &mut state.ordinary_buffer;
+            let buf = &mut state.ordinary_buffer[..need];
             let (batch, shared) = tokio::select! {
-                r = crate::pktinfo::recv_from_info(&sock, buf) => {
-                    let (n, from, info) = r?;
+                r = crate::pktinfo::recv_from_info_flags(&sock, buf) => {
+                    let (n, from, info, cmsg_truncated, payload_truncated) = r?;
+                    if cmsg_truncated
+                        || payload_truncated
+                        || (info.gro_stride.is_none() && n > RECV_BUF)
+                    {
+                        return Ok(());
+                    }
                     let rx = if info.gro_stride.is_some() {
                         let mut dgrams = Vec::with_capacity(1);
                         let mut scratch = Vec::new();
-                        crate::receive_batch::push_received_slice(
+                        crate::receive_batch::push_received_slice_bounded(
                             &buf[..n],
                             info.gro_stride,
+                            RECV_BUF,
                             from,
                             info.local_ip,
                             &mut scratch,
@@ -795,7 +806,9 @@ impl MagicSock {
         }
         let now = Instant::now();
         for dgram in datagrams {
-            c.note_shared_recv(dgram.from, now);
+            if !dgram.cmsg_truncated {
+                c.note_shared_recv(dgram.from, now);
+            }
         }
     }
 
@@ -814,10 +827,16 @@ impl MagicSock {
         }
         let now = Instant::now();
         match batch {
-            crate::receive_batch::Received::One(dgram) => c.note_shared_recv(dgram.from, now),
+            crate::receive_batch::Received::One(dgram) => {
+                if !dgram.cmsg_truncated {
+                    c.note_shared_recv(dgram.from, now);
+                }
+            }
             crate::receive_batch::Received::Batch(datagrams) => {
                 for dgram in datagrams {
-                    c.note_shared_recv(dgram.from, now);
+                    if !dgram.cmsg_truncated {
+                        c.note_shared_recv(dgram.from, now);
+                    }
                 }
             }
         }
@@ -865,12 +884,16 @@ impl MagicSock {
             data: mut buf,
             from,
             local_ip,
-            cmsg_truncated: _,
+            cmsg_truncated,
         }: crate::receive_batch::Datagram,
         last_peer: &mut Option<(SocketAddr, DiscoPublicKey)>,
         deferred_activity: Option<&mut Option<(DiscoPublicKey, SocketAddr, Option<IpAddr>)>>,
         last_activity: Option<&mut LastActivityRing>,
     ) -> Result<Option<ReceivedData>, Error> {
+        if cmsg_truncated {
+            ts_packet::pool::recycle_packet(buf);
+            return Ok(None);
+        }
         buf.truncate(RECV_BUF);
         let datagram = &mut buf[..];
         // Active-STUN demux: a Binding Success Response to a request we sent on this same
@@ -881,6 +904,7 @@ impl MagicSock {
             && self.handle_stun_response(from, datagram)
         {
             *last_peer = None;
+            ts_packet::pool::recycle_packet(buf);
             return Ok(None);
         }
 
@@ -908,11 +932,13 @@ impl MagicSock {
                     }
                     self.handle_relay_disco(&mut datagram[offset..], from, vni, control)
                         .await;
+                    ts_packet::pool::recycle_packet(buf);
                     return Ok(None);
                 }
                 GeneveKind::WireGuard => {
                     if self.only_tcp_443() {
                         *last_peer = None;
+                        ts_packet::pool::recycle_packet(buf);
                         return Ok(None);
                     }
                     // Attribute by (relay address, VNI): a relay endpoint is only ever
@@ -925,6 +951,7 @@ impl MagicSock {
                             vni,
                             "dropping relayed data from an unknown relay endpoint"
                         );
+                        ts_packet::pool::recycle_packet(buf);
                         return Ok(None);
                     };
                     let m = crate::metrics::metrics();
@@ -948,6 +975,7 @@ impl MagicSock {
         // this host neither confirms nor answers on a direct P2P UDP leg.
         if !self.path_policy().allows_direct() || self.only_tcp_443() {
             *last_peer = None;
+            ts_packet::pool::recycle_packet(buf);
             return Ok(None);
         }
 
@@ -971,6 +999,7 @@ impl MagicSock {
 
             let Some(from_disco) = from_disco else {
                 tracing::trace!(%from, "dropping data from unknown source address");
+                ts_packet::pool::recycle_packet(buf);
                 return Ok(None);
             };
 
@@ -1049,7 +1078,9 @@ impl MagicSock {
                 self.record_pending_udp_rx_with_local_ip(&prev_peer, prev_from, prev_ip);
             }
         }
-        if let Some((msg, rx_nonce)) = self.open_udp_disco_prechecked_with_nonce(datagram, from) {
+        let opened = self.open_udp_disco_prechecked_with_nonce(datagram, from);
+        ts_packet::pool::recycle_packet(buf);
+        if let Some((msg, rx_nonce)) = opened {
             self.handle_disco_with_nonce(msg, from, local_ip, Some(rx_nonce))
                 .await?;
         }
@@ -1191,7 +1222,7 @@ impl MagicSock {
                 if self.record_derp_disco_nonce(sender, rx_nonce) {
                     return RelayedDisco::Consumed;
                 }
-                self.start_relay_handshake(path_owner, sender, endpoint)
+                self.start_relay_handshake(path_owner, sender, endpoint, false)
                     .await;
                 RelayedDisco::Consumed
             }

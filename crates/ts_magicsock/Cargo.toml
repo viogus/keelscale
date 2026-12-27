@@ -15,6 +15,12 @@ rust-version.workspace = true
 
 [lib]
 name = "ts_magicsock"
+
+[features]
+# Test-only loopback PeerRelay waiver for sibling-crate unit tests (`ts_runtime` dev-dependencies);
+# never enabled in production builds.
+test-harness = []
+
 [dependencies]
 # Our crates.
 ts_capability.workspace = true

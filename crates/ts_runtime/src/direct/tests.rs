@@ -1939,3 +1939,345 @@ async fn post_8878c1c_reconcile_transfer_keeps_new_live_peer_state() {
         "same-delta new live peer's path must survive the transferred-key prune"
     );
 }
+
+#[tokio::test]
+async fn discover_on_traffic_wakes_dormant_relay_slot_and_notifies_allocator_when_needed() {
+    let a_disco = DiscoPrivateKey::random();
+    let b_disco = DiscoPrivateKey::random();
+    let srv_disco = DiscoPrivateKey::random();
+    let a_pub = a_disco.public_key();
+    let b_pub = b_disco.public_key();
+    let srv_pub = srv_disco.public_key();
+    let a_node = NodePrivateKey::random().public_key();
+    let b_node = NodePrivateKey::random().public_key();
+    let srv_node = NodePrivateKey::random().public_key();
+
+    let relay_srv = ts_magicsock::UdpRelayServer::bind(
+        0,
+        false,
+        srv_disco.clone(),
+        vec![],
+        Arc::new(Vec::new),
+    )
+    .await
+    .unwrap();
+    relay_srv.allow_loopback_for_test();
+    relay_srv.set_static_endpoints(vec![SocketAddr::from((
+        Ipv4Addr::LOCALHOST,
+        relay_srv.port(),
+    ))]);
+
+    let sock_a = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), a_disco.clone(), a_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true))
+            .with_peer_cap_version(Arc::new(|_| Some(ts_capability::CapabilityVersion::CURRENT)))
+            .with_relay_server_verifier(Arc::new(move |k| *k == srv_pub)),
+    );
+    let sock_b = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), b_disco.clone(), b_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true))
+            .with_peer_cap_version(Arc::new(|_| Some(ts_capability::CapabilityVersion::CURRENT)))
+            .with_relay_server_verifier(Arc::new(move |k| *k == srv_pub)),
+    );
+    sock_a.allow_loopback_relay();
+    sock_b.allow_loopback_relay();
+
+    let pump_a = {
+        let s = sock_a.clone();
+        tokio::spawn(async move { while s.recv_data().await.is_ok() {} })
+    };
+    let pump_b = {
+        let s = sock_b.clone();
+        tokio::spawn(async move { while s.recv_data().await.is_ok() {} })
+    };
+
+    // Allocate and bind a real PeerRelay VNI between `sock_a` and `sock_b` on `relay_srv`.
+    let endpoint = relay_srv.allocate_endpoint([a_pub, b_pub]).unwrap();
+    let mut via_for_a = ts_magicsock::seal_call_me_maybe_via(&b_disco, &a_pub, &endpoint).unwrap();
+    let mut via_for_b = ts_magicsock::seal_call_me_maybe_via(&a_disco, &b_pub, &endpoint).unwrap();
+    sock_a
+        .handle_relayed_disco(
+            &mut via_for_a,
+            ts_magicsock::DerpSource {
+                node_key: b_node,
+                region_id: 1,
+            },
+        )
+        .await;
+    sock_b
+        .handle_relayed_disco(
+            &mut via_for_b,
+            ts_magicsock::DerpSource {
+                node_key: a_node,
+                region_id: 1,
+            },
+        )
+        .await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while sock_a.relay_path(&b_pub).is_none() || sock_b.relay_path(&a_pub).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("initial loopback PeerRelay VNI must confirm");
+    assert!(matches!(
+        sock_a.select_udp_leg(&b_pub, discovery_now()),
+        Some(ts_magicsock::SelectedUdpLeg::PeerRelay { .. })
+    ));
+
+    let mut b_peer = node_with_keys(b_pub, b_node, "peer-b");
+    b_peer.cap = ts_capability::CapabilityVersion::CURRENT;
+    b_peer.derp_region = Some(ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap()));
+    let mut srv_peer = node_with_keys(srv_pub, srv_node, "relay-srv");
+    srv_peer.id = 2;
+    srv_peer.cap = ts_capability::CapabilityVersion::CURRENT;
+    let mut db = PeerDb::default();
+    let peer_id_b = db.upsert(&b_peer);
+    let _ = db.upsert(&srv_peer);
+    let peer_db = Arc::new(RwLock::new(Some(Arc::new(db))));
+
+    // Pause clock and idle for 90s (> 45s SESSION_ACTIVE_TIMEOUT, < 300s steady_state_lifetime),
+    // switching to `RelayOnly` (where direct `send_discovery_pings` is skipped!).
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(90)).await;
+    assert_eq!(sock_a.relay_path(&b_pub), None);
+    sock_a.set_path_policy(ts_magicsock::PathPolicy::RelayOnly);
+    let _ = tokio::time::timeout(Duration::ZERO, sock_a.relay_standby_notify().notified()).await;
+
+    let standby_notify = sock_a.relay_standby_notify();
+    let standby_waiter = tokio::spawn(async move {
+        standby_notify.notified().await;
+    });
+    tokio::task::yield_now().await;
+
+    let derp_relay = RecordingRelay::default();
+    discover_on_traffic(&sock_a, &peer_db, &derp_relay, peer_id_b).await;
+
+    tokio::time::timeout(Duration::from_millis(50), standby_waiter)
+        .await
+        .expect("discover_on_traffic must notify relay_standby_notify when waking dormant relay")
+        .unwrap();
+
+    // Real UDP loopback packets advance without waiting for the 2s periodic pinger!
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while sock_a.relay_path(&b_pub).is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "discover_on_traffic must wake dormant warm PeerRelay VNI in 1 RTT without periodic pinger"
+        );
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        derp_relay.sent_to(b_node),
+        0,
+        "RelayOnly warm VNI resume must emit zero DERP CallMeMaybe churn"
+    );
+
+    pump_a.abort();
+    pump_b.abort();
+    relay_srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn relay_allocator_wakes_on_warm_wake_grace_expiry_to_reallocate_dead_vni() {
+    use std::collections::BTreeMap;
+    use ts_packetfilter::serde_state::CapGrant;
+
+    let a_disco = DiscoPrivateKey::random();
+    let b_disco = DiscoPrivateKey::random();
+    let srv1_disco = DiscoPrivateKey::random();
+    let srv2_disco = DiscoPrivateKey::random();
+    let a_pub = a_disco.public_key();
+    let b_pub = b_disco.public_key();
+    let srv1_pub = srv1_disco.public_key();
+    let srv2_pub = srv2_disco.public_key();
+    let a_node = NodePrivateKey::random().public_key();
+    let b_node = NodePrivateKey::random().public_key();
+    let srv2_node = NodePrivateKey::random().public_key();
+
+    let relay_srv1 = ts_magicsock::UdpRelayServer::bind(
+        0,
+        false,
+        srv1_disco.clone(),
+        vec![],
+        Arc::new(Vec::new),
+    )
+    .await
+    .unwrap();
+    relay_srv1.allow_loopback_for_test();
+    relay_srv1.set_static_endpoints(vec![SocketAddr::from((
+        Ipv4Addr::LOCALHOST,
+        relay_srv1.port(),
+    ))]);
+
+    let sock_a = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), a_disco.clone(), a_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true))
+            .with_peer_cap_version(Arc::new(|_| Some(ts_capability::CapabilityVersion::CURRENT)))
+            .with_relay_server_verifier(Arc::new(move |k| *k == srv1_pub || *k == srv2_pub)),
+    );
+    let sock_b = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), b_disco.clone(), b_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true))
+            .with_peer_cap_version(Arc::new(|_| Some(ts_capability::CapabilityVersion::CURRENT)))
+            .with_relay_server_verifier(Arc::new(move |k| *k == srv1_pub || *k == srv2_pub)),
+    );
+    sock_a.allow_loopback_relay();
+    sock_b.allow_loopback_relay();
+
+    let pump_a = {
+        let s = sock_a.clone();
+        tokio::spawn(async move { while s.recv_data().await.is_ok() {} })
+    };
+    let pump_b = {
+        let s = sock_b.clone();
+        tokio::spawn(async move { while s.recv_data().await.is_ok() {} })
+    };
+
+    let endpoint = relay_srv1.allocate_endpoint([a_pub, b_pub]).unwrap();
+    let mut via_for_a = ts_magicsock::seal_call_me_maybe_via(&b_disco, &a_pub, &endpoint).unwrap();
+    let mut via_for_b = ts_magicsock::seal_call_me_maybe_via(&a_disco, &b_pub, &endpoint).unwrap();
+    sock_a
+        .handle_relayed_disco(
+            &mut via_for_a,
+            ts_magicsock::DerpSource {
+                node_key: b_node,
+                region_id: 1,
+            },
+        )
+        .await;
+    sock_b
+        .handle_relayed_disco(
+            &mut via_for_b,
+            ts_magicsock::DerpSource {
+                node_key: a_node,
+                region_id: 1,
+            },
+        )
+        .await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while sock_a.relay_path(&b_pub).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("initial srv1 VNI must confirm");
+    assert!(matches!(
+        sock_a.select_udp_leg(&b_pub, discovery_now()),
+        Some(ts_magicsock::SelectedUdpLeg::PeerRelay { .. })
+    ));
+
+    // Add an unreachable direct candidate to `sock_a` for `b_pub` so we ALSO prove the dead warm
+    // VNI fallback bypasses the 2500ms COLD_START_DIRECT_GRACE and 2000ms RELAY_ALLOC_TICK!
+    let dead_direct_sink = ping_sink();
+    sock_a.set_netmap_endpoints(b_pub, [dead_direct_sink.local_addr().unwrap()]);
+
+    // Kill `relay_srv1` and `pump_b` so the warm VNI is completely dead when `sock_a` wakes up!
+    pump_b.abort();
+    relay_srv1.shutdown().await;
+
+    let reg1 = ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap());
+    let mut me_node = node_with_keys(a_pub, a_node, "me");
+    me_node.id = 10;
+    me_node.addresses = vec!["100.64.0.10/32".parse().unwrap()];
+    me_node.tailnet_address.ipv4 = "100.64.0.10/32".parse().unwrap();
+    me_node.derp_region = Some(reg1);
+
+    let mut b_peer = node_with_keys(b_pub, b_node, "peer-b");
+    b_peer.id = 11;
+    b_peer.addresses = vec!["100.64.0.11/32".parse().unwrap()];
+    b_peer.tailnet_address.ipv4 = "100.64.0.11/32".parse().unwrap();
+    b_peer.cap = ts_capability::CapabilityVersion::CURRENT;
+    b_peer.online = Some(true);
+    b_peer.derp_region = Some(reg1);
+
+    let mut srv2_peer = node_with_keys(srv2_pub, srv2_node, "relay-srv2");
+    srv2_peer.id = 12;
+    srv2_peer.addresses = vec!["100.64.0.12/32".parse().unwrap()];
+    srv2_peer.tailnet_address.ipv4 = "100.64.0.12/32".parse().unwrap();
+    srv2_peer.cap = ts_capability::CapabilityVersion::CURRENT;
+    srv2_peer.online = Some(true);
+    srv2_peer.peer_relay = true;
+    srv2_peer.derp_region = Some(reg1);
+
+    let mut db = PeerDb::default();
+    db.set_local_tailnet(Some("ts.net".to_owned()));
+    let peer_id_b = db.upsert(&b_peer);
+    let _ = db.upsert(&srv2_peer);
+    let peer_db = Arc::new(RwLock::new(Some(Arc::new(db))));
+    let self_node = Arc::new(RwLock::new(Some(me_node)));
+
+    let mut caps = BTreeMap::new();
+    caps.insert("tailscale.com/cap/relay".to_owned(), vec!["{}".to_owned()]);
+    let (_grants_tx, grants_rx) = tokio::sync::watch::channel(Arc::new(vec![CapGrant {
+        src_pfxs: vec!["100.64.0.10/32".parse().unwrap()],
+        src_node_caps: vec![],
+        dst_pfxs: vec!["100.64.0.12/32".parse().unwrap()],
+        caps,
+    }]));
+    let (_exit_tx, exit_rx) = tokio::sync::watch::channel(None);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let derp_relay = RecordingRelay::default();
+
+    tokio::time::pause();
+    let allocator = tokio::spawn(relay_driver::run_relay_allocator(
+        sock_a.clone(),
+        peer_db.clone(),
+        self_node,
+        Arc::new(AtomicBool::new(true)),
+        grants_rx,
+        exit_rx,
+        derp_relay.clone(),
+        stop_rx,
+    ));
+    // Let the initial t=0 interval tick settle before going idle for 90s.
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(90)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(derp_relay.sent_to(srv2_node), 0);
+
+    // Wake `peer_id_b` on traffic: sends 1-RTT wake probe to dead `srv1` VNI.
+    discover_on_traffic(&sock_a, &peer_db, &derp_relay, peer_id_b).await;
+    tokio::task::yield_now().await;
+
+    // Inside `warm_wake_grace` (+100ms < 400ms): zero DERP `0x08` allocation requests to `srv2`!
+    tokio::time::advance(Duration::from_millis(100)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        derp_relay.sent_to(srv2_node),
+        0,
+        "must give warm VNI its 400ms wake grace before sending DERP 0x08"
+    );
+
+    // Advance past 400ms (`+320ms` = `420ms` total, well below 2000ms RELAY_ALLOC_TICK and
+    // 2500ms COLD_START_DIRECT_GRACE!): `run_relay_allocator` MUST wake on `next_warm_relay_wake_wait`
+    // and allocate `0x08` on `srv2` immediately!
+    tokio::time::advance(Duration::from_millis(320)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        derp_relay.sent_to(srv2_node),
+        1,
+        "run_relay_allocator must wake at ~400ms warm_wake_grace expiry and allocate 0x08 immediately"
+    );
+
+    stop_tx.send(true).unwrap();
+    allocator.await.unwrap();
+    pump_a.abort();
+}

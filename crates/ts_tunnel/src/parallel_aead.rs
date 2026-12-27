@@ -110,14 +110,20 @@ unsafe impl Sync for WorkerSlot {}
 
 impl WorkerSlot {
     fn new() -> Self {
-        Self {
+        let s = Self {
             generation: AtomicU64::new(0),
             sleeping: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             task: UnsafeCell::new(Task::default()),
             mu: Mutex::new(()),
             cv: Condvar::new(),
-        }
+        };
+        // Eagerly materialize platform `LazyBox<pthread_mutex_t>` / `LazyBox<pthread_cond_t>`
+        // backing storage at pool initialization time so the first contended batch never
+        // performs a one-time heap allocation on the steady-state packet hot path.
+        drop(s.mu.lock());
+        s.cv.notify_one();
+        s
     }
 }
 
@@ -132,13 +138,18 @@ struct DoneState {
 
 impl DoneState {
     fn new() -> Self {
-        Self {
+        let d = Self {
             remaining: AtomicUsize::new(0),
             caller_waiting: AtomicBool::new(false),
             has_panic: AtomicBool::new(false),
             mu: Mutex::new(None),
             cv: Condvar::new(),
-        }
+        };
+        // Eagerly initialize `LazyBox<pthread_mutex_t>` / `LazyBox<pthread_cond_t>` on pthread
+        // targets so the first caller wait past `CALLER_SPIN_ITERS` stays 100% zero-allocation.
+        drop(d.mu.lock());
+        d.cv.notify_one();
+        d
     }
 }
 

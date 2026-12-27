@@ -47,8 +47,54 @@ const RELAY_RESELECT_COOLDOWN: Duration = Duration::from_secs(15);
 
 /// Brief cold-start head start (`2.5s`) given to direct Disco probes on an idle-to-active edge
 /// under `PathPolicy::Auto` / `DirectFirst` before requesting a `PeerRelay` allocation (skipped
-/// when the peer has no direct candidates or its remembered direct path was already degraded).
+/// when the peer has no direct candidates, its remembered direct path was already degraded, or
+/// its remembered winning UDP leg was `PeerRelay`).
 pub(crate) const COLD_START_DIRECT_GRACE: Duration = Duration::from_millis(2500);
+
+/// Maximum retention (`1h`) for a peer's last confirmed `PathPolicy::Auto` winning UDP leg
+/// (`Direct` vs `PeerRelay`) across long idle intervals where both `TRUST_DURATION` and
+/// `REMEMBERED_QUALITY_MAX_AGE` lapsed.
+pub(crate) const REMEMBERED_UDP_LEG_MAX_AGE: Duration = Duration::from_secs(3600);
+
+/// Throttle interval (`60s`) between `remembered` timestamp refreshes while a peer stays on the
+/// same winning UDP leg under `PathPolicy::Auto`, eliminating steady-state TX `HashMap` writes.
+const REMEMBERED_UDP_LEG_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Upper bound on tracked `remembered` UDP leg entries across active peers.
+const MAX_REMEMBERED_UDP_LEGS: usize = 4096;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ActiveLegEntry {
+    pub(crate) leg: ActiveUdpLeg,
+    pub(crate) remembered_at: Option<Instant>,
+}
+
+#[derive(Default)]
+pub(crate) struct UdpLegState {
+    pub(crate) active: HashMap<DiscoPublicKey, ActiveLegEntry>,
+    pub(crate) remembered: HashMap<DiscoPublicKey, (ActiveUdpLeg, Instant)>,
+}
+
+impl UdpLegState {
+    fn record_remembered(&mut self, peer: DiscoPublicKey, leg: ActiveUdpLeg, now: Instant) {
+        if !self.remembered.contains_key(&peer) && self.remembered.len() >= MAX_REMEMBERED_UDP_LEGS
+        {
+            self.remembered.retain(|_, &mut (_, ts)| {
+                now.saturating_duration_since(ts) < REMEMBERED_UDP_LEG_MAX_AGE
+            });
+            if self.remembered.len() >= MAX_REMEMBERED_UDP_LEGS
+                && let Some(oldest) = self
+                    .remembered
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(&k, _)| k)
+            {
+                self.remembered.remove(&oldest);
+            }
+        }
+        self.remembered.insert(peer, (leg, now));
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct PendingRelayAlloc {
@@ -208,10 +254,23 @@ impl MagicSock {
         current: &DiscoPublicKey,
     ) {
         lock(&self.relay_paths).rekey_peer(previous, current);
+        self.leg_memory_epoch.fetch_add(1, Ordering::AcqRel);
         {
-            let mut legs = lock(&self.active_udp_legs);
-            if let Some(prev_leg) = legs.remove(previous) {
-                legs.entry(*current).or_insert(prev_leg);
+            let mut legs = lock(&self.udp_legs);
+            if let Some(mut prev_entry) = legs.active.remove(previous) {
+                prev_entry.remembered_at = None;
+                legs.active.entry(*current).or_insert(prev_entry);
+            }
+            if let Some((prev_leg, prev_ts)) = legs.remembered.remove(previous) {
+                legs.remembered
+                    .entry(*current)
+                    .and_modify(|(cur_leg, cur_ts)| {
+                        if prev_ts > *cur_ts {
+                            *cur_leg = prev_leg;
+                            *cur_ts = prev_ts;
+                        }
+                    })
+                    .or_insert((prev_leg, prev_ts));
             }
         }
         {
@@ -325,7 +384,7 @@ impl MagicSock {
 
     /// Set the UDP path selection policy (`Auto`, `DirectFirst`, `RelayPreferred`, `RelayOnly`).
     pub fn set_path_policy(&self, policy: PathPolicy) {
-        let prev = PathPolicy::from_u8(self.path_policy.swap(policy.to_u8(), Ordering::Relaxed));
+        let prev = PathPolicy::from_u8(self.path_policy.swap(policy.to_u8(), Ordering::AcqRel));
         if !policy.allows_direct() {
             // Clear in-flight direct pings and untrust `best` so pongs dropped by `RelayOnly`'s
             // own inbound gate are never misattributed as network packet loss.
@@ -341,6 +400,14 @@ impl MagicSock {
             }
         }
         if prev != policy {
+            self.leg_memory_epoch.fetch_add(1, Ordering::AcqRel);
+            {
+                let mut legs = lock(&self.udp_legs);
+                legs.remembered.clear();
+                for entry in legs.active.values_mut() {
+                    entry.remembered_at = None;
+                }
+            }
             self.path_confirmed_notify.notify_one();
             self.relay_standby_notify.notify_one();
         }
@@ -348,20 +415,30 @@ impl MagicSock {
 
     /// Current UDP path selection policy.
     pub fn path_policy(&self) -> PathPolicy {
-        PathPolicy::from_u8(self.path_policy.load(Ordering::Relaxed))
+        PathPolicy::from_u8(self.path_policy.load(Ordering::Acquire))
     }
 
     /// Override the relay cost multiplier in permille (`1000` = `1.0x`, `None` = policy default).
     pub fn set_relay_cost_permille(&self, cost_permille: Option<u32>) {
-        self.relay_cost_permille.store(
-            cost_permille.map(|v| v.max(1)).unwrap_or(0),
-            Ordering::Relaxed,
-        );
+        let next = cost_permille.map(|v| v.max(1)).unwrap_or(0);
+        let prev = self.relay_cost_permille.swap(next, Ordering::AcqRel);
+        if prev != next {
+            self.leg_memory_epoch.fetch_add(1, Ordering::AcqRel);
+            {
+                let mut legs = lock(&self.udp_legs);
+                legs.remembered.clear();
+                for entry in legs.active.values_mut() {
+                    entry.remembered_at = None;
+                }
+            }
+            self.path_confirmed_notify.notify_one();
+            self.relay_standby_notify.notify_one();
+        }
     }
 
     /// Current relay cost multiplier override in permille, if set.
     pub fn relay_cost_permille(&self) -> Option<u32> {
-        match self.relay_cost_permille.load(Ordering::Relaxed) {
+        match self.relay_cost_permille.load(Ordering::Acquire) {
             0 => None,
             nz => Some(nz),
         }
@@ -455,6 +532,7 @@ impl MagicSock {
         now: Instant,
         mark_tx: bool,
     ) -> Option<(SelectedUdpLeg, bool)> {
+        let epoch_before = self.leg_memory_epoch.load(Ordering::Acquire);
         let policy = self.path_policy();
         if self.only_tcp_443() {
             return None;
@@ -492,31 +570,64 @@ impl MagicSock {
             })
         };
 
-        let mut active = lock(&self.active_udp_legs);
-        if self.only_tcp_443() {
-            active.remove(peer);
-            return None;
-        }
-        let prev = active.get(peer).copied();
-        let chosen = choose_udp_leg(
-            policy,
-            relay_cost_override,
-            direct_snap.map(|(_, _, _, q)| q),
-            relay_snap.map(|(_, _, _, q)| q),
-            prev,
-        );
-        match chosen {
-            Some(leg) => {
-                active.insert(*peer, leg);
+        let chosen = {
+            let mut legs = lock(&self.udp_legs);
+            if self.only_tcp_443() {
+                legs.active.remove(peer);
+                legs.remembered.remove(peer);
+                return None;
             }
-            None => {
-                active.remove(peer);
+            let prev = legs.active.get(peer).map(|e| e.leg);
+            let chosen = choose_udp_leg(
+                policy,
+                relay_cost_override,
+                direct_snap.map(|(_, _, _, q)| q),
+                relay_snap.map(|(_, _, _, q)| q),
+                prev,
+            );
+            match chosen {
+                Some(leg) => {
+                    let record_auto = policy == PathPolicy::Auto;
+                    let fast_hit = legs.active.get(peer).is_some_and(|e| {
+                        e.leg == leg
+                            && (!record_auto
+                                || e.remembered_at.is_some_and(|ts| {
+                                    now.saturating_duration_since(ts)
+                                        < REMEMBERED_UDP_LEG_REFRESH_INTERVAL
+                                }))
+                    });
+                    if !fast_hit && self.leg_memory_epoch.load(Ordering::Acquire) == epoch_before {
+                        let rem_stamp = if record_auto {
+                            legs.record_remembered(*peer, leg, now);
+                            Some(now)
+                        } else {
+                            None
+                        };
+                        legs.active.insert(
+                            *peer,
+                            ActiveLegEntry {
+                                leg,
+                                remembered_at: rem_stamp,
+                            },
+                        );
+                    }
+                }
+                None => {
+                    if legs.active.contains_key(peer)
+                        && self.leg_memory_epoch.load(Ordering::Acquire) == epoch_before
+                    {
+                        legs.active.remove(peer);
+                    }
+                }
             }
-        }
-        drop(active);
+            chosen
+        };
 
         match chosen? {
             ActiveUdpLeg::Direct => {
+                if !self.path_policy().allows_direct() {
+                    return None;
+                }
                 let (addr, local_ip, allow_gso, _) = direct_snap?;
                 if needs_tx_arm {
                     let armed = lock(&self.paths)
@@ -573,7 +684,7 @@ impl MagicSock {
                 Some((addr, vni, quality))
             })
         };
-        let prev = lock(&self.active_udp_legs).get(peer).copied();
+        let prev = lock(&self.udp_legs).active.get(peer).map(|e| e.leg);
         let chosen = choose_udp_leg(
             policy,
             relay_cost_override,
@@ -607,13 +718,27 @@ impl MagicSock {
         self.peek_udp_leg(peer, Self::clock_now()).is_some()
     }
 
+    pub(crate) fn peek_remembered_udp_leg(
+        &self,
+        peer: &DiscoPublicKey,
+        now: Instant,
+    ) -> Option<ActiveUdpLeg> {
+        lock(&self.udp_legs)
+            .remembered
+            .get(peer)
+            .copied()
+            .and_then(|(leg, ts)| {
+                (now.saturating_duration_since(ts) < REMEMBERED_UDP_LEG_MAX_AGE).then_some(leg)
+            })
+    }
+
     /// Live summary of `peer`'s active UDP leg (`Direct` or `PeerRelay`), including EWMA RTT,
     /// rolling probe loss percentage, and effective quality/cost score.
     pub fn peer_udp_path_summary(&self, peer: &DiscoPublicKey) -> Option<PeerUdpPathSummary> {
         if self.only_tcp_443() {
             return None;
         }
-        let now = Instant::now();
+        let now = Self::clock_now();
         let policy = self.path_policy();
         if self.only_tcp_443() {
             return None;
@@ -690,9 +815,16 @@ impl MagicSock {
             return false;
         }
         let policy = self.path_policy();
-        let relay_usable_q = lock(&self.relay_paths)
-            .best_usable(peer, now)
-            .and_then(|rp| rp.usable_quality(now));
+        let (relay_usable_q, has_waking_warm, has_degraded_or_stalled_relay) = {
+            let relay = lock(&self.relay_paths);
+            let usable_q = relay
+                .best_usable(peer, now)
+                .and_then(|rp| rp.usable_quality(now));
+            let waking_warm = usable_q.is_none() && relay.has_waking_warm_slot(peer, now);
+            let has_stalled =
+                usable_q.is_none() && !waking_warm && relay.has_degraded_or_stalled_slot(peer, now);
+            (usable_q, waking_warm, has_stalled)
+        };
         if let Some(rq) = relay_usable_q {
             if rq.is_relay_degraded() {
                 // If a healthy non-degraded direct path already exists under Auto/DirectFirst,
@@ -717,7 +849,7 @@ impl MagicSock {
                 let allow_upgrade_race = match policy {
                     PathPolicy::DirectFirst => false,
                     PathPolicy::RelayPreferred | PathPolicy::RelayOnly => true,
-                    PathPolicy::Auto => match lock(&self.active_udp_legs).get(peer).copied() {
+                    PathPolicy::Auto => match lock(&self.udp_legs).active.get(peer).map(|e| e.leg) {
                         Some(ActiveUdpLeg::PeerRelay) => true,
                         Some(ActiveUdpLeg::Direct) => lock(&self.paths)
                             .get(peer)
@@ -739,6 +871,11 @@ impl MagicSock {
             return !in_reselect_cooldown;
         }
 
+        // While a non-degraded warm VNI has a 1-RTT post-expiry wake probe in flight within its
+        // RTT-adaptive `warm_wake_grace` (400..1200ms), suppress DERP `0x08` allocation churn.
+        if has_waking_warm {
+            return false;
+        }
         if policy.always_wants_relay_standby() {
             return true;
         }
@@ -759,8 +896,11 @@ impl MagicSock {
             None => {
                 let remembered_degraded =
                     remembered_q.is_some_and(|q| policy == PathPolicy::Auto && q.is_degraded());
+                let remembered_relay_won = policy == PathPolicy::Auto
+                    && self.peek_remembered_udp_leg(peer, now) == Some(ActiveUdpLeg::PeerRelay);
+                let skip_cold_start_grace = remembered_degraded || remembered_relay_won;
                 !(has_cands
-                    && !remembered_degraded
+                    && !skip_cold_start_grace
                     && active_dur.is_some_and(|d| d < COLD_START_DIRECT_GRACE))
             }
         };
@@ -772,7 +912,7 @@ impl MagicSock {
         // (and every 5s allocation window) and churn DERP/session state. Keep
         // the same reselection cooldown for that recovery path, but only after
         // direct policy/cold-start checks have decided a relay is wanted.
-        if !self.relay_server_health_for_target(peer, now).1.is_empty() {
+        if has_degraded_or_stalled_relay {
             let in_reselect_cooldown = lock(&self.relay_alloc)
                 .attempts_by_target
                 .get(peer)
@@ -844,7 +984,7 @@ impl MagicSock {
         {
             return Ok(None);
         }
-        let now = Instant::now();
+        let now = Self::clock_now();
         let mut st = lock(&self.relay_alloc);
         if self.only_tcp_443() {
             return Ok(None);
@@ -1010,7 +1150,7 @@ impl MagicSock {
             return;
         }
         let our_pub = self.our_disco_pub;
-        let now = Instant::now();
+        let now = Self::clock_now();
         let pending_target = {
             let mut st = lock(&self.relay_alloc);
             st.prune(now);
@@ -1069,7 +1209,7 @@ impl MagicSock {
         // if local slot admission / tie-break rejected this endpoint, do not announce a phantom
         // `CallMeMaybeVia` to the remote peer (`[M-14]`).
         if !self
-            .start_relay_handshake(path_owner, pending.target_peer_disco, endpoint.clone())
+            .start_relay_handshake(path_owner, pending.target_peer_disco, endpoint.clone(), true)
             .await
         {
             return;

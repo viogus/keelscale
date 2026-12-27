@@ -459,7 +459,7 @@ pub fn geneve_prefix(buf: &[u8]) -> Option<(u32, GeneveKind, usize)> {
     }
     let (header, offset) = GeneveHeader::parse(buf).ok()?;
     match header.protocol {
-        GENEVE_PROTOCOL_DISCO => {
+        GENEVE_PROTOCOL_DISCO if (buf[1] & 0x40) == 0 => {
             // A Geneve header claiming disco over a non-disco payload: Go keeps pre-Geneve
             // behaviour and treats the datagram as naked WireGuard.
             is_disco_message(buf.get(offset..)?).then_some((

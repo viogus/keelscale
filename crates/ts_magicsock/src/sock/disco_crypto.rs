@@ -300,7 +300,12 @@ impl MagicSock {
         *lock(&self.cached_dynamic_relay_ips) = None;
         lock(&self.stun_in_flight).clear();
         lock(&self.relay_paths).clear();
-        lock(&self.active_udp_legs).clear();
+        self.leg_memory_epoch.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut legs = lock(&self.udp_legs);
+            legs.active.clear();
+            legs.remembered.clear();
+        }
         lock(&self.connected).clear();
         lock(&self.ping_waiters).clear();
     }

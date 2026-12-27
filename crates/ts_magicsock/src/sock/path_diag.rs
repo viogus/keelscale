@@ -1,7 +1,6 @@
 //! Per-peer path selection diagnostics (`MagicSock::peer_path_diagnostic`) powering `keel path`.
 
 use core::{net::SocketAddr, time::Duration};
-use std::time::Instant;
 
 use ts_keys::DiscoPublicKey;
 
@@ -61,7 +60,7 @@ impl MagicSock {
     /// Build a read-only diagnostic snapshot of all direct candidates, parallel 2-hop relay slots,
     /// effective scores, and the exact selection decision for `peer`.
     pub fn peer_path_diagnostic(&self, peer: &DiscoPublicKey) -> PeerPathDiag {
-        let now = Instant::now();
+        let now = Self::clock_now();
         let policy = self.path_policy();
         let cost_override = self.relay_cost_permille();
         let (default_cost, hop_overhead) = match policy {
@@ -79,44 +78,72 @@ impl MagicSock {
             self.peek_udp_leg(peer, now)
         };
 
-        let (active_duration_ms, remembered_direct_score_ms, direct_best_q, direct_candidates) = {
+        let (
+            active_duration_ms,
+            remembered_direct_score_ms,
+            remembered_direct_degraded,
+            direct_best_q,
+            direct_candidates,
+        ) = {
             let paths = lock(&self.paths);
             match paths.get(peer) {
                 Some(pp) => {
                     let act_ms = pp
                         .active_duration(now)
                         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-                    let rem_score = if policy.allows_direct() {
+                    let rem_q = if policy.allows_direct() {
                         pp.remembered_direct_quality(now)
-                            .and_then(|q| q.effective_score_ms(DEFAULT_DIRECT_COST_PERMILLE, 0))
                     } else {
                         None
                     };
+                    let rem_score =
+                        rem_q.and_then(|q| q.effective_score_ms(DEFAULT_DIRECT_COST_PERMILLE, 0));
+                    let rem_deg = rem_q.is_some_and(|q| policy == PathPolicy::Auto && q.is_degraded());
                     let best_q = if policy.allows_direct() {
                         pp.best_quality(now)
                     } else {
                         None
                     };
-                    (act_ms, rem_score, best_q, pp.direct_candidates_diag(now))
+                    (
+                        act_ms,
+                        rem_score,
+                        rem_deg,
+                        best_q,
+                        pp.direct_candidates_diag(now),
+                    )
                 }
-                None => (None, None, None, Vec::new()),
+                None => (None, None, false, None, Vec::new()),
             }
         };
+        let skip_cold_start_grace = remembered_direct_degraded
+            || (policy == PathPolicy::Auto
+                && self.peek_remembered_udp_leg(peer, now) == Some(ActiveUdpLeg::PeerRelay));
 
-        let (best_relay_vni, best_relay_q, mut relay_slots) = {
+        let (best_relay_q, has_waking_warm_relay, mut relay_slots) = {
             let relay = lock(&self.relay_paths);
             let winner = relay.best_usable(peer, now);
             let win_key = winner.map(|w| (w.endpoint.server_disco, w.endpoint.vni));
-            let win_vni = winner.map(|w| w.endpoint.vni);
             let win_q = winner.and_then(|w| w.usable_quality(now));
+            let waking_warm = win_q.is_none() && relay.has_waking_warm_slot(peer, now);
             let slots: Vec<RelaySlotDiag> = relay
                 .slots(peer)
                 .iter()
                 .map(|rp| {
                     let trusted = rp.usable(now).is_some();
                     let rq = rp.raw_quality();
+                    let stalled = rp.is_warm_refresh_stalled(now);
+                    let stalled_or_degraded =
+                        stalled || (rq.sample_count() > 0 && rq.is_relay_degraded());
                     let state = if trusted {
                         "confirmed"
+                    } else if rp.is_warm_standby(now) {
+                        if stalled_or_degraded {
+                            "warm-stalled"
+                        } else {
+                            "warm-standby"
+                        }
+                    } else if rp.has_confirmed_record() {
+                        "expired"
                     } else if rp.active_or_answered_addr().is_some()
                         && rp.state >= HandshakeState::AnswerSent
                     {
@@ -141,12 +168,12 @@ impl MagicSock {
                         sample_count: rq.sample_count(),
                         two_hop_raw_score_ms: raw_2hop,
                         weighted_score_ms: weighted,
-                        is_degraded: rq.sample_count() > 0 && rq.is_relay_degraded(),
+                        is_degraded: stalled_or_degraded,
                         age_ms: u64::try_from(rp.age(now).as_millis()).unwrap_or(u64::MAX),
                     }
                 })
                 .collect();
-            (win_vni, win_q, slots)
+            (win_q, waking_warm, slots)
         };
         relay_slots.sort_by_key(|s| {
             (
@@ -174,6 +201,10 @@ impl MagicSock {
             session_active,
             active_duration_ms,
             grace_ms,
+            skip_cold_start_grace,
+            wants_standby,
+            has_waking_warm_relay,
+            !direct_candidates.is_empty(),
             selected_leg.map(|l| match l {
                 SelectedUdpLeg::Direct { .. } => ActiveUdpLeg::Direct,
                 SelectedUdpLeg::PeerRelay { .. } => ActiveUdpLeg::PeerRelay,
@@ -181,7 +212,6 @@ impl MagicSock {
             direct_score,
             direct_best_q.is_some_and(|q| q.is_degraded()),
             relay_score,
-            best_relay_vni,
             &relay_slots,
         );
 
@@ -212,11 +242,14 @@ fn explain_path_decision(
     session_active: bool,
     active_duration_ms: Option<u64>,
     grace_ms: u64,
+    skip_cold_start_grace: bool,
+    wants_standby: bool,
+    has_waking_warm_relay: bool,
+    has_direct_candidates: bool,
     chosen: Option<ActiveUdpLeg>,
     direct_score: Option<u64>,
     direct_degraded: bool,
     relay_score: Option<u64>,
-    best_relay_vni: Option<u32>,
     relay_slots: &[RelaySlotDiag],
 ) -> String {
     if only_tcp {
@@ -239,7 +272,6 @@ fn explain_path_decision(
             _ => "direct UDP confirmed".to_string(),
         },
         Some(ActiveUdpLeg::PeerRelay) => {
-            let _ = best_relay_vni;
             let rival_note = relay_slots
                 .iter()
                 .find(|s| s.trusted && !s.is_winner)
@@ -261,9 +293,26 @@ fn explain_path_decision(
         }
         None => {
             if !session_active {
-                "idle (no traffic within 45s; probes quieted, ready on demand or `--probe`)"
+                if relay_slots.iter().any(|s| s.state == "warm-standby") {
+                    "idle (no traffic within 45s; warm peer-relay VNI retained on standby, ready on demand or `--probe`)"
+                        .to_string()
+                } else if relay_slots.iter().any(|s| s.state == "warm-stalled") {
+                    "idle (no traffic within 45s; stalled warm peer-relay VNI awaiting reallocation on demand or `--probe`)"
+                        .to_string()
+                } else {
+                    "idle (no traffic within 45s; probes quieted, ready on demand or `--probe`)"
+                        .to_string()
+                }
+            } else if has_waking_warm_relay {
+                "DERP fallback while waking warm peer-relay VNI (1-RTT resume probe in flight)"
                     .to_string()
-            } else if policy.allows_direct() && active_duration_ms.is_some_and(|ms| ms < grace_ms) {
+            } else if !wants_standby
+                && !skip_cold_start_grace
+                && !relay_slots.iter().any(|s| s.is_degraded)
+                && policy.allows_direct()
+                && has_direct_candidates
+                && active_duration_ms.is_some_and(|ms| ms < grace_ms)
+            {
                 let elapsed = active_duration_ms.unwrap_or(0);
                 format!(
                     "DERP fallback during cold-start direct Disco grace ({elapsed}ms / {grace_ms}ms)"

@@ -390,8 +390,14 @@ pub struct MagicSock {
     path_policy: std::sync::atomic::AtomicU8,
     /// Optional relay cost multiplier override in permille (`0` = `None`, non-zero = permille).
     relay_cost_permille: std::sync::atomic::AtomicU32,
-    /// Per-peer active UDP leg (`Direct` vs `PeerRelay`) used for anti-flap hysteresis.
-    active_udp_legs: Mutex<HashMap<DiscoPublicKey, crate::quality::ActiveUdpLeg>>,
+    /// Per-peer active UDP leg (`Direct` vs `PeerRelay`) + bounded (`<= 1h`, `<= 4096` peers)
+    /// `Auto`-policy winning leg memory under one disjoint mutex (`0` extra locks or HashMap
+    /// writes on steady-state WireGuard sends).
+    udp_legs: Mutex<relay_alloc::UdpLegState>,
+    /// Monotonic epoch bumped whenever `rebind()`, `set_only_tcp_443()`, `set_path_policy()`,
+    /// `retain_peers()`, or `detach_transferred_inactive_disco()` invalidates leg state, preventing
+    /// concurrent in-flight `select_udp_leg_inner` calls from resurrecting cleared entries.
+    leg_memory_epoch: std::sync::atomic::AtomicU64,
     /// Opt-in gate permitting RFC 1918 private IPv4 and IPv6 ULA addresses as Peer Relay candidates.
     allow_private_relay_addrs: AtomicBool,
     /// True only while `!reuse_port` `rebind()` is actively swapping the underlay socket (`[D-H02]`).
@@ -446,7 +452,7 @@ pub struct MagicSock {
     /// unspecified address. The stand-in must be loopback rather than a documentation address
     /// because a socket bound to `127.0.0.1` cannot send off-host on Linux (`EINVAL`), which ends a
     /// handshake at its first send. Never compiled into a release build.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-harness"))]
     allow_loopback_relay: AtomicBool,
     /// Test-only: a copy of every datagram the peer-relay leg puts on the wire, as
     /// `(destination, bytes)`.
@@ -644,7 +650,8 @@ impl MagicSock {
             via_ready_notify: Arc::new(Notify::new()),
             path_policy: std::sync::atomic::AtomicU8::new(crate::quality::PathPolicy::Auto.to_u8()),
             relay_cost_permille: std::sync::atomic::AtomicU32::new(0),
-            active_udp_legs: Mutex::default(),
+            udp_legs: Mutex::default(),
+            leg_memory_epoch: std::sync::atomic::AtomicU64::new(1),
             allow_private_relay_addrs: AtomicBool::new(false),
             rebind_gap: tokio::sync::watch::Sender::new(false),
             disco_boxes: Mutex::default(),
@@ -671,7 +678,7 @@ impl MagicSock {
             derp_pre_aead_src_buckets: Mutex::default(),
             cached_self_ips: Mutex::default(),
             cached_dynamic_relay_ips: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-harness"))]
             allow_loopback_relay: AtomicBool::new(false),
             #[cfg(test)]
             relay_send_tap: Mutex::new(None),
@@ -1160,10 +1167,12 @@ impl MagicSock {
         };
         lock(&self.stun_in_flight).clear();
         let had_relay = lock(&self.relay_paths).clear_on_rebind();
+        self.leg_memory_epoch.fetch_add(1, Ordering::AcqRel);
         let had_selected_leg = {
-            let mut legs = lock(&self.active_udp_legs);
-            let non_empty = !legs.is_empty();
-            legs.clear();
+            let mut legs = lock(&self.udp_legs);
+            let non_empty = !legs.active.is_empty();
+            legs.active.clear();
+            legs.remembered.clear();
             non_empty
         };
         self.refresh_cached_self_ips_from_ifaces(None, &[]);

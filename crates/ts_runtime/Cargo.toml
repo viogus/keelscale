@@ -95,6 +95,7 @@ network-monitor = ["dep:ts_netmon"]
 proptest = "1.11"
 # The fake NAT-PMP/PCP router and `TestCap` for the port-mapper driver tests (loopback only; the
 # `test-harness` feature is never enabled by a normal dependency).
+ts_magicsock = { workspace = true, features = ["test-harness"] }
 ts_portmapper = { workspace = true, features = ["test-harness"] }
 # Test-only: decode a real `MapResponse` JSON body so the WhoIs user-profile tests start from the
 # bytes control sends rather than from a hand-built domain struct. `ts_control` already depends on

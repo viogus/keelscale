@@ -1732,8 +1732,29 @@ async fn discover_on_traffic(
     let now = discovery_now();
     let _was_idle = sock.note_peer_activity(&disco, now);
     if sock.best_addr(&disco).is_some() {
-        // A trusted direct path already exists; the pinger's heartbeat keeps it.
+        // A trusted direct path already exists; the pinger's heartbeat keeps it. Under
+        // `RelayPreferred` or when direct is degraded (`wants_relay_standby`), still wake any
+        // dormant warm `PeerRelay` VNI so 2-hop relay comparison resumes without a 2s stall.
+        if sock.path_policy() == ts_magicsock::PathPolicy::RelayPreferred
+            || sock.wants_relay_standby(&disco, now)
+        {
+            let woke = sock.wake_dormant_relay_paths(&disco, now).await.unwrap_or(0);
+            if woke == 0 && sock.wants_relay_standby(&disco, now) {
+                sock.relay_standby_notify().notify_one();
+            }
+        }
         return;
+    }
+
+    let woke_relay = match sock.wake_dormant_relay_paths(&disco, now).await {
+        Ok(sent) => sent,
+        Err(e) => {
+            tracing::debug!(error = %e, %disco, "waking dormant relay paths on traffic");
+            0
+        }
+    };
+    if woke_relay == 0 && sock.wants_relay_standby(&disco, now) {
+        sock.relay_standby_notify().notify_one();
     }
 
     let sent = match sock.send_discovery_pings(&disco, now).await {

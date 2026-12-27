@@ -79,7 +79,30 @@ pub const MAX_RELAY_BIND_LIFETIME: Duration = Duration::from_secs(60);
 /// [`RelayServerEndpoint::from_wire`] so peer-supplied wire values cannot pin lapsed slots past 10m.
 pub const MAX_RELAY_STEADY_STATE_LIFETIME: Duration = Duration::from_secs(600);
 
+/// Lower bound on the RTT-adaptive grace window given to a dormant warm VNI's wake-up ping before
+/// classifying the slot as stalled and unlocking DERP `0x08` re-allocation.
+pub(crate) const MIN_WARM_WAKE_GRACE: Duration = Duration::from_millis(400);
+
+/// Minimum spacing (`2s`) between on-demand wake retries on an unconfirmed `AnswerSent` slot.
+const ANSWERSENT_WAKE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Upper bound on the RTT-adaptive grace window given to a dormant warm VNI's wake-up ping.
+pub(crate) const MAX_WARM_WAKE_GRACE: Duration = Duration::from_millis(1200);
+
+/// Fallback warm-wake grace window used if a confirmed slot somehow lacks an RTT sample.
+const DEFAULT_WARM_WAKE_GRACE: Duration = Duration::from_millis(600);
+
 pub(crate) type RelaySlotKey = (DiscoPublicKey, u32);
+
+/// Dormant warm-standby or `AnswerSent` unconfirmed relay slot selected for an immediate 1-RTT
+/// Geneve wake-up probe.
+#[derive(Debug)]
+pub(crate) struct DormantWakeCandidate {
+    pub(crate) server_disco: DiscoPublicKey,
+    pub(crate) addr: SocketAddr,
+    pub(crate) vni: u32,
+    pub(crate) cached_answer: Option<Vec<u8>>,
+}
 
 /// A relay endpoint a peer told us about (upstream `disco.UDPRelayEndpoint`, itself a mirror of
 /// `net/udprelay/endpoint.ServerEndpoint`), in owned host-order form.
@@ -183,6 +206,7 @@ pub(crate) enum RelayBinding {
 struct ConfirmedRelay {
     addr: SocketAddr,
     latency: Duration,
+    confirmed_at: Instant,
     trust_until: Instant,
     gso_disabled: bool,
 }
@@ -219,6 +243,9 @@ pub(crate) struct RelayPath {
     /// and cleared on the next confirming pong, so `server_health_for_peer` recognizes stalled
     /// slots even after `note_ping_sent` has pruned the timed-out entry from `in_flight`.
     last_probe_timed_out: bool,
+    /// Timestamp of the most recent on-demand wake attempt selected by `dormant_slots_for_wake`,
+    /// throttling retry wake probes even if a local send failure cancelled the in-flight entry.
+    last_wake_attempt_at: Option<Instant>,
     /// When this `RelayPath` entry was installed (used to bound simultaneous cross-server
     /// handshake tie-breaking).
     created_at: Instant,
@@ -256,6 +283,7 @@ impl RelayPath {
             cached_bind_answer: None,
             quality: ProbeQuality::default(),
             last_probe_timed_out: false,
+            last_wake_attempt_at: None,
             created_at: now,
         }
     }
@@ -266,7 +294,7 @@ impl RelayPath {
     /// also the point the handshake becomes bound to `addr`.
     pub(crate) fn note_answered(&mut self, addr: SocketAddr) {
         self.state = HandshakeState::AnswerSent;
-        self.answered_addr = Some(addr);
+        self.answered_addr = Some(crate::sock::canonical_socket_addr(addr));
     }
 
     pub(crate) fn note_answered_with_wire(&mut self, addr: SocketAddr, wire: Vec<u8>) {
@@ -322,12 +350,21 @@ impl RelayPath {
     /// *new* ping rather than evicting an old one is the fail-safe choice: it keeps a ping-storm
     /// bounded without invalidating a probe that may still be answered.
     pub(crate) fn note_ping_sent(&mut self, tx_id: TxId, to: SocketAddr, now: Instant) -> bool {
-        let active_target = self.confirmed.map(|c| c.addr).or(self.answered_addr);
+        let to = crate::sock::canonical_socket_addr(to);
+        let confirmed_snap = self.confirmed;
+        let answered_addr = self.answered_addr;
         let quality = &mut self.quality;
         let last_probe_timed_out = &mut self.last_probe_timed_out;
         self.in_flight.retain(|_, (addr, sent)| {
             let alive = now.saturating_duration_since(*sent) < RELAY_PING_TIMEOUT;
-            if !alive && active_target == Some(*addr) {
+            let matches_target = match confirmed_snap {
+                Some(c) => *addr == c.addr,
+                None => Some(*addr) == answered_addr,
+            };
+            if !alive
+                && matches_target
+                && confirmed_snap.is_none_or(|c| *sent > c.confirmed_at)
+            {
                 quality.record_loss();
                 *last_probe_timed_out = true;
             }
@@ -344,6 +381,22 @@ impl RelayPath {
     /// message that never left does not occupy the bounded in-flight table.
     pub(crate) fn cancel_ping(&mut self, tx_id: &TxId) {
         self.in_flight.remove(tx_id);
+    }
+
+    /// Drop an in-flight probe record after a local OS send failure (`Err(e)`), marking a
+    /// post-expiry `warm-standby` slot stalled when the failed probe targeted its confirmed
+    /// `c.addr` so an unreachable primary relay immediately fails over to backup relays instead of
+    /// staying `healthy_or_inflight` for `steady_state_lifetime`.
+    pub(crate) fn cancel_ping_on_send_error(&mut self, tx_id: &TxId, now: Instant) -> bool {
+        let Some((to, _)) = self.in_flight.remove(tx_id) else {
+            return false;
+        };
+        if self.is_warm_standby(now) && self.confirmed.is_some_and(|c| to == c.addr) {
+            self.last_probe_timed_out = true;
+            true
+        } else {
+            false
+        }
     }
 
     /// Consume a relayed pong. Returns the address the matching ping was **sent to** and the
@@ -365,6 +418,7 @@ impl RelayPath {
         now: Instant,
     ) -> Option<(SocketAddr, Duration)> {
         let (to, sent) = self.in_flight.remove(&tx_id)?;
+        let to = crate::sock::canonical_socket_addr(to);
         let latency = now.saturating_duration_since(sent);
         match self.confirmed.filter(|c| c.trust_until > now) {
             // A pong from a *different*, no-faster address of the same endpoint is a rival: it
@@ -384,11 +438,14 @@ impl RelayPath {
                 self.confirmed = Some(ConfirmedRelay {
                     addr: to,
                     latency,
+                    confirmed_at: now,
                     trust_until: now + TRUST_DURATION,
                     gso_disabled: preserve_gso_disabled,
                 });
+                self.answered_addr = Some(to);
                 self.cached_bind_answer = None;
                 self.last_probe_timed_out = false;
+                self.last_wake_attempt_at = None;
                 self.quality.record_pong(latency);
             }
         }
@@ -443,6 +500,16 @@ impl RelayPath {
         self.confirmed.map(|c| c.addr).or(self.answered_addr)
     }
 
+    /// Whether this slot has ever been confirmed by a peer `Pong`.
+    pub(crate) fn has_confirmed_record(&self) -> bool {
+        self.confirmed.is_some()
+    }
+
+    fn matches_confirmed_target(&self, c: &ConfirmedRelay, to: SocketAddr) -> bool {
+        let _ = self;
+        to == c.addr
+    }
+
     /// Unweighted 2-hop virtual latency score (`ewma_rtt_ms + loss_pct * 6`) once confirmed and
     /// trusted as of `now`.
     pub(crate) fn two_hop_score_ms(&self, now: Instant) -> Option<u64> {
@@ -458,6 +525,94 @@ impl RelayPath {
     /// Age since this `RelayPath` slot was installed.
     pub(crate) fn age(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.created_at)
+    }
+
+    /// RTT-adaptive wake-up deadline (`4 * rtt`, clamped to `[400ms, 1200ms]`) before an
+    /// unanswered post-expiry wake probe classifies this warm VNI as stalled for re-allocation.
+    pub(crate) fn warm_wake_grace(&self) -> Duration {
+        let base_rtt = self
+            .quality
+            .ewma_rtt()
+            .or_else(|| self.confirmed.map(|c| c.latency));
+        match base_rtt {
+            Some(rtt) => rtt
+                .saturating_mul(4)
+                .clamp(MIN_WARM_WAKE_GRACE, MAX_WARM_WAKE_GRACE),
+            None => DEFAULT_WARM_WAKE_GRACE,
+        }
+    }
+
+    /// Whether this slot was previously confirmed, its `6.5s` client trust has lapsed, and its
+    /// server-side `steady_state_lifetime` (`<= 600s`) has not yet expired.
+    pub(crate) fn is_warm_standby(&self, now: Instant) -> bool {
+        let Some(c) = self.confirmed else {
+            return false;
+        };
+        if c.trust_until > now {
+            return false;
+        }
+        let steady_cap = self
+            .endpoint
+            .steady_state_lifetime
+            .min(MAX_RELAY_STEADY_STATE_LIFETIME);
+        now.saturating_duration_since(c.trust_until) < steady_cap
+    }
+
+    /// Whether a previously confirmed slot whose client trust has lapsed has stalled on a
+    /// pre-expiry refresh probe or a post-expiry wake probe that exceeded [`Self::warm_wake_grace`].
+    pub(crate) fn is_warm_refresh_stalled(&self, now: Instant) -> bool {
+        let Some(c) = self.confirmed else {
+            return false;
+        };
+        if c.trust_until > now {
+            return false;
+        }
+        let grace = self.warm_wake_grace();
+        self.last_probe_timed_out
+            || self.in_flight.values().any(|&(to, sent)| {
+                self.matches_confirmed_target(&c, to)
+                    && sent > c.confirmed_at
+                    && (sent < c.trust_until || now.saturating_duration_since(sent) >= grace)
+            })
+    }
+
+    /// Remaining sub-second wait inside [`Self::warm_wake_grace`] while a non-degraded warm VNI
+    /// has an unanswered post-expiry wake ping in flight (`None` once answered, before any wake
+    /// ping is sent, or as soon as `warm_wake_grace` expires).
+    pub(crate) fn active_warm_wake_remaining(&self, now: Instant) -> Option<Duration> {
+        if !self.is_warm_standby(now)
+            || self.quality.is_relay_degraded()
+            || self.is_warm_refresh_stalled(now)
+        {
+            return None;
+        }
+        let c = self.confirmed?;
+        let grace = self.warm_wake_grace();
+        self.in_flight
+            .values()
+            .filter(|&&(to, sent)| self.matches_confirmed_target(&c, to) && sent >= c.trust_until)
+            .filter_map(|&(_, sent)| {
+                let elapsed = now.saturating_duration_since(sent);
+                (elapsed < grace)
+                    .then(|| (grace - elapsed).max(Duration::from_millis(1)))
+            })
+            .min()
+    }
+
+    /// Whether a stale/stalled slot on the same `server_disco` may be superseded by a fresh
+    /// allocation even when the relay server restarted and reset its `lamport_id`.
+    fn is_dead_for_same_server_realloc(&self, now: Instant) -> bool {
+        if self.usable(now).is_some() {
+            return false;
+        }
+        match self.confirmed {
+            Some(_) => {
+                !self.is_warm_standby(now)
+                    || self.quality.is_relay_degraded()
+                    || self.is_warm_refresh_stalled(now)
+            }
+            None => self.age(now) >= RELAY_PING_TIMEOUT,
+        }
     }
 
     /// Whether the path should be re-pinged now to keep (or regain) its trust.
@@ -530,16 +685,34 @@ impl RelayPaths {
         generation: u32,
         now: Instant,
     ) -> bool {
-        self.insert_at_for(peer, peer, endpoint, generation, now)
+        self.insert_at_for(peer, peer, endpoint, generation, false, now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_solicited_at(
+        &mut self,
+        peer: DiscoPublicKey,
+        endpoint: RelayServerEndpoint,
+        generation: u32,
+        now: Instant,
+    ) -> bool {
+        self.insert_at_for(peer, peer, endpoint, generation, true, now)
     }
 
     /// Install or replace a slot owned by `path_owner` whose handshake belongs to `peer_disco`.
+    ///
+    /// `is_solicited_alloc` is `true` ONLY when handling an AEAD-authenticated `0x09`
+    /// `AllocateUDPRelayEndpointResponse` from `endpoint.server_disco` that matched and consumed a
+    /// single-use `generation` from our own `pending_by_gen` table (allowing recovery across a
+    /// relay-server restart that reset `lamport_id`). Unsolicited peer-pushed `0x07`
+    /// `CallMeMaybeVia` frames pass `false` and enforce strict monotonic `lamport_id` progression.
     pub(crate) fn insert_at_for(
         &mut self,
         peer: DiscoPublicKey,
         peer_disco: DiscoPublicKey,
         endpoint: RelayServerEndpoint,
         generation: u32,
+        is_solicited_alloc: bool,
         now: Instant,
     ) -> bool {
         if endpoint.vni == 0 || endpoint.vni > 0x00FF_FFFF {
@@ -581,10 +754,17 @@ impl RelayPaths {
                 let Some(slots) = self.by_peer.get(&peer) else {
                     return false;
                 };
-                if endpoint.lamport_id <= slots[existing_idx].endpoint.lamport_id {
-                    return false;
+                let existing = &slots[existing_idx];
+                if endpoint.lamport_id <= existing.endpoint.lamport_id {
+                    let can_replace_dead = is_solicited_alloc
+                        && generation != 0
+                        && generation != existing.generation
+                        && existing.is_dead_for_same_server_realloc(now);
+                    if !can_replace_dead {
+                        return false;
+                    }
                 }
-                slots[existing_idx].slot_key()
+                existing.slot_key()
             };
             self.forget_slot_addrs(&peer, &old_key.0, old_key.1);
             if self.incumbent_slot.get(&peer) == Some(&old_key) {
@@ -739,6 +919,7 @@ impl RelayPaths {
 
     /// The peer a Geneve-wrapped datagram from `addr` on `vni` belongs to.
     pub(crate) fn peer_for_addr(&self, addr: SocketAddr, vni: u32) -> Option<DiscoPublicKey> {
+        let addr = crate::sock::canonical_socket_addr(addr);
         self.by_addr_vni.get(&(addr, vni)).map(|(peer, _)| *peer)
     }
 
@@ -1160,10 +1341,6 @@ impl RelayPaths {
         if let Some(slots) = self.by_peer.get(peer) {
             for slot in slots {
                 let srv = slot.endpoint.server_disco;
-                let steady_cap = slot
-                    .endpoint
-                    .steady_state_lifetime
-                    .min(MAX_RELAY_STEADY_STATE_LIFETIME);
                 if let Some(q) = slot.usable_quality(now) {
                     if q.is_relay_degraded() {
                         degraded_or_stalled.push(srv);
@@ -1172,21 +1349,12 @@ impl RelayPaths {
                     }
                 } else if slot.confirmed.is_none() && slot.age(now) < RELAY_PING_TIMEOUT {
                     healthy_or_inflight.push(srv);
-                } else if let Some(c) = slot.confirmed
-                    && !slot.quality.is_relay_degraded()
-                    && now.saturating_duration_since(c.trust_until) < steady_cap
-                {
+                } else if slot.is_warm_standby(now) && !slot.quality.is_relay_degraded() {
                     // Distinguish a genuinely dormant/waking warm standby (no unanswered refresh
                     // ping sent prior to `c.trust_until`, and any post-expiry wake-up ping still
-                    // `< RELAY_PING_TIMEOUT`) from an active relay whose pre-expiry refresh or
-                    // wake-up ping went unanswered.
-                    let refresh_stalled = slot.last_probe_timed_out
-                        || slot.in_flight.values().any(|&(to, sent)| {
-                            to == c.addr
-                                && (sent < c.trust_until
-                                    || now.saturating_duration_since(sent) >= RELAY_PING_TIMEOUT)
-                        });
-                    if refresh_stalled {
+                    // within RTT-adaptive `warm_wake_grace`) from a slot whose refresh or wake-up
+                    // ping went unanswered.
+                    if slot.is_warm_refresh_stalled(now) {
                         degraded_or_stalled.push(srv);
                     } else {
                         healthy_or_inflight.push(srv);
@@ -1197,6 +1365,29 @@ impl RelayPaths {
             }
         }
         (healthy_or_inflight, degraded_or_stalled)
+    }
+
+    /// Zero-allocation predicate checking whether `peer` currently holds at least one degraded or
+    /// stalled relay slot (matching the `degraded_or_stalled` partition of `server_health_for_peer`).
+    pub(crate) fn has_degraded_or_stalled_slot(
+        &self,
+        peer: &DiscoPublicKey,
+        now: Instant,
+    ) -> bool {
+        let Some(slots) = self.by_peer.get(peer) else {
+            return false;
+        };
+        slots.iter().any(|slot| {
+            if let Some(q) = slot.usable_quality(now) {
+                q.is_relay_degraded()
+            } else if slot.confirmed.is_none() && slot.age(now) < RELAY_PING_TIMEOUT {
+                false
+            } else if slot.is_warm_standby(now) && !slot.quality.is_relay_degraded() {
+                slot.is_warm_refresh_stalled(now)
+            } else {
+                true
+            }
+        })
     }
 
     /// Relay servers currently holding a live (`usable(now).is_some()`) slot for `peer`.
@@ -1229,7 +1420,8 @@ impl RelayPaths {
         vni: u32,
     ) {
         self.forget_slot_addrs(&peer, &server_disco, vni);
-        for addr in addrs {
+        for raw_addr in addrs {
+            let addr = crate::sock::canonical_socket_addr(raw_addr);
             if addr.port() == 0
                 || addr.ip().is_unspecified()
                 || addr.ip().is_multicast()
@@ -1267,18 +1459,38 @@ impl RelayPaths {
     /// Reconcile `had_usable_peers` against `best_usable(peer, now)` and return `true` if any
     /// peer's usable relay leg transitioned from `Some` to `None`.
     pub(crate) fn take_lapsed_usable(&mut self, now: Instant) -> bool {
-        let now_usable: std::collections::HashSet<DiscoPublicKey> = self
-            .by_peer
-            .keys()
-            .copied()
-            .filter(|peer| self.best_usable(peer, now).is_some())
-            .collect();
-        let lapsed = self
-            .had_usable_peers
-            .iter()
-            .any(|peer| !now_usable.contains(peer));
-        self.had_usable_peers = now_usable;
+        if self.had_usable_peers.is_empty() && self.by_peer.is_empty() {
+            return false;
+        }
+        let mut lapsed = false;
+        let prev_usable: Vec<DiscoPublicKey> = self.had_usable_peers.iter().copied().collect();
+        for peer in prev_usable {
+            if self.best_usable(&peer, now).is_none() {
+                self.had_usable_peers.remove(&peer);
+                lapsed = true;
+            }
+        }
+        let all_peers: Vec<DiscoPublicKey> = self.by_peer.keys().copied().collect();
+        for peer in all_peers {
+            if self.best_usable(&peer, now).is_some() {
+                self.had_usable_peers.insert(peer);
+            }
+        }
         lapsed
+    }
+
+    /// Single-peer `O(1)` variant of [`Self::take_lapsed_usable`] with zero `HashSet` allocations.
+    pub(crate) fn take_lapsed_usable_for_peer(
+        &mut self,
+        peer: &DiscoPublicKey,
+        now: Instant,
+    ) -> bool {
+        if self.best_usable(peer, now).is_some() {
+            self.had_usable_peers.insert(*peer);
+            false
+        } else {
+            self.had_usable_peers.remove(peer)
+        }
     }
 
     /// Drop a peer's relay paths entirely (it left the netmap, or the caller is tearing it down).
@@ -1415,6 +1627,11 @@ impl RelayPaths {
                 if !path.wants_ping(now, refresh_lead) {
                     continue;
                 }
+                // Do not double-probe a dormant warm VNI that already has an active wake probe in
+                // flight within its RTT-adaptive `warm_wake_grace` window.
+                if path.active_warm_wake_remaining(now).is_some() {
+                    continue;
+                }
                 if path.confirmed.is_some()
                     && let Some(win_key) = settled_win
                     && path.slot_key() != win_key
@@ -1422,11 +1639,7 @@ impl RelayPaths {
                 {
                     continue;
                 }
-                let live_confirmed = path.confirmed.filter(|c| c.trust_until > now);
-                let addr = live_confirmed
-                    .map(|c| c.addr)
-                    .or(path.answered_addr)
-                    .or_else(|| path.confirmed.map(|c| c.addr));
+                let addr = path.confirmed.map(|c| c.addr).or(path.answered_addr);
                 if let Some(addr) = addr {
                     out.push((
                         *peer,
@@ -1441,6 +1654,121 @@ impl RelayPaths {
             }
         }
         out
+    }
+
+    /// Whether `peer` currently has a non-degraded warm VNI slot with an unanswered post-expiry
+    /// wake probe still within its RTT-adaptive [`RelayPath::warm_wake_grace`].
+    pub(crate) fn has_waking_warm_slot(&self, peer: &DiscoPublicKey, now: Instant) -> bool {
+        self.by_peer.get(peer).is_some_and(|slots| {
+            slots
+                .iter()
+                .any(|s| s.active_warm_wake_remaining(now).is_some())
+        })
+    }
+
+    /// Remaining sub-second warm-wake deadlines across peers that have no live usable relay leg
+    /// yet and are waiting for an in-flight warm VNI wake probe.
+    pub(crate) fn waking_warm_waits(&self, now: Instant) -> Vec<(DiscoPublicKey, Duration)> {
+        let mut out = Vec::new();
+        for (peer, slots) in &self.by_peer {
+            if self.best_usable(peer, now).is_some() {
+                continue;
+            }
+            if let Some(wait) = slots
+                .iter()
+                .filter_map(|s| s.active_warm_wake_remaining(now))
+                .min()
+            {
+                out.push((*peer, wait));
+            }
+        }
+        out
+    }
+
+    /// Prune expired slots for `peer` and select dormant warm-standby or fresh `AnswerSent`
+    /// unconfirmed slots eligible for an immediate 1-RTT wake-up probe.
+    pub(crate) fn dormant_slots_for_wake(
+        &mut self,
+        peer: &DiscoPublicKey,
+        now: Instant,
+    ) -> (Vec<DormantWakeCandidate>, bool) {
+        self.prune_stale_slots_for_peer(peer, now);
+        let lapsed = self.take_lapsed_usable_for_peer(peer, now);
+        if self
+            .best_usable(peer, now)
+            .and_then(|w| w.usable_quality(now))
+            .is_some_and(|q| !q.is_relay_degraded())
+        {
+            return (Vec::new(), lapsed);
+        }
+        let Some(slots) = self.by_peer.get_mut(peer) else {
+            return (Vec::new(), lapsed);
+        };
+        let mut due = Vec::new();
+        for slot in slots {
+            if slot.is_warm_standby(now)
+                && !slot.quality.is_relay_degraded()
+                && !slot.is_warm_refresh_stalled(now)
+            {
+                let Some(c) = slot.confirmed else {
+                    continue;
+                };
+                // Always wake the winning confirmed relay address `c.addr` rather than an older
+                // `answered_addr` that a faster rival may have superseded in `note_pong`.
+                let target_addr = c.addr;
+                let grace = slot.warm_wake_grace();
+                let recent_attempt = slot.last_wake_attempt_at.is_some_and(|t| {
+                    t >= c.trust_until && now.saturating_duration_since(t) < grace
+                });
+                let already_probing = recent_attempt
+                    || slot.in_flight.values().any(|&(to, sent)| {
+                        slot.matches_confirmed_target(&c, to)
+                            && sent >= c.trust_until
+                            && now.saturating_duration_since(sent) < grace
+                    });
+                if !already_probing {
+                    slot.last_wake_attempt_at = Some(now);
+                    due.push(DormantWakeCandidate {
+                        server_disco: slot.endpoint.server_disco,
+                        addr: target_addr,
+                        vni: slot.endpoint.vni,
+                        cached_answer: None,
+                    });
+                }
+            } else if slot.confirmed.is_none()
+                && slot.state == HandshakeState::AnswerSent
+                && slot.age(now) < RELAY_PING_TIMEOUT
+                && !slot.last_probe_timed_out
+                && let Some(addr) = slot.answered_addr
+            {
+                let live_in_flight = slot
+                    .in_flight
+                    .values()
+                    .filter(|&&(_, sent)| now.saturating_duration_since(sent) < RELAY_PING_TIMEOUT)
+                    .count();
+                if live_in_flight >= MAX_RELAY_PINGS_IN_FLIGHT {
+                    continue;
+                }
+                let recent_attempt = slot.last_wake_attempt_at.is_some_and(|t| {
+                    now.saturating_duration_since(t) < ANSWERSENT_WAKE_RETRY_INTERVAL
+                });
+                let already_probing = recent_attempt
+                    || slot.in_flight.values().any(|&(to, sent)| {
+                        to == addr
+                            && now.saturating_duration_since(sent) < ANSWERSENT_WAKE_RETRY_INTERVAL
+                    });
+                if !already_probing {
+                    slot.last_wake_attempt_at = Some(now);
+                    due.push(DormantWakeCandidate {
+                        server_disco: slot.endpoint.server_disco,
+                        addr,
+                        vni: slot.endpoint.vni,
+                        cached_answer: slot.unconfirmed_bind_answer().map(<[u8]>::to_vec),
+                    });
+                }
+            }
+        }
+        (due, lapsed)
     }
 
     /// Remove `(addr, vni)` attributions belonging to one specific `(peer, server_disco, slot_vni)` slot.
@@ -1619,9 +1947,9 @@ mod tests {
             Some((b, 7))
         );
 
-        // `wanting_ping` must prefer a fresh answered target over an expired confirmed one, and
-        // report it as unconfirmed so the bind answer is re-emitted; if no answered target exists
-        // it still wakes the lapsed confirmed address so the path can refresh.
+        // `wanting_ping` must always wake a lapsed confirmed winning address `c.addr` rather than
+        // falling back to an older pre-rival `answered_addr`, while unconfirmed `AnswerSent` slots
+        // probe `answered_addr`.
         let mut paths = RelayPaths::default();
         let peer = key(2);
         let t0 = now + TRUST_DURATION + Duration::from_secs(10);
@@ -1631,6 +1959,7 @@ mod tests {
             slot.confirmed = Some(ConfirmedRelay {
                 addr: a,
                 latency: Duration::from_millis(100),
+                confirmed_at: now,
                 trust_until: t0 - Duration::from_secs(1),
                 gso_disabled: false,
             });
@@ -1642,12 +1971,13 @@ mod tests {
             .filter(|(p, _, _, _, _)| *p == peer)
             .collect();
         assert!(
-            wake.iter().any(|(_, _, addr, _, _)| *addr == b),
-            "wanting_ping must target answered_addr after confirmed trust lapses: {wake:?}"
+            wake.iter().any(|(_, _, addr, _, is_conf)| *addr == a && *is_conf),
+            "wanting_ping must target confirmed winning c.addr over stale answered_addr: {wake:?}"
         );
         {
             let slot = paths.get_by_vni_mut(&peer, 7).unwrap();
-            slot.answered_addr = None;
+            slot.confirmed = None;
+            slot.note_answered(b);
         }
         let wake: Vec<_> = paths
             .wanting_ping(t0, Duration::from_secs(1))
@@ -1655,8 +1985,8 @@ mod tests {
             .filter(|(p, _, _, _, _)| *p == peer)
             .collect();
         assert!(
-            wake.iter().any(|(_, _, addr, _, _)| *addr == a),
-            "wanting_ping must still wake a lapsed confirmed address: {wake:?}"
+            wake.iter().any(|(_, _, addr, _, is_conf)| *addr == b && !*is_conf),
+            "unconfirmed AnswerSent slot must target answered_addr: {wake:?}"
         );
     }
 

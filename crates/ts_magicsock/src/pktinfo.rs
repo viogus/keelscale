@@ -494,6 +494,7 @@ pub(crate) async fn recv_from_info_flags(
 }
 
 /// Async single-datagram receive returning `(len, from, cmsg_info)` via `recvmsg`.
+#[allow(dead_code)]
 pub(crate) async fn recv_from_info(
     sock: &UdpSocket,
     buf: &mut [u8],
@@ -593,6 +594,7 @@ pub(crate) async fn recv_connected_cmsg(
 /// Receive on a connected socket while preserving packet-info `local_ip` without requiring
 /// `msg_name`, falling back to the kernel-pinned `local_addr()` only when no ancillary control
 /// truncation occurred.
+#[allow(dead_code)]
 pub(crate) async fn recv_connected(
     sock: &UdpSocket,
     buf: &mut [u8],

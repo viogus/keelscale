@@ -697,7 +697,8 @@ pub(super) async fn bind_underlay(
         UdpSocket::from_std(s.into())?
     };
     crate::pktinfo::enable_pktinfo(&udp, addr.is_ipv6());
-    let udp_gro = !reuse_port && crate::pktinfo::enable_udp_gro(&udp);
+    let udp_gro =
+        !reuse_port && crate::receive_batch::enabled() && crate::pktinfo::enable_udp_gro(&udp);
     Ok((udp, udp_gro))
 }
 
@@ -825,7 +826,8 @@ pub(super) async fn bind_underlay_group(
         }
     };
     crate::pktinfo::enable_pktinfo(&primary, bound_addr.is_ipv6());
-    let gro0 = crate::pktinfo::enable_udp_gro(&primary);
+    let batch_on = crate::receive_batch::enabled();
+    let gro0 = batch_on && crate::pktinfo::enable_udp_gro(&primary);
 
     let mut raw_socks = Vec::with_capacity(effective_queues);
     raw_socks.push((primary, gro0));
@@ -843,7 +845,7 @@ pub(super) async fn bind_underlay_group(
                     break;
                 }
                 crate::pktinfo::enable_pktinfo(&sib, bound_addr.is_ipv6());
-                let gro = crate::pktinfo::enable_udp_gro(&sib);
+                let gro = batch_on && crate::pktinfo::enable_udp_gro(&sib);
                 raw_socks.push((sib, gro));
             }
             Err(err) => {

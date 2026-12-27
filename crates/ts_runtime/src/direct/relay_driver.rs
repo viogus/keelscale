@@ -376,6 +376,11 @@ pub(super) async fn run_relay_allocator(
     let mut tick_count: u64 = 0;
 
     while !*shutdown.borrow() {
+        let warm_wake_wait = if live_self_node_seen.load(std::sync::atomic::Ordering::Acquire) {
+            sock.next_warm_relay_wake_wait(discovery_now())
+        } else {
+            None
+        };
         tokio::select! {
             _ = shutdown.changed() => break,
             changed = cap_grants_rx.changed() => {
@@ -405,6 +410,26 @@ pub(super) async fn run_relay_allocator(
                 )
                 .await;
             }
+            () = async {
+                match warm_wake_wait {
+                    Some(wait) => tokio::time::sleep(wait).await,
+                    None => core::future::pending::<()>().await,
+                }
+            } => {
+                if !live_self_node_seen.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
+                flush_via_announcements(&sock, &relay).await;
+                drive_relay_alloc_round(
+                    &sock,
+                    &peer_db,
+                    &self_node,
+                    &cap_grants_rx,
+                    &relay,
+                    &mut attempts_by_target,
+                )
+                .await;
+            }
             _ = interval.tick() => {
                 if !live_self_node_seen.load(std::sync::atomic::Ordering::Acquire) {
                     continue;
@@ -416,7 +441,7 @@ pub(super) async fn run_relay_allocator(
                         Some(ts_control::ExitNodeSelector::Auto)
                     )
                 {
-                    warm_auto_exit_candidates(&sock, &peer_db);
+                    warm_auto_exit_candidates(&sock, &peer_db).await;
                 }
                 flush_via_announcements(&sock, &relay).await;
                 drive_relay_alloc_round(
@@ -433,7 +458,10 @@ pub(super) async fn run_relay_allocator(
     }
 }
 
-fn warm_auto_exit_candidates(sock: &MagicSock, peer_db: &RwLock<Option<Arc<PeerDb>>>) {
+async fn warm_auto_exit_candidates(sock: &MagicSock, peer_db: &RwLock<Option<Arc<PeerDb>>>) {
+    if sock.only_tcp_443() {
+        return;
+    }
     let now = discovery_now();
     let discos: Vec<DiscoPublicKey> = {
         let db = poisoned_read(peer_db);
@@ -451,8 +479,15 @@ fn warm_auto_exit_candidates(sock: &MagicSock, peer_db: &RwLock<Option<Arc<PeerD
             .filter_map(|(_, n)| n.disco_key)
             .collect()
     };
+    let policy = sock.path_policy();
     for disco in discos {
         sock.note_peer_activity(&disco, now);
+        if sock.best_addr(&disco).is_none()
+            || policy.always_wants_relay_standby()
+            || sock.wants_relay_standby(&disco, now)
+        {
+            drop(sock.wake_dormant_relay_paths_quiet(&disco, now).await);
+        }
     }
 }
 

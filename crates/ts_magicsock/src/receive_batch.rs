@@ -115,7 +115,10 @@ impl Datagram {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(
+        not(all(test, any(target_vendor = "apple", target_os = "linux"))),
+        allow(dead_code)
+    )]
     pub(crate) fn plain(data: ts_packet::PacketMut, from: SocketAddr) -> Self {
         Self::new(data, from, None)
     }
@@ -214,6 +217,7 @@ const GRO_POOL_MIN_STRIDE: usize = ts_packet::pool::DEFAULT_BUF_CAP / 2;
 /// Copy a received datagram slice (optionally coalesced via `UDP_GRO`) into `out`, keeping any
 /// caller-owned receive buffer resident and avoiding both tiny-stride pool amplification and
 /// shared 64 KiB `KIND_ARC` slices for normal-stride GRO segments.
+#[cfg(all(test, any(target_vendor = "apple", target_os = "linux")))]
 pub(crate) fn push_received_slice(
     raw: &[u8],
     gro_stride: Option<u16>,
@@ -445,24 +449,33 @@ pub(crate) struct Receiver {
     kernel: bool,
 }
 impl Receiver {
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    #[cfg_attr(
+        not(all(test, any(target_vendor = "apple", target_os = "linux"))),
+        allow(dead_code)
+    )]
     pub(crate) fn new() -> Self {
         Self::with_gro(false)
     }
 
+    #[cfg_attr(
+        not(all(test, any(target_vendor = "apple", target_os = "linux"))),
+        allow(dead_code)
+    )]
     pub(crate) fn with_gro(gro: bool) -> Self {
         let slot_len = Self::slot_len_for(gro, usize::MAX);
         Self::with_gro_slot_and_max_inner(gro, GRO_MAX_BATCH, None, false, slot_len, usize::MAX)
     }
 
     /// Construct a `Receiver` whose `UDP_GRO` slot ceiling is governed by `gro_budget` across
-    /// `queue_count` sockets and whose 64 KiB slot buffers allocate lazily on first readable data.
+    /// `queue_count` sockets and whose 64 KiB slot buffers allocate lazily on first readable data,
+    /// dropping oversized non-GRO datagrams (`> BUFFER_LEN`) and `MSG_TRUNC` frames prior to
+    /// `PacketMut` heap allocation.
     pub(crate) fn with_gro_budget(
         gro: bool,
         queue_count: usize,
         gro_budget: Option<std::sync::Arc<GroSlotBudget>>,
     ) -> Self {
-        let slot_len = Self::slot_len_for(gro, usize::MAX);
+        let slot_len = Self::slot_len_for(gro, BUFFER_LEN);
         let gro_cap = per_queue_gro_max_batch(queue_count);
         let lazy = queue_count > 1;
         Self::with_gro_slot_and_max_inner(
@@ -471,7 +484,7 @@ impl Receiver {
             if lazy { gro_budget } else { None },
             lazy,
             slot_len,
-            usize::MAX,
+            BUFFER_LEN,
         )
     }
 
@@ -552,6 +565,9 @@ impl Receiver {
         let slot_len = Self::slot_len_for(gro, self.max_dgram_len);
         #[cfg(any(target_vendor = "apple", target_os = "linux"))]
         {
+            if gro && let Some(budget) = self.gro_budget.take() {
+                self.gro_max_batch = budget.claim_one_queue();
+            }
             let batch_cap = if gro { self.gro_max_batch } else { MAX_BATCH };
             self.slot_len = slot_len;
             if self.kernel && !self.buffers.is_empty() {
@@ -582,38 +598,37 @@ impl Receiver {
             if self.fallback_buf.len() < cap {
                 self.fallback_buf.resize(cap, 0);
             }
+            let buf_slice = &mut self.fallback_buf[..cap];
             let dgram = match remote {
                 Some(r) => {
                     let (n, info, cmsg_truncated, payload_truncated) =
-                        crate::pktinfo::recv_connected_cmsg_flags(socket, &mut self.fallback_buf)
-                            .await?;
-                    if (self.max_dgram_len < usize::MAX && payload_truncated)
+                        crate::pktinfo::recv_connected_cmsg_flags(socket, buf_slice).await?;
+                    if (self.max_dgram_len < usize::MAX && (payload_truncated || cmsg_truncated))
                         || n > self.max_dgram_len
                     {
                         return Ok(Vec::new());
                     }
-                    Datagram::new_with_trunc(
-                        ts_packet::PacketMut::from(&self.fallback_buf[..n]),
-                        r,
-                        info.local_ip,
-                        cmsg_truncated,
-                    )
+                    let pkt = if n <= INPLACE_COPY_THRESHOLD {
+                        ts_packet::PacketMut::from(&buf_slice[..n])
+                    } else {
+                        ts_packet::pool::acquire_from_slice(&buf_slice[..n])
+                    };
+                    Datagram::new_with_trunc(pkt, r, info.local_ip, cmsg_truncated)
                 }
                 None => {
                     let (n, peer, info, cmsg_truncated, payload_truncated) =
-                        crate::pktinfo::recv_from_info_flags(socket, &mut self.fallback_buf)
-                            .await?;
-                    if (self.max_dgram_len < usize::MAX && payload_truncated)
+                        crate::pktinfo::recv_from_info_flags(socket, buf_slice).await?;
+                    if (self.max_dgram_len < usize::MAX && (payload_truncated || cmsg_truncated))
                         || n > self.max_dgram_len
                     {
                         return Ok(Vec::new());
                     }
-                    Datagram::new_with_trunc(
-                        ts_packet::PacketMut::from(&self.fallback_buf[..n]),
-                        peer,
-                        info.local_ip,
-                        cmsg_truncated,
-                    )
+                    let pkt = if n <= INPLACE_COPY_THRESHOLD {
+                        ts_packet::PacketMut::from(&buf_slice[..n])
+                    } else {
+                        ts_packet::pool::acquire_from_slice(&buf_slice[..n])
+                    };
+                    Datagram::new_with_trunc(pkt, peer, info.local_ip, cmsg_truncated)
                 }
             };
             Ok(vec![dgram])
@@ -661,7 +676,9 @@ impl Receiver {
                         return Err(err);
                     }
                 }
-                if let Some(budget) = self.gro_budget.take() {
+                if self.gro
+                    && let Some(budget) = self.gro_budget.take()
+                {
                     self.gro_max_batch = budget.claim_one_queue();
                 }
                 let batch_cap = if self.gro {
@@ -718,7 +735,7 @@ impl Receiver {
         }
         sys::single_into(
             socket,
-            &mut self.fallback_buf,
+            &mut self.fallback_buf[..need],
             self.max_dgram_len,
             &mut self.scratch_bufs,
             remote,
@@ -775,7 +792,7 @@ impl Receiver {
         let mut out = Vec::with_capacity(1);
         sys::single_into(
             socket,
-            &mut self.fallback_buf,
+            &mut self.fallback_buf[..need],
             self.max_dgram_len,
             &mut self.scratch_bufs,
             remote,
@@ -814,7 +831,7 @@ mod sys {
         if payload_truncated && metrics_enabled() {
             TRUNCATED.fetch_add(1, Ordering::Relaxed);
         }
-        if max_dgram_len < usize::MAX && payload_truncated {
+        if max_dgram_len < usize::MAX && (payload_truncated || cmsg_truncated) {
             return Ok(());
         }
         let before = out.len();
@@ -882,7 +899,7 @@ mod sys {
     ) {
         let reject_truncated = max_dgram_len < usize::MAX;
         let meta_allowed = |meta: &ParsedMeta| -> bool {
-            if reject_truncated && meta.payload_truncated {
+            if reject_truncated && (meta.payload_truncated || meta.cmsg_truncated) {
                 return false;
             }
             if let Some(stride) = meta.gro_stride.map(usize::from).filter(|&s| s > 0)
@@ -1858,6 +1875,10 @@ mod tests {
         receiver.buffers[3].clear();
         receiver.buffers[3].extend_from_slice(&vec![0x77; 1320]);
 
+        // Slot 4: ancillary-truncated (MSG_CTRUNC) datagram -> drop prior to PacketMut allocation.
+        receiver.buffers[4].clear();
+        receiver.buffers[4].extend_from_slice(&vec![0x88; 1320]);
+
         let metas = [
             Some(ParsedMeta {
                 len: 20_000,
@@ -1890,6 +1911,14 @@ mod tests {
                 gro_stride: None,
                 cmsg_truncated: false,
                 payload_truncated: true,
+            }),
+            Some(ParsedMeta {
+                len: 1320,
+                from: peer_ok,
+                local_ip: None,
+                gro_stride: None,
+                cmsg_truncated: true,
+                payload_truncated: false,
             }),
         ];
 
@@ -2053,5 +2082,43 @@ mod tests {
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].data.len(), 512);
         assert!(second[0].data.iter().all(|&b| b == 0x42));
+    }
+
+    #[test]
+    fn set_gro_claims_gro_slot_budget_when_toggling_from_non_gro() {
+        let budget = GroSlotBudget::new(4);
+        let mut q0 = Receiver::with_gro_budget(true, 4, Some(budget.clone()));
+        let mut q1 = Receiver::with_gro_budget(false, 4, Some(budget.clone()));
+        let mut q2 = Receiver::with_gro_budget(true, 4, Some(budget.clone()));
+        let mut q3 = Receiver::with_gro_budget(true, 4, Some(budget));
+
+        // Simulate q0 claiming first (10 slots), while q1 initially allocated non-GRO buffers
+        // (64 * 1601 B, 0 GRO budget slots claimed), then q2 and q3 claiming (3 and 3 or 2 and 2),
+        // OR q1 toggling `set_gro(true)` after q0/q2/q3 already claimed 10 + 2 + 2 = 14 slots!
+        q0.gro_max_batch = q0.gro_budget.take().unwrap().claim_one_queue();
+        q0.buffers = (0..q0.gro_max_batch)
+            .map(|_| BytesMut::with_capacity(q0.slot_len))
+            .collect();
+        // q1 allocates non-GRO buffers first without claiming GRO budget:
+        q1.buffers = (0..MAX_BATCH)
+            .map(|_| BytesMut::with_capacity(q1.slot_len))
+            .collect();
+        q2.gro_max_batch = q2.gro_budget.take().unwrap().claim_one_queue();
+        q2.buffers = (0..q2.gro_max_batch)
+            .map(|_| BytesMut::with_capacity(q2.slot_len))
+            .collect();
+        q3.gro_max_batch = q3.gro_budget.take().unwrap().claim_one_queue();
+        q3.buffers = (0..q3.gro_max_batch)
+            .map(|_| BytesMut::with_capacity(q3.slot_len))
+            .collect();
+
+        // Later rebind enables `UDP_GRO` on q1: `set_gro(true)` MUST claim from `gro_budget`
+        // so aggregate 64 KiB GRO slots across all 4 queues never exceed 16 (1.0 MiB)!
+        q1.set_gro(true);
+        let total_gro_slots = q0.buffers.len() + q1.buffers.len() + q2.buffers.len() + q3.buffers.len();
+        assert_eq!(
+            total_gro_slots, GRO_MAX_BATCH,
+            "aggregate 64 KiB GRO slots across 4 queues must stay capped at {GRO_MAX_BATCH}, got {total_gro_slots}"
+        );
     }
 }

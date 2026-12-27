@@ -40,6 +40,7 @@ impl MagicSock {
         path_owner: DiscoPublicKey,
         sender: DiscoPublicKey,
         endpoint: RelayServerEndpoint,
+        is_solicited_alloc: bool,
     ) -> bool {
         if self.only_tcp_443() {
             return false;
@@ -101,7 +102,14 @@ impl MagicSock {
             if self.only_tcp_443() {
                 return false;
             }
-            if !relay.insert_at_for(path_owner, sender, endpoint, generation, Instant::now()) {
+            if !relay.insert_at_for(
+                path_owner,
+                sender,
+                endpoint,
+                generation,
+                is_solicited_alloc,
+                Self::clock_now(),
+            ) {
                 tracing::trace!(%sender, "ignoring superseded relay endpoint allocation");
                 m.disco_call_me_maybe_via_recv_rejected.inc();
                 return false;
@@ -199,7 +207,7 @@ impl MagicSock {
             &path_owner,
             &claimed_sender,
             from,
-            Instant::now(),
+            Self::clock_now(),
         );
         if !expects {
             if !control {
@@ -547,7 +555,7 @@ impl MagicSock {
             return;
         }
         let replay_cid = self.disco_replay_key(&sender);
-        let now = Instant::now();
+        let now = Self::clock_now();
         let mut relay = lock(&self.relay_paths);
         if self.only_tcp_443() {
             return;
@@ -646,6 +654,41 @@ impl MagicSock {
         addr: SocketAddr,
         vni: u32,
     ) -> Result<bool, Error> {
+        self.send_relay_ping_for_slot_at(path_owner, server_disco, addr, vni, Self::clock_now())
+            .await
+    }
+
+    pub(super) async fn send_relay_ping_for_slot_at(
+        &self,
+        path_owner: DiscoPublicKey,
+        server_disco: DiscoPublicKey,
+        addr: SocketAddr,
+        vni: u32,
+        now: Instant,
+    ) -> Result<bool, Error> {
+        self.send_relay_ping_for_slot_with_answer_at(
+            path_owner,
+            server_disco,
+            addr,
+            vni,
+            None,
+            now,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn send_relay_ping_for_slot_with_answer_at(
+        &self,
+        path_owner: DiscoPublicKey,
+        server_disco: DiscoPublicKey,
+        addr: SocketAddr,
+        vni: u32,
+        pre_answer_wire: Option<&[u8]>,
+        now: Instant,
+        notify_on_stall: bool,
+    ) -> Result<bool, Error> {
         if self.only_tcp_443() {
             return Ok(false);
         }
@@ -655,7 +698,7 @@ impl MagicSock {
             match relay.get_slot_mut(&path_owner, &server_disco, vni) {
                 Some(path) => {
                     let peer_disco = path.peer_disco;
-                    (path.note_ping_sent(tx_id, addr, Instant::now()), peer_disco)
+                    (path.note_ping_sent(tx_id, addr, now), peer_disco)
                 }
                 None => (false, path_owner),
             }
@@ -687,6 +730,11 @@ impl MagicSock {
                 }
             },
         };
+        // Only emit a cached `0x06` `BindUdpRelayEndpointAnswer` AFTER `note_ping_sent` admitted
+        // this probe against `MAX_RELAY_PINGS_IN_FLIGHT`, so `0x06` can never bypass the in-flight cap.
+        if let Some(answer_wire) = pre_answer_wire {
+            drop(self.send_relay_datagram(answer_wire, addr).await);
+        }
         let wire = disco::geneve_encap_disco(vni, false, &ping);
         match self.send_relay_datagram(&wire, addr).await {
             Ok(true) => {}
@@ -698,7 +746,15 @@ impl MagicSock {
                 return Ok(false);
             }
             Err(e) => {
-                cancel_ping();
+                let stalled = {
+                    let mut relay = lock(&self.relay_paths);
+                    relay
+                        .get_slot_mut(&path_owner, &server_disco, vni)
+                        .is_some_and(|path| path.cancel_ping_on_send_error(&tx_id, now))
+                };
+                if stalled && notify_on_stall {
+                    self.relay_standby_notify.notify_one();
+                }
                 return Err(e);
             }
         }
@@ -769,16 +825,104 @@ impl MagicSock {
                     .and_then(crate::relay::RelayPath::unconfirmed_bind_answer)
                     .map(<[u8]>::to_vec)
             };
-            if let Some(answer_wire) = cached_answer {
-                drop(self.send_relay_datagram(&answer_wire, addr).await);
-            }
-            match self.send_relay_ping_for_slot(peer, srv, addr, vni).await {
+            match self
+                .send_relay_ping_for_slot_with_answer_at(
+                    peer,
+                    srv,
+                    addr,
+                    vni,
+                    cached_answer.as_deref(),
+                    now,
+                    true,
+                )
+                .await
+            {
                 Ok(true) => sent += 1,
                 Ok(false) => {}
                 Err(e) => tracing::debug!(error = %e, %addr, "relay refresh ping failed"),
             }
         }
         Ok(sent)
+    }
+
+    /// Immediately emit a 1-RTT Geneve Disco `Ping` on any dormant warm-standby (`< steady_state_lifetime`)
+    /// or fresh `AnswerSent` unconfirmed `RelayPath` slots for `peer` when no healthy trusted
+    /// relay leg is currently live, returning the number of wake probes sent.
+    pub async fn wake_dormant_relay_paths(
+        &self,
+        peer: &DiscoPublicKey,
+        now: Instant,
+    ) -> Result<usize, Error> {
+        self.wake_dormant_relay_paths_inner(peer, now, true).await
+    }
+
+    /// Quiet variant of [`Self::wake_dormant_relay_paths`] for callers already executing inside
+    /// `run_relay_allocator`'s periodic tick (suppresses redundant `relay_standby_notify` wakeups).
+    pub async fn wake_dormant_relay_paths_quiet(
+        &self,
+        peer: &DiscoPublicKey,
+        now: Instant,
+    ) -> Result<usize, Error> {
+        self.wake_dormant_relay_paths_inner(peer, now, false).await
+    }
+
+    async fn wake_dormant_relay_paths_inner(
+        &self,
+        peer: &DiscoPublicKey,
+        now: Instant,
+        notify_allocator: bool,
+    ) -> Result<usize, Error> {
+        if self.only_tcp_443() || !self.is_valid_peer_disco_key(peer) {
+            return Ok(0);
+        }
+        let (due, relay_lapsed) = lock(&self.relay_paths).dormant_slots_for_wake(peer, now);
+        if relay_lapsed {
+            self.path_confirmed_notify.notify_one();
+            if notify_allocator {
+                self.relay_standby_notify.notify_one();
+            }
+        }
+        let mut sent = 0usize;
+        for cand in due {
+            match self
+                .send_relay_ping_for_slot_with_answer_at(
+                    *peer,
+                    cand.server_disco,
+                    cand.addr,
+                    cand.vni,
+                    cand.cached_answer.as_deref(),
+                    now,
+                    notify_allocator,
+                )
+                .await
+            {
+                Ok(true) => sent += 1,
+                Ok(false) => {}
+                Err(e) => tracing::debug!(error = %e, addr = %cand.addr, "warm relay wake ping failed"),
+            }
+        }
+        if sent > 0 && notify_allocator {
+            self.relay_standby_notify.notify_one();
+        }
+        Ok(sent)
+    }
+
+    /// Shortest sub-second deadline until an active peer's in-flight warm VNI wake probe crosses
+    /// its RTT-adaptive `warm_wake_grace` (`400..1200ms`) and unlocks DERP `0x08` re-allocation.
+    pub fn next_warm_relay_wake_wait(&self, now: Instant) -> Option<Duration> {
+        if self.only_tcp_443() {
+            return None;
+        }
+        let waits = lock(&self.relay_paths).waking_warm_waits(now);
+        if waits.is_empty() {
+            return None;
+        }
+        let paths = lock(&self.paths);
+        waits
+            .into_iter()
+            .filter(|(peer, _)| paths.get(peer).is_some_and(|pp| pp.is_active(now)))
+            .map(|(_, wait)| wait)
+            .min()
     }
 
     /// The confirmed peer-relay path for `peer` — the relay `addr:port` to send through and the
@@ -792,7 +936,7 @@ impl MagicSock {
         if self.only_tcp_443() {
             return None;
         }
-        let now = Instant::now();
+        let now = Self::clock_now();
         lock(&self.relay_paths).best_usable(peer, now)?.usable(now)
     }
 
@@ -801,7 +945,7 @@ impl MagicSock {
         if self.only_tcp_443() {
             return None;
         }
-        let now = Instant::now();
+        let now = Self::clock_now();
         let relay = lock(&self.relay_paths);
         let path = relay.best_usable(peer, now)?;
         path.usable(now)?;
@@ -872,8 +1016,9 @@ impl MagicSock {
 
     /// Test-only: accept loopback relay addresses, which the production filter rejects (see
     /// [`allow_loopback_relay`](Self::allow_loopback_relay)).
-    #[cfg(test)]
-    pub(crate) fn allow_loopback_relay(&self) {
+    #[cfg(any(test, feature = "test-harness"))]
+    #[doc(hidden)]
+    pub fn allow_loopback_relay(&self) {
         self.allow_loopback_relay.store(true, Ordering::Relaxed);
     }
 
@@ -949,7 +1094,7 @@ impl MagicSock {
         if self.is_own_bound_endpoint(addr) {
             return false;
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-harness"))]
         if self.allow_loopback_relay.load(Ordering::Relaxed) && addr.ip().is_loopback() {
             return true;
         }
@@ -2222,6 +2367,12 @@ impl MagicSock {
         // peer keeps its other slots and a dead key's relay state cannot outlive the key
         // (`Dual 2B-3`).
         lock(&self.relay_paths).remove_slots_with_peer_disco(transferred);
+        self.leg_memory_epoch.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut legs = lock(&self.udp_legs);
+            legs.active.retain(|k, _| !transferred.contains(k));
+            legs.remembered.retain(|k, _| !transferred.contains(k));
+        }
     }
 
     pub fn retain_peers(&self, live: &std::collections::HashSet<DiscoPublicKey>) {
@@ -2277,10 +2428,6 @@ impl MagicSock {
         }
         drop(_owners);
 
-        let mut active_legs = lock(&self.active_udp_legs);
-        active_legs.retain(|peer, _| live.contains(peer));
-        drop(active_legs);
-
         let mut live_relay_servers = std::collections::HashSet::new();
         let mut relay = lock(&self.relay_paths);
         let dead_relay: Vec<DiscoPublicKey> = relay
@@ -2306,6 +2453,21 @@ impl MagicSock {
             }
         }
         drop(relay);
+
+        // Advance `leg_memory_epoch` and prune `udp_legs` strictly AFTER both `paths` and
+        // `relay_paths` have removed non-live peers so a concurrent `select_udp_leg_inner`
+        // sampling the new epoch can never read a dead peer's pre-prune relay slot and resurrect
+        // it into `udp_legs` (`[IMP-2]`).
+        self.leg_memory_epoch.fetch_add(1, Ordering::AcqRel);
+        {
+            let now = Self::clock_now();
+            let mut legs = lock(&self.udp_legs);
+            legs.active.retain(|peer, _| live.contains(peer));
+            legs.remembered.retain(|peer, &mut (_, ts)| {
+                live.contains(peer)
+                    && now.saturating_duration_since(ts) < relay_alloc::REMEMBERED_UDP_LEG_MAX_AGE
+            });
+        }
 
         let keep_aux = |k: &DiscoPublicKey| {
             live.contains(k)

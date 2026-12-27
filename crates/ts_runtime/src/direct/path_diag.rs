@@ -147,12 +147,17 @@ impl Message<InspectPeerPath> for DirectManager {
         };
         let target_node = target_node.clone();
 
-        if msg.wake_probe {
+        if msg.wake_probe && self.live_self_node_seen.load(std::sync::atomic::Ordering::Acquire) {
             self.peer_activity.note_peers(&[peer_id]);
             if let Some(ref sock) = self.sock
+                && !sock.only_tcp_443()
                 && let Some(disco) = target_node.disco_key
             {
                 sock.note_peer_activity(&disco, now);
+                let woke = sock.wake_dormant_relay_paths(&disco, now).await.unwrap_or(0);
+                if woke == 0 && sock.wants_relay_standby(&disco, now) {
+                    sock.relay_standby_notify().notify_one();
+                }
             }
         }
 

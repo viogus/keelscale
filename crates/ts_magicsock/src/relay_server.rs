@@ -610,8 +610,9 @@ impl UdpRelayServer {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn allow_loopback_for_test(&self) {
+    #[cfg(any(test, feature = "test-harness"))]
+    #[doc(hidden)]
+    pub fn allow_loopback_for_test(&self) {
         self.inner.allow_loopback.store(true, Ordering::Relaxed);
     }
 

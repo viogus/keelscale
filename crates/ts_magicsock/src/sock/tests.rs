@@ -8175,7 +8175,13 @@ async fn smart_path_upgrade_race_when_direct_degraded_and_existing_relay_healthy
 
     // Even when Auto already selected a non-degraded relay, a slower relay slot must not block a
     // periodic race for a better-ranked transit candidate.
-    lock(&a.active_udp_legs).insert(peer, crate::quality::ActiveUdpLeg::PeerRelay);
+    lock(&a.udp_legs).active.insert(
+        peer,
+        crate::sock::relay_alloc::ActiveLegEntry {
+            leg: crate::quality::ActiveUdpLeg::PeerRelay,
+            remembered_at: None,
+        },
+    );
     assert!(
         a.wants_relay_standby(&peer, relay_ws + Duration::from_secs(16)),
         "selected non-degraded relay must still permit periodic better-candidate upgrades"
@@ -8967,7 +8973,8 @@ async fn h05_m03_m04_only_tcp_443_clears_relay_derp_nonce_isolated_and_cmm_recla
     assert!(sock.select_udp_leg(&p_victim, Instant::now()).is_none());
     assert!(sock.relay_path(&p_victim).is_none());
     assert!(sock.relay_paths.lock().unwrap().peers().is_empty());
-    assert!(sock.active_udp_legs.lock().unwrap().is_empty());
+    assert!(sock.udp_legs.lock().unwrap().active.is_empty());
+    assert!(sock.udp_legs.lock().unwrap().remembered.is_empty());
 }
 
 #[tokio::test]
@@ -10370,7 +10377,7 @@ async fn post_644bda6_rekey_peer_drops_mismatched_client_disco_slots() {
     let cur = DiscoPrivateKey::random().public_key();
     let mut torn = fx.endpoint(us);
     torn.client_disco[1] = DiscoPrivateKey::random().public_key();
-    let _ = rp.insert_at_for(prev, prev, torn.clone(), 1, now);
+    let _ = rp.insert_at_for(prev, prev, torn.clone(), 1, false, now);
     assert_eq!(rp.slots(&prev).len(), 1);
     rp.rekey_peer(&prev, &cur);
     assert!(rp.slots(&cur).is_empty());
@@ -10385,7 +10392,7 @@ async fn post_644bda6_rekey_peer_drops_mismatched_client_disco_slots() {
     let mut clean = fx.endpoint(us);
     clean.client_disco[1] = prev2;
     clean.vni = fx.vni + 1;
-    let _ = rp.insert_at_for(prev2, prev2, clean.clone(), 2, now);
+    let _ = rp.insert_at_for(prev2, prev2, clean.clone(), 2, false, now);
     assert_eq!(rp.slots(&prev2).len(), 1);
     rp.rekey_peer(&prev2, &cur2);
     let moved = rp.slots(&cur2);
@@ -11190,3 +11197,959 @@ async fn multiqueue_concurrent_pinned_port_binds_never_share_reuseport_group_and
         "foreign-UID squatters must not DoS pinned bind and same-UID concurrent binds must elect exactly 1 winner on {target}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn idle_wakeup_wakes_dormant_warm_relay_vni_in_one_rtt_without_derp_realloc() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(101);
+    let peer = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+    let direct_ep: SocketAddr = "198.51.100.201:41641".parse().unwrap();
+    a.set_netmap_endpoints(peer, [direct_ep]);
+
+    // Confirm PeerRelay and measure a realistic 60ms 2-hop RTT sample, then select it for traffic.
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+    while sends.try_recv().is_ok() {}
+    let t0 = MagicSock::clock_now();
+    a.note_peer_activity(&peer, t0);
+    assert!(a.send_relay_ping(peer, fx.addr, fx.vni).await.unwrap());
+    let (_, wire) = sends.try_recv().expect("60ms sample ping");
+    let mut ping = expect_relay_frame(&wire, fx.vni, false);
+    let tx_sample = match disco::open(&fx.peer, &mut ping).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected Ping, got {other:?}"),
+    };
+    tokio::time::advance(Duration::from_millis(60)).await;
+    let mut sample_pong =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_sample, fx.addr).unwrap();
+    a.handle_relay_disco(&mut sample_pong, fx.addr, fx.vni, false)
+        .await;
+    assert_eq!(
+        a.select_udp_leg(&peer, MagicSock::clock_now()),
+        Some(SelectedUdpLeg::PeerRelay {
+            addr: fx.addr,
+            vni: fx.vni,
+        })
+    );
+
+    // Go completely quiet for 90s (> 45s SESSION_ACTIVE_TIMEOUT and > 60s REMEMBERED_QUALITY_MAX_AGE,
+    // < 300s steady_state_lifetime): client 6.5s trust lapses, server VNI remains warm.
+    tokio::time::advance(Duration::from_secs(90)).await;
+    let t_wake = MagicSock::clock_now();
+    assert!(!a.is_peer_active(&peer, t_wake));
+    assert_eq!(
+        a.select_udp_leg(&peer, t_wake),
+        None,
+        "lapsed trust clears active_udp_legs while keeping warm VNI and remembered PeerRelay leg"
+    );
+    let idle_diag = a.peer_path_diagnostic(&peer);
+    assert!(!idle_diag.session_active);
+    assert_eq!(idle_diag.relay_slots.len(), 1);
+    assert_eq!(idle_diag.relay_slots[0].state, "warm-standby");
+
+    // Traffic resumes at `t_wake`: mark active and immediately wake dormant warm relay slots.
+    assert!(a.note_peer_activity(&peer, t_wake));
+    assert_eq!(
+        a.wake_dormant_relay_paths(&peer, t_wake).await.unwrap(),
+        1,
+        "must emit 1 Geneve Disco Ping immediately on the warm VNI"
+    );
+    let (to, wake_wire) = sends.try_recv().expect("warm VNI wake ping");
+    assert_eq!(to, fx.addr);
+    let mut wake_ping = expect_relay_frame(&wake_wire, fx.vni, false);
+    let wake_tx = match disco::open(&fx.peer, &mut wake_ping).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected relayed wake Ping, got {other:?}"),
+    };
+
+    // Burst traffic / periodic pinger inside `warm_wake_grace` (400ms) must NOT double-probe
+    // or trigger spurious DERP `0x08` allocation (`wants_relay_standby == false`).
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let t_in_grace = MagicSock::clock_now();
+    assert_eq!(
+        a.wake_dormant_relay_paths(&peer, t_in_grace).await.unwrap(),
+        0,
+        "in-flight wake ping must suppress duplicate wake probes"
+    );
+    assert_eq!(
+        a.send_relay_pings_at(t_in_grace).await.unwrap(),
+        0,
+        "periodic pinger must not double-ping while fresh wake probe is in flight"
+    );
+    assert!(sends.try_recv().is_err());
+    assert!(
+        !a.wants_relay_standby(&peer, t_in_grace),
+        "must suppress DERP 0x08 allocation churn while warm VNI wake probe is within 400ms grace"
+    );
+    assert_eq!(
+        a.next_warm_relay_wake_wait(t_in_grace),
+        Some(Duration::from_millis(350))
+    );
+    let waking_diag = a.peer_path_diagnostic(&peer);
+    assert_eq!(waking_diag.relay_slots[0].state, "warm-standby");
+    assert!(
+        !waking_diag.decision_reason.contains("cold-start"),
+        "keel path must report warm-relay wakeup instead of cold-start grace: {}",
+        waking_diag.decision_reason
+    );
+
+    // 10ms later (total 60ms = 1 UDP RTT), the warm VNI Pong arrives and restores PeerRelay!
+    let confirmed_notify = a.path_confirmed_notify();
+    let waiter = tokio::spawn(async move {
+        confirmed_notify.notified().await;
+    });
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let mut wake_pong =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), wake_tx, fx.addr).unwrap();
+    a.handle_relay_disco(&mut wake_pong, fx.addr, fx.vni, false)
+        .await;
+    waiter.await.expect("path_confirmed_notify must fire on 1-RTT warm VNI resume");
+
+    let t_resumed = MagicSock::clock_now();
+    assert_eq!(
+        a.select_udp_leg(&peer, t_resumed),
+        Some(SelectedUdpLeg::PeerRelay {
+            addr: fx.addr,
+            vni: fx.vni,
+        })
+    );
+    assert_eq!(a.next_warm_relay_wake_wait(t_resumed), None);
+    assert_eq!(a.peer_path_diagnostic(&peer).relay_slots[0].state, "confirmed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_warm_relay_wakeup_unlocks_reallocation_at_adaptive_wake_grace() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx_fast = RelayFixture::new(102);
+    let fx_slow = RelayFixture::new(103);
+    let peer_fast = fx_fast.peer.public_key();
+    let peer_slow = fx_slow.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+    a.set_netmap_endpoints(peer_fast, ["198.51.100.202:41641".parse().unwrap()]);
+    a.set_netmap_endpoints(peer_slow, ["198.51.100.203:41641".parse().unwrap()]);
+
+    // Confirm `fx_fast` at ~60ms RTT (adaptive grace = clamp(240ms, 400ms, 1200ms) = 400ms)
+    // and `fx_slow` at ~250ms RTT (adaptive grace = clamp(~1000ms, 400ms, 1200ms) ~= 1000ms).
+    for (fx, rtt_ms) in [(&fx_fast, 60u64), (&fx_slow, 250u64)] {
+        let peer = fx.peer.public_key();
+        confirm_relay_path(&a, fx, &our_disco, &mut sends).await;
+        while sends.try_recv().is_ok() {}
+        for _ in 0..24 {
+            assert!(a.send_relay_ping(peer, fx.addr, fx.vni).await.unwrap());
+            let (_, wire) = sends.try_recv().unwrap();
+            let mut ping = expect_relay_frame(&wire, fx.vni, false);
+            let tx_id = match disco::open(&fx.peer, &mut ping).unwrap() {
+                Inbound::Ping { tx_id, .. } => tx_id,
+                other => panic!("expected Ping, got {other:?}"),
+            };
+            tokio::time::advance(Duration::from_millis(rtt_ms)).await;
+            let mut pong =
+                disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, fx.addr).unwrap();
+            a.handle_relay_disco(&mut pong, fx.addr, fx.vni, false)
+                .await;
+        }
+        assert!(matches!(
+            a.select_udp_leg(&peer, MagicSock::clock_now()),
+            Some(SelectedUdpLeg::PeerRelay { .. })
+        ));
+    }
+    let slow_grace = lock(&a.relay_paths)
+        .get(&peer_slow)
+        .unwrap()
+        .warm_wake_grace();
+    assert!(
+        slow_grace >= Duration::from_millis(995) && slow_grace <= Duration::from_millis(1000),
+        "expected ~1000ms adaptive grace for 250ms EWMA RTT, got {slow_grace:?}"
+    );
+
+    // Idle for 90s, then wake both peers simultaneously while their warm VNIs are blackholed.
+    tokio::time::advance(Duration::from_secs(90)).await;
+    let t_wake = MagicSock::clock_now();
+    for peer in [peer_fast, peer_slow] {
+        assert!(a.note_peer_activity(&peer, t_wake));
+        assert_eq!(a.wake_dormant_relay_paths(&peer, t_wake).await.unwrap(), 1);
+    }
+    while sends.try_recv().is_ok() {}
+
+    // At +390ms: neither slot has crossed its adaptive grace yet.
+    tokio::time::advance(Duration::from_millis(390)).await;
+    let t_390 = MagicSock::clock_now();
+    assert!(!a.wants_relay_standby(&peer_fast, t_390));
+    assert!(!a.wants_relay_standby(&peer_slow, t_390));
+    assert!(a.relay_server_health_for_target(&peer_fast, t_390).1.is_empty());
+
+    // At +400ms: 60ms-RTT `peer_fast` crosses its 400ms grace, moves to `degraded_or_stalled`,
+    // and immediately unlocks `wants_relay_standby == true` (skipping 2500ms cold-start grace and
+    // 5000ms RELAY_PING_TIMEOUT!), while 250ms-RTT `peer_slow` still waits until `slow_grace`.
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let t_400 = MagicSock::clock_now();
+    assert_eq!(
+        a.relay_server_health_for_target(&peer_fast, t_400),
+        (Vec::new(), vec![fx_fast.server.public_key()])
+    );
+    assert!(
+        a.wants_relay_standby(&peer_fast, t_400),
+        "stalled 60ms warm VNI must unlock DERP 0x08 reallocation at 400ms"
+    );
+    assert!(!a.wants_relay_standby(&peer_slow, t_400));
+    let rem_at_400 = slow_grace - Duration::from_millis(400);
+    assert_eq!(
+        a.next_warm_relay_wake_wait(t_400),
+        Some(rem_at_400),
+        "stalled slot must drop out of next_warm_relay_wake_wait (no 0ms busy-spin)"
+    );
+
+    // Unsolicited `CallMeMaybeVia` (`insert_at`) cannot roll back `lamport_id` to 1, whereas a
+    // solicited `0x08 -> 0x09` allocation (`insert_solicited_at`) supersedes the dead slot cleanly!
+    let mut restarted_ep = fx_fast.endpoint(our_disco.public_key());
+    restarted_ep.lamport_id = 1;
+    restarted_ep.vni = fx_fast.vni + 500;
+    assert!(
+        !lock(&a.relay_paths).insert_at(peer_fast, restarted_ep.clone(), 99, t_400),
+        "unsolicited CallMeMaybeVia must not roll back lamport_id on stalled slot"
+    );
+    assert!(
+        lock(&a.relay_paths).insert_solicited_at(peer_fast, restarted_ep, 99, t_400),
+        "fresh solicited 0x09 allocation after warm-wake stall must supersede dead slot even if server restarted lamport_id=1"
+    );
+
+    // 10ms before `slow_grace`: `peer_slow` still waiting; at `slow_grace`: unlocks reallocation!
+    tokio::time::advance(rem_at_400 - Duration::from_millis(10)).await;
+    assert!(!a.wants_relay_standby(&peer_slow, MagicSock::clock_now()));
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let t_slow_done = MagicSock::clock_now();
+    assert_eq!(
+        a.relay_server_health_for_target(&peer_slow, t_slow_done),
+        (Vec::new(), vec![fx_slow.server.public_key()])
+    );
+    assert!(a.wants_relay_standby(&peer_slow, t_slow_done));
+    assert_eq!(a.next_warm_relay_wake_wait(t_slow_done), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn remembered_peer_relay_winner_skips_cold_start_grace_after_steady_state_expiry_while_direct_winner_keeps_grace()
+ {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(104);
+    let relay_peer = fx.peer.public_key();
+    let direct_peer = DiscoPrivateKey::random().public_key();
+    let cold_peer = DiscoPrivateKey::random().public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    let ep_r: SocketAddr = "198.51.100.210:41641".parse().unwrap();
+    let ep_d: SocketAddr = "198.51.100.211:41641".parse().unwrap();
+    let ep_c: SocketAddr = "198.51.100.212:41641".parse().unwrap();
+    a.set_netmap_endpoints(relay_peer, [ep_r]);
+    a.set_netmap_endpoints(direct_peer, [ep_d]);
+    a.set_netmap_endpoints(cold_peer, [ep_c]);
+
+    // `relay_peer` wins on PeerRelay; `direct_peer` wins on fast 20ms Direct UDP; `cold_peer` has no history.
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+    assert!(matches!(
+        a.select_udp_leg(&relay_peer, MagicSock::clock_now()),
+        Some(SelectedUdpLeg::PeerRelay { .. })
+    ));
+    a.inject_direct_sample_for_test(direct_peer, ep_d, Duration::from_millis(20), 0);
+    assert!(matches!(
+        a.select_udp_leg(&direct_peer, MagicSock::clock_now()),
+        Some(SelectedUdpLeg::Direct { .. })
+    ));
+
+    // Advance 650s (> 600s MAX_RELAY_STEADY_STATE_LIFETIME and > 60s REMEMBERED_QUALITY_MAX_AGE,
+    // < 3600s REMEMBERED_UDP_LEG_MAX_AGE): warm VNI slot and remembered direct quality both expire.
+    tokio::time::advance(Duration::from_secs(650)).await;
+    let t_wake = MagicSock::clock_now();
+    assert_eq!(a.select_udp_leg(&relay_peer, t_wake), None);
+    assert_eq!(a.select_udp_leg(&direct_peer, t_wake), None);
+    assert_eq!(a.remembered_direct_score_ms(&direct_peer, t_wake), None);
+    assert_eq!(
+        a.wake_dormant_relay_paths(&relay_peer, t_wake).await.unwrap(),
+        0,
+        "expired >steady_state_lifetime slot must be pruned rather than pinged"
+    );
+
+    for p in [relay_peer, direct_peer, cold_peer] {
+        assert!(a.note_peer_activity(&p, t_wake));
+    }
+
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let t_10ms = MagicSock::clock_now();
+    assert!(
+        a.wants_relay_standby(&relay_peer, t_10ms),
+        "peer whose last confirmed leg was PeerRelay must skip 2500ms COLD_START_DIRECT_GRACE"
+    );
+    assert!(
+        !a.peer_path_diagnostic(&relay_peer)
+            .decision_reason
+            .contains("cold-start"),
+        "peer skipping cold-start grace must not report cold-start grace in keel path"
+    );
+    assert!(
+        !a.wants_relay_standby(&direct_peer, t_10ms),
+        "peer whose last confirmed leg was healthy Direct must preserve 2500ms COLD_START_DIRECT_GRACE"
+    );
+    assert!(
+        !a.wants_relay_standby(&cold_peer, t_10ms),
+        "brand-new cold peer must preserve 2500ms COLD_START_DIRECT_GRACE"
+    );
+
+    tokio::time::advance(Duration::from_millis(2390)).await;
+    let t_2400ms = MagicSock::clock_now();
+    assert!(!a.wants_relay_standby(&direct_peer, t_2400ms));
+    assert!(!a.wants_relay_standby(&cold_peer, t_2400ms));
+
+    tokio::time::advance(Duration::from_millis(150)).await;
+    let t_2550ms = MagicSock::clock_now();
+    assert!(a.wants_relay_standby(&direct_peer, t_2550ms));
+    assert!(a.wants_relay_standby(&cold_peer, t_2550ms));
+
+    // After > 1h (`REMEMBERED_UDP_LEG_MAX_AGE`) without confirming a leg, `relay_peer`'s hint
+    // ages out cleanly back to cold-start direct grace.
+    tokio::time::advance(Duration::from_secs(3700)).await;
+    let t_aged = MagicSock::clock_now();
+    assert!(a.note_peer_activity(&relay_peer, t_aged));
+    assert!(
+        !a.wants_relay_standby(&relay_peer, t_aged + Duration::from_millis(10)),
+        "stale >1h remembered PeerRelay hint must expire back to cold-start direct grace"
+    );
+}
+
+#[tokio::test]
+async fn rebind_rekey_and_peer_removal_maintain_remembered_udp_legs_hygiene() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx1 = RelayFixture::new(105);
+    let fx2 = RelayFixture::new(106);
+    let peer1_old = fx1.peer.public_key();
+    let peer1_new = DiscoPrivateKey::random().public_key();
+    let peer2 = fx2.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    let ep1: SocketAddr = "198.51.100.220:41641".parse().unwrap();
+    let ep2: SocketAddr = "198.51.100.221:41641".parse().unwrap();
+    a.set_netmap_endpoints(peer1_old, [ep1]);
+    a.set_netmap_endpoints(peer2, [ep2]);
+
+    confirm_relay_path(&a, &fx1, &our_disco, &mut sends).await;
+    confirm_relay_path(&a, &fx2, &our_disco, &mut sends).await;
+    let now = MagicSock::clock_now();
+    assert!(matches!(
+        a.select_udp_leg(&peer1_old, now),
+        Some(SelectedUdpLeg::PeerRelay { .. })
+    ));
+    assert!(matches!(
+        a.select_udp_leg(&peer2, now),
+        Some(SelectedUdpLeg::PeerRelay { .. })
+    ));
+
+    // 1. Disco key rotation migrates remembered leg `peer1_old -> peer1_new` without leaving `peer1_old`.
+    let _ = a.changed_active_disco(&peer1_old, &peer1_new);
+    a.forget_relay_path(&peer1_old);
+    lock(&a.relay_paths).remove(&peer1_new);
+    let t_rot = now + Duration::from_secs(700);
+    a.note_peer_activity(&peer1_new, t_rot);
+    assert!(
+        a.wants_relay_standby(&peer1_new, t_rot + Duration::from_millis(10)),
+        "rotated peer key must inherit remembered PeerRelay leg"
+    );
+
+    // 2. `retain_peers` drops `peer2` completely so a re-added `peer2` starts cold.
+    a.retain_peers(&std::collections::HashSet::from([peer1_new]));
+    a.set_netmap_endpoints(peer2, [ep2]);
+    a.note_peer_activity(&peer2, t_rot);
+    assert!(
+        !a.wants_relay_standby(&peer2, t_rot + Duration::from_millis(10)),
+        "retain_peers must prune removed peer from remembered_udp_legs"
+    );
+
+    // 3. `rebind()` clears `remembered_udp_legs` so the new network/NAT mapping gets fresh direct grace.
+    a.rebind().await.unwrap();
+    let t_reb = t_rot + Duration::from_secs(60);
+    a.note_peer_activity(&peer1_new, t_reb);
+    assert!(
+        !a.wants_relay_standby(&peer1_new, t_reb + Duration::from_millis(10)),
+        "rebind must clear remembered_udp_legs so direct UDP gets a fresh 2.5s grace on the new link"
+    );
+
+    // 4. `set_only_tcp_443(true)` also clears `remembered_udp_legs`.
+    let fx3 = RelayFixture::new(107);
+    let peer3 = fx3.peer.public_key();
+    a.set_netmap_endpoints(peer3, [ep2]);
+    confirm_relay_path(&a, &fx3, &our_disco, &mut sends).await;
+    assert!(matches!(
+        a.select_udp_leg(&peer3, MagicSock::clock_now()),
+        Some(SelectedUdpLeg::PeerRelay { .. })
+    ));
+    a.set_only_tcp_443(true);
+    a.set_only_tcp_443(false);
+    let t_tcp = t_reb + Duration::from_secs(60);
+    a.note_peer_activity(&peer3, t_tcp);
+    assert!(
+        !a.wants_relay_standby(&peer3, t_tcp + Duration::from_millis(10)),
+        "only_tcp_443 toggle must clear remembered_udp_legs"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn unsolicited_call_me_maybe_via_cannot_roll_back_lamport_id_or_flip_stalled_server_health() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let fx = RelayFixture::new(555);
+    let peer_pub = fx.peer.public_key();
+    let srv_pub = fx.server.public_key();
+    let srv_node = ts_keys::NodePrivateKey::random().public_key();
+    let peer_node = fx.peer_node;
+
+    let a = MagicSock::bind(localhost(), our_disco.clone(), our_node)
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all())
+        .with_member_verifier(Arc::new(move |d| *d == peer_pub || *d == srv_pub))
+        .with_peer_cap_version(all_relay_capable())
+        .with_relay_server_verifier(Arc::new(move |d| *d == srv_pub));
+    a.allow_loopback_relay();
+    let mut sends = a.tap_relay_sends();
+
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+    while sends.try_recv().is_ok() {}
+
+    // Idle for 90s, wake the warm VNI, and let it stall past the 400ms grace window.
+    tokio::time::advance(Duration::from_secs(90)).await;
+    let t_wake = MagicSock::clock_now();
+    a.note_peer_activity(&peer_pub, t_wake);
+    assert_eq!(a.wake_dormant_relay_paths(&peer_pub, t_wake).await.unwrap(), 1);
+    while sends.try_recv().is_ok() {}
+
+    tokio::time::advance(Duration::from_millis(400)).await;
+    let t_stalled = MagicSock::clock_now();
+    assert_eq!(
+        a.relay_server_health_for_target(&peer_pub, t_stalled),
+        (Vec::new(), vec![srv_pub]),
+        "stalled warm VNI must classify server as degraded_or_stalled"
+    );
+    let diag = a.peer_path_diagnostic(&peer_pub);
+    assert_eq!(diag.relay_slots[0].state, "warm-stalled");
+    assert!(diag.relay_slots[0].is_degraded);
+
+    // Malicious/buggy peer sends unsolicited DERP `CallMeMaybeVia` with `lamport_id <= 7`
+    // (same VNI, distinct VNI with smaller lamport_id, and distinct VNI with equal lamport_id)
+    // trying to roll back the Lamport watermark and flip `srv_pub` back into `healthy_or_inflight`.
+    for (bad_lamport, bad_vni) in [(6u64, 555u32), (1u64, 556u32), (7u64, 557u32)] {
+        let mut spoof_ep = fx.endpoint(our_disco.public_key());
+        spoof_ep.lamport_id = bad_lamport;
+        spoof_ep.vni = bad_vni;
+        let mut via =
+            disco::seal_call_me_maybe_via(&fx.peer, &our_disco.public_key(), &spoof_ep).unwrap();
+        a.handle_relayed_disco(&mut via, derp_src_of(peer_node))
+            .await;
+        assert!(
+            sends.try_recv().is_err(),
+            "unsolicited CallMeMaybeVia rollback (lamport={bad_lamport}, vni={bad_vni}) must not emit 0x04 bind"
+        );
+        assert_eq!(
+            a.relay_server_health_for_target(&peer_pub, t_stalled),
+            (Vec::new(), vec![srv_pub]),
+            "unsolicited CallMeMaybeVia rollback must never flip dead server back to healthy_or_inflight"
+        );
+        assert_eq!(
+            lock(&a.relay_paths).slots(&peer_pub)[0].endpoint.lamport_id,
+            7
+        );
+    }
+
+    // By contrast, our OWN solicited `0x08 -> 0x09` allocation authenticated by `srv_pub` and
+    // our one-shot `generation` MUST replace the dead slot even if `srv_pub` rebooted and reset
+    // BOTH `lamport_id = 1` AND `vni = 555`!
+    let mut req_wire = a
+        .prepare_relay_alloc_request(srv_pub, peer_pub, peer_node, Some(1))
+        .unwrap()
+        .expect("0x08 alloc request");
+    let Inbound::AllocateUdpRelayEndpointsRequest { generation, .. } =
+        disco::open(&fx.server, &mut req_wire).unwrap()
+    else {
+        panic!("expected 0x08 request");
+    };
+    let mut rebooted_ep = fx.endpoint(our_disco.public_key());
+    rebooted_ep.lamport_id = 1;
+    rebooted_ep.vni = 555;
+    let mut resp_wire = disco::seal_allocate_relay_response(
+        &fx.server,
+        &our_disco.public_key(),
+        generation,
+        &rebooted_ep,
+    )
+    .unwrap();
+    a.handle_relayed_disco(&mut resp_wire, derp_src_of(srv_node))
+        .await;
+    assert!(
+        sends.try_recv().is_ok(),
+        "solicited 0x09 from rebooted server (lamport_id=1, same vni=555) must replace dead slot and send 0x04 bind"
+    );
+    assert_eq!(a.drain_via_announcements().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_warm_and_answersent_slots_do_not_reprobe_loop_or_leak_unthrottled_bind_answers() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx_warm = RelayFixture::new(560);
+    let fx_ans = RelayFixture::new(561);
+    let peer_warm = fx_warm.peer.public_key();
+    let peer_ans = fx_ans.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    // Part A: Confirmed slot goes idle (90s), wakes once, and stalls at 400ms. Subsequent
+    // `wake_dormant_relay_paths` calls at 400ms, 1s, and 2s must NOT re-ping the known-stalled VNI!
+    confirm_relay_path(&a, &fx_warm, &our_disco, &mut sends).await;
+    while sends.try_recv().is_ok() {}
+    tokio::time::advance(Duration::from_secs(90)).await;
+    let t_wake = MagicSock::clock_now();
+    a.note_peer_activity(&peer_warm, t_wake);
+    assert_eq!(
+        a.wake_dormant_relay_paths(&peer_warm, t_wake).await.unwrap(),
+        1
+    );
+    assert!(sends.try_recv().is_ok());
+
+    for step_ms in [400u64, 600, 1000] {
+        tokio::time::advance(Duration::from_millis(step_ms)).await;
+        let now = MagicSock::clock_now();
+        assert_eq!(
+            a.wake_dormant_relay_paths(&peer_warm, now).await.unwrap(),
+            0,
+            "known-stalled warm-standby slot must not be re-pinged by traffic/probe wakeups"
+        );
+        assert!(sends.try_recv().is_err());
+    }
+
+    // Part B: `AnswerSent` unconfirmed slot:
+    // 1) throttled to `PING_INTERVAL` (2s), not 400ms;
+    // 2) cached `0x06` answer never bypasses `MAX_RELAY_PINGS_IN_FLIGHT`;
+    // 3) stops waking once `age >= RELAY_PING_TIMEOUT` (5s).
+    let generation = begin_handshake(&a, &fx_ans, &our_disco, &mut sends).await;
+    let mut chal = fx_ans.challenge(our_disco.public_key(), fx_ans.vni, generation, 0x7A);
+    a.handle_relay_disco(&mut chal, fx_ans.addr, fx_ans.vni, true)
+        .await;
+    // Drain initial `0x06` + `Ping`.
+    assert!(sends.try_recv().is_ok());
+    assert!(sends.try_recv().is_ok());
+
+    tokio::time::advance(Duration::from_millis(500)).await;
+    assert_eq!(
+        a.wake_dormant_relay_paths(&peer_ans, MagicSock::clock_now())
+            .await
+            .unwrap(),
+        0,
+        "AnswerSent wake must respect 2s PING_INTERVAL rather than 400ms"
+    );
+    assert!(sends.try_recv().is_err());
+
+    // Advance past 2s (`t = +2.1s`, still `< 5s`), saturate `in_flight` to `MAX_RELAY_PINGS_IN_FLIGHT`,
+    // and verify neither `Ping` NOR cached `0x06` is emitted!
+    tokio::time::advance(Duration::from_millis(1600)).await;
+    let t_2100 = MagicSock::clock_now();
+    {
+        let mut relay = lock(&a.relay_paths);
+        let slot = relay
+            .get_slot_mut(&peer_ans, &fx_ans.server.public_key(), fx_ans.vni)
+            .unwrap();
+        for i in 0..10u8 {
+            let _ = slot.note_ping_sent([i + 1; 12], fx_ans.addr, t_2100 - Duration::from_secs(3));
+        }
+    }
+    assert_eq!(
+        a.wake_dormant_relay_paths(&peer_ans, t_2100).await.unwrap(),
+        0
+    );
+    assert!(
+        sends.try_recv().is_err(),
+        "cached 0x06 bind answer must never bypass MAX_RELAY_PINGS_IN_FLIGHT"
+    );
+
+    // Advance past `RELAY_PING_TIMEOUT` (`5s` slot age): `wake_dormant_relay_paths` must skip
+    // stalled `AnswerSent` slots completely rather than probing for `bind_lifetime` (60s).
+    tokio::time::advance(Duration::from_secs(4)).await;
+    let t_6100 = MagicSock::clock_now();
+    {
+        let mut relay = lock(&a.relay_paths);
+        let slot = relay
+            .get_slot_mut(&peer_ans, &fx_ans.server.public_key(), fx_ans.vni)
+            .unwrap();
+        // Prune expired in-flight entries so only slot age >= 5s blocks wake.
+        let _ = slot.note_ping_sent([0xEE; 12], fx_ans.addr, t_6100);
+        slot.cancel_ping(&[0xEE; 12]);
+    }
+    assert_eq!(
+        a.wake_dormant_relay_paths(&peer_ans, t_6100).await.unwrap(),
+        0,
+        "AnswerSent slot older than RELAY_PING_TIMEOUT (5s) must not be woken repeatedly"
+    );
+    assert!(sends.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn policy_forced_peer_relay_and_epoch_transitions_never_poison_remembered_udp_legs() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx_ro = RelayFixture::new(570);
+    let fx_rp = RelayFixture::new(571);
+    let fx_auto = RelayFixture::new(572);
+    let fx_xfer = RelayFixture::new(573);
+    let peer_ro = fx_ro.peer.public_key();
+    let peer_rp = fx_rp.peer.public_key();
+    let peer_auto = fx_auto.peer.public_key();
+    let peer_xfer = fx_xfer.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    let ep: SocketAddr = "198.51.100.230:41641".parse().unwrap();
+    for p in [peer_ro, peer_rp, peer_auto, peer_xfer] {
+        a.set_netmap_endpoints(p, [ep]);
+    }
+
+    // 1. Selecting PeerRelay under `RelayOnly` or `RelayPreferred` must NOT poison `Auto` after
+    // switching back to `Auto`!
+    a.set_path_policy(crate::quality::PathPolicy::RelayOnly);
+    confirm_relay_path(&a, &fx_ro, &our_disco, &mut sends).await;
+    assert!(matches!(
+        a.select_udp_leg(&peer_ro, MagicSock::clock_now()),
+        Some(SelectedUdpLeg::PeerRelay { .. })
+    ));
+
+    a.set_path_policy(crate::quality::PathPolicy::RelayPreferred);
+    confirm_relay_path(&a, &fx_rp, &our_disco, &mut sends).await;
+    a.inject_direct_sample_for_test(peer_rp, ep, Duration::from_millis(15), 0);
+    assert!(matches!(
+        a.select_udp_leg(&peer_rp, MagicSock::clock_now()),
+        Some(SelectedUdpLeg::PeerRelay { .. })
+    ));
+
+    a.set_path_policy(crate::quality::PathPolicy::Auto);
+    tokio::time::advance(Duration::from_secs(650)).await;
+    let t_auto = MagicSock::clock_now();
+    for p in [peer_ro, peer_rp] {
+        a.forget_relay_path(&p);
+        a.note_peer_activity(&p, t_auto);
+        assert!(
+            !a.wants_relay_standby(&p, t_auto + Duration::from_millis(10)),
+            "policy-forced PeerRelay selection must not bypass COLD_START_DIRECT_GRACE after switching to Auto"
+        );
+    }
+
+    // 2. Genuine `Auto` PeerRelay winner skips grace under `Auto`, but switching `Auto -> DirectFirst`
+    // MUST preserve full 2500ms direct grace under `DirectFirst`!
+    confirm_relay_path(&a, &fx_auto, &our_disco, &mut sends).await;
+    assert!(matches!(
+        a.select_udp_leg(&peer_auto, MagicSock::clock_now()),
+        Some(SelectedUdpLeg::PeerRelay { .. })
+    ));
+    a.set_path_policy(crate::quality::PathPolicy::DirectFirst);
+    tokio::time::advance(Duration::from_secs(650)).await;
+    let t_df = MagicSock::clock_now();
+    a.forget_relay_path(&peer_auto);
+    a.note_peer_activity(&peer_auto, t_df);
+    assert!(
+        !a.wants_relay_standby(&peer_auto, t_df + Duration::from_millis(10)),
+        "DirectFirst must never bypass COLD_START_DIRECT_GRACE due to an earlier Auto PeerRelay selection"
+    );
+
+    // 3. `detach_transferred_inactive_disco` clears remembered & active leg state for transferred keys.
+    a.set_path_policy(crate::quality::PathPolicy::Auto);
+    confirm_relay_path(&a, &fx_xfer, &our_disco, &mut sends).await;
+    assert!(matches!(
+        a.select_udp_leg(&peer_xfer, MagicSock::clock_now()),
+        Some(SelectedUdpLeg::PeerRelay { .. })
+    ));
+    a.detach_transferred_inactive_disco(&std::collections::HashSet::from([peer_xfer]));
+    tokio::time::advance(Duration::from_secs(650)).await;
+    let t_xf = MagicSock::clock_now();
+    a.forget_relay_path(&peer_xfer);
+    a.set_netmap_endpoints(peer_xfer, [ep]);
+    a.note_peer_activity(&peer_xfer, t_xf);
+    assert!(
+        !a.wants_relay_standby(&peer_xfer, t_xf + Duration::from_millis(10)),
+        "detach_transferred_inactive_disco must purge remembered_udp_legs for transferred key"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirmed_refresh_diag_rival_addr_wake_and_local_send_err_failover_behave_accurately() {
+    let our_disco = DiscoPrivateKey::random();
+    let mut fx = RelayFixture::new(580);
+    let addr_a: SocketAddr = "127.0.0.1:41641".parse().unwrap();
+    let addr_b: SocketAddr = "127.0.0.1:41642".parse().unwrap();
+    fx.addr = addr_a;
+    let peer = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+    let direct_ep: SocketAddr = "198.51.100.240:41641".parse().unwrap();
+    a.set_netmap_endpoints(peer, [direct_ep]);
+
+    // 1. Confirm on `addr_a` with ~60ms RTT, then advance into `RELAY_REFRESH_LEAD` (`c.trust_until > now`)
+    // and send a routine pre-expiry refresh ping. `peer_path_diagnostic` MUST still report
+    // `state == "confirmed"` and `is_degraded == false` while that refresh ping is in flight!
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+    while sends.try_recv().is_ok() {}
+    let t0 = MagicSock::clock_now();
+    a.note_peer_activity(&peer, t0);
+    assert!(a.send_relay_ping(peer, addr_a, fx.vni).await.unwrap());
+    let (_, sample_wire) = sends.try_recv().unwrap();
+    let mut sample_ping = expect_relay_frame(&sample_wire, fx.vni, false);
+    let tx_sample = match disco::open(&fx.peer, &mut sample_ping).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected Ping, got {other:?}"),
+    };
+    tokio::time::advance(Duration::from_millis(60)).await;
+    let mut sample_pong =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_sample, addr_a).unwrap();
+    a.handle_relay_disco(&mut sample_pong, addr_a, fx.vni, false)
+        .await;
+
+    tokio::time::advance(Duration::from_millis(3500)).await;
+    let t_refresh = MagicSock::clock_now();
+    assert_eq!(a.send_relay_pings_at(t_refresh).await.unwrap(), 1);
+    let (_, refresh_wire) = sends.try_recv().expect("routine refresh ping");
+    let diag_during_rtt = a.peer_path_diagnostic(&peer);
+    assert_eq!(diag_during_rtt.relay_slots[0].state, "confirmed");
+    assert!(
+        !diag_during_rtt.relay_slots[0].is_degraded,
+        "live confirmed slot must NEVER report is_degraded=true during a routine pre-expiry refresh RTT"
+    );
+    // Complete the refresh ping so trust stays clean, then let faster rival `addr_b` (10ms < 60ms)
+    // supersede `addr_a` (`c.addr = addr_b`, while `answered_addr` remains `Some(addr_a)`).
+    let mut refresh_ping = expect_relay_frame(&refresh_wire, fx.vni, false);
+    let tx_refresh = match disco::open(&fx.peer, &mut refresh_ping).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected Ping, got {other:?}"),
+    };
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let mut refresh_pong =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_refresh, addr_a).unwrap();
+    a.handle_relay_disco(&mut refresh_pong, addr_a, fx.vni, false)
+        .await;
+
+    let tx_rival = [0xAB; 12];
+    let t_rival = MagicSock::clock_now();
+    assert!(
+        lock(&a.relay_paths)
+            .get_mut(&peer)
+            .unwrap()
+            .note_ping_sent(tx_rival, addr_b, t_rival)
+    );
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let mut rival_pong =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_rival, addr_b).unwrap();
+    a.handle_relay_disco(&mut rival_pong, addr_b, fx.vni, false)
+        .await;
+    assert_eq!(a.relay_path(&peer), Some((addr_b, fx.vni)));
+
+    // 2. Idle for 90s: BOTH `send_relay_pings_at` and `wake_dormant_relay_paths` MUST target the
+    // winning confirmed `addr_b`, NOT the superseded `answered_addr` (`addr_a`), and a local send
+    // error on stale `addr_a` must never poison the healthy `addr_b` slot!
+    tokio::time::advance(Duration::from_secs(90)).await;
+    let t_wake1 = MagicSock::clock_now();
+    a.note_peer_activity(&peer, t_wake1);
+
+    lock(&a.unreachable).insert(addr_a);
+    assert!(
+        a.send_relay_ping_for_slot_at(peer, fx.server.public_key(), addr_a, fx.vni, t_wake1)
+            .await
+            .is_err()
+    );
+    lock(&a.unreachable).remove(&addr_a);
+    while sends.try_recv().is_ok() {}
+    assert_eq!(
+        a.relay_server_health_for_target(&peer, t_wake1),
+        (vec![fx.server.public_key()], Vec::new()),
+        "send error on superseded addr_a must never poison winning c.addr (addr_b) warm slot"
+    );
+
+    assert_eq!(a.send_relay_pings_at(t_wake1).await.unwrap(), 1);
+    let (periodic_to, periodic_wire) = sends
+        .try_recv()
+        .expect("periodic refresh ping to winning c.addr");
+    assert_eq!(
+        periodic_to, addr_b,
+        "periodic refresh after idle must probe confirmed winning c.addr rather than stale answered_addr"
+    );
+    let mut periodic_ping = expect_relay_frame(&periodic_wire, fx.vni, false);
+    let tx_periodic = match disco::open(&fx.peer, &mut periodic_ping).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected Ping, got {other:?}"),
+    };
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let mut periodic_pong =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_periodic, addr_b).unwrap();
+    a.handle_relay_disco(&mut periodic_pong, addr_b, fx.vni, false)
+        .await;
+
+    tokio::time::advance(Duration::from_secs(90)).await;
+    let t_wake2 = MagicSock::clock_now();
+    a.note_peer_activity(&peer, t_wake2);
+    assert_eq!(a.wake_dormant_relay_paths(&peer, t_wake2).await.unwrap(), 1);
+    let (wake_to, wake_wire) = sends.try_recv().expect("wake ping to winning c.addr");
+    assert_eq!(
+        wake_to, addr_b,
+        "warm VNI wakeup must probe confirmed winning c.addr rather than stale answered_addr"
+    );
+    let mut wake_ping = expect_relay_frame(&wake_wire, fx.vni, false);
+    let tx_wake = match disco::open(&fx.peer, &mut wake_ping).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected Ping, got {other:?}"),
+    };
+    tokio::time::advance(Duration::from_millis(15)).await;
+    let mut wake_pong =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_wake, addr_b).unwrap();
+    a.handle_relay_disco(&mut wake_pong, addr_b, fx.vni, false)
+        .await;
+    assert!(matches!(
+        a.select_udp_leg(&peer, MagicSock::clock_now()),
+        Some(SelectedUdpLeg::PeerRelay { addr, .. }) if addr == addr_b
+    ));
+
+    // 3. Idle another 90s, then simulate a local route failure (`EHOSTUNREACH`) on `addr_b`:
+    // `wake_dormant_relay_paths` must immediately transition the unreachable server into
+    // `degraded_or_stalled`, signal `relay_standby_notify`, and stop re-probing it!
+    tokio::time::advance(Duration::from_secs(90)).await;
+    lock(&a.unreachable).insert(addr_b);
+    let t_err = MagicSock::clock_now();
+    a.note_peer_activity(&peer, t_err);
+    let _ = lock(&a.relay_paths).take_lapsed_usable_for_peer(&peer, t_err);
+    let _ = tokio::time::timeout(Duration::ZERO, a.relay_standby_notify().notified()).await;
+    let standby = a.relay_standby_notify();
+    let standby_waiter = tokio::spawn(async move {
+        standby.notified().await;
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(a.wake_dormant_relay_paths(&peer, t_err).await.unwrap(), 0);
+    standby_waiter
+        .await
+        .expect("local EHOSTUNREACH on warm VNI must immediately signal relay_standby_notify");
+    assert_eq!(
+        a.relay_server_health_for_target(&peer, t_err),
+        (Vec::new(), vec![fx.server.public_key()]),
+        "local EHOSTUNREACH on warm VNI wake must immediately mark server degraded_or_stalled"
+    );
+    assert!(
+        a.wants_relay_standby(&peer, t_err),
+        "unreachable warm VNI must immediately unlock backup relay allocation"
+    );
+    let err_diag = a.peer_path_diagnostic(&peer);
+    assert_eq!(err_diag.relay_slots[0].state, "warm-stalled");
+    assert!(err_diag.relay_slots[0].is_degraded);
+
+    tokio::time::advance(Duration::from_millis(600)).await;
+    assert_eq!(
+        a.wake_dormant_relay_paths(&peer, MagicSock::clock_now())
+            .await
+            .unwrap(),
+        0,
+        "stalled unreachable warm VNI must not be re-probed every warm_wake_grace"
+    );
+    lock(&a.unreachable).remove(&addr_b);
+    while sends.try_recv().is_ok() {}
+
+    // 4. Changing `set_relay_cost_permille` invalidates `legs.remembered` so temporary cost
+    // overrides do not skip direct cold-start grace after reverting to default cost.
+    let fx_cost = RelayFixture::new(581);
+    let peer_cost = fx_cost.peer.public_key();
+    a.set_netmap_endpoints(peer_cost, [direct_ep]);
+    a.set_relay_cost_permille(Some(100));
+    confirm_relay_path(&a, &fx_cost, &our_disco, &mut sends).await;
+    a.inject_direct_sample_for_test(peer_cost, direct_ep, Duration::from_millis(25), 0);
+    assert!(matches!(
+        a.select_udp_leg(&peer_cost, MagicSock::clock_now()),
+        Some(SelectedUdpLeg::PeerRelay { .. })
+    ));
+    a.set_relay_cost_permille(None);
+    tokio::time::advance(Duration::from_secs(650)).await;
+    let t_cost = MagicSock::clock_now();
+    a.forget_relay_path(&peer_cost);
+    a.note_peer_activity(&peer_cost, t_cost);
+    assert!(
+        !a.wants_relay_standby(&peer_cost, t_cost + Duration::from_millis(10)),
+        "reverting relay_cost_permille must clear cost-forced remembered PeerRelay hint"
+    );
+}
+
+#[tokio::test]
+async fn fill_receive_ordinary_fallback_drops_oversized_and_cmsg_truncated_frames() {
+    let sock = plain_sock().await;
+    let peer = DiscoPrivateKey::random().public_key();
+    let tx = UdpSocket::bind(localhost()).await.unwrap();
+    let peer_addr = tx.local_addr().unwrap();
+    let dst = sock.local_addr().unwrap();
+    sock.addr_to_disco.lock().unwrap().insert(peer_addr, peer);
+
+    // Force `fill_receive` down the non-batching ordinary fallback (`TS_DISABLE_RX_BATCH=1` / non-batch OS).
+    let mut trunc_wg = vec![0u8; 64];
+    trunc_wg[0] = 4;
+    trunc_wg[16] = 0xEE;
+    assert!(
+        sock.demux_datagram(crate::receive_batch::Datagram::new_with_trunc(
+            PacketMut::from(trunc_wg.as_slice()),
+            peer_addr,
+            None,
+            true,
+        ))
+        .await
+        .unwrap()
+        .is_none(),
+        "demux_datagram must drop and recycle cmsg_truncated frames"
+    );
+    {
+        let mut state = sock.connected_rx.lock().await;
+        state.receiver = None;
+        state.sock_gro.store(false, Ordering::Release);
+        state.udp_gro = false;
+        state
+            .batch_scratch
+            .push(crate::receive_batch::Datagram::new_with_trunc(
+                PacketMut::from(trunc_wg.as_slice()),
+                peer_addr,
+                None,
+                true,
+            ));
+    }
+    assert!(
+        sock.recv_data_batch().await.unwrap().is_empty(),
+        "cmsg_truncated datagrams must be dropped and recycled before demux"
+    );
+
+    // Send oversized 2000 B and exact boundary 1601 B (`RECV_BUF + 1`) frames, followed by an
+    // exact boundary 1600 B (`RECV_BUF`) frame and a 48 B frame.
+    let mut big = vec![0x99u8; 2000];
+    big[0] = 4;
+    tx.send_to(&big, dst).await.unwrap();
+    let mut boundary_over = vec![0x88u8; RECV_BUF + 1];
+    boundary_over[0] = 4;
+    tx.send_to(&boundary_over, dst).await.unwrap();
+    let mut boundary_ok = vec![0x77u8; RECV_BUF];
+    boundary_ok[0] = 4;
+    boundary_ok[16] = 0x7F;
+    tx.send_to(&boundary_ok, dst).await.unwrap();
+    let mut valid = vec![0x11u8; 48];
+    valid[0] = 4;
+    valid[16] = 0x42;
+    tx.send_to(&valid, dst).await.unwrap();
+
+    let mut got = Vec::new();
+    while got.len() < 2 {
+        let batch = tokio::time::timeout(Duration::from_secs(2), sock.recv_data_batch())
+            .await
+            .expect("must receive 1600 B and 48 B datagrams after dropping 2000 B and 1601 B frames")
+            .unwrap();
+        got.extend(batch);
+    }
+    assert_eq!(got.len(), 2);
+    assert_eq!(
+        got[0].data.len(),
+        RECV_BUF,
+        "exact RECV_BUF (1600 B) datagram must pass while 2000 B and 1601 B frames are dropped"
+    );
+    assert_eq!(got[0].data.as_ref()[16], 0x7F);
+    assert_eq!(got[1].data.len(), 48);
+    assert_eq!(got[1].data.as_ref()[16], 0x42);
+    assert_eq!(
+        sock.connected_rx.lock().await.ordinary_buffer.len(),
+        RECV_BUF + 1,
+        "non-GRO ordinary_buffer must size to RECV_BUF + 1 (1601 B)"
+    );
+}
+
