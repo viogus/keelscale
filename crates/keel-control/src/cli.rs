@@ -81,6 +81,22 @@ fn split_opt(tok: &str) -> (&str, Option<&str>) {
     (tok, None)
 }
 
+fn redact_potential_secret_arg(tok: &str) -> String {
+    if tok.starts_with("--")
+        && let Some((k, _)) = tok.split_once('=')
+    {
+        let lower = k.to_ascii_lowercase();
+        if lower.contains("token")
+            || lower.contains("secret")
+            || lower.contains("key")
+            || lower.contains("pass")
+        {
+            return format!("{k}=<redacted>");
+        }
+    }
+    tok.to_string()
+}
+
 fn take_value(
     args: &[String],
     idx: &mut usize,
@@ -157,6 +173,8 @@ Serve Options:
       --authorized-keys-out <PATH>  Atomically write allowed `nodekey:<hex>` file for keel-derper
       --derper-pid-file <PATH>      Optional keel-derper PID file to SIGHUP on authorized-keys updates
       --public-url <URL>            Optional external HTTPS base URL for off-Noise HA PingRequest callbacks
+      --metrics-listen <ADDR|none>  Optional isolated Prometheus /metrics listener (HTTP on loopback; TLS on non-loopback unless --allow-insecure-http)
+      --metrics-token-file <PATH>   Optional 0600 Bearer token file for /metrics (required on non-loopback)
       --log-level <LOG_LEVEL>       Tracing log level filter [default: info]
   -h, --help                        Print help
   -V, --version                     Print version
@@ -319,6 +337,8 @@ fn parse_serve_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
     let mut authorized_keys_out: Option<PathBuf> = None;
     let mut derper_pid_file: Option<PathBuf> = None;
     let mut public_url: Option<String> = None;
+    let mut metrics_listen: Option<SocketAddr> = None;
+    let mut metrics_token_file: Option<PathBuf> = None;
     let mut log_level = "info".to_string();
 
     let mut idx = 1usize;
@@ -410,12 +430,47 @@ fn parse_serve_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
                     public_url = Some(raw);
                 }
             }
+            "--metrics-listen" => {
+                let raw = take_value(&args, &mut idx, "--metrics-listen", inline)?;
+                if raw.eq_ignore_ascii_case("none")
+                    || raw.eq_ignore_ascii_case("off")
+                    || raw.is_empty()
+                {
+                    metrics_listen = None;
+                } else {
+                    let parsed = raw.parse::<SocketAddr>().map_err(|e| {
+                        CliParseError::invalid(format!(
+                            "error: invalid value '{raw}' for '--metrics-listen <ADDR|none>': {e}\n"
+                        ))
+                    })?;
+                    metrics_listen = Some(parsed);
+                }
+            }
+            "--metrics-token-file" => {
+                let raw = take_value(&args, &mut idx, "--metrics-token-file", inline)?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("none")
+                    || trimmed.eq_ignore_ascii_case("off")
+                {
+                    return Err(CliParseError::invalid(format!(
+                        "error: '--metrics-token-file <PATH>' requires a non-empty regular file path; omit the flag when not using a token file\n\n{CONTROL_HELP}"
+                    )));
+                }
+                metrics_token_file = Some(PathBuf::from(raw));
+            }
+            "--metrics-token" => {
+                return Err(CliParseError::invalid(format!(
+                    "error: '--metrics-token' is refused so secrets never leak in process arguments; use '--metrics-token-file <PATH>' (mode 0600) or 'KEEL_CONTROL_METRICS_TOKEN'\n\n{CONTROL_HELP}"
+                )));
+            }
             "--log-level" => {
                 log_level = take_value(&args, &mut idx, "--log-level", inline)?;
             }
             _ => {
+                let safe_tok = redact_potential_secret_arg(tok);
                 return Err(CliParseError::invalid(format!(
-                    "error: unexpected argument '{tok}' found\n\n{CONTROL_HELP}"
+                    "error: unexpected argument '{safe_tok}' found\n\n{CONTROL_HELP}"
                 )));
             }
         }
@@ -461,6 +516,8 @@ fn parse_serve_args(slice: &[String]) -> Result<ControlCommand, CliParseError> {
             authorized_keys_out,
             derper_pid_file,
             public_url,
+            metrics_listen,
+            metrics_token_file,
         },
         log_level,
     })

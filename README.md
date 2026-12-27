@@ -247,7 +247,12 @@ sudo keel-control \
   --noise-key-path /var/lib/keelscale/control-noise.key \
   --state-file /var/lib/keelscale/control-state.json \
   --authorized-keys-out /etc/derper/authorized_keys \
-  --derper-pid-file /run/keel-derper.pid
+  --derper-pid-file /run/keel-derper.pid \
+  --metrics-listen 127.0.0.1:9091
+  # Loopback (127.0.0.1 / [::1]) serves local HTTP/1.1; non-loopback --metrics-listen addresses
+  # terminate TLS using --cert-path/--key-path (or log a cleartext warning under --allow-insecure-http)
+  # and fail closed without a >= 16-byte Bearer token via --metrics-token-file /etc/keelscale/metrics.token
+  # (mode 0600) or KEEL_CONTROL_METRICS_TOKEN (/metrics is never exposed on the public --listen port).
 
 # 4. Hot-reload TLS certs and tailnet.hujson live without dropping active HTTP/2 map streams
 sudo kill -HUP "$(pidof keel-control)"

@@ -1933,7 +1933,7 @@ pub(crate) fn try_register_existing_fast(
             ) {
                 return FastRegisterOutcome::Done((
                     super::wire::WireRegisterResponse::rejected(
-                        "per-machine durable register rate limit exceeded",
+                        super::state::REG_ERR_DURABLE_RATE_LIMITED,
                     ),
                     false,
                 ));

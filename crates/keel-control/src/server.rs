@@ -38,6 +38,7 @@ use super::{
     admission::{
         ActiveMapStreamGuard, ConnAuthTracker, StageCancelRx, StageSlotGuard, UnauthFlightReject,
     },
+    metrics::{ControlMetrics, RpcEndpoint, RpcResult},
     state::{ControlState, MapReject, MapSessionGuard},
     state_helpers::{MAX_REGISTER_AUTH_KEY_BYTES, matches_external_ping_response_path},
     wire::{
@@ -222,6 +223,7 @@ pub(crate) async fn serve_accept_loop(
     noise_keys: Arc<MachineKeyPair>,
     state: Arc<ControlState>,
     pools: ConnectionPools,
+    metrics: Arc<ControlMetrics>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
     loop {
@@ -264,6 +266,7 @@ pub(crate) async fn serve_accept_loop(
         let keys = Arc::clone(&noise_keys);
         let st = Arc::clone(&state);
         let conn_pools = pools.clone();
+        let conn_metrics = Arc::clone(&metrics);
         let conn_shutdown = shutdown_rx.clone();
 
         tokio::spawn(async move {
@@ -276,6 +279,7 @@ pub(crate) async fn serve_accept_loop(
                 preauth_slot,
                 preauth_cancel,
                 conn_pools,
+                conn_metrics,
                 conn_shutdown,
             )
             .await;
@@ -293,6 +297,7 @@ async fn handle_incoming_tcp(
     preauth_slot: StageSlotGuard,
     mut preauth_cancel: StageCancelRx,
     pools: ConnectionPools,
+    metrics: Arc<ControlMetrics>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
     match tls {
@@ -315,6 +320,7 @@ async fn handle_incoming_tcp(
                 preauth_slot,
                 preauth_cancel,
                 pools,
+                metrics,
                 shutdown_rx,
             )
             .await;
@@ -328,6 +334,7 @@ async fn handle_incoming_tcp(
                 preauth_slot,
                 preauth_cancel,
                 pools,
+                metrics,
                 shutdown_rx,
             )
             .await;
@@ -360,6 +367,7 @@ async fn handle_outer_stream<S>(
     preauth_slot: StageSlotGuard,
     mut preauth_cancel: StageCancelRx,
     pools: ConnectionPools,
+    metrics: Arc<ControlMetrics>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -369,7 +377,7 @@ async fn handle_outer_stream<S>(
         () = preauth_cancel.cancelled() => None,
         res = tokio::time::timeout(
             PREAUTH_TIMEOUT,
-            serve_outer_http1(stream, peer_ip, &noise_keys, &state),
+            serve_outer_http1(stream, peer_ip, &noise_keys, &state, &metrics),
         ) => Some(res),
     };
 
@@ -402,14 +410,16 @@ async fn handle_outer_stream<S>(
 
     let svc_tracker = Arc::clone(&auth_tracker);
     let svc_state = Arc::clone(&state);
+    let svc_metrics = Arc::clone(&metrics);
     let svc_shutdown = shutdown_rx.clone();
     let service = hyper::service::service_fn(move |req: Request<Incoming>| {
         let st = Arc::clone(&svc_state);
+        let mt = Arc::clone(&svc_metrics);
         let sd = svc_shutdown.clone();
         let tracker = Arc::clone(&svc_tracker);
         async move {
             Ok::<_, Infallible>(
-                handle_noise_h2_request(req, client_machine_key, st, sd, tracker).await,
+                handle_noise_h2_request(req, client_machine_key, st, mt, sd, tracker).await,
             )
         }
     });
@@ -579,6 +589,7 @@ async fn serve_outer_http1<S>(
     peer_ip: IpAddr,
     noise_keys: &MachineKeyPair,
     state: &ControlState,
+    metrics: &ControlMetrics,
 ) -> Result<OuterOutcome<S>, std::io::Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -631,12 +642,22 @@ where
         let bad_body = parsed.bad_body;
 
         if bad_body || bad_handshake_hdr {
+            if path == "/ts2021" {
+                metrics.record_noise_handshake(false);
+            } else if path == "/health" {
+                metrics.record_rpc(RpcEndpoint::Health, RpcResult::Rejected);
+            } else if path == "/key" {
+                metrics.record_rpc(RpcEndpoint::Key, RpcResult::Rejected);
+            } else if matches_external_ping_response_path(path, state.external_base_url()) {
+                metrics.record_rpc(RpcEndpoint::PingResponse, RpcResult::Rejected);
+            }
             write_h1_simple(&mut stream, "400 Bad Request", "text/plain", b"", true).await?;
             return Ok(OuterOutcome::Closed);
         }
 
         if path == "/ts2021" {
             if is_http10 || !matches!(method.as_str(), "POST" | "GET") || !is_ts2021_upgrade {
+                metrics.record_noise_handshake(false);
                 write_h1_simple(
                     &mut stream,
                     "426 Upgrade Required",
@@ -652,6 +673,7 @@ where
             match init_hdr {
                 Some(ref b64) => {
                     if !leftover.is_empty() {
+                        metrics.record_noise_handshake(false);
                         write_h1_simple(&mut stream, "400 Bad Request", "text/plain", b"", true)
                             .await?;
                         return Ok(OuterOutcome::Closed);
@@ -665,6 +687,7 @@ where
                                 .await?;
                             stream.write_all(&ok.1).await?;
                             stream.flush().await?;
+                            metrics.record_noise_handshake(true);
                             let upgraded = PrefixedIo::new(stream, Bytes::new());
                             let client_mk = ok.0.client_machine_key;
                             return Ok(OuterOutcome::Upgraded {
@@ -673,6 +696,7 @@ where
                             });
                         }
                         Err(_) => {
+                            metrics.record_noise_handshake(false);
                             write_h1_simple(
                                 &mut stream,
                                 "400 Bad Request",
@@ -686,6 +710,21 @@ where
                     }
                 }
                 None => {
+                    struct RawHandshakeCancelGuard<'a> {
+                        metrics: &'a ControlMetrics,
+                        armed: bool,
+                    }
+                    impl Drop for RawHandshakeCancelGuard<'_> {
+                        fn drop(&mut self) {
+                            if self.armed {
+                                self.metrics.record_noise_handshake(false);
+                            }
+                        }
+                    }
+                    let mut hs_guard = RawHandshakeCancelGuard {
+                        metrics,
+                        armed: true,
+                    };
                     stream
                         .write_all(
                             b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: tailscale-control-protocol\r\nConnection: Upgrade\r\n\r\n",
@@ -694,18 +733,28 @@ where
                     stream.flush().await?;
                     let mut upgraded = PrefixedIo::new(stream, leftover);
                     let mut init_raw = [0u8; ts_control::noise::INITIATION_WIRE_LEN];
-                    upgraded.read_exact(&mut init_raw).await?;
+                    if let Err(err) = upgraded.read_exact(&mut init_raw).await {
+                        hs_guard.armed = false;
+                        metrics.record_noise_handshake(false);
+                        return Err(err);
+                    }
                     match ts_control::noise::Handshake::accept_raw(&noise_keys.private, &init_raw) {
                         Ok((acc, resp_51)) => {
                             upgraded.write_all(&resp_51).await?;
                             upgraded.flush().await?;
+                            hs_guard.armed = false;
+                            metrics.record_noise_handshake(true);
                             let client_mk = acc.client_machine_key;
                             return Ok(OuterOutcome::Upgraded {
                                 transport: Box::new(acc.into_transport(upgraded)),
                                 client_machine_key: client_mk,
                             });
                         }
-                        Err(_) => return Ok(OuterOutcome::Closed),
+                        Err(_) => {
+                            hs_guard.armed = false;
+                            metrics.record_noise_handshake(false);
+                            return Ok(OuterOutcome::Closed);
+                        }
                     }
                 }
             }
@@ -718,19 +767,23 @@ where
 
         match (method.as_str(), path) {
             ("GET" | "HEAD", "/health") => {
-                let (status, payload): (&str, &[u8]) = if !state.is_persist_healthy() {
-                    (
-                        "503 Service Unavailable",
-                        b"{\"status\":\"fail\",\"reason\":\"state_persistence_failed\"}\n",
-                    )
-                } else if !state.is_auth_keys_healthy() {
-                    (
-                        "503 Service Unavailable",
-                        b"{\"status\":\"fail\",\"reason\":\"authorized_keys_sync_failed\"}\n",
-                    )
-                } else {
-                    ("200 OK", b"{\"status\":\"pass\"}\n")
-                };
+                let (status, payload, rpc_res): (&str, &[u8], RpcResult) =
+                    if !state.is_persist_healthy() {
+                        (
+                            "503 Service Unavailable",
+                            b"{\"status\":\"fail\",\"reason\":\"state_persistence_failed\"}\n",
+                            RpcResult::Error,
+                        )
+                    } else if !state.is_auth_keys_healthy() {
+                        (
+                            "503 Service Unavailable",
+                            b"{\"status\":\"fail\",\"reason\":\"authorized_keys_sync_failed\"}\n",
+                            RpcResult::Error,
+                        )
+                    } else {
+                        ("200 OK", b"{\"status\":\"pass\"}\n", RpcResult::Ok)
+                    };
+                metrics.record_rpc(RpcEndpoint::Health, rpc_res);
                 write_h1_response(
                     &mut stream,
                     status,
@@ -742,6 +795,7 @@ where
                 .await?;
             }
             ("GET" | "HEAD", "/key") => {
+                metrics.record_rpc(RpcEndpoint::Key, RpcResult::Ok);
                 let cap_v = query
                     .and_then(|q| extract_query_param(q, "v"))
                     .and_then(|v| v.parse::<u16>().ok())
@@ -778,6 +832,14 @@ where
                 let accepted = query
                     .and_then(|q| extract_query_param(q, "id"))
                     .is_some_and(|id| state.record_ha_pong_from_ip(id, None, Some(peer_ip)));
+                metrics.record_rpc(
+                    RpcEndpoint::PingResponse,
+                    if accepted {
+                        RpcResult::Ok
+                    } else {
+                        RpcResult::Rejected
+                    },
+                );
                 if accepted {
                     write_h1_response(&mut stream, "200 OK", "text/plain", b"", true, force_close)
                         .await?;
@@ -842,10 +904,19 @@ fn map_reject_http_response(rej: MapReject) -> Response<RpcBody> {
     }
 }
 
+fn map_reject_rpc_result(rej: MapReject) -> RpcResult {
+    match rej {
+        MapReject::TooManyStreams | MapReject::RateLimited => RpcResult::RateLimited,
+        MapReject::PersistFailed => RpcResult::Error,
+        MapReject::Unauthorized | MapReject::BadRequest => RpcResult::Rejected,
+    }
+}
+
 async fn handle_noise_h2_request(
     req: Request<Incoming>,
     client_machine_key: MachinePublicKey,
     state: Arc<ControlState>,
+    metrics: Arc<ControlMetrics>,
     shutdown_rx: watch::Receiver<bool>,
     auth_tracker: Arc<ConnAuthTracker>,
 ) -> Response<RpcBody> {
@@ -859,6 +930,7 @@ async fn handle_noise_h2_request(
                 || matches_external_ping_response_path(p, state.external_base_url()) =>
         {
             let Ok(mut ticket) = auth_tracker.begin_rpc(false) else {
+                metrics.record_rpc(RpcEndpoint::PingResponse, RpcResult::RateLimited);
                 return empty_response(StatusCode::TOO_MANY_REQUESTS);
             };
             let Ok(collected_res) = tokio::time::timeout(
@@ -868,10 +940,12 @@ async fn handle_noise_h2_request(
             .await
             else {
                 auth_tracker.record_body_timeout();
+                metrics.record_rpc(RpcEndpoint::PingResponse, RpcResult::Rejected);
                 return text_response(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
             };
             let Ok(collected) = collected_res else {
                 auth_tracker.record_authed_preflight_reject(Duration::ZERO);
+                metrics.record_rpc(RpcEndpoint::PingResponse, RpcResult::Rejected);
                 return text_response(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "ping-response body must be empty",
@@ -879,6 +953,7 @@ async fn handle_noise_h2_request(
             };
             if !collected.to_bytes().is_empty() {
                 auth_tracker.record_authed_preflight_reject(Duration::ZERO);
+                metrics.record_rpc(RpcEndpoint::PingResponse, RpcResult::Rejected);
                 return text_response(StatusCode::BAD_REQUEST, "ping-response body must be empty");
             }
             let mut matched = false;
@@ -896,18 +971,28 @@ async fn handle_noise_h2_request(
             if !matched {
                 auth_tracker.record_authed_preflight_reject(Duration::ZERO);
             }
+            metrics.record_rpc(
+                RpcEndpoint::PingResponse,
+                if matched {
+                    RpcResult::Ok
+                } else {
+                    RpcResult::Rejected
+                },
+            );
             empty_response(StatusCode::OK)
         }
         (&Method::POST, "/machine/register") => {
             let mut ticket = match auth_tracker.begin_rpc(true) {
                 Ok(t) => t,
                 Err(UnauthFlightReject::BusyOrClosed) => {
+                    metrics.record_rpc(RpcEndpoint::Register, RpcResult::RateLimited);
                     return text_response(
                         StatusCode::TOO_MANY_REQUESTS,
                         "concurrent unauthenticated control RPC not permitted",
                     );
                 }
                 Err(UnauthFlightReject::BodyBudgetExhausted) => {
+                    metrics.record_rpc(RpcEndpoint::Register, RpcResult::Error);
                     return text_response(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "unauthenticated request body budget exhausted",
@@ -948,12 +1033,14 @@ async fn handle_noise_h2_request(
             let Ok(collected_res) = collected_res_opt else {
                 auth_tracker.record_authed_body_dwell(body_started.elapsed());
                 auth_tracker.record_body_timeout();
+                metrics.record_rpc(RpcEndpoint::Register, RpcResult::Rejected);
                 return text_response(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
             };
             let Ok(collected) = collected_res else {
                 let body_elapsed = body_started.elapsed();
                 auth_tracker.record_authed_body_dwell(body_elapsed);
                 auth_tracker.record_body_read_failure(body_elapsed);
+                metrics.record_rpc(RpcEndpoint::Register, RpcResult::Rejected);
                 return text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
             };
             let body_bytes = collected.to_bytes();
@@ -961,6 +1048,7 @@ async fn handle_noise_h2_request(
             auth_tracker.record_authed_body_dwell(body_elapsed);
             let Ok(reg_req) = serde_json::from_slice::<WireRegisterRequest>(&body_bytes) else {
                 auth_tracker.record_body_read_failure(body_elapsed);
+                metrics.record_rpc(RpcEndpoint::Register, RpcResult::Rejected);
                 return text_response(StatusCode::BAD_REQUEST, "invalid RegisterRequest JSON");
             };
             drop(body_bytes);
@@ -971,6 +1059,7 @@ async fn handle_noise_h2_request(
                 .is_some_and(|a| a.auth_key.trim().len() > MAX_REGISTER_AUTH_KEY_BYTES)
             {
                 auth_tracker.record_authed_preflight_reject(body_elapsed);
+                metrics.record_rpc(RpcEndpoint::Register, RpcResult::Rejected);
                 return text_response(
                     StatusCode::BAD_REQUEST,
                     "RegisterRequest auth key exceeds maximum length",
@@ -978,6 +1067,7 @@ async fn handle_noise_h2_request(
             }
             if !state.try_acquire_register_quota(client_machine_key, &reg_req) {
                 auth_tracker.record_authed_preflight_reject(body_elapsed);
+                metrics.record_rpc(RpcEndpoint::Register, RpcResult::RateLimited);
                 return text_response(
                     StatusCode::TOO_MANY_REQUESTS,
                     "per-machine register rate limit exceeded",
@@ -987,17 +1077,20 @@ async fn handle_noise_h2_request(
                 Ok(t) => t,
                 Err(early_resp) => {
                     auth_tracker.record_authed_preflight_reject(body_elapsed);
+                    metrics.record_rpc(RpcEndpoint::Register, RpcResult::Rejected);
                     return encode_register_http_response(&early_resp);
                 }
             };
             if !auth_tracker.check_rpc_tier(tier) {
                 auth_tracker.record_authed_preflight_reject(body_elapsed);
+                metrics.record_rpc(RpcEndpoint::Register, RpcResult::Rejected);
                 return text_response(
                     StatusCode::FORBIDDEN,
                     "cross-tier dynamic RPC on static-authenticated connection not permitted",
                 );
             }
             let Some(reservation) = auth_tracker.try_reserve(tier) else {
+                metrics.record_rpc(RpcEndpoint::Register, RpcResult::Error);
                 return text_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "authenticated session capacity reached",
@@ -1009,11 +1102,19 @@ async fn handle_noise_h2_request(
             if reg_resp.machine_authorized
                 && !reg_resp.node_key_expired
                 && reg_resp.error.is_empty()
-                && auth_tracker.commit(reservation)
             {
+                if !auth_tracker.commit(reservation) {
+                    metrics.record_rpc(RpcEndpoint::Register, RpcResult::Error);
+                    return text_response(StatusCode::SERVICE_UNAVAILABLE, "connection closed");
+                }
                 ticket.mark_succeeded();
+                metrics.record_rpc(RpcEndpoint::Register, RpcResult::Ok);
             } else {
-                auth_tracker.record_authed_preflight_reject(body_elapsed);
+                let outcome = crate::state::classify_register_error(&reg_resp.error);
+                if outcome != RpcResult::Error {
+                    auth_tracker.record_authed_preflight_reject(body_elapsed);
+                }
+                metrics.record_rpc(RpcEndpoint::Register, outcome);
             }
             encode_register_http_response(&reg_resp)
         }
@@ -1021,12 +1122,14 @@ async fn handle_noise_h2_request(
             let mut ticket = match auth_tracker.begin_rpc(true) {
                 Ok(t) => t,
                 Err(UnauthFlightReject::BusyOrClosed) => {
+                    metrics.record_rpc(RpcEndpoint::MapPoll, RpcResult::RateLimited);
                     return text_response(
                         StatusCode::TOO_MANY_REQUESTS,
                         "concurrent unauthenticated control RPC not permitted",
                     );
                 }
                 Err(UnauthFlightReject::BodyBudgetExhausted) => {
+                    metrics.record_rpc(RpcEndpoint::MapPoll, RpcResult::Error);
                     return text_response(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "unauthenticated request body budget exhausted",
@@ -1067,12 +1170,14 @@ async fn handle_noise_h2_request(
             let Ok(collected_res) = collected_res_opt else {
                 auth_tracker.record_authed_body_dwell(body_started.elapsed());
                 auth_tracker.record_body_timeout();
+                metrics.record_rpc(RpcEndpoint::MapPoll, RpcResult::Rejected);
                 return text_response(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
             };
             let Ok(collected) = collected_res else {
                 let body_elapsed = body_started.elapsed();
                 auth_tracker.record_authed_body_dwell(body_elapsed);
                 auth_tracker.record_body_read_failure(body_elapsed);
+                metrics.record_rpc(RpcEndpoint::MapPoll, RpcResult::Rejected);
                 return text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
             };
             let body_bytes = collected.to_bytes();
@@ -1080,25 +1185,34 @@ async fn handle_noise_h2_request(
             auth_tracker.record_authed_body_dwell(body_elapsed);
             let Ok(map_req) = serde_json::from_slice::<WireMapRequest>(&body_bytes) else {
                 auth_tracker.record_body_read_failure(body_elapsed);
+                metrics.record_rpc(RpcEndpoint::MapPoll, RpcResult::Rejected);
                 return text_response(StatusCode::BAD_REQUEST, "invalid MapRequest JSON");
             };
             drop(body_bytes);
             ticket.release_body_permit();
+            let map_ep = if map_req.stream {
+                RpcEndpoint::MapStream
+            } else {
+                RpcEndpoint::MapPoll
+            };
             let tier = match state.preflight_map(client_machine_key, &map_req) {
                 Ok(t) => t,
                 Err(rej) => {
                     auth_tracker.record_authed_preflight_reject(body_elapsed);
+                    metrics.record_rpc(map_ep, map_reject_rpc_result(rej));
                     return map_reject_http_response(rej);
                 }
             };
             if !auth_tracker.check_rpc_tier(tier) {
                 auth_tracker.record_authed_preflight_reject(body_elapsed);
+                metrics.record_rpc(map_ep, RpcResult::Rejected);
                 return text_response(
                     StatusCode::FORBIDDEN,
                     "cross-tier dynamic RPC on static-authenticated connection not permitted",
                 );
             }
             let Some(reservation) = auth_tracker.try_reserve(tier) else {
+                metrics.record_rpc(map_ep, RpcResult::Error);
                 return text_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "authenticated session capacity reached",
@@ -1118,17 +1232,21 @@ async fn handle_noise_h2_request(
                     Ok(id) => id,
                     Err(rej) => {
                         auth_tracker.record_authed_preflight_reject(body_elapsed);
+                        metrics.record_rpc(map_ep, map_reject_rpc_result(rej));
                         return map_reject_http_response(rej);
                     }
                 };
                 if !auth_tracker.commit(reservation) {
+                    metrics.record_rpc(map_ep, RpcResult::Error);
                     return text_response(StatusCode::SERVICE_UNAVAILABLE, "connection closed");
                 }
                 ticket.mark_succeeded();
                 if omit_peers && read_only != Some(true) {
+                    metrics.record_rpc(map_ep, RpcResult::Ok);
                     return empty_response(StatusCode::OK);
                 }
                 let Some(expected_node_key) = req_node_key else {
+                    metrics.record_rpc(map_ep, RpcResult::Rejected);
                     return text_response(StatusCode::BAD_REQUEST, "missing node_key");
                 };
                 let mut seen = BTreeSet::new();
@@ -1138,18 +1256,25 @@ async fn handle_noise_h2_request(
                     client_machine_key,
                     &mut seen,
                 ) else {
+                    metrics.record_rpc(map_ep, RpcResult::Rejected);
                     return text_response(StatusCode::UNAUTHORIZED, "node expired");
                 };
                 return match encode_map_frame_async(resp, compress_zstd).await {
-                    Ok(frame) => octet_response_with_drain_watchdog(
-                        StatusCode::OK,
-                        frame,
-                        Arc::clone(&auth_tracker),
-                    ),
-                    Err(_) => text_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "failed to encode MapResponse",
-                    ),
+                    Ok(frame) => {
+                        metrics.record_rpc(map_ep, RpcResult::Ok);
+                        octet_response_with_drain_watchdog(
+                            StatusCode::OK,
+                            frame,
+                            Arc::clone(&auth_tracker),
+                        )
+                    }
+                    Err(_) => {
+                        metrics.record_rpc(map_ep, RpcResult::Error);
+                        text_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "failed to encode MapResponse",
+                        )
+                    }
                 };
             }
 
@@ -1160,14 +1285,17 @@ async fn handle_noise_h2_request(
                 Ok(ok) => ok,
                 Err(rej) => {
                     auth_tracker.record_authed_preflight_reject(body_elapsed);
+                    metrics.record_rpc(map_ep, map_reject_rpc_result(rej));
                     return map_reject_http_response(rej);
                 }
             };
             if !auth_tracker.commit(reservation) {
                 drop(session_guard);
+                metrics.record_rpc(map_ep, RpcResult::Error);
                 return text_response(StatusCode::SERVICE_UNAVAILABLE, "connection closed");
             }
             ticket.mark_succeeded();
+            metrics.record_rpc(map_ep, RpcResult::Ok);
             let active_stream_guard = auth_tracker.enter_map_stream();
 
             // Zero-window H2 defense (`[M-10]`): if this map stream is cancelled (revocation on

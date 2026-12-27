@@ -17,6 +17,10 @@ ExecStart=/usr/local/bin/keel-control serve \
 # Optional co-located keel-derper allowlist sync (uncomment ReadWritePaths if /etc/derper is used):
 # ReadWritePaths=-/etc/derper
 #   --authorized-keys-out /etc/derper/authorized_keys --derper-pid-file /run/keel-derper.pid
+# Optional isolated Prometheus /metrics listener (append trailing "\" on --noise-key-path above;
+# loopback serves plain HTTP, while non-loopback terminates TLS with --cert-path/--key-path and
+# requires a mode 0600 --metrics-token-file /etc/keelscale/metrics.token):
+#   --metrics-listen 127.0.0.1:9091
 ExecReload=/usr/local/bin/keel-control check --manifest /etc/keelscale/tailnet.hujson
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always

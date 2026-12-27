@@ -7,7 +7,7 @@ use std::{
     net::IpAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -125,6 +125,7 @@ pub(crate) struct HandshakeRateLimiter {
     max_millitokens: u64,
     refill_per_sec: u32,
     label: &'static str,
+    dropped_atomic: AtomicU64,
     inner: Mutex<HandshakeLimiterInner>,
 }
 
@@ -204,6 +205,7 @@ impl HandshakeRateLimiter {
             max_millitokens: u64::from(burst).saturating_mul(1000),
             refill_per_sec,
             label,
+            dropped_atomic: AtomicU64::new(0),
             inner: Mutex::new(HandshakeLimiterInner::default()),
         }
     }
@@ -211,6 +213,11 @@ impl HandshakeRateLimiter {
     pub(crate) fn with_max_active_v6_slash48(mut self, cap: usize) -> Self {
         self.max_active_v6_slash48 = Some(cap);
         self
+    }
+
+    #[inline]
+    pub(crate) fn dropped_total(&self) -> u64 {
+        self.dropped_atomic.load(Ordering::Relaxed)
     }
 
     pub(crate) fn try_acquire(self: &Arc<Self>, peer_ip: IpAddr) -> Option<BucketGuard> {
@@ -265,7 +272,7 @@ impl HandshakeRateLimiter {
                 }
             }
             if *s48_mt < 1000 {
-                Self::note_drop(&mut g, peer_ip, limit, self.label, now);
+                self.note_drop(&mut g, peer_ip, limit, now);
                 return None;
             }
             was_absent.then_some(s48)
@@ -287,7 +294,7 @@ impl HandshakeRateLimiter {
             } else if let Some(s48_new) = drop_s48_if_rejected {
                 g.per_v6_slash48.remove(&s48_new);
             }
-            Self::note_drop(&mut g, peer_ip, limit, self.label, now);
+            self.note_drop(&mut g, peer_ip, limit, now);
             return None;
         }
 
@@ -309,7 +316,7 @@ impl HandshakeRateLimiter {
                     if let Some(s48) = drop_s48_if_rejected {
                         g.per_v6_slash48.remove(&s48);
                     }
-                    Self::note_drop(&mut g, peer_ip, self.limit, self.label, now);
+                    self.note_drop(&mut g, peer_ip, self.limit, now);
                     return None;
                 }
             }
@@ -347,7 +354,7 @@ impl HandshakeRateLimiter {
             if let Some(s48) = drop_s48_if_rejected {
                 g.per_v6_slash48.remove(&s48);
             }
-            Self::note_drop(&mut g, peer_ip, limit, self.label, now);
+            self.note_drop(&mut g, peer_ip, limit, now);
             return None;
         }
 
@@ -376,13 +383,14 @@ impl HandshakeRateLimiter {
     }
 
     fn note_drop(
+        &self,
         g: &mut HandshakeLimiterInner,
         peer_ip: IpAddr,
         limit: usize,
-        label: &'static str,
         now: Instant,
     ) {
         g.dropped_total = g.dropped_total.saturating_add(1);
+        self.dropped_atomic.store(g.dropped_total, Ordering::Relaxed);
         let should_warn = g.last_warn.is_none_or(|t| {
             now.saturating_duration_since(t) >= Duration::from_secs(BUCKET_WARN_INTERVAL_SECS)
         });
@@ -392,7 +400,7 @@ impl HandshakeRateLimiter {
                 %peer_ip,
                 dropped_total = g.dropped_total,
                 limit,
-                stage = label,
+                stage = self.label,
                 "rate-limited TS2021 control connections from IP bucket"
             );
         }
@@ -426,7 +434,10 @@ struct EvictingPoolInner {
 pub(crate) struct EvictingStagePool {
     live_capacity: usize,
     hard_sem: Arc<Semaphore>,
+    evict_grace: Duration,
     label: &'static str,
+    active_slots_atomic: AtomicUsize,
+    evicted_atomic: AtomicU64,
     inner: Mutex<EvictingPoolInner>,
 }
 
@@ -489,16 +500,31 @@ impl Drop for StageSlotGuard {
                     g.slash48_counts.remove(&s48);
                 }
             }
+            self.pool
+                .active_slots_atomic
+                .store(g.slots.len(), Ordering::Relaxed);
         }
     }
 }
 
 impl EvictingStagePool {
     pub(crate) fn new(live_capacity: usize, hard_inflight: usize, label: &'static str) -> Self {
+        Self::with_grace(live_capacity, hard_inflight, MIN_STAGE_EVICT_GRACE, label)
+    }
+
+    pub(crate) fn with_grace(
+        live_capacity: usize,
+        hard_inflight: usize,
+        evict_grace: Duration,
+        label: &'static str,
+    ) -> Self {
         Self {
             live_capacity: live_capacity.max(1),
             hard_sem: Arc::new(Semaphore::new(hard_inflight.max(live_capacity).max(1))),
+            evict_grace,
             label,
+            active_slots_atomic: AtomicUsize::new(0),
+            evicted_atomic: AtomicU64::new(0),
             inner: Mutex::new(EvictingPoolInner {
                 next_id: 1,
                 slots: BTreeMap::new(),
@@ -517,6 +543,14 @@ impl EvictingStagePool {
         ip_limiter: &Arc<HandshakeRateLimiter>,
     ) -> Option<(StageSlotGuard, StageCancelRx)> {
         self.try_acquire_at(peer_ip, ip_limiter, Instant::now())
+    }
+
+    #[inline]
+    pub(crate) fn stats(&self) -> (usize, u64) {
+        (
+            self.active_slots_atomic.load(Ordering::Relaxed),
+            self.evicted_atomic.load(Ordering::Relaxed),
+        )
     }
 
     pub(crate) fn try_acquire_at(
@@ -610,14 +644,13 @@ impl EvictingStagePool {
                 let aged_non_loop = multi_any.or_else(|| {
                     g.slots.iter().find_map(|(&id, entry)| {
                         (!entry.is_loopback
-                            && now.saturating_duration_since(entry.inserted_at)
-                                >= MIN_STAGE_EVICT_GRACE)
+                            && now.saturating_duration_since(entry.inserted_at) >= self.evict_grace)
                             .then_some(id)
                     })
                 });
                 let aged_any = aged_non_loop.or_else(|| {
                     g.slots.iter().find_map(|(&id, entry)| {
-                        (now.saturating_duration_since(entry.inserted_at) >= MIN_STAGE_EVICT_GRACE)
+                        (now.saturating_duration_since(entry.inserted_at) >= self.evict_grace)
                             .then_some(id)
                     })
                 });
@@ -653,6 +686,7 @@ impl EvictingStagePool {
                         }
                     }
                     g.evicted_total = g.evicted_total.saturating_add(1);
+                    self.evicted_atomic.store(g.evicted_total, Ordering::Relaxed);
                     let should_warn = g.last_warn.is_none_or(|t| {
                         now.saturating_duration_since(t)
                             >= Duration::from_secs(BUCKET_WARN_INTERVAL_SECS)
@@ -688,6 +722,8 @@ impl EvictingStagePool {
                     *g.slash48_hard_counts.entry(s48).or_insert(0) += 1;
                 }
             }
+            self.active_slots_atomic
+                .store(g.slots.len(), Ordering::Relaxed);
             (id, cancel_rx, victim_cancel)
         };
         if let Some(tx) = evicted_tx {
@@ -1423,6 +1459,34 @@ impl MachineReservation {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PoolMetricsSnapshot {
+    pub(crate) preauth_active: usize,
+    pub(crate) unauth_h2_active: usize,
+    pub(crate) authed_static_active: usize,
+    pub(crate) authed_dynamic_active: usize,
+    pub(crate) preauth_evicted_total: u64,
+    pub(crate) unauth_h2_evicted_total: u64,
+    pub(crate) preauth_rate_limited_total: u64,
+    pub(crate) unauth_h2_rate_limited_total: u64,
+    pub(crate) session_ip_rate_limited_total: u64,
+}
+
+struct CommittedTierGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl CommittedTierGuard {
+    fn enter(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for CommittedTierGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ConnectionPools {
     pub(crate) preauth_pool: Arc<EvictingStagePool>,
@@ -1437,6 +1501,8 @@ pub(crate) struct ConnectionPools {
     pub(crate) session_ip_limiter: Arc<HandshakeRateLimiter>,
     pub(crate) machine_limiter: Arc<MachineSessionLimiter>,
     pub(crate) prefix_body_limiter: Arc<DynamicPrefixBodyLimiter>,
+    pub(crate) committed_static_sessions: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) committed_dynamic_sessions: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ConnectionPools {
@@ -1478,6 +1544,24 @@ impl ConnectionPools {
                 HARD_MAX_SESSIONS_PER_MACHINE,
             )),
             prefix_body_limiter: Arc::new(DynamicPrefixBodyLimiter::new()),
+            committed_static_sessions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            committed_dynamic_sessions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    pub(crate) fn metrics_snapshot(&self) -> PoolMetricsSnapshot {
+        let (preauth_active, preauth_evicted_total) = self.preauth_pool.stats();
+        let (unauth_h2_active, unauth_h2_evicted_total) = self.unauth_h2_pool.stats();
+        PoolMetricsSnapshot {
+            preauth_active,
+            unauth_h2_active,
+            authed_static_active: self.committed_static_sessions.load(Ordering::Acquire),
+            authed_dynamic_active: self.committed_dynamic_sessions.load(Ordering::Acquire),
+            preauth_evicted_total,
+            unauth_h2_evicted_total,
+            preauth_rate_limited_total: self.preauth_ip_limiter.dropped_total(),
+            unauth_h2_rate_limited_total: self.unauth_h2_ip_limiter.dropped_total(),
+            session_ip_rate_limited_total: self.session_ip_limiter.dropped_total(),
         }
     }
 }
@@ -1492,6 +1576,7 @@ enum ConnPermitStage {
         _dynamic_permit: Option<OwnedSemaphorePermit>,
         _session_ip_guard: BucketGuard,
         _machine_guard: MachineSessionGuard,
+        _committed_tier_guard: CommittedTierGuard,
     },
     Closed,
 }
@@ -1552,6 +1637,8 @@ pub(crate) struct ConnAuthTracker {
     session_ip_limiter: Arc<HandshakeRateLimiter>,
     machine_limiter: Arc<MachineSessionLimiter>,
     prefix_body_limiter: Arc<DynamicPrefixBodyLimiter>,
+    committed_static_sessions: Arc<std::sync::atomic::AtomicUsize>,
+    committed_dynamic_sessions: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 pub(crate) enum RpcFlightTicket {
@@ -1693,6 +1780,8 @@ impl ConnAuthTracker {
             session_ip_limiter: Arc::clone(&pools.session_ip_limiter),
             machine_limiter: Arc::clone(&pools.machine_limiter),
             prefix_body_limiter: Arc::clone(&pools.prefix_body_limiter),
+            committed_static_sessions: Arc::clone(&pools.committed_static_sessions),
+            committed_dynamic_sessions: Arc::clone(&pools.committed_dynamic_sessions),
         })
     }
 
@@ -2068,9 +2157,15 @@ impl ConnAuthTracker {
                     machine_res,
                 } = reservation
                 {
-                    let tier_code = match tier {
-                        PreflightAuth::Static => 1,
-                        PreflightAuth::Dynamic => 2,
+                    let (tier_code, committed_tier_guard) = match tier {
+                        PreflightAuth::Static => (
+                            1,
+                            CommittedTierGuard::enter(&self.committed_static_sessions),
+                        ),
+                        PreflightAuth::Dynamic => (
+                            2,
+                            CommittedTierGuard::enter(&self.committed_dynamic_sessions),
+                        ),
                     };
                     self.committed_tier.store(tier_code, Ordering::Release);
                     let machine_guard = machine_res.activate(tier, self.authed_cancel_tx.clone());
@@ -2080,6 +2175,7 @@ impl ConnAuthTracker {
                         _dynamic_permit: dynamic_permit,
                         _session_ip_guard: session_ip_guard,
                         _machine_guard: machine_guard,
+                        _committed_tier_guard: committed_tier_guard,
                     };
                     self.authed.store(true, Ordering::Release);
                 }

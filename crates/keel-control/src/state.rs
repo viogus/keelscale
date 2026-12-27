@@ -58,6 +58,22 @@ pub const MAX_MAP_STREAMS_PER_NODE: usize = 2;
 /// Hard ceiling on in-flight `/machine/map` (`Stream: true`) guards per node before async drop.
 const HARD_MAX_INFLIGHT_STREAMS_PER_NODE: usize = 6;
 
+pub(crate) const REG_ERR_PERSIST_FAILED: &str = "control plane state persistence failed";
+pub(crate) const REG_ERR_WORKER_FAILED: &str = "control plane register worker failed";
+pub(crate) const REG_ERR_RATE_LIMITED: &str = "per-machine register rate limit exceeded";
+pub(crate) const REG_ERR_DURABLE_RATE_LIMITED: &str =
+    "per-machine durable register rate limit exceeded";
+
+pub(crate) fn classify_register_error(err: &str) -> crate::metrics::RpcResult {
+    match err {
+        REG_ERR_PERSIST_FAILED | REG_ERR_WORKER_FAILED => crate::metrics::RpcResult::Error,
+        REG_ERR_RATE_LIMITED | REG_ERR_DURABLE_RATE_LIMITED => {
+            crate::metrics::RpcResult::RateLimited
+        }
+        _ => crate::metrics::RpcResult::Rejected,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreflightAuth {
     Static,
@@ -71,6 +87,25 @@ pub enum MapReject {
     TooManyStreams,
     RateLimited,
     PersistFailed,
+}
+
+/// Allocation-free point-in-time aggregate telemetry snapshot of [`ControlState`] containing only
+/// low-cardinality counts and monotonic revisions (never hostnames, user logins, IPs, or keys).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ControlStateMetricsSnapshot {
+    pub nodes_static: usize,
+    pub nodes_dynamic: usize,
+    pub nodes_ephemeral: usize,
+    pub nodes_expired: usize,
+    pub nodes_online: usize,
+    pub map_streams_active: usize,
+    pub netmap_revision: u64,
+    pub policy_revision: u64,
+    pub ha_primary_routes: usize,
+    pub ha_unhealthy_routers: usize,
+    pub ha_pending_probes: usize,
+    pub state_persistence_healthy: bool,
+    pub authorized_keys_sync_healthy: bool,
 }
 
 pub struct ControlState {
@@ -497,6 +532,52 @@ impl ControlState {
         keys
     }
 
+    /// Capture an allocation-free low-cardinality metrics snapshot in one brief read pass.
+    pub fn metrics_snapshot(&self) -> ControlStateMetricsSnapshot {
+        let state_persistence_healthy = self.is_persist_healthy();
+        let authorized_keys_sync_healthy = self.is_auth_keys_healthy();
+        let guard = self.lock_inner();
+        let mut nodes_static = 0usize;
+        let mut nodes_dynamic = 0usize;
+        let mut nodes_ephemeral = 0usize;
+        let mut nodes_expired = 0usize;
+        let mut nodes_online = 0usize;
+        let mut map_streams_active = 0usize;
+        for rec in guard.nodes.values() {
+            if rec.expired {
+                nodes_expired += 1;
+                continue;
+            }
+            if rec.is_static {
+                nodes_static += 1;
+            } else if rec.ephemeral {
+                nodes_ephemeral += 1;
+            } else {
+                nodes_dynamic += 1;
+            }
+            let streams = rec.active_stream_ids.len();
+            if streams > 0 {
+                nodes_online += 1;
+                map_streams_active += streams;
+            }
+        }
+        ControlStateMetricsSnapshot {
+            nodes_static,
+            nodes_dynamic,
+            nodes_ephemeral,
+            nodes_expired,
+            nodes_online,
+            map_streams_active,
+            netmap_revision: guard.revision,
+            policy_revision: guard.policy_rev,
+            ha_primary_routes: guard.primary_owners.len(),
+            ha_unhealthy_routers: guard.unhealthy_routers.len(),
+            ha_pending_probes: guard.pending_ha_probes.len(),
+            state_persistence_healthy,
+            authorized_keys_sync_healthy,
+        }
+    }
+
     async fn yield_for_pending_reload(&self) {
         while self.pending_reloads.load(Ordering::Acquire) > 0 {
             let notified = self.reload_done.notified();
@@ -783,7 +864,7 @@ impl ControlState {
     ) -> (WireRegisterResponse, bool) {
         if !self.try_acquire_register_quota(client_machine_key, &req) {
             return (
-                WireRegisterResponse::rejected("per-machine register rate limit exceeded"),
+                WireRegisterResponse::rejected(REG_ERR_RATE_LIMITED),
                 false,
             );
         }
@@ -822,7 +903,7 @@ impl ControlState {
             {
                 Ok(res) => res,
                 Err(_) => (
-                    WireRegisterResponse::rejected("control plane register worker failed"),
+                    WireRegisterResponse::rejected(REG_ERR_WORKER_FAILED),
                     false,
                 ),
             }
@@ -848,7 +929,7 @@ impl ControlState {
     ) -> (WireRegisterResponse, bool) {
         if !quota_prechecked && !self.try_acquire_register_quota(client_machine_key, &req) {
             return (
-                WireRegisterResponse::rejected("per-machine register rate limit exceeded"),
+                WireRegisterResponse::rejected(REG_ERR_RATE_LIMITED),
                 false,
             );
         }
@@ -1035,9 +1116,7 @@ impl ControlState {
                         )
                     {
                         return (
-                            WireRegisterResponse::rejected(
-                                "per-machine durable register rate limit exceeded",
-                            ),
+                            WireRegisterResponse::rejected(REG_ERR_DURABLE_RATE_LIMITED),
                             false,
                         );
                     }
@@ -1049,9 +1128,7 @@ impl ControlState {
                         consumed_digest.as_deref(),
                     ) else {
                         return (
-                            WireRegisterResponse::rejected(
-                                "control plane state persistence failed",
-                            ),
+                            WireRegisterResponse::rejected(REG_ERR_PERSIST_FAILED),
                             false,
                         );
                     };
@@ -1219,9 +1296,7 @@ impl ControlState {
                     )
                 {
                     return (
-                        WireRegisterResponse::rejected(
-                            "per-machine durable register rate limit exceeded",
-                        ),
+                        WireRegisterResponse::rejected(REG_ERR_DURABLE_RATE_LIMITED),
                         false,
                     );
                 }
@@ -1233,7 +1308,7 @@ impl ControlState {
                     consumed_digest.as_deref(),
                 ) else {
                     return (
-                        WireRegisterResponse::rejected("control plane state persistence failed"),
+                        WireRegisterResponse::rejected(REG_ERR_PERSIST_FAILED),
                         false,
                     );
                 };
@@ -1282,9 +1357,7 @@ impl ControlState {
                         let rb = self.lock_inner();
                         self.best_effort_restore_persisted_state(rb);
                         return (
-                            WireRegisterResponse::rejected(
-                                "control plane state persistence failed",
-                            ),
+                            WireRegisterResponse::rejected(REG_ERR_PERSIST_FAILED),
                             false,
                         );
                     };
@@ -1474,9 +1547,7 @@ impl ControlState {
                     Instant::now(),
                 ) {
                     return (
-                        WireRegisterResponse::rejected(
-                            "per-machine durable register rate limit exceeded",
-                        ),
+                        WireRegisterResponse::rejected(REG_ERR_DURABLE_RATE_LIMITED),
                         false,
                     );
                 }
@@ -1488,7 +1559,7 @@ impl ControlState {
                     consumed_digest.as_deref(),
                 ) else {
                     return (
-                        WireRegisterResponse::rejected("control plane state persistence failed"),
+                        WireRegisterResponse::rejected(REG_ERR_PERSIST_FAILED),
                         false,
                     );
                 };
@@ -1552,9 +1623,7 @@ impl ControlState {
                         let rb = self.lock_inner();
                         self.best_effort_restore_persisted_state(rb);
                         return (
-                            WireRegisterResponse::rejected(
-                                "control plane state persistence failed",
-                            ),
+                            WireRegisterResponse::rejected(REG_ERR_PERSIST_FAILED),
                             false,
                         );
                     };
@@ -1743,9 +1812,7 @@ impl ControlState {
                 Instant::now(),
             ) {
                 return (
-                    WireRegisterResponse::rejected(
-                        "per-machine durable register rate limit exceeded",
-                    ),
+                    WireRegisterResponse::rejected(REG_ERR_DURABLE_RATE_LIMITED),
                     false,
                 );
             }
@@ -1757,7 +1824,7 @@ impl ControlState {
                 consumed_digest.as_deref(),
             ) else {
                 return (
-                    WireRegisterResponse::rejected("control plane state persistence failed"),
+                    WireRegisterResponse::rejected(REG_ERR_PERSIST_FAILED),
                     false,
                 );
             };
@@ -1795,9 +1862,7 @@ impl ControlState {
                         let rb = self.lock_inner();
                         self.best_effort_restore_persisted_state(rb);
                         return (
-                            WireRegisterResponse::rejected(
-                                "control plane state persistence failed",
-                            ),
+                            WireRegisterResponse::rejected(REG_ERR_PERSIST_FAILED),
                             false,
                         );
                     };

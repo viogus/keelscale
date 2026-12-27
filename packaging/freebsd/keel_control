@@ -33,11 +33,17 @@ keel_control_flags=""
 : "${keel_control_key:=/usr/local/etc/keelscale/certs/control.example.net.key}"
 : "${keel_control_noise_key:=/var/db/keelscale/control-noise.key}"
 : "${keel_control_logfile:=/var/log/keel-control.log}"
+# Optional isolated Prometheus /metrics listener (e.g. "127.0.0.1:9091" or "[::1]:9091"; non-loopback uses TLS unless --allow-insecure-http and requires a mode 0600 keel_control_metrics_token_file):
+: "${keel_control_metrics_listen:=}"
+: "${keel_control_metrics_token_file:=}"
 
 pidfile="/var/run/${name}.pid"
 procname="${keel_control_bin}"
 command="/usr/sbin/daemon"
-command_args="-f -p \"${pidfile}\" -o \"${keel_control_logfile}\" -- \"${keel_control_bin}\" serve --manifest \"${keel_control_manifest}\" --listen \"${keel_control_listen}\" --cert-path \"${keel_control_cert}\" --key-path \"${keel_control_key}\" --noise-key-path \"${keel_control_noise_key}\" ${_keel_ctl_extra_flags}"
+_keel_ctl_metrics_boot=""
+[ -n "${keel_control_metrics_listen}" ] && _keel_ctl_metrics_boot="--metrics-listen \"${keel_control_metrics_listen}\""
+[ -n "${keel_control_metrics_token_file}" ] && _keel_ctl_metrics_boot="${_keel_ctl_metrics_boot} --metrics-token-file \"${keel_control_metrics_token_file}\""
+command_args="-f -p \"${pidfile}\" -o \"${keel_control_logfile}\" -- \"${keel_control_bin}\" serve --manifest \"${keel_control_manifest}\" --listen \"${keel_control_listen}\" --cert-path \"${keel_control_cert}\" --key-path \"${keel_control_key}\" --noise-key-path \"${keel_control_noise_key}\" ${_keel_ctl_metrics_boot} ${_keel_ctl_extra_flags}"
 
 extra_commands="reload configtest"
 configtest_cmd="keel_control_configtest"
@@ -74,7 +80,7 @@ keel_control_valid_extra_flags()
     set -f
     for _keel_flag in $1; do
         case "${_keel_flag}" in
-            --|--manifest|--manifest=*|--listen|--listen=*|--cert-path|--cert-path=*|--key-path|--key-path=*|--noise-key-path|--noise-key-path=*)
+            --|--manifest|--manifest=*|--listen|--listen=*|--cert-path|--cert-path=*|--key-path|--key-path=*|--noise-key-path|--noise-key-path=*|--metrics-listen|--metrics-listen=*|--metrics-token-file|--metrics-token-file=*|--metrics-token|--metrics-token=*)
                 set +f
                 return 1
                 ;;
@@ -120,6 +126,18 @@ keel_control_prestart()
     fi
     _bin_clean=$(keel_control_clean_abs_path "${keel_control_bin}") || err 1 "refusing unsafe keel_control_bin '${keel_control_bin}'"
     keel_control_valid_listen "${keel_control_listen}" || err 1 "refusing unsafe keel_control_listen '${keel_control_listen}'"
+    _metrics_flags=""
+    if [ -n "${keel_control_metrics_listen}" ]; then
+        keel_control_valid_listen "${keel_control_metrics_listen}" || err 1 "refusing unsafe keel_control_metrics_listen '${keel_control_metrics_listen}'"
+        _metrics_flags="--metrics-listen \"${keel_control_metrics_listen}\""
+    fi
+    if [ -n "${keel_control_metrics_token_file}" ]; then
+        _mtok_clean=$(keel_control_clean_abs_path "${keel_control_metrics_token_file}") || err 1 "refusing unsafe keel_control_metrics_token_file '${keel_control_metrics_token_file}'"
+        if [ -L "${_mtok_clean}" ] || [ ! -f "${_mtok_clean}" ]; then
+            err 1 "refusing missing, symlinked, or non-regular keel_control_metrics_token_file '${keel_control_metrics_token_file}'"
+        fi
+        _metrics_flags="${_metrics_flags} --metrics-token-file \"${_mtok_clean}\""
+    fi
     keel_control_valid_extra_flags "${_keel_ctl_extra_flags}" || err 1 "refusing unsafe shell metacharacters in keel_control_flags"
     _manifest_clean=$(keel_control_clean_abs_path "${keel_control_manifest}") || err 1 "refusing unsafe keel_control_manifest '${keel_control_manifest}'"
     _cert_clean=$(keel_control_clean_abs_path "${keel_control_cert}") || err 1 "refusing unsafe keel_control_cert '${keel_control_cert}'"
@@ -166,7 +184,7 @@ keel_control_prestart()
         fi
     fi
 
-    command_args="-f -p \"${pidfile}\" -o \"${_log_clean}\" -- \"${_bin_clean}\" serve --manifest \"${_manifest_clean}\" --listen \"${keel_control_listen}\" --cert-path \"${_cert_clean}\" --key-path \"${_key_clean}\" --noise-key-path \"${_noise_clean}\" ${_keel_ctl_extra_flags}"
+    command_args="-f -p \"${pidfile}\" -o \"${_log_clean}\" -- \"${_bin_clean}\" serve --manifest \"${_manifest_clean}\" --listen \"${keel_control_listen}\" --cert-path \"${_cert_clean}\" --key-path \"${_key_clean}\" --noise-key-path \"${_noise_clean}\" ${_metrics_flags} ${_keel_ctl_extra_flags}"
     keel_control_configtest
 }
 

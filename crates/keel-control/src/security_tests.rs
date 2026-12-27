@@ -687,6 +687,8 @@ async fn p1_1_and_h4_unauth_32kib_limit_and_static_reserved_sessions_under_dynam
         authorized_keys_out: None,
         derper_pid_file: None,
         public_url: None,
+        metrics_listen: None,
+        metrics_token_file: None,
     })
     .expect("spawn control server");
 

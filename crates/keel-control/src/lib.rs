@@ -33,6 +33,8 @@ pub mod cli;
 #[forbid(unsafe_code)]
 pub mod manifest;
 #[forbid(unsafe_code)]
+pub mod metrics;
+#[forbid(unsafe_code)]
 pub mod persist;
 #[forbid(unsafe_code)]
 pub mod policy;
@@ -111,6 +113,13 @@ pub struct ControlConfig {
     /// callbacks; when `None` (the default), HA health probes ride `URLIsNoise: true` over the
     /// authenticated Noise HTTP/2 session.
     pub public_url: Option<String>,
+    /// Optional dedicated TCP listen address (`127.0.0.1:9091`, etc.) serving Prometheus `0.0.4`
+    /// `/metrics`. Disabled by default (`None`); never exposed on the public [`Self::listen`] port.
+    pub metrics_listen: Option<SocketAddr>,
+    /// Optional `0600` regular file containing the `/metrics` Bearer token (`>= 16` trimmed ASCII
+    /// bytes). Required (or `KEEL_CONTROL_METRICS_TOKEN` env var) when [`Self::metrics_listen`]
+    /// binds a non-loopback address.
+    pub metrics_token_file: Option<PathBuf>,
 }
 
 /// Safely read and validate a `tailnet.hujson` regular file (refusing symlinks and oversized files).
@@ -216,8 +225,11 @@ pub fn sync_authorized_keys_file(
 
 pub(crate) struct RunningControlHandle {
     pub(crate) bound_addr: SocketAddr,
+    pub(crate) metrics_bound_addr: Option<SocketAddr>,
     pub(crate) control_public_key: MachinePublicKey,
     pub(crate) state: Arc<state::ControlState>,
+    #[cfg(test)]
+    pub(crate) metrics: Arc<metrics::ControlMetrics>,
     #[cfg(test)]
     pub(crate) session_sem: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
@@ -280,6 +292,11 @@ pub(crate) fn spawn_control_server(mut cfg: ControlConfig) -> Result<RunningCont
         .as_deref()
         .map(|path| absolutize_checked_path(path, "DERP PID file path"))
         .transpose()?;
+    cfg.metrics_token_file = cfg
+        .metrics_token_file
+        .as_deref()
+        .map(|path| absolutize_checked_path(path, "metrics token file path"))
+        .transpose()?;
 
     if cfg.tls_cert_and_key.is_none() && !cfg.allow_insecure_http {
         return Err(
@@ -289,6 +306,7 @@ pub(crate) fn spawn_control_server(mut cfg: ControlConfig) -> Result<RunningCont
     if let Some(ref pub_url) = cfg.public_url {
         validate_public_url(pub_url)?;
     }
+    let metrics_auth = metrics::validate_and_load_metrics_auth(&cfg)?;
 
     let (initial_manifest, initial_stamp) = load_manifest_file(&cfg.manifest_path)?;
     let noise_keys = Arc::new(server::load_or_init_noise_key(&cfg.noise_key_path)?);
@@ -327,6 +345,15 @@ pub(crate) fn spawn_control_server(mut cfg: ControlConfig) -> Result<RunningCont
 
     let (listener, bound_addr) = bind_tcp_listener(cfg.listen, cfg.listen_v4_fallback)
         .map_err(|e| format!("bind control TCP listener on {}: {e}", cfg.listen))?;
+    let prepared_metrics =
+        metrics::bind_metrics_listener(&cfg, metrics_auth, bound_addr, tls_acceptor.clone())?;
+    let metrics_bound_addr = prepared_metrics.as_ref().map(|p| p.bound_addr);
+    let metrics = Arc::new(metrics::ControlMetrics::new());
+    let boot_unix = chrono::Utc::now().timestamp();
+    metrics.record_initial_load_unix(metrics::ReloadTarget::Manifest, boot_unix);
+    if cert_resolver.is_some() {
+        metrics.record_initial_load_unix(metrics::ReloadTarget::Tls, boot_unix);
+    }
 
     #[cfg(unix)]
     let sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
@@ -349,13 +376,16 @@ pub(crate) fn spawn_control_server(mut cfg: ControlConfig) -> Result<RunningCont
 
     let reload_state = Arc::clone(&state_for_tasks);
     let reload_shutdown = shutdown_rx.clone();
+    let reload_cert_resolver = cert_resolver.clone();
+    let reload_metrics = Arc::clone(&metrics);
     let reload_task = tokio::spawn(async move {
         watch_control_reloads(
             manifest_path,
             initial_stamp,
-            cert_resolver,
+            reload_cert_resolver,
             reload_state,
             reload_machine_limiter,
+            reload_metrics,
             #[cfg(unix)]
             sighup,
             reload_shutdown,
@@ -469,11 +499,24 @@ pub(crate) fn spawn_control_server(mut cfg: ControlConfig) -> Result<RunningCont
         }
     });
 
+    let metrics_task = prepared_metrics.map(|prep| {
+        let m_state = Arc::clone(&state_for_tasks);
+        let m_pools = pools.clone();
+        let m_cert = cert_resolver;
+        let m_metrics = Arc::clone(&metrics);
+        let m_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            metrics::serve_metrics_listener(prep, m_state, m_pools, m_cert, m_metrics, m_shutdown)
+                .await;
+        })
+    });
+
     #[cfg(test)]
     let test_session_sem = Arc::clone(&pools.session_sem);
     #[cfg(test)]
     let test_dynamic_session_sem = Arc::clone(&pools.dynamic_session_sem);
     let accept_state = Arc::clone(&state_for_tasks);
+    let accept_metrics = Arc::clone(&metrics);
     let accept_shutdown = shutdown_rx;
     let join = tokio::spawn(async move {
         let res = server::serve_accept_loop(
@@ -482,19 +525,26 @@ pub(crate) fn spawn_control_server(mut cfg: ControlConfig) -> Result<RunningCont
             noise_keys,
             accept_state,
             pools,
+            accept_metrics,
             accept_shutdown,
         )
         .await;
         reload_task.abort();
         auth_sync_task.abort();
         ha_task.abort();
+        if let Some(t) = metrics_task {
+            t.abort();
+        }
         res
     });
 
     Ok(RunningControlHandle {
         bound_addr,
+        metrics_bound_addr,
         control_public_key,
         state,
+        #[cfg(test)]
+        metrics,
         #[cfg(test)]
         session_sem: test_session_sem,
         #[cfg(test)]
@@ -514,6 +564,7 @@ pub async fn run_control(cfg: ControlConfig) -> Result<(), String> {
 
     tracing::info!(
         listen = %handle.bound_addr,
+        metrics_listen = ?handle.metrics_bound_addr,
         tls = tls_enabled,
         control_public_key = %handle.control_public_key,
         domain = %domain,
@@ -548,6 +599,7 @@ async fn watch_control_reloads(
     cert_resolver: Option<Arc<ReloadableCertResolver>>,
     state: Arc<state::ControlState>,
     reload_machine_limiter: Arc<admission::MachineSessionLimiter>,
+    metrics: Arc<metrics::ControlMetrics>,
     #[cfg(unix)] mut sighup: Option<tokio::signal::unix::Signal>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -595,22 +647,36 @@ async fn watch_control_reloads(
             })
             .await;
             match tls_res {
-                Ok(Ok(true)) => tracing::info!("reloaded control plane TLS certificate and key"),
+                Ok(Ok(true)) => {
+                    metrics.record_reload(
+                        metrics::ReloadTarget::Tls,
+                        true,
+                        chrono::Utc::now().timestamp(),
+                    );
+                    tracing::info!("reloaded control plane TLS certificate and key");
+                }
                 Ok(Ok(false)) => {}
-                Ok(Err(err)) => tracing::error!(
-                    error = %err,
-                    "failed to reload control plane TLS certificate/key; retaining previous keypair"
-                ),
-                Err(err) => tracing::error!(
-                    error = %err,
-                    "TLS reload worker panicked; retaining previous keypair"
-                ),
+                Ok(Err(err)) => {
+                    metrics.record_reload(metrics::ReloadTarget::Tls, false, 0);
+                    tracing::error!(
+                        error = %err,
+                        "failed to reload control plane TLS certificate/key; retaining previous keypair"
+                    );
+                }
+                Err(err) => {
+                    metrics.record_reload(metrics::ReloadTarget::Tls, false, 0);
+                    tracing::error!(
+                        error = %err,
+                        "TLS reload worker panicked; retaining previous keypair"
+                    );
+                }
             }
         }
 
         let next_stamp = match read_stamp(&manifest_path, "tailnet manifest") {
             Ok(s) => s,
             Err(err) => {
+                metrics.record_reload(metrics::ReloadTarget::Manifest, false, 0);
                 tracing::error!(
                     path = %manifest_path.display(),
                     error = %err,
@@ -636,6 +702,11 @@ async fn watch_control_reloads(
                             state.has_active_authorized_machine_for_tier(mk, tier)
                         });
                         last_manifest_stamp = stamp;
+                        metrics.record_reload(
+                            metrics::ReloadTarget::Manifest,
+                            true,
+                            chrono::Utc::now().timestamp(),
+                        );
                         tracing::info!(
                             path = %manifest_path.display(),
                             static_nodes = nodes_len,
@@ -645,6 +716,7 @@ async fn watch_control_reloads(
                         );
                     }
                     Err(err) => {
+                        metrics.record_reload(metrics::ReloadTarget::Manifest, false, 0);
                         tracing::error!(
                             path = %manifest_path.display(),
                             error = %err,
@@ -654,6 +726,7 @@ async fn watch_control_reloads(
                 }
             }
             Ok(Err(err)) => {
+                metrics.record_reload(metrics::ReloadTarget::Manifest, false, 0);
                 tracing::error!(
                     path = %manifest_path.display(),
                     error = %err,
@@ -661,6 +734,7 @@ async fn watch_control_reloads(
                 );
             }
             Err(join_err) => {
+                metrics.record_reload(metrics::ReloadTarget::Manifest, false, 0);
                 tracing::error!(
                     path = %manifest_path.display(),
                     error = %join_err,

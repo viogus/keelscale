@@ -30,10 +30,10 @@ use super::{
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
-struct TempControlDir(PathBuf);
+pub(crate) struct TempControlDir(PathBuf);
 
 impl TempControlDir {
-    fn new(label: &str) -> Self {
+    pub(crate) fn new(label: &str) -> Self {
         let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "keel-control-test-{label}-{}-{seq}",
@@ -51,7 +51,7 @@ impl TempControlDir {
         Self(dir)
     }
 
-    fn path(&self) -> &std::path::Path {
+    pub(crate) fn path(&self) -> &std::path::Path {
         &self.0
     }
 }
@@ -400,6 +400,8 @@ async fn ts2021_e2e_static_zero_reauth_bootstrap_sighup_reload_and_ha_failover()
         authorized_keys_out: Some(auth_keys_out.clone()),
         derper_pid_file: None,
         public_url: None,
+        metrics_listen: None,
+        metrics_token_file: None,
     })
     .expect("spawn control server");
 
@@ -951,6 +953,8 @@ async fn dynamic_bootstrap_nodes_and_tofu_static_bindings_survive_control_restar
             authorized_keys_out: Some(auth_keys_1.clone()),
             derper_pid_file: None,
             public_url: None,
+            metrics_listen: None,
+            metrics_token_file: None,
         })
         .expect("spawn control #1");
         let url1: url::Url = format!("http://{}/", h1.bound_addr).parse().unwrap();
@@ -1054,6 +1058,8 @@ async fn dynamic_bootstrap_nodes_and_tofu_static_bindings_survive_control_restar
         authorized_keys_out: Some(auth_keys_2.clone()),
         derper_pid_file: None,
         public_url: None,
+        metrics_listen: None,
+        metrics_token_file: None,
     })
     .expect("spawn control #2 after restart");
     let url2: url::Url = format!("http://{}/", h2.bound_addr).parse().unwrap();
@@ -1409,6 +1415,8 @@ async fn unauthenticated_post_upgrade_noise_flood_cannot_starve_registered_nodes
         authorized_keys_out: None,
         derper_pid_file: None,
         public_url: None,
+        metrics_listen: None,
+        metrics_token_file: None,
     })
     .expect("spawn control server");
     let port = handle.bound_addr.port();
@@ -1680,6 +1688,8 @@ async fn register_reserves_session_capacity_before_mutating_or_persisting_state(
         authorized_keys_out: None,
         derper_pid_file: None,
         public_url: None,
+        metrics_listen: None,
+        metrics_token_file: None,
     })
     .expect("spawn control server");
 
@@ -1782,6 +1792,8 @@ async fn persistence_write_failure_rolls_back_registration_and_flips_health_to_5
         authorized_keys_out: None,
         derper_pid_file: None,
         public_url: None,
+        metrics_listen: None,
+        metrics_token_file: None,
     })
     .expect("spawn control server");
 
@@ -3278,4 +3290,1295 @@ fn map_stream_emits_compact_peers_changed_delta_and_decodes_cleanly_in_ts_contro
         .expect("policy refresh after dynamic peer expiry");
     assert!(full_after_exp.packet_filter.is_some());
     assert_eq!(full_after_exp.peers_removed, Some(vec![6]));
+}
+
+#[test]
+fn parse_serve_args_supports_metrics_listen_token_file_and_rejects_raw_metrics_token_argv() {
+    let ok = ControlCommand::try_parse_from([
+        "keel-control",
+        "serve",
+        "--manifest",
+        "/tmp/tailnet.hujson",
+        "--allow-insecure-http",
+        "--listen",
+        "127.0.0.1:18443",
+        "--metrics-listen",
+        "127.0.0.1:19091",
+        "--metrics-token-file",
+        "/tmp/metrics.token",
+    ])
+    .expect("parse --metrics-listen and --metrics-token-file");
+    match ok {
+        ControlCommand::Serve { config, .. } => {
+            assert_eq!(
+                config.metrics_listen,
+                Some("127.0.0.1:19091".parse().unwrap())
+            );
+            assert_eq!(
+                config.metrics_token_file,
+                Some(PathBuf::from("/tmp/metrics.token"))
+            );
+        }
+        other => panic!("expected Serve, got {other:?}"),
+    }
+
+    let disabled = ControlCommand::try_parse_from([
+        "keel-control",
+        "serve",
+        "--manifest",
+        "/tmp/tailnet.hujson",
+        "--allow-insecure-http",
+        "--metrics-listen=none",
+    ])
+    .expect("parse --metrics-listen=none");
+    match disabled {
+        ControlCommand::Serve { config, .. } => {
+            assert_eq!(config.metrics_listen, None);
+            assert_eq!(config.metrics_token_file, None);
+        }
+        other => panic!("expected Serve, got {other:?}"),
+    }
+
+    // Raw `--metrics-token` CLI flags must be explicitly refused so secrets never leak in argv/ps!
+    for bad in [
+        vec![
+            "keel-control",
+            "serve",
+            "--manifest",
+            "/tmp/tailnet.hujson",
+            "--allow-insecure-http",
+            "--metrics-token",
+            "super-secret-bearer-token-value",
+        ],
+        vec![
+            "keel-control",
+            "serve",
+            "--manifest",
+            "/tmp/tailnet.hujson",
+            "--allow-insecure-http",
+            "--metrics-token=super-secret-bearer-token-value",
+        ],
+    ] {
+        let err = ControlCommand::try_parse_from(bad)
+            .expect_err("raw --metrics-token must be rejected")
+            .to_string();
+        assert!(
+            err.contains("--metrics-token-file") && err.contains("KEEL_CONTROL_METRICS_TOKEN"),
+            "error must direct operator to --metrics-token-file or KEEL_CONTROL_METRICS_TOKEN: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn non_loopback_metrics_listen_without_bearer_token_fails_closed_at_startup() {
+    let dir = TempControlDir::new("metrics-fail-closed");
+    let manifest_path = dir.path().join("tailnet.hujson");
+    let noise_key_path = dir.path().join("control-noise.key");
+    let node_a = NodeState::generate();
+    let hujson = format!(
+        r#"{{
+            "domain": "metrics-auth.example.net",
+            "nodes": [{{
+                "id": 1,
+                "name": "gw-a",
+                "node_key": "{}",
+                "machine_key": "{}",
+                "ipv4": "100.64.0.1"
+            }}],
+            "acls": [{{ "action": "accept", "src": ["*"], "dst": ["*:*"] }}]
+        }}"#,
+        node_a.node_keys.public, node_a.machine_keys.public,
+    );
+    fs::write(&manifest_path, &hujson).unwrap();
+
+    // 1. Non-loopback `0.0.0.0:0` without token MUST fail closed at startup.
+    let err_v4 = match spawn_control_server(ControlConfig {
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        listen_v4_fallback: false,
+        manifest_path: manifest_path.clone(),
+        noise_key_path: noise_key_path.clone(),
+        state_path: None,
+        tls_cert_and_key: None,
+        allow_insecure_http: true,
+        authorized_keys_out: None,
+        derper_pid_file: None,
+        public_url: None,
+        metrics_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
+        metrics_token_file: None,
+    }) {
+        Ok(h) => {
+            let _ = h.shutdown_tx.send(true);
+            panic!("non-loopback 0.0.0.0 metrics listener without token must fail closed");
+        }
+        Err(e) => e,
+    };
+    assert!(
+        err_v4.contains("--metrics-token-file") || err_v4.contains("KEEL_CONTROL_METRICS_TOKEN"),
+        "unexpected error: {err_v4}"
+    );
+
+    // 2. Short (< 16 bytes) token file MUST fail closed even on loopback `127.0.0.1:0`!
+    let short_tok = dir.path().join("short.token");
+    crate::sys::write_private_file_atomic(&short_tok, b"too-short\n", false).unwrap();
+    let err_short = match spawn_control_server(ControlConfig {
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        listen_v4_fallback: false,
+        manifest_path: manifest_path.clone(),
+        noise_key_path: noise_key_path.clone(),
+        state_path: None,
+        tls_cert_and_key: None,
+        allow_insecure_http: true,
+        authorized_keys_out: None,
+        derper_pid_file: None,
+        public_url: None,
+        metrics_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        metrics_token_file: Some(short_tok),
+    }) {
+        Ok(h) => {
+            let _ = h.shutdown_tx.send(true);
+            panic!("short (<16B) metrics token must fail closed");
+        }
+        Err(e) => e,
+    };
+    assert!(err_short.contains("16"), "unexpected error: {err_short}");
+
+    // 3. Group/world-readable (`0644`) token file MUST fail closed on Unix!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let loose_tok = dir.path().join("loose.token");
+        fs::write(&loose_tok, b"metrics-valid-length-bearer-token-012345\n").unwrap();
+        fs::set_permissions(&loose_tok, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            spawn_control_server(ControlConfig {
+                listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                listen_v4_fallback: false,
+                manifest_path: manifest_path.clone(),
+                noise_key_path: noise_key_path.clone(),
+                state_path: None,
+                tls_cert_and_key: None,
+                allow_insecure_http: true,
+                authorized_keys_out: None,
+                derper_pid_file: None,
+                public_url: None,
+                metrics_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+                metrics_token_file: Some(loose_tok),
+            })
+            .is_err(),
+            "0644 metrics token file must be refused"
+        );
+    }
+
+    // 4. Non-loopback `0.0.0.0:0` WITH a `0600` `>= 16`-byte token file succeeds cleanly.
+    let good_tok = dir.path().join("good.token");
+    crate::sys::write_private_file_atomic(
+        &good_tok,
+        b"metrics-valid-length-bearer-token-012345\n",
+        false,
+    )
+    .unwrap();
+    let ok_handle = spawn_control_server(ControlConfig {
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        listen_v4_fallback: false,
+        manifest_path,
+        noise_key_path,
+        state_path: None,
+        tls_cert_and_key: None,
+        allow_insecure_http: true,
+        authorized_keys_out: None,
+        derper_pid_file: None,
+        public_url: None,
+        metrics_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
+        metrics_token_file: Some(good_tok),
+    })
+    .expect("non-loopback metrics listener with valid 0600 token file must start");
+    assert!(ok_handle.metrics_bound_addr.is_some());
+    let _ = ok_handle.shutdown_tx.send(true);
+    drop(tokio::time::timeout(Duration::from_secs(5), ok_handle.join).await);
+}
+
+#[tokio::test]
+async fn metrics_listener_serves_prometheus_text_enforces_bearer_token_and_public_listener_keeps_metrics_404()
+ {
+    let dir = TempControlDir::new("metrics-e2e");
+    let manifest_path = dir.path().join("tailnet.hujson");
+    let noise_key_path = dir.path().join("control-noise.key");
+    let state_path = dir.path().join("control-state.json");
+    let token_path = dir.path().join("metrics.token");
+    let bearer_token = "keel-metrics-test-token-9876543210abcdef";
+    crate::sys::write_private_file_atomic(&token_path, format!("{bearer_token}\n").as_bytes(), false)
+        .unwrap();
+
+    let static_node = NodeState::generate();
+    let dyn_node = NodeState::generate();
+    let boot_secret = "keel-metrics-bootstrap-secret-0123456789";
+    let boot_hash = sha256_hex(boot_secret);
+
+    let hujson = format!(
+        r#"{{
+            "domain": "obs.example.net",
+            "ipv4_pool": "100.64.0.0/24",
+            "users": [{{ "id": 1, "login_name": "secret-admin@example.net" }}],
+            "tagOwners": {{ "tag:obs": ["secret-admin@example.net"] }},
+            "nodes": [{{
+                "id": 1,
+                "name": "secret-static-gw",
+                "node_key": "{}",
+                "machine_key": "{}",
+                "ipv4": "100.64.0.1",
+                "tags": ["tag:obs"]
+            }}],
+            "bootstrap_keys": [{{
+                "name": "obs-enroll",
+                "key_sha256": "{boot_hash}",
+                "tags": ["tag:obs"],
+                "ephemeral": false
+            }}],
+            "derp_map": {{
+                "omit_default_regions": true,
+                "regions": [{{
+                    "region_id": 999,
+                    "region_code": "test",
+                    "region_name": "Test DERP",
+                    "nodes": [{{
+                        "name": "999a",
+                        "hostname": "127.0.0.1",
+                        "ipv4": "127.0.0.1",
+                        "disable_ipv6": true,
+                        "derp_port": 18443,
+                        "stun_port": 13478
+                    }}]
+                }}]
+            }},
+            "acls": [{{ "action": "accept", "src": ["*"], "dst": ["*:*"] }}]
+        }}"#,
+        static_node.node_keys.public, static_node.machine_keys.public,
+    );
+    fs::write(&manifest_path, &hujson).unwrap();
+
+    let handle = spawn_control_server(ControlConfig {
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        listen_v4_fallback: false,
+        manifest_path,
+        noise_key_path,
+        state_path: Some(state_path),
+        tls_cert_and_key: None,
+        allow_insecure_http: true,
+        authorized_keys_out: None,
+        derper_pid_file: None,
+        public_url: None,
+        metrics_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        metrics_token_file: Some(token_path),
+    })
+    .expect("spawn control server with metrics listener");
+    let metrics_addr = handle.metrics_bound_addr.expect("metrics bound addr");
+
+    async fn raw_http(addr: SocketAddr, req: &str) -> String {
+        let mut s = TcpStream::connect(addr).await.expect("connect");
+        s.write_all(req.as_bytes()).await.expect("write");
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut out))
+            .await
+            .expect("read timeout")
+            .expect("read");
+        String::from_utf8(out).expect("utf8 response")
+    }
+
+    // 1. Public `--listen` port MUST return `404 Not Found` on `/metrics` (even with Bearer token).
+    let pub_resp = raw_http(
+        handle.bound_addr,
+        &format!(
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {bearer_token}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        pub_resp.starts_with("HTTP/1.1 404 Not Found\r\n"),
+        "public TS2021 listener must never expose /metrics: {pub_resp}"
+    );
+
+    // 2. `--metrics-listen` without / wrong / duplicate Authorization header -> `401 Unauthorized`.
+    for bad_req in [
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_string(),
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong-token-value-0000000\r\nConnection: close\r\n\r\n".to_string(),
+        format!(
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {bearer_token}\r\nAuthorization: Bearer {bearer_token}\r\nConnection: close\r\n\r\n"
+        ),
+        "POST /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_string(),
+    ] {
+        let unauth = raw_http(metrics_addr, &bad_req).await;
+        assert!(
+            unauth.starts_with("HTTP/1.1 401 Unauthorized\r\n")
+                && unauth.contains("WWW-Authenticate: Bearer"),
+            "expected 401 Unauthorized, got: {unauth}"
+        );
+    }
+
+    // 3. Authenticated `POST /metrics` -> `405 Method Not Allowed`; non-zero body -> `400`;
+    //    unknown path -> `404`; `HEAD /metrics` -> `200 OK` with empty body.
+    let post_resp = raw_http(
+        metrics_addr,
+        &format!(
+            "POST /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {bearer_token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        post_resp.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+        "expected 405 on POST /metrics: {post_resp}"
+    );
+
+    let body_resp = raw_http(
+        metrics_addr,
+        &format!(
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {bearer_token}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nping"
+        ),
+    )
+    .await;
+    assert!(
+        body_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "expected 400 on GET with request body: {body_resp}"
+    );
+
+    // 4. Trigger real control-plane activity:
+    //    - 1 bad `/ts2021` Noise handshake (`err`)
+    //    - 1 dynamic node onboarding + live `/machine/map` stream (`ok` handshake, `register`, `map_stream`)
+    //    - 1 simulated manifest reload counter bump
+    let bad_noise = raw_http(
+        handle.bound_addr,
+        "POST /ts2021 HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: tailscale-control-protocol\r\nX-Tailscale-Handshake: invalid_base64!!\r\n\r\n",
+    )
+    .await;
+    assert!(bad_noise.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+    let cfg_dyn = ts_control::Config {
+        server_url: format!("http://{}/", handle.bound_addr).parse().unwrap(),
+        hostname: Some("secret-dynamic-host".to_string()),
+        allow_http_key_fetch: true,
+        ephemeral: false,
+        ..ts_control::Config::default()
+    };
+    let (auth_tx, _) = watch::channel(None);
+    let (_client, stream) =
+        AsyncControlClient::connect(&cfg_dyn, &dyn_node, Some(boot_secret), auth_tx)
+            .await
+            .expect("connect dynamic node");
+    let mut stream = core::pin::pin!(stream);
+    let _first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("initial netmap")
+        .expect("peer update");
+
+    handle
+        .metrics
+        .record_reload(super::metrics::ReloadTarget::Manifest, true, 1_700_000_123);
+
+    // 5. `HEAD /metrics` returns `200 OK` headers with empty body.
+    let head_resp = raw_http(
+        metrics_addr,
+        &format!(
+            "HEAD /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {bearer_token}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    let (head_hdrs, head_body) = head_resp.split_once("\r\n\r\n").expect("HTTP head split");
+    assert!(head_hdrs.starts_with("HTTP/1.1 200 OK\r\n"), "{head_hdrs}");
+    assert!(
+        head_hdrs.contains("Content-Length: ") && !head_hdrs.contains("Content-Length: 0\r\n"),
+        "HEAD /metrics must report non-zero Content-Length: {head_hdrs}"
+    );
+    assert!(head_body.is_empty(), "HEAD response must omit body: {head_body}");
+
+    // Authenticated unknown path -> `404 Not Found`; oversized (> 4 KiB) header block -> `431`.
+    let unknown_resp = raw_http(
+        metrics_addr,
+        &format!(
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {bearer_token}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        unknown_resp.starts_with("HTTP/1.1 404 Not Found\r\n"),
+        "metrics listener must serve only /metrics: {unknown_resp}"
+    );
+    let oversized_resp = raw_http(
+        metrics_addr,
+        &format!(
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nX-Pad: {}\r\n\r\n",
+            "A".repeat(4500)
+        ),
+    )
+    .await;
+    assert!(
+        oversized_resp.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+        "oversized header block on metrics listener must return 431: {oversized_resp}"
+    );
+
+    // 6. `GET /metrics` returns valid Prometheus `0.0.4` exposition with zero sensitive labels!
+    let get_resp = raw_http(
+        metrics_addr,
+        &format!(
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {bearer_token}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    let (hdrs, body) = get_resp.split_once("\r\n\r\n").expect("HTTP split");
+    assert!(hdrs.starts_with("HTTP/1.1 200 OK\r\n"), "{hdrs}");
+    assert!(
+        hdrs.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"),
+        "{hdrs}"
+    );
+    assert!(hdrs.contains("Cache-Control: no-store\r\n"), "{hdrs}");
+
+    fn metric_u64(body: &str, prefix: &str) -> u64 {
+        let line = body
+            .lines()
+            .find(|l| {
+                l.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with(' '))
+            })
+            .unwrap_or_else(|| panic!("missing metric `{prefix}` in:\n{body}"));
+        line[prefix.len() + 1..]
+            .parse::<u64>()
+            .unwrap_or_else(|e| panic!("bad u64 in `{line}`: {e}"))
+    }
+
+    for expected_line in [
+        &format!(
+            "keel_control_build_info{{version=\"{}\"}} 1",
+            env!("CARGO_PKG_VERSION")
+        ),
+        "keel_control_state_persistence_healthy 1",
+        "keel_control_authorized_keys_sync_healthy 1",
+        "keel_control_tls_enabled 0",
+        "keel_control_nodes{kind=\"static\"} 1",
+        "keel_control_nodes{kind=\"dynamic\"} 1",
+        "keel_control_nodes{kind=\"ephemeral\"} 0",
+        "keel_control_nodes_expired 0",
+        "keel_control_nodes_online 1",
+        "keel_control_map_streams_active 1",
+        "keel_control_sessions_active{stage=\"authed_dynamic\"} 1",
+        "keel_control_noise_handshakes_total{result=\"err\"} 1",
+        "keel_control_rpc_requests_total{endpoint=\"map_poll\",result=\"ok\"} 1",
+        "keel_control_rpc_requests_total{endpoint=\"map_stream\",result=\"ok\"} 1",
+        "keel_control_reloads_total{target=\"manifest\",result=\"ok\"} 1",
+        "keel_control_last_reload_success_timestamp_seconds{target=\"manifest\"} 1700000123",
+    ] {
+        assert!(
+            body.lines().any(|l| l == expected_line),
+            "missing expected metric line `{expected_line}` in:\n{body}"
+        );
+    }
+    assert!(metric_u64(body, "keel_control_noise_handshakes_total{result=\"ok\"}") >= 1);
+    assert!(metric_u64(body, "keel_control_rpc_requests_total{endpoint=\"key\",result=\"ok\"}") >= 1);
+    assert!(
+        metric_u64(
+            body,
+            "keel_control_rpc_requests_total{endpoint=\"register\",result=\"ok\"}"
+        ) >= 1
+    );
+
+    // Verify ZERO sensitive or high-cardinality strings appear anywhere in `/metrics`.
+    for forbidden in [
+        "secret-static-gw",
+        "secret-dynamic-host",
+        "secret-admin@example.net",
+        "obs.example.net",
+        "100.64.",
+        "nodekey:",
+        "mkey:",
+        bearer_token,
+        boot_secret,
+    ] {
+        assert!(
+            !body.contains(forbidden),
+            "sensitive/high-cardinality value `{forbidden}` leaked into /metrics:\n{body}"
+        );
+    }
+
+    // 7. Verify TLS leaf `notAfter` + remaining seconds rendering through a real Ed25519
+    //    `ReloadableCertResolver` loaded from PEM files (`0600` private key).
+    {
+        use ring::{
+            rand::SystemRandom,
+            signature::{Ed25519KeyPair, KeyPair as _},
+        };
+        fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            let len = content.len();
+            if len < 128 {
+                out.push(len as u8);
+            } else if len <= 0xff {
+                out.push(0x81);
+                out.push(len as u8);
+            } else {
+                out.push(0x82);
+                out.extend_from_slice(&(len as u16).to_be_bytes());
+            }
+            out.extend_from_slice(content);
+            out
+        }
+        fn pem_encode(label: &str, der: &[u8]) -> String {
+            const ALPH: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
+            for c in der.chunks(3) {
+                let b0 = c[0];
+                let b1 = *c.get(1).unwrap_or(&0);
+                let b2 = *c.get(2).unwrap_or(&0);
+                b64.push(ALPH[usize::from(b0 >> 2)] as char);
+                b64.push(ALPH[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))] as char);
+                if c.len() > 1 {
+                    b64.push(ALPH[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))] as char);
+                } else {
+                    b64.push('=');
+                }
+                if c.len() > 2 {
+                    b64.push(ALPH[usize::from(b2 & 0x3f)] as char);
+                } else {
+                    b64.push('=');
+                }
+            }
+            let mut out = format!("-----BEGIN {label}-----\n");
+            for chunk in b64.as_bytes().chunks(64) {
+                out.push_str(std::str::from_utf8(chunk).unwrap());
+                out.push('\n');
+            }
+            out.push_str(&format!("-----END {label}-----\n"));
+            out
+        }
+
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let ed25519_alg = der_tlv(0x30, &der_tlv(0x06, &[0x2b, 0x65, 0x70])); // OID 1.3.101.112
+        let cn_rdn = der_tlv(
+            0x30,
+            &der_tlv(
+                0x31,
+                &der_tlv(
+                    0x30,
+                    &[
+                        der_tlv(0x06, &[0x55, 0x04, 0x03]),
+                        der_tlv(0x0c, b"control.example.net"),
+                    ]
+                    .concat(),
+                ),
+            ),
+        );
+        let validity = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x17, b"260101000000Z"),
+                der_tlv(0x18, b"20550102030405Z"),
+            ]
+            .concat(),
+        );
+        let mut pub_bitstring = vec![0x00];
+        pub_bitstring.extend_from_slice(kp.public_key().as_ref());
+        let spki = der_tlv(
+            0x30,
+            &[ed25519_alg.clone(), der_tlv(0x03, &pub_bitstring)].concat(),
+        );
+        let tbs = der_tlv(
+            0x30,
+            &[
+                der_tlv(0xa0, &der_tlv(0x02, &[0x02])),
+                der_tlv(0x02, &[0x01]),
+                ed25519_alg.clone(),
+                cn_rdn.clone(),
+                validity,
+                cn_rdn,
+                spki,
+            ]
+            .concat(),
+        );
+        let sig = kp.sign(&tbs);
+        let mut sig_bits = vec![0x00];
+        sig_bits.extend_from_slice(sig.as_ref());
+        let cert_der = der_tlv(
+            0x30,
+            &[tbs, ed25519_alg, der_tlv(0x03, &sig_bits)].concat(),
+        );
+
+        let cert_path = dir.path().join("control.crt");
+        let key_path = dir.path().join("control.key");
+        fs::write(&cert_path, pem_encode("CERTIFICATE", &cert_der)).unwrap();
+        crate::sys::write_private_file_atomic(
+            &key_path,
+            pem_encode("PRIVATE KEY", pkcs8.as_ref()).as_bytes(),
+            false,
+        )
+        .unwrap();
+        let resolver = super::tls::ReloadableCertResolver::load(cert_path, key_path)
+            .expect("load Ed25519 certificate resolver");
+        assert_eq!(resolver.leaf_not_after_unix(), Some(2_682_471_845));
+
+        let tls_prom = super::metrics::render_prometheus_metrics(
+            &handle.state,
+            &super::admission::ConnectionPools::new(),
+            Some(&resolver),
+            &handle.metrics,
+            2_682_470_845,
+        );
+        assert!(tls_prom.lines().any(|l| l == "keel_control_tls_enabled 1"));
+        assert!(
+            tls_prom
+                .lines()
+                .any(|l| l == "keel_control_tls_cert_not_after_timestamp_seconds 2682471845")
+        );
+        assert!(
+            tls_prom
+                .lines()
+                .any(|l| l == "keel_control_tls_cert_remaining_seconds 1000")
+        );
+    }
+
+    let _ = handle.shutdown_tx.send(true);
+    drop(tokio::time::timeout(Duration::from_secs(5), handle.join).await);
+}
+
+#[tokio::test]
+async fn metrics_round2_regressions_raw_handshake_timeout_register_persist_error_idle_eviction_tls_and_init_scripts()
+ {
+    // 1. OpenRC & FreeBSD service scripts must support dedicated `keel_control_metrics_listen`
+    //    and `keel_control_metrics_token_file` variables AND validate IPv6 `[::1]:9091` / `[::]:9091`
+    //    addresses cleanly without `extra_args` globbing!
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let openrc_path = repo_root.join("scripts/init/keel-control.openrc");
+    let freebsd_path = repo_root.join("packaging/freebsd/keel_control");
+    for script in [&openrc_path, &freebsd_path] {
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-n")
+            .arg(script)
+            .status()
+            .expect("sh -n");
+        assert!(status.success(), "sh -n failed on {}", script.display());
+        let text = fs::read_to_string(script).expect("read init script");
+        assert!(
+            text.contains("keel_control_metrics_listen")
+                && text.contains("keel_control_metrics_token_file"),
+            "{} must support dedicated keel_control_metrics_listen and keel_control_metrics_token_file",
+            script.display()
+        );
+    }
+    // Actively exercise `keel_control_valid_listen` on bracketed IPv6 metrics addresses (`[::1]:9091`, `[::]:9091`).
+    let sh_check = std::process::Command::new("/bin/sh")
+        .arg("-ec")
+        .arg(
+            r#"
+            eval "$(awk '/^keel_control_valid_listen\(\)/,/^}/' "$1")"
+            keel_control_valid_listen "[::1]:9091"
+            keel_control_valid_listen "[::]:9091"
+            keel_control_valid_listen "127.0.0.1:9091"
+            ! keel_control_valid_listen ";rm -rf /"
+            "#,
+        )
+        .arg("sh")
+        .arg(&openrc_path)
+        .status()
+        .expect("run keel_control_valid_listen check");
+    assert!(sh_check.success(), "keel_control_valid_listen must accept IPv6 bracketed addresses");
+
+    // 2. Empty / `none` / `off` on `--metrics-token-file` must fail closed in CLI parsing so an
+    //    unset shell variable (`--metrics-token-file "$UNSET"`) never silently disables Bearer auth.
+    for bad_tok_arg in ["", "none", "off"] {
+        assert!(
+            ControlCommand::try_parse_from([
+                "keel-control",
+                "serve",
+                "--manifest",
+                "/tmp/tailnet.hujson",
+                "--allow-insecure-http",
+                "--metrics-listen",
+                "127.0.0.1:19091",
+                "--metrics-token-file",
+                bad_tok_arg,
+            ])
+            .is_err(),
+            "--metrics-token-file='{bad_tok_arg}' must fail closed"
+        );
+    }
+
+    // 3. Spin up an unauthenticated loopback `--metrics-listen 127.0.0.1:0` instance to test:
+    //    (a) 16 idle slowloris connections cannot starve a 17th legitimate `/metrics` scrape,
+    //    (b) cancelled/timed-out raw post-`101` `/ts2021` handshake increments `noise_handshakes_total{result="err"}`,
+    //    (c) `/machine/register` persistence failure increments `rpc_requests_total{endpoint="register",result="error"}`,
+    //    (d) static `authed_static` session counter increments and decrements on disconnect, and
+    //        `ephemeral` + `expired` node gauges reflect non-zero counts accurately.
+    let dir = TempControlDir::new("metrics-r2");
+    let manifest_path = dir.path().join("tailnet.hujson");
+    let noise_key_path = dir.path().join("control-noise.key");
+    let state_path = dir.path().join("control-state.json");
+    let static_node = NodeState::generate();
+    let eph_node = NodeState::generate();
+    let dyn_exp_node = NodeState::generate();
+    let dyn_fail_node = NodeState::generate();
+    let boot_secret = "keel-r2-metrics-bootstrap-secret-0123456789";
+    let boot_hash = sha256_hex(boot_secret);
+
+    let hujson = format!(
+        r#"{{
+            "domain": "r2.example.net",
+            "ipv4_pool": "100.64.0.0/24",
+            "users": [{{ "id": 1, "login_name": "admin@example.net" }}],
+            "tagOwners": {{ "tag:r2": ["admin@example.net"] }},
+            "nodes": [{{
+                "id": 1,
+                "name": "static-r2",
+                "node_key": "{}",
+                "machine_key": "{}",
+                "ipv4": "100.64.0.1",
+                "tags": ["tag:r2"]
+            }}],
+            "bootstrap_keys": [{{
+                "name": "r2-reusable",
+                "key_sha256": "{boot_hash}",
+                "tags": ["tag:r2"],
+                "reusable": true,
+                "ephemeral": false
+            }}],
+            "derp_map": {{
+                "omit_default_regions": true,
+                "regions": [{{
+                    "region_id": 999,
+                    "region_code": "test",
+                    "region_name": "Test DERP",
+                    "nodes": [{{
+                        "name": "999a",
+                        "hostname": "127.0.0.1",
+                        "ipv4": "127.0.0.1",
+                        "disable_ipv6": true,
+                        "derp_port": 18443,
+                        "stun_port": 13478
+                    }}]
+                }}]
+            }},
+            "acls": [{{ "action": "accept", "src": ["*"], "dst": ["*:*"] }}]
+        }}"#,
+        static_node.node_keys.public, static_node.machine_keys.public,
+    );
+    fs::write(&manifest_path, &hujson).unwrap();
+
+    // Non-loopback `[::]:0` without token must also fail closed, and sharing `--listen`'s bound
+    // port on `--metrics-listen` must fail closed.
+    assert!(
+        spawn_control_server(ControlConfig {
+            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            listen_v4_fallback: false,
+            manifest_path: manifest_path.clone(),
+            noise_key_path: noise_key_path.clone(),
+            state_path: None,
+            tls_cert_and_key: None,
+            allow_insecure_http: true,
+            authorized_keys_out: None,
+            derper_pid_file: None,
+            public_url: None,
+            metrics_listen: Some(SocketAddr::new(
+                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                0
+            )),
+            metrics_token_file: None,
+        })
+        .is_err(),
+        "non-loopback [::]:0 without token must fail closed"
+    );
+
+    let handle = spawn_control_server(ControlConfig {
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        listen_v4_fallback: false,
+        manifest_path: manifest_path.clone(),
+        noise_key_path: noise_key_path.clone(),
+        state_path: Some(state_path.clone()),
+        tls_cert_and_key: None,
+        allow_insecure_http: true,
+        authorized_keys_out: None,
+        derper_pid_file: None,
+        public_url: None,
+        metrics_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        metrics_token_file: None,
+    })
+    .expect("spawn unauthenticated loopback metrics listener");
+    let metrics_addr = handle.metrics_bound_addr.expect("metrics_bound_addr");
+
+    // Attempting to bind a control server whose `--metrics-listen` conflicts with `--listen` must
+    // fail closed (including canonicalized IPv4-mapped IPv6 `[::ffff:127.0.0.1]` vs `127.0.0.1`)!
+    let conflict_err = match spawn_control_server(ControlConfig {
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19999),
+        listen_v4_fallback: false,
+        manifest_path: manifest_path.clone(),
+        noise_key_path: noise_key_path.clone(),
+        state_path: None,
+        tls_cert_and_key: None,
+        allow_insecure_http: true,
+        authorized_keys_out: None,
+        derper_pid_file: None,
+        public_url: None,
+        metrics_listen: Some(SocketAddr::new(
+            IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+            19999,
+        )),
+        metrics_token_file: None,
+    }) {
+        Ok(_) => panic!("conflicting IPv4 vs IPv4-mapped IPv6 port must fail closed"),
+        Err(e) => e,
+    };
+    assert!(
+        conflict_err.contains("conflicting with public control --listen"),
+        "expected address conflict error, got: {conflict_err}"
+    );
+
+    async fn scrape(addr: SocketAddr) -> String {
+        let mut s = TcpStream::connect(addr).await.expect("connect scrape");
+        s.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write scrape");
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut out))
+            .await
+            .expect("scrape read timeout")
+            .expect("scrape read");
+        String::from_utf8(out).unwrap()
+    }
+
+    // (a) Open 16 idle TCP connections to `metrics_addr` without sending bytes; a 17th legitimate
+    //     scrape must evict a duplicate/stalled slot immediately and return `200 OK`! Also verify
+    //     non-loopback per-IP `4/IP` cap + `250ms` distributed-IP grace eviction directly.
+    {
+        use super::admission::{EvictingStagePool, HandshakeRateLimiter};
+        use std::sync::Arc;
+        let m_pool = Arc::new(EvictingStagePool::with_grace(
+            super::metrics::MAX_CONCURRENT_METRICS_CONNS,
+            24,
+            Duration::from_millis(250),
+            "test-metrics",
+        ));
+        let m_ip = Arc::new(HandshakeRateLimiter::with_token_bucket(4, 32, 8, "test-metrics-ip"));
+        let attacker_ip: IpAddr = "198.51.100.7".parse().unwrap();
+        let mut attacker_slots = Vec::new();
+        for _ in 0..16 {
+            if let Some((g, _)) = m_pool.try_acquire(attacker_ip, &m_ip) {
+                attacker_slots.push(g);
+            }
+        }
+        assert_eq!(
+            attacker_slots.len(),
+            4,
+            "single remote IP must be capped at 4 metrics slots"
+        );
+        let prom_ip: IpAddr = "192.0.2.10".parse().unwrap();
+        assert!(
+            m_pool.try_acquire(prom_ip, &m_ip).is_some(),
+            "remote Prometheus scraper must immediately acquire a slot when single IP floods"
+        );
+        drop(attacker_slots);
+    }
+    let mut idles = Vec::with_capacity(super::metrics::MAX_CONCURRENT_METRICS_CONNS);
+    for _ in 0..super::metrics::MAX_CONCURRENT_METRICS_CONNS {
+        idles.push(TcpStream::connect(metrics_addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let survived_scrape = scrape(metrics_addr).await;
+    assert!(
+        survived_scrape.starts_with("HTTP/1.1 200 OK\r\n"),
+        "16 idle connections must not starve legitimate /metrics scrape: {survived_scrape}"
+    );
+    drop(idles);
+
+    // (b) Connect `static_node` (`authed_static = 1`), an `ephemeral` node (`ephemeral = 1`), and
+    //     register + self-expire `dyn_exp_node` (`nodes_expired = 1`).
+    let url: url::Url = format!("http://{}/", handle.bound_addr).parse().unwrap();
+    let (st_tx, _) = watch::channel(None);
+    let (st_client, st_stream) = AsyncControlClient::connect(
+        &ts_control::Config {
+            server_url: url.clone(),
+            hostname: Some("static-r2".to_string()),
+            allow_http_key_fetch: true,
+            ..Default::default()
+        },
+        &static_node,
+        None,
+        st_tx,
+    )
+    .await
+    .expect("connect static_node");
+    let mut st_pinned = Box::pin(st_stream);
+    drop(
+        tokio::time::timeout(Duration::from_secs(3), st_pinned.next())
+            .await
+            .unwrap(),
+    );
+
+    handle.state.handle_register(
+        eph_node.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            node_key: Some(eph_node.node_keys.public),
+            ephemeral: true,
+            auth: Some(super::wire::WireRegisterAuth {
+                auth_key: boot_secret.to_string(),
+            }),
+            ..Default::default()
+        },
+    );
+    handle.state.handle_register(
+        dyn_exp_node.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            node_key: Some(dyn_exp_node.node_keys.public),
+            auth: Some(super::wire::WireRegisterAuth {
+                auth_key: boot_secret.to_string(),
+            }),
+            ..Default::default()
+        },
+    );
+    handle.state.handle_register(
+        dyn_exp_node.machine_keys.public,
+        super::wire::WireRegisterRequest {
+            node_key: Some(dyn_exp_node.node_keys.public),
+            expiry: Some(chrono::Utc::now() - chrono::Duration::seconds(5)),
+            ..Default::default()
+        },
+    );
+
+    let active_body = scrape(metrics_addr).await;
+    assert!(
+        active_body
+            .lines()
+            .any(|l| l == "keel_control_sessions_active{stage=\"authed_static\"} 1")
+    );
+    assert!(
+        active_body
+            .lines()
+            .any(|l| l == "keel_control_nodes{kind=\"ephemeral\"} 1")
+    );
+    assert!(
+        active_body
+            .lines()
+            .any(|l| l == "keel_control_nodes_expired 1")
+    );
+
+    drop(st_pinned);
+    drop(st_client);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let after_disc = scrape(metrics_addr).await;
+    assert!(
+        after_disc
+            .lines()
+            .any(|l| l == "keel_control_sessions_active{stage=\"authed_static\"} 0"),
+        "disconnecting static session must decrement authed_static back to 0:\n{after_disc}"
+    );
+
+    // (c) Break `state_path` (replace file with non-empty directory) and attempt durable register
+    //     over Noise HTTP/2: must increment `rpc_requests_total{endpoint="register",result="error"}`!
+    fs::remove_file(&state_path).unwrap();
+    fs::create_dir_all(state_path.join("blocker")).unwrap();
+    let (fail_tx, _) = watch::channel(None);
+    assert!(
+        AsyncControlClient::connect(
+            &ts_control::Config {
+                server_url: url,
+                hostname: Some("fail-persist".to_string()),
+                allow_http_key_fetch: true,
+                ephemeral: false,
+                ..Default::default()
+            },
+            &dyn_fail_node,
+            Some(boot_secret),
+            fail_tx,
+        )
+        .await
+        .is_err()
+    );
+
+    // (d) Raw post-`101` `/ts2021` upgrade stalled until `PREAUTH_TIMEOUT` (5s) must increment
+    //     `keel_control_noise_handshakes_total{result="err"}`!
+    {
+        let mut raw_up = TcpStream::connect(handle.bound_addr).await.unwrap();
+        raw_up
+            .write_all(
+                b"POST /ts2021 HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: tailscale-control-protocol\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut buf101 = [0u8; 256];
+        let n = raw_up.read(&mut buf101).await.unwrap();
+        assert!(
+            std::str::from_utf8(&buf101[..n])
+                .unwrap()
+                .contains("101 Switching Protocols")
+        );
+        let mut eof = [0u8; 16];
+        let closed_n = tokio::time::timeout(Duration::from_secs(6), raw_up.read(&mut eof))
+            .await
+            .expect("server PREAUTH_TIMEOUT must close stalled raw upgrade")
+            .unwrap_or(0);
+        assert_eq!(closed_n, 0);
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let final_scrape = scrape(metrics_addr).await;
+    assert!(
+        final_scrape
+            .lines()
+            .any(|l| l == "keel_control_rpc_requests_total{endpoint=\"register\",result=\"error\"} 1"),
+        "register persistence failure must record result=\"error\":\n{final_scrape}"
+    );
+    assert!(
+        final_scrape
+            .lines()
+            .any(|l| l == "keel_control_noise_handshakes_total{result=\"err\"} 1"),
+        "stalled post-101 raw /ts2021 timeout must record noise_handshakes_total{{result=\"err\"}}:\n{final_scrape}"
+    );
+
+    let _ = handle.shutdown_tx.send(true);
+    drop(tokio::time::timeout(Duration::from_secs(5), handle.join).await);
+
+    // 4. Non-loopback `--metrics-listen 0.0.0.0:0` when TLS (`--cert-path` / `--key-path`) is
+    //    configured MUST terminate TLS (HTTPS) on `--metrics-listen` so Bearer tokens never travel
+    //    in cleartext, rejecting unencrypted plaintext HTTP requests!
+    {
+        use ring::{
+            rand::SystemRandom,
+            signature::{Ed25519KeyPair, KeyPair as _},
+        };
+        use tokio_rustls::{
+            TlsConnector,
+            rustls::{
+                ClientConfig, DigitallySignedStruct, Error as RustlsError, SignatureScheme,
+                client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+                pki_types::{CertificateDer, ServerName, UnixTime},
+            },
+        };
+
+        #[derive(Debug)]
+        struct PinnedDerVerifier(Vec<u8>);
+        impl ServerCertVerifier for PinnedDerVerifier {
+            fn verify_server_cert(
+                &self,
+                end_entity: &CertificateDer<'_>,
+                _intermediates: &[CertificateDer<'_>],
+                _server_name: &ServerName<'_>,
+                _ocsp_response: &[u8],
+                _now: UnixTime,
+            ) -> Result<ServerCertVerified, RustlsError> {
+                if end_entity.as_ref() == self.0.as_slice() {
+                    Ok(ServerCertVerified::assertion())
+                } else {
+                    Err(RustlsError::General("cert mismatch".to_string()))
+                }
+            }
+            fn verify_tls12_signature(
+                &self,
+                _message: &[u8],
+                _cert: &CertificateDer<'_>,
+                _dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, RustlsError> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn verify_tls13_signature(
+                &self,
+                _message: &[u8],
+                _cert: &CertificateDer<'_>,
+                _dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, RustlsError> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                vec![SignatureScheme::ED25519]
+            }
+        }
+
+        fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            let len = content.len();
+            if len < 128 {
+                out.push(len as u8);
+            } else if len <= 0xff {
+                out.push(0x81);
+                out.push(len as u8);
+            } else {
+                out.push(0x82);
+                out.extend_from_slice(&(len as u16).to_be_bytes());
+            }
+            out.extend_from_slice(content);
+            out
+        }
+        fn pem_encode(label: &str, der: &[u8]) -> String {
+            const ALPH: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
+            for c in der.chunks(3) {
+                let b0 = c[0];
+                let b1 = *c.get(1).unwrap_or(&0);
+                let b2 = *c.get(2).unwrap_or(&0);
+                b64.push(ALPH[usize::from(b0 >> 2)] as char);
+                b64.push(ALPH[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))] as char);
+                b64.push(if c.len() > 1 {
+                    ALPH[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))] as char
+                } else {
+                    '='
+                });
+                b64.push(if c.len() > 2 {
+                    ALPH[usize::from(b2 & 0x3f)] as char
+                } else {
+                    '='
+                });
+            }
+            let mut out = format!("-----BEGIN {label}-----\n");
+            for chunk in b64.as_bytes().chunks(64) {
+                out.push_str(std::str::from_utf8(chunk).unwrap());
+                out.push('\n');
+            }
+            out.push_str(&format!("-----END {label}-----\n"));
+            out
+        }
+
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let ed25519_alg = der_tlv(0x30, &der_tlv(0x06, &[0x2b, 0x65, 0x70]));
+        let cn_rdn = der_tlv(
+            0x30,
+            &der_tlv(
+                0x31,
+                &der_tlv(
+                    0x30,
+                    &[
+                        der_tlv(0x06, &[0x55, 0x04, 0x03]),
+                        der_tlv(0x0c, b"metrics-tls.example.net"),
+                    ]
+                    .concat(),
+                ),
+            ),
+        );
+        let validity = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x17, b"260101000000Z"),
+                der_tlv(0x18, b"20500101000000Z"),
+            ]
+            .concat(),
+        );
+        let mut pub_bits = vec![0x00];
+        pub_bits.extend_from_slice(kp.public_key().as_ref());
+        let spki = der_tlv(0x30, &[ed25519_alg.clone(), der_tlv(0x03, &pub_bits)].concat());
+        let tbs = der_tlv(
+            0x30,
+            &[
+                der_tlv(0xa0, &der_tlv(0x02, &[0x02])),
+                der_tlv(0x02, &[0x01]),
+                ed25519_alg.clone(),
+                cn_rdn.clone(),
+                validity,
+                cn_rdn,
+                spki,
+            ]
+            .concat(),
+        );
+        let sig = kp.sign(&tbs);
+        let mut sig_bits = vec![0x00];
+        sig_bits.extend_from_slice(sig.as_ref());
+        let cert_der = der_tlv(0x30, &[tbs, ed25519_alg, der_tlv(0x03, &sig_bits)].concat());
+
+        let tls_dir = TempControlDir::new("metrics-nonloop-tls");
+        let cert_path = tls_dir.path().join("server.crt");
+        let key_path = tls_dir.path().join("server.key");
+        let tok_path = tls_dir.path().join("metrics.token");
+        let tls_tok = "tls-nonloopback-metrics-token-0123456789";
+        fs::write(&cert_path, pem_encode("CERTIFICATE", &cert_der)).unwrap();
+        crate::sys::write_private_file_atomic(
+            &key_path,
+            pem_encode("PRIVATE KEY", pkcs8.as_ref()).as_bytes(),
+            false,
+        )
+        .unwrap();
+        crate::sys::write_private_file_atomic(&tok_path, format!("{tls_tok}\n").as_bytes(), false)
+            .unwrap();
+
+        let tls_handle = spawn_control_server(ControlConfig {
+            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            listen_v4_fallback: false,
+            manifest_path: manifest_path.clone(),
+            noise_key_path: tls_dir.path().join("noise.key"),
+            state_path: None,
+            tls_cert_and_key: Some((cert_path, key_path)),
+            allow_insecure_http: false,
+            authorized_keys_out: None,
+            derper_pid_file: None,
+            public_url: None,
+            metrics_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
+            metrics_token_file: Some(tok_path),
+        })
+        .expect("spawn TLS control server with non-loopback metrics");
+        let tls_metrics_port = tls_handle.metrics_bound_addr.unwrap().port();
+        let tls_metrics_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), tls_metrics_port);
+
+        // Plaintext HTTP against the non-loopback TLS metrics port must NOT return HTTP 200 OK!
+        {
+            let mut plain = TcpStream::connect(tls_metrics_target).await.unwrap();
+            drop(
+                plain
+                    .write_all(
+                        format!(
+                            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tls_tok}\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await,
+            );
+            let mut plain_out = Vec::new();
+            drop(plain.read_to_end(&mut plain_out).await);
+            assert!(
+                !String::from_utf8_lossy(&plain_out).contains("200 OK"),
+                "plaintext HTTP must fail on TLS-wrapped non-loopback --metrics-listen"
+            );
+        }
+
+        // HTTPS via `TlsConnector` with valid Bearer token returns `200 OK` and `keel_control_tls_enabled 1`!
+        #[allow(deprecated)]
+        let provider = std::sync::Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let client_cfg = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(PinnedDerVerifier(cert_der)))
+            .with_no_client_auth();
+        let connector = TlsConnector::from(std::sync::Arc::new(client_cfg));
+        let tcp = TcpStream::connect(tls_metrics_target).await.unwrap();
+        let mut tls_s = connector
+            .connect(
+                ServerName::try_from("metrics-tls.example.net").unwrap(),
+                tcp,
+            )
+            .await
+            .expect("TLS handshake on non-loopback metrics listener");
+        tls_s
+            .write_all(
+                format!(
+                    "GET /metrics HTTP/1.1\r\nHost: metrics-tls.example.net\r\nAuthorization: Bearer {tls_tok}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut https_out = Vec::new();
+        tls_s.read_to_end(&mut https_out).await.unwrap();
+        let https_text = String::from_utf8(https_out).unwrap();
+        assert!(https_text.starts_with("HTTP/1.1 200 OK\r\n"), "{https_text}");
+        assert!(
+            https_text.lines().any(|l| l == "keel_control_tls_enabled 1"),
+            "{https_text}"
+        );
+        assert!(
+            https_text
+                .lines()
+                .any(|l| l == "keel_control_tls_cert_not_after_timestamp_seconds 2524608000"),
+            "{https_text}"
+        );
+
+        let _ = tls_handle.shutdown_tx.send(true);
+        drop(tokio::time::timeout(Duration::from_secs(5), tls_handle.join).await);
+    }
 }

@@ -9,8 +9,14 @@ procname="keel-control"
 : "${keel_control_cert:=/etc/keelscale/certs/control.example.net.crt}"
 : "${keel_control_key:=/etc/keelscale/certs/control.example.net.key}"
 : "${keel_control_noise_key:=/var/lib/keelscale/control-noise.key}"
+# Optional isolated Prometheus /metrics listener (e.g. "127.0.0.1:9091" or "[::1]:9091"; non-loopback uses TLS unless --allow-insecure-http and requires a mode 0600 keel_control_metrics_token_file):
+: "${keel_control_metrics_listen:=}"
+: "${keel_control_metrics_token_file:=}"
 : "${keel_control_extra_args:=}"
-command_args="serve --manifest \"${keel_control_manifest}\" --listen \"${keel_control_listen}\" --cert-path \"${keel_control_cert}\" --key-path \"${keel_control_key}\" --noise-key-path \"${keel_control_noise_key}\" ${keel_control_extra_args}"
+_keel_metrics_boot_args=""
+[ -n "${keel_control_metrics_listen}" ] && _keel_metrics_boot_args="--metrics-listen \"${keel_control_metrics_listen}\""
+[ -n "${keel_control_metrics_token_file}" ] && _keel_metrics_boot_args="${_keel_metrics_boot_args} --metrics-token-file \"${keel_control_metrics_token_file}\""
+command_args="serve --manifest \"${keel_control_manifest}\" --listen \"${keel_control_listen}\" --cert-path \"${keel_control_cert}\" --key-path \"${keel_control_key}\" --noise-key-path \"${keel_control_noise_key}\" ${_keel_metrics_boot_args} ${keel_control_extra_args}"
 command_background="yes"
 pidfile="/run/keel-control.pid"
 output_log="/var/log/keel-control.log"
@@ -139,13 +145,32 @@ start_pre() {
         eerror "Refusing unsafe keel_control_listen '${keel_control_listen}'"
         return 1
     fi
+    _metrics_args=""
+    if [ -n "${keel_control_metrics_listen}" ]; then
+        if ! keel_control_valid_listen "${keel_control_metrics_listen}"; then
+            eerror "Refusing unsafe keel_control_metrics_listen '${keel_control_metrics_listen}'"
+            return 1
+        fi
+        _metrics_args="--metrics-listen \"${keel_control_metrics_listen}\""
+    fi
+    if [ -n "${keel_control_metrics_token_file}" ]; then
+        _mtok_clean=$(keel_control_clean_abs_path "${keel_control_metrics_token_file}") || {
+            eerror "Refusing unsafe keel_control_metrics_token_file '${keel_control_metrics_token_file}'"
+            return 1
+        }
+        if [ -L "${_mtok_clean}" ] || [ ! -f "${_mtok_clean}" ]; then
+            eerror "Refusing missing, symlinked, or non-regular keel_control_metrics_token_file '${_mtok_clean}'"
+            return 1
+        fi
+        _metrics_args="${_metrics_args} --metrics-token-file \"${_mtok_clean}\""
+    fi
     if ! keel_control_valid_extra_args "${keel_control_extra_args}"; then
         eerror "Refusing unsafe shell metacharacters in keel_control_extra_args"
         return 1
     fi
     output_log="${_out_clean}"
     error_log="${_err_clean}"
-    command_args="serve --manifest \"${_manifest_clean}\" --listen \"${keel_control_listen}\" --cert-path \"${_cert_clean}\" --key-path \"${_key_clean}\" --noise-key-path \"${_noise_clean}\" ${keel_control_extra_args}"
+    command_args="serve --manifest \"${_manifest_clean}\" --listen \"${keel_control_listen}\" --cert-path \"${_cert_clean}\" --key-path \"${_key_clean}\" --noise-key-path \"${_noise_clean}\" ${_metrics_args} ${keel_control_extra_args}"
     checkconfig || return 1
 }
 
