@@ -139,6 +139,8 @@ pub(crate) struct WeakDirectOverlayEntry {
 /// its owning actor's teardown.
 pub(crate) struct DirectDatapathBridge {
     inline_enabled: std::sync::atomic::AtomicBool,
+    #[cfg_attr(not(feature = "tun"), allow(dead_code))]
+    single_queue_inline_default: bool,
     dataplane: std::sync::RwLock<Option<std::sync::Weak<ts_dataplane::async_tokio::DataPlane>>>,
     underlay: std::sync::RwLock<Option<WeakDirectUnderlayEntry>>,
     underlay_gen: std::sync::atomic::AtomicU64,
@@ -154,6 +156,7 @@ impl Default for DirectDatapathBridge {
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         Self {
             inline_enabled: std::sync::atomic::AtomicBool::new(inline_single),
+            single_queue_inline_default: inline_single,
             dataplane: std::sync::RwLock::new(None),
             underlay: std::sync::RwLock::new(None),
             underlay_gen: std::sync::atomic::AtomicU64::new(0),
@@ -173,9 +176,11 @@ impl core::fmt::Debug for DirectDatapathBridge {
 }
 
 impl DirectDatapathBridge {
-    /// Report whether inline zero-channel-hop execution is active (enabled automatically for
-    /// multi-queue worker fan-out or explicitly via `KEEL_INLINE_SINGLE_QUEUE=1`; off by default on
-    /// single-queue TUN/UDP so 3-stage multi-core pipelining and 128-packet stage coalescing stay active).
+    /// Report whether single-queue inline zero-channel-hop execution is active (off by default on
+    /// single-queue TUN/UDP so 3-stage multi-core pipelining and 128-packet stage coalescing stay
+    /// active; opt-in via `KEEL_INLINE_SINGLE_QUEUE=1`; multi-queue `tx_lane_worker` lanes bypass
+    /// this flag via `force_inline = true` and disable single-queue inline mode on the shared
+    /// bridge so single-queue inbound/outbound helpers never interleave with multi-queue workers).
     #[inline]
     #[cfg_attr(not(any(feature = "tun", test)), allow(dead_code))]
     pub(crate) fn is_inline_enabled(&self) -> bool {
@@ -186,10 +191,22 @@ impl DirectDatapathBridge {
     /// Configure inline zero-channel-hop execution at transport startup before worker pumps begin
     /// (toggling live during active traffic could reorder one transition burst across paths).
     #[inline]
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "tun"), allow(dead_code))]
     pub(crate) fn set_inline_enabled(&self, enabled: bool) {
         self.inline_enabled
             .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Synchronize single-queue inline bridge state with the active TUN device's `n_tun_queues`
+    /// before worker pumps spawn (`false` whenever `n_tun_queues > 1`).
+    #[inline]
+    #[cfg_attr(not(feature = "tun"), allow(dead_code))]
+    pub(crate) fn configure_for_tun_queues(&self, n_tun_queues: usize) {
+        if n_tun_queues > 1 {
+            self.set_inline_enabled(false);
+        } else if self.single_queue_inline_default {
+            self.set_inline_enabled(true);
+        }
     }
 
     pub(crate) fn register_dataplane(&self, dp: &Arc<ts_dataplane::async_tokio::DataPlane>) {

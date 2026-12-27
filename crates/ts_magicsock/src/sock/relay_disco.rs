@@ -837,6 +837,15 @@ impl MagicSock {
         wire: &[u8],
         addr: SocketAddr,
     ) -> Result<bool, Error> {
+        self.send_relay_datagram_on_queue(0, wire, addr).await
+    }
+
+    pub(super) async fn send_relay_datagram_on_queue(
+        &self,
+        queue_hint: usize,
+        wire: &[u8],
+        addr: SocketAddr,
+    ) -> Result<bool, Error> {
         #[cfg(test)]
         // Not tapped when the TCP-443-only gate will refuse it: the tap exists to show what this
         // node puts on the wire, and a refused datagram is not on it.
@@ -847,7 +856,9 @@ impl MagicSock {
                 drop(tap.send((addr, wire.to_vec())));
             }
         }
-        self.send_udp(wire, addr).await
+        self.send_udp_from_on_queue(queue_hint, wire, addr, None)
+            .await
+            .map(|(sent, _)| sent)
     }
 
     /// Test-only: start copying every peer-relay datagram this socket emits to the returned

@@ -76,7 +76,10 @@ impl MagicSock {
                 // Relayed data carries the Geneve WireGuard protocol and never the control bit: the
                 // relay server forwards it to the peer rather than terminating it.
                 let wire = disco::geneve_encap_wireguard(vni, data);
-                match self.send_relay_datagram(&wire, addr).await {
+                match self
+                    .send_relay_datagram_on_queue(queue_hint, &wire, addr)
+                    .await
+                {
                     Ok(true) => {
                         m.send_peer_relay.inc();
                         m.send_peer_relay_bytes.add(data.len() as i64);

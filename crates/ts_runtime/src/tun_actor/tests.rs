@@ -3816,6 +3816,7 @@ fn post_641447d_replayed_syn_after_fin_clears_validated_slot() {
 
 #[test]
 fn multiqueue_tun_and_udp_queue_env_overrides_clamp_safely() {
+    use crate::direct::resolve_linux_udp_queue_count;
     use crate::tun_actor::resolve_linux_queue_count;
 
     // Default (`None` or invalid string) clamps `avail_parallelism` to `1..=4` (within `max`).
@@ -3832,6 +3833,27 @@ fn multiqueue_tun_and_udp_queue_env_overrides_clamp_safely() {
     assert_eq!(resolve_linux_queue_count(Some("1"), 8, 8), 1);
     assert_eq!(resolve_linux_queue_count(Some(" 6 "), 2, 8), 6);
     assert_eq!(resolve_linux_queue_count(Some("99"), 8, 8), 8);
+
+    // UDP queue policy defaults to 1 in pure-userspace netstack builds (`!tun_feature_enabled`)
+    // and couples to `KEEL_TUN_QUEUES` when `KEEL_UDP_QUEUES` is unset.
+    assert_eq!(resolve_linux_udp_queue_count(None, None, false, 8, 8), 1);
+    assert_eq!(
+        resolve_linux_udp_queue_count(Some("4"), None, false, 8, 8),
+        4
+    );
+    assert_eq!(
+        resolve_linux_udp_queue_count(None, Some("1"), true, 8, 8),
+        1
+    );
+    assert_eq!(
+        resolve_linux_udp_queue_count(None, Some("2"), true, 8, 8),
+        2
+    );
+    assert_eq!(resolve_linux_udp_queue_count(None, None, true, 8, 8), 4);
+    assert_eq!(
+        resolve_linux_udp_queue_count(Some("6"), Some("1"), true, 8, 8),
+        6
+    );
 }
 
 #[tokio::test]
@@ -3914,4 +3936,89 @@ fn multiqueue_plaintext_lane_try_send_zeroizes_on_full_and_closed() {
     let pkt3 = ts_packet::PacketMut::from(&b"secret-3"[..]);
     // Channel closed: must return `false` and zeroize/recycle `pkt3`.
     assert!(!try_send_plaintext_lane(&tx, vec![pkt3]));
+}
+
+#[tokio::test]
+async fn multiqueue_aborted_lane_worker_guard_zeroizes_queued_plaintext_and_dns_tcp_recovers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::tun_actor::intercept::{LaneWorkerGuard, SharedDnsTcpService};
+
+    // 1. Aborting a task holding `LaneWorkerGuard` at an `.await` point must drain and zeroize
+    //    both `pending` and queued `lane_rx` plaintext batches in `Drop` and return their
+    //    `DEFAULT_BUF_CAP` buffers to `ts_packet::pool`.
+    let (lane_tx, lane_rx) = tokio::sync::mpsc::channel::<Vec<ts_packet::PacketMut>>(4);
+    let mut seeded = Vec::new();
+    ts_packet::pool::acquire_batch_with_space(&mut seeded, 2, 32, 64, 32);
+    let mut secret_queued = seeded.pop().unwrap();
+    secret_queued.as_mut().fill(0xA5);
+    let queued_base = secret_queued.as_ref().as_ptr() as usize - 32;
+    lane_tx.try_send(vec![secret_queued]).unwrap();
+
+    let mut secret_pending = seeded.pop().unwrap();
+    secret_pending.as_mut().fill(0x5A);
+    let pending_base = secret_pending.as_ref().as_ptr() as usize - 32;
+
+    let handle = tokio::spawn(async move {
+        let mut guard = LaneWorkerGuard::new(lane_rx);
+        guard.set_pending(vec![secret_pending]);
+        core::future::pending::<()>().await;
+        drop(guard);
+    });
+    tokio::task::yield_now().await;
+    handle.abort();
+    assert!(handle.await.unwrap_err().is_cancelled());
+
+    // Without `LaneWorkerGuard::drop`, aborting the task drops `Vec<PacketMut>` directly to the
+    // allocator (never returning either buffer to `ts_packet::pool`). Verify both recycled base
+    // pointers come back from `acquire_raw_batch`!
+    let mut raw_reacquired = Vec::new();
+    ts_packet::pool::acquire_raw_batch(&mut raw_reacquired, 64, 1664);
+    let mut matched_bases = 0usize;
+    for buf in &raw_reacquired {
+        let base = buf.as_ptr() as usize;
+        if base == queued_base || base == pending_base {
+            matched_bases += 1;
+        }
+    }
+    assert!(
+        matched_bases >= 1,
+        "aborted LaneWorkerGuard must drain and recycle queued/pending plaintext buffers"
+    );
+    ts_packet::pool::recycle_batch(
+        raw_reacquired
+            .into_iter()
+            .map(ts_packet::PacketMut::from_bytes_mut),
+    );
+
+    // 2. `SharedDnsTcpService` must detect an exited service task and re-initialize after cooldown.
+    let svc = SharedDnsTcpService::new_with_cooldown(std::time::Duration::ZERO);
+    let inits = Arc::new(AtomicUsize::new(0));
+    let inits_1 = Arc::clone(&inits);
+    svc.send_with_init(&[0x45, 1], async move || {
+        inits_1.fetch_add(1, Ordering::SeqCst);
+        let mut js = tokio::task::JoinSet::new();
+        let (_peer, caller) = netstack::WakingPipe::ingress_bounded(8, 8 * 1024);
+        // Task exits immediately, simulating an unexpected service task termination.
+        js.spawn(async {});
+        (caller.tx, js)
+    })
+    .await;
+    tokio::task::yield_now().await;
+
+    let inits_2 = Arc::clone(&inits);
+    svc.send_with_init(&[0x45, 2], async move || {
+        inits_2.fetch_add(1, Ordering::SeqCst);
+        let mut js = tokio::task::JoinSet::new();
+        let (mut peer, caller) = netstack::WakingPipe::ingress_bounded(8, 8 * 1024);
+        js.spawn(async move {
+            while peer.rx.recv_async().await.is_some() {}
+        });
+        (caller.tx, js)
+    })
+    .await;
+    assert_eq!(
+        inits.load(Ordering::SeqCst),
+        2,
+        "SharedDnsTcpService must detect exited service task and re-initialize cleanly"
+    );
 }

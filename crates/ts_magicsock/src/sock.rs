@@ -169,6 +169,8 @@ pub struct MagicSock {
     udp_gro_active: Arc<AtomicBool>,
     /// Per-sibling `UDP_GRO` active flags for queues `1..N`.
     extra_gro_active: Vec<Arc<AtomicBool>>,
+    /// Netns-scoped port lock held across the active `SO_REUSEPORT` socket group's lifetime.
+    port_lock: Mutex<Option<PortLockGuard>>,
     our_disco: DiscoPrivateKey,
     our_disco_pub: DiscoPublicKey,
     our_disco_cofactor_id: Option<[u8; 32]>,
@@ -532,7 +534,7 @@ impl MagicSock {
         settings: crate::connected::Settings,
         queues: usize,
     ) -> Result<Self, Error> {
-        let mut group =
+        let (mut group, port_lock) =
             bind_underlay_group(bind_addr, settings.connected_sockets, queues).await?;
         let total_queues = group.len();
         let (sock, udp_gro) = group.remove(0);
@@ -559,11 +561,12 @@ impl MagicSock {
             let sib_gro_flag = Arc::new(AtomicBool::new(sib_gro));
             extra_socks.push(sib_tx);
             extra_gro_active.push(Arc::clone(&sib_gro_flag));
-            extra_rx.push(tokio::sync::Mutex::new(ReceiveState::new(
+            extra_rx.push(tokio::sync::Mutex::new(ReceiveState::new_for_queues(
                 None,
                 sib_rebound,
                 sib_gro_flag,
                 sib_gro,
+                total_queues,
             )));
         }
 
@@ -578,15 +581,17 @@ impl MagicSock {
             rebinding: tokio::sync::Mutex::new(()),
             connected: Mutex::new(connected),
             connected_sockets: settings.connected_sockets,
-            connected_rx: tokio::sync::Mutex::new(ReceiveState::new(
+            connected_rx: tokio::sync::Mutex::new(ReceiveState::new_for_queues(
                 Some(connected_rx),
                 rebound,
                 Arc::clone(&udp_gro_active),
                 udp_gro,
+                total_queues,
             )),
             extra_rx,
             udp_gro_active,
             extra_gro_active,
+            port_lock: Mutex::new(port_lock),
             our_disco,
             our_disco_pub,
             our_disco_cofactor_id,
@@ -727,7 +732,7 @@ impl MagicSock {
         queue_hint: usize,
     ) -> Result<Arc<UdpSocket>, Error> {
         let total = self.udp_queue_count();
-        if total > 1 {
+        if total > 1 && !*self.rebind_gap.borrow() {
             let idx = queue_hint % total;
             if idx > 0
                 && let Some(s) = self.extra_socks[idx - 1].borrow().clone()
@@ -780,27 +785,20 @@ impl MagicSock {
     /// trust window lapses within [`TRUST_DURATION`](crate::TRUST_DURATION) and the route
     /// layer relays it over DERP, which is TCP/443 and untouched.
     ///
-    /// The netcheck-shaped send ([`send_stun_request`](Self::send_stun_request)) does **not** come
-    /// through here: it carries Go's *other* refusal kind, an explicit [`Error::OnlyTcp443`], for
-    /// the same reason Go splits `sendUDPStd` from `sendUDPNetcheck`. Collapsing the two would
-    /// either mark every peer unreachable or fabricate a netcheck result.
+    #[cfg(test)]
     async fn send_udp(&self, buf: &[u8], addr: SocketAddr) -> Result<bool, Error> {
-        self.send_udp_from(buf, addr, None)
+        self.send_udp_from_on_queue(0, buf, addr, None)
             .await
             .map(|(sent, _)| sent)
     }
 
-    /// Variant of [`send_udp`](Self::send_udp) that pins `local_ip` via `IP_PKTINFO` / `IPV6_PKTINFO`
-    /// on wildcard-bound sockets, returning `(sent, local_ip_invalidated)`.
-    async fn send_udp_from(
-        &self,
-        buf: &[u8],
-        addr: SocketAddr,
-        local_ip: Option<IpAddr>,
-    ) -> Result<(bool, bool), Error> {
-        self.send_udp_from_on_queue(0, buf, addr, local_ip).await
-    }
-
+    /// The netcheck-shaped send ([`send_stun_request`](Self::send_stun_request)) does **not** come
+    /// through here: it carries Go's *other* refusal kind, an explicit [`Error::OnlyTcp443`], for
+    /// the same reason Go splits `sendUDPStd` from `sendUDPNetcheck`. Collapsing the two would
+    /// either mark every peer unreachable or fabricate a netcheck result.
+    ///
+    /// Pins `local_ip` via `IP_PKTINFO` / `IPV6_PKTINFO` on wildcard-bound sockets, returning
+    /// `(sent, local_ip_invalidated)`.
     async fn send_udp_from_on_queue(
         &self,
         queue_hint: usize,
@@ -1072,7 +1070,7 @@ impl MagicSock {
             }
         }
         let mut gap_guard: Option<RebindGapGuard<'_>> = None;
-        let mut new_group = if reuse_port {
+        let (mut new_group, new_port_lock) = if reuse_port {
             // `SO_REUSEPORT` (Apple connected sockets, 1 shared socket): the same port binds beside
             // the old socket, so the swap needs no gap and the old socket keeps serving until the
             // new one is published.
@@ -1086,8 +1084,9 @@ impl MagicSock {
         } else {
             self.rebind_gap.send_replace(true);
             gap_guard = Some(RebindGapGuard(self));
-            // Two-phase, as Go's `bindSocket`: close all old queue sockets first under one shared
-            // release deadline so the port is completely free before binding the new group.
+            // Two-phase, as Go's `bindSocket`: close all old queue sockets and drop the old port
+            // lock first under one shared release deadline so the port is completely free before
+            // binding the new group.
             let mut old_socks = Vec::with_capacity(desired_queues);
             if let Some(old0) = self.sock.send_replace(None) {
                 old_socks.push(old0);
@@ -1097,7 +1096,9 @@ impl MagicSock {
                     old_socks.push(old_q);
                 }
             }
+            let old_lock = lock(&self.port_lock).take();
             self.wait_for_release_all(old_socks).await;
+            drop(old_lock);
             match rebind_socket_group(current_port, want_v6, false, desired_queues).await {
                 Ok(s) => s,
                 Err(e) => {
@@ -1116,11 +1117,13 @@ impl MagicSock {
 
         let (new_sock, udp_gro) = new_group.remove(0);
 
-        // Publish the new socket group BEFORE clearing `rebind_gap` (`[D-H02]`): every waiter woken
-        // by `sock` or `rebind_gap` sees `Some(new_sock)` immediately with zero spurious `NotConnected`.
+        // Invalidate stale pre-rebind NAT/path/`local_ip` state BEFORE publishing any socket in
+        // the new group (`[RT-M1]`), and publish the new group BEFORE clearing `rebind_gap` (`[D-H02]`).
+        *lock(&self.port_lock) = new_port_lock;
         if let Ok(addr) = new_sock.local_addr() {
             *lock(&self.bound_addr) = addr;
         }
+        self.invalidate_on_rebind();
         self.udp_gro_active.store(udp_gro, Ordering::Release);
         let mut sib_iter = new_group.into_iter();
         for (idx, tx) in self.extra_socks.iter().enumerate() {
@@ -1134,7 +1137,6 @@ impl MagicSock {
         }
         self.sock.send_replace(Some(Arc::new(new_sock)));
         drop(gap_guard);
-        self.invalidate_on_rebind();
 
         tracing::info!("magicsock rebound underlay socket (link change)");
         Ok(())

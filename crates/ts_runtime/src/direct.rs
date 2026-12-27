@@ -151,14 +151,50 @@ pub(crate) fn resolve_linux_queue_count(
     avail_parallelism.clamp(1, 4).min(cap)
 }
 
+/// Pure policy resolving the active Linux `MagicSock` `SO_REUSEPORT` UDP queue count:
+/// - Explicit `KEEL_UDP_QUEUES` (`udp_override`) always wins (`1..=max_queues`);
+/// - Without `KEEL_UDP_QUEUES`, pure-userspace netstack builds (`!tun_feature_enabled`) default to
+///   `1` socket (eliminating idle multi-socket FD/task/buffer overhead when TUN is absent);
+/// - In TUN builds, an explicit `KEEL_TUN_QUEUES` (`tun_override`) couples the default UDP queue
+///   count (`KEEL_TUN_QUEUES=1` -> `1` UDP socket), otherwise `avail_parallelism.clamp(1, 4)`.
+#[cfg_attr(
+    not(any(target_os = "linux", all(test, feature = "tun"))),
+    allow(dead_code)
+)]
+pub(crate) fn resolve_linux_udp_queue_count(
+    udp_override: Option<&str>,
+    tun_override: Option<&str>,
+    tun_feature_enabled: bool,
+    avail_parallelism: usize,
+    max_queues: usize,
+) -> usize {
+    let cap = max_queues.max(1);
+    if let Some(raw) = udp_override
+        && let Ok(parsed) = raw.trim().parse::<usize>()
+    {
+        return parsed.clamp(1, cap);
+    }
+    if !tun_feature_enabled {
+        return 1;
+    }
+    resolve_linux_queue_count(tun_override, avail_parallelism, cap)
+}
+
 fn configured_udp_queues() -> usize {
     #[cfg(target_os = "linux")]
     {
-        let env_val = std::env::var("KEEL_UDP_QUEUES").ok();
+        let udp_env = std::env::var("KEEL_UDP_QUEUES").ok();
+        let tun_env = std::env::var("KEEL_TUN_QUEUES").ok();
         let avail = std::thread::available_parallelism()
             .map(core::num::NonZeroUsize::get)
             .unwrap_or(1);
-        resolve_linux_queue_count(env_val.as_deref(), avail, ts_magicsock::MAX_UDP_QUEUES)
+        resolve_linux_udp_queue_count(
+            udp_env.as_deref(),
+            tun_env.as_deref(),
+            cfg!(feature = "tun"),
+            avail,
+            ts_magicsock::MAX_UDP_QUEUES,
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {

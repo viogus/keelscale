@@ -576,25 +576,166 @@ pub(super) fn drain_and_zeroize_lane_rx(
     }
 }
 
+/// RAII guard for multi-queue plaintext lane workers (`tx_lane_worker` and `down_queue_worker`):
+/// guarantees that any in-hand `active` batch, overflow `pending` batch, and unread `lane_rx`
+/// channel batches are drained and zeroized before returning to `ts_packet::pool` even when the
+/// worker task is aborted (`JoinSet::abort_all`) or panics across an `.await` point.
+pub(super) struct LaneWorkerGuard {
+    active: Option<Vec<ts_packet::PacketMut>>,
+    pending: Option<Vec<ts_packet::PacketMut>>,
+    lane_rx: tokio::sync::mpsc::Receiver<Vec<ts_packet::PacketMut>>,
+}
+
+impl LaneWorkerGuard {
+    pub(super) fn new(lane_rx: tokio::sync::mpsc::Receiver<Vec<ts_packet::PacketMut>>) -> Self {
+        Self {
+            active: None,
+            pending: None,
+            lane_rx,
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_pending(&mut self, batch: Vec<ts_packet::PacketMut>) {
+        if let Some(prev) = self.pending.replace(batch) {
+            ts_packet::pool::zeroize_and_recycle_packet_vec(prev);
+        }
+    }
+
+    #[inline]
+    fn take_pending(&mut self) -> Option<Vec<ts_packet::PacketMut>> {
+        self.pending.take()
+    }
+
+    #[inline]
+    fn set_active(&mut self, batch: Vec<ts_packet::PacketMut>) {
+        if let Some(prev) = self.active.replace(batch) {
+            ts_packet::pool::zeroize_and_recycle_packet_vec(prev);
+        }
+    }
+
+    #[inline]
+    fn take_active(&mut self) -> Option<Vec<ts_packet::PacketMut>> {
+        self.active.take()
+    }
+
+    #[inline]
+    fn rx_mut(&mut self) -> &mut tokio::sync::mpsc::Receiver<Vec<ts_packet::PacketMut>> {
+        &mut self.lane_rx
+    }
+}
+
+impl Drop for LaneWorkerGuard {
+    fn drop(&mut self) {
+        if let Some(active) = self.active.take() {
+            ts_packet::pool::zeroize_and_recycle_packet_vec(active);
+        }
+        if let Some(pending) = self.pending.take() {
+            ts_packet::pool::zeroize_and_recycle_packet_vec(pending);
+        }
+        drain_and_zeroize_lane_rx(&mut self.lane_rx);
+    }
+}
+
+/// RAII wrapper around a plaintext `Vec<PacketMut>` ensuring every remaining packet is zeroized
+/// and returned to `ts_packet::pool` on early return, task cancellation, or panic.
+struct PlaintextVecGuard(Vec<ts_packet::PacketMut>);
+
+impl PlaintextVecGuard {
+    #[inline]
+    fn new(vec: Vec<ts_packet::PacketMut>) -> Self {
+        Self(vec)
+    }
+
+    #[inline]
+    fn replace(&mut self, next: Vec<ts_packet::PacketMut>) -> Vec<ts_packet::PacketMut> {
+        core::mem::replace(&mut self.0, next)
+    }
+}
+
+impl Drop for PlaintextVecGuard {
+    fn drop(&mut self) {
+        let vec = core::mem::take(&mut self.0);
+        if !vec.is_empty() || vec.capacity() > 0 {
+            ts_packet::pool::zeroize_and_recycle_packet_vec(vec);
+        }
+    }
+}
+
+/// RAII wrapper for [`down_dispatcher`]'s inbound plaintext channel and active batch so task
+/// cancellation (`JoinSet::abort_all`) or early shutdown always drains and zeroizes remaining
+/// decrypted plaintext batches.
+struct DownDispatcherGuard {
+    active: Option<Vec<ts_packet::PacketMut>>,
+    down: OverlayFromDataplane,
+}
+
+impl DownDispatcherGuard {
+    fn new(down: OverlayFromDataplane) -> Self {
+        Self { active: None, down }
+    }
+}
+
+impl Drop for DownDispatcherGuard {
+    fn drop(&mut self) {
+        if let Some(active) = self.active.take() {
+            ts_packet::pool::zeroize_and_recycle_packet_vec(active);
+        }
+        while let Ok(rem) = self.down.try_recv() {
+            ts_packet::pool::zeroize_and_recycle_packet_vec(rem);
+        }
+    }
+}
+
+#[inline]
+fn bridge_dataplane_halted(
+    bridge: Option<&Arc<crate::dataplane::DirectDatapathBridge>>,
+    cached_dp: &mut Option<std::sync::Weak<ts_dataplane::async_tokio::DataPlane>>,
+) -> bool {
+    let Some(bridge) = bridge else {
+        return false;
+    };
+    let mut dp = cached_dp.as_ref().and_then(std::sync::Weak::upgrade);
+    if dp.is_none() {
+        *cached_dp = bridge.dataplane_weak();
+        dp = cached_dp.as_ref().and_then(std::sync::Weak::upgrade);
+    }
+    dp.is_some_and(|dp| dp.is_halted())
+}
+
 /// Actor-scoped lazy DNS-over-TCP service shared across `1..=N` multi-queue `up_pump` tasks so at
 /// most one `100.100.100.100:53` `smoltcp` service stack is ever instantiated, while idle nodes
-/// incur zero tasks and zero socket buffers.
+/// incur zero tasks and zero socket buffers. Automatically detects unexpected service task exit
+/// and respawns after `respawn_cooldown` (`1s` in production).
 pub(super) struct SharedDnsTcpService {
     inner: tokio::sync::Mutex<SharedDnsTcpInner>,
+    respawn_cooldown: std::time::Duration,
 }
 
 struct SharedDnsTcpInner {
     tx: Option<netstack::WakingPipeSender>,
     tasks: JoinSet<()>,
+    last_init: Option<std::time::Instant>,
 }
 
 impl SharedDnsTcpService {
     pub(super) fn new() -> Arc<Self> {
+        Self::build(std::time::Duration::from_secs(1))
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_with_cooldown(respawn_cooldown: std::time::Duration) -> Arc<Self> {
+        Self::build(respawn_cooldown)
+    }
+
+    fn build(respawn_cooldown: std::time::Duration) -> Arc<Self> {
         Arc::new(Self {
             inner: tokio::sync::Mutex::new(SharedDnsTcpInner {
                 tx: None,
                 tasks: JoinSet::new(),
+                last_init: None,
             }),
+            respawn_cooldown,
         })
     }
 
@@ -604,10 +745,27 @@ impl SharedDnsTcpService {
         Fut: core::future::Future<Output = (netstack::WakingPipeSender, JoinSet<()>)>,
     {
         let mut guard = self.inner.lock().await;
+        if guard.tx.is_some()
+            && (guard.tasks.is_empty() || guard.tasks.try_join_next().is_some())
+        {
+            tracing::warn!(
+                "shared DNS-over-TCP service task exited; resetting for re-initialization"
+            );
+            guard.tasks.abort_all();
+            while guard.tasks.try_join_next().is_some() {}
+            guard.tx = None;
+        }
         if guard.tx.is_none() {
-            let (tx, tasks) = init().await;
-            guard.tasks = tasks;
-            guard.tx = Some(tx);
+            let now = std::time::Instant::now();
+            let cooled_down = guard
+                .last_init
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= self.respawn_cooldown);
+            if cooled_down {
+                let (tx, tasks) = init().await;
+                guard.tasks = tasks;
+                guard.tx = Some(tx);
+                guard.last_init = Some(std::time::Instant::now());
+            }
         }
         if let Some(tx) = guard.tx.as_ref() {
             let _ = tx.try_send(pkt);
@@ -898,37 +1056,45 @@ async fn flush_outbound_batch(
 /// and sends direct UDP bursts on `MagicSock` queue `queue_idx`.
 pub(super) async fn tx_lane_worker(
     queue_idx: usize,
-    mut lane_rx: tokio::sync::mpsc::Receiver<Vec<ts_packet::PacketMut>>,
+    lane_rx: tokio::sync::mpsc::Receiver<Vec<ts_packet::PacketMut>>,
     up: OverlayToDataplane,
     mut shutdown: watch::Receiver<bool>,
     idle_trim_armed: Arc<std::sync::atomic::AtomicBool>,
     idle_trim_notify: Arc<tokio::sync::Notify>,
 ) {
     const MAX_LANE_COALESCE: usize = 128;
+    let mut guard = LaneWorkerGuard::new(lane_rx);
     let mut inline_tx = InlineTxState::default();
-    let mut pending: Option<Vec<ts_packet::PacketMut>> = None;
     let mut fast_turns: u8 = 0;
 
     loop {
         if *shutdown.borrow() || up.is_closed() {
             break;
         }
-        let mut batch = if let Some(p) = pending.take() {
+        let mut batch = if let Some(p) = guard.take_pending() {
+            guard.set_active(p);
             fast_turns = fast_turns.saturating_add(1);
             if fast_turns >= 16 {
                 fast_turns = 0;
                 tokio::task::yield_now().await;
+                if *shutdown.borrow() || up.is_closed() {
+                    break;
+                }
             }
-            p
+            guard.take_active().unwrap_or_default()
         } else {
-            match lane_rx.try_recv() {
+            match guard.rx_mut().try_recv() {
                 Ok(b) => {
+                    guard.set_active(b);
                     fast_turns = fast_turns.saturating_add(1);
                     if fast_turns >= 16 {
                         fast_turns = 0;
                         tokio::task::yield_now().await;
+                        if *shutdown.borrow() || up.is_closed() {
+                            break;
+                        }
                     }
-                    b
+                    guard.take_active().unwrap_or_default()
                 }
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
@@ -936,7 +1102,7 @@ pub(super) async fn tx_lane_worker(
                     tokio::select! {
                         biased;
                         _ = shutdown.changed() => break,
-                        res = lane_rx.recv() => match res {
+                        res = guard.rx_mut().recv() => match res {
                             Some(b) => b,
                             None => break,
                         },
@@ -944,9 +1110,13 @@ pub(super) async fn tx_lane_worker(
                 }
             }
         };
+        if *shutdown.borrow() || up.is_closed() {
+            ts_packet::pool::zeroize_and_recycle_packet_vec(batch);
+            break;
+        }
 
         while batch.len() < MAX_LANE_COALESCE {
-            match lane_rx.try_recv() {
+            match guard.rx_mut().try_recv() {
                 Ok(mut more) => {
                     let room = MAX_LANE_COALESCE - batch.len();
                     if more.len() <= room {
@@ -954,7 +1124,7 @@ pub(super) async fn tx_lane_worker(
                         ts_packet::pool::recycle_packet_vec(more);
                     } else {
                         batch.extend(more.drain(..room));
-                        pending = Some(more);
+                        guard.set_pending(more);
                         break;
                     }
                 }
@@ -977,11 +1147,6 @@ pub(super) async fn tx_lane_worker(
             break;
         }
     }
-
-    if let Some(p) = pending.take() {
-        ts_packet::pool::zeroize_and_recycle_packet_vec(p);
-    }
-    drain_and_zeroize_lane_rx(&mut lane_rx);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1034,17 +1199,26 @@ pub(super) async fn up_pump_queue(
     let max_forwards = per_queue_max_forwards(dev_up.queue_count());
     let mut forwards: JoinSet<()> = JoinSet::new();
     let mut inline_tx = InlineTxState::default();
-    let mut outbound: Vec<ts_packet::PacketMut> = ts_packet::pool::acquire_packet_vec(64);
+    let mut outbound = PlaintextVecGuard::new(ts_packet::pool::acquire_packet_vec(64));
     loop {
-        if let Err(e) = dev_up.recv_batch_queue_into(queue_idx, &mut outbound).await {
+        if *shutdown.borrow() {
+            return;
+        }
+        let recv_res = tokio::select! {
+            biased;
+            _ = shutdown.changed() => return,
+            res = dev_up.recv_batch_queue_into(queue_idx, &mut outbound.0) => res,
+        };
+        if let Err(e) = recv_res {
             tracing::warn!(error = %e, queue = queue_idx, "tun recv error");
         }
         if !outbound
+            .0
             .iter()
             .any(|p| is_ipv4_service_ip(p.as_ref()) || is_ipv6_service_ip(p.as_ref()))
         {
             if !flush_outbound_batch(
-                &mut outbound,
+                &mut outbound.0,
                 &handoff,
                 &up,
                 &outbound_track,
@@ -1055,19 +1229,20 @@ pub(super) async fn up_pump_queue(
             )
             .await
             {
-                ts_packet::pool::recycle_packet_vec(outbound);
                 return;
             }
             while forwards.try_join_next().is_some() {}
             continue;
         }
-        let mut slow_batch =
-            core::mem::replace(&mut outbound, ts_packet::pool::acquire_packet_vec(64));
+        let mut slow_vec = outbound.replace(ts_packet::pool::acquire_packet_vec(64));
+        // Reverse in place so `pop()` yields packets in FIFO order while `PlaintextVecGuard`
+        // retains ownership of every unprocessed packet across all `.await` points.
+        slow_vec.reverse();
+        let mut slow_batch = PlaintextVecGuard::new(slow_vec);
         let mut closed = false;
-        let mut drain = slow_batch.drain(..);
-        for p in drain.by_ref() {
+        while let Some(p) = slow_batch.0.pop() {
             if !is_ipv4_service_ip(p.as_ref()) && !is_ipv6_service_ip(p.as_ref()) {
-                outbound.push(p);
+                outbound.0.push(p);
                 continue;
             }
             let plan = {
@@ -1080,16 +1255,16 @@ pub(super) async fn up_pump_queue(
             };
             match plan {
                 Intercept::NotIntercepted => {
-                    outbound.push(p);
+                    outbound.0.push(p);
                 }
                 Intercept::Dropped => {
-                    ts_packet::pool::recycle_packet(p);
+                    ts_packet::pool::zeroize_and_recycle_packet(p);
                 }
                 Intercept::Absorbed { reset } => {
-                    ts_packet::pool::recycle_packet(p);
+                    ts_packet::pool::zeroize_and_recycle_packet(p);
                     if let Some(reset) = reset {
                         if !flush_outbound_batch(
-                            &mut outbound,
+                            &mut outbound.0,
                             &handoff,
                             &up,
                             &outbound_track,
@@ -1113,8 +1288,9 @@ pub(super) async fn up_pump_queue(
                     }
                 }
                 Intercept::DnsStream => {
+                    let p_guard = PlaintextVecGuard::new(vec![p]);
                     if !flush_outbound_batch(
-                        &mut outbound,
+                        &mut outbound.0,
                         &handoff,
                         &up,
                         &outbound_track,
@@ -1125,7 +1301,7 @@ pub(super) async fn up_pump_queue(
                     )
                     .await
                     {
-                        ts_packet::pool::recycle_packet(p);
+                        drop(p_guard);
                         closed = true;
                         break;
                     }
@@ -1133,7 +1309,7 @@ pub(super) async fn up_pump_queue(
                     let view_for_dns = dns_view_rx.clone();
                     let chan_for_dns = dns_channel.clone();
                     shared_dns_tcp
-                        .send_with_init(p.as_ref(), async move || {
+                        .send_with_init(p_guard.0[0].as_ref(), async move || {
                             let mut tasks = JoinSet::new();
                             let tx = spawn_dns_tcp_service(
                                 &mut tasks,
@@ -1146,12 +1322,12 @@ pub(super) async fn up_pump_queue(
                             (tx, tasks)
                         })
                         .await;
-                    ts_packet::pool::recycle_packet(p);
+                    drop(p_guard);
                 }
                 Intercept::Reply { response, src } => {
-                    ts_packet::pool::recycle_packet(p);
+                    ts_packet::pool::zeroize_and_recycle_packet(p);
                     if !flush_outbound_batch(
-                        &mut outbound,
+                        &mut outbound.0,
                         &handoff,
                         &up,
                         &outbound_track,
@@ -1175,9 +1351,9 @@ pub(super) async fn up_pump_queue(
                     retry,
                     src,
                 } => {
-                    ts_packet::pool::recycle_packet(p);
+                    ts_packet::pool::zeroize_and_recycle_packet(p);
                     if !flush_outbound_batch(
-                        &mut outbound,
+                        &mut outbound.0,
                         &handoff,
                         &up,
                         &outbound_track,
@@ -1212,11 +1388,10 @@ pub(super) async fn up_pump_queue(
                 }
             }
         }
-        ts_packet::pool::recycle_batch(drain);
-        ts_packet::pool::recycle_packet_vec(slow_batch);
+        drop(slow_batch);
         if closed
             || !flush_outbound_batch(
-                &mut outbound,
+                &mut outbound.0,
                 &handoff,
                 &up,
                 &outbound_track,
@@ -1227,7 +1402,6 @@ pub(super) async fn up_pump_queue(
             )
             .await
         {
-            ts_packet::pool::recycle_packet_vec(outbound);
             return;
         }
         while forwards.try_join_next().is_some() {}
@@ -1239,43 +1413,69 @@ pub(super) async fn up_pump_queue(
 pub(super) async fn down_queue_worker(
     queue_idx: usize,
     dev_down: Arc<AsyncTunTransport>,
-    mut lane_rx: tokio::sync::mpsc::Receiver<Vec<ts_packet::PacketMut>>,
+    lane_rx: tokio::sync::mpsc::Receiver<Vec<ts_packet::PacketMut>>,
+    direct_bridge: Option<Arc<crate::dataplane::DirectDatapathBridge>>,
+    mut shutdown: watch::Receiver<bool>,
 ) {
     const MAX_DOWN_COALESCED_PKTS: usize = 128;
-    let mut pending: Option<Vec<ts_packet::PacketMut>> = None;
+    let mut guard = LaneWorkerGuard::new(lane_rx);
+    let mut cached_dp: Option<std::sync::Weak<ts_dataplane::async_tokio::DataPlane>> = None;
     let mut fast_turns: u8 = 0;
 
     loop {
-        let mut bufs = if let Some(p) = pending.take() {
+        if *shutdown.borrow() || bridge_dataplane_halted(direct_bridge.as_ref(), &mut cached_dp) {
+            break;
+        }
+        let mut bufs = if let Some(p) = guard.take_pending() {
+            guard.set_active(p);
             fast_turns = fast_turns.saturating_add(1);
             if fast_turns >= 16 {
                 fast_turns = 0;
                 tokio::task::yield_now().await;
+                if *shutdown.borrow()
+                    || bridge_dataplane_halted(direct_bridge.as_ref(), &mut cached_dp)
+                {
+                    break;
+                }
             }
-            p
+            guard.take_active().unwrap_or_default()
         } else {
-            match lane_rx.try_recv() {
+            match guard.rx_mut().try_recv() {
                 Ok(b) => {
+                    guard.set_active(b);
                     fast_turns = fast_turns.saturating_add(1);
                     if fast_turns >= 16 {
                         fast_turns = 0;
                         tokio::task::yield_now().await;
+                        if *shutdown.borrow()
+                            || bridge_dataplane_halted(direct_bridge.as_ref(), &mut cached_dp)
+                        {
+                            break;
+                        }
                     }
-                    b
+                    guard.take_active().unwrap_or_default()
                 }
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
                     fast_turns = 0;
-                    let Some(b) = lane_rx.recv().await else {
-                        break;
-                    };
-                    b
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => break,
+                        res = guard.rx_mut().recv() => match res {
+                            Some(b) => b,
+                            None => break,
+                        },
+                    }
                 }
             }
         };
+        if *shutdown.borrow() || bridge_dataplane_halted(direct_bridge.as_ref(), &mut cached_dp) {
+            ts_packet::pool::zeroize_and_recycle_packet_vec(bufs);
+            break;
+        }
 
         while bufs.len() < MAX_DOWN_COALESCED_PKTS {
-            match lane_rx.try_recv() {
+            match guard.rx_mut().try_recv() {
                 Ok(mut more) => {
                     let room = MAX_DOWN_COALESCED_PKTS - bufs.len();
                     if more.len() <= room {
@@ -1283,7 +1483,7 @@ pub(super) async fn down_queue_worker(
                         ts_packet::pool::recycle_packet_vec(more);
                     } else {
                         bufs.extend(more.drain(..room));
-                        pending = Some(more);
+                        guard.set_pending(more);
                         break;
                     }
                 }
@@ -1291,55 +1491,74 @@ pub(super) async fn down_queue_worker(
             }
         }
 
-        let send_res = dev_down.send_queue(queue_idx, bufs.drain(..)).await;
+        let send_res = tokio::select! {
+            biased;
+            _ = shutdown.changed() => {
+                ts_packet::pool::zeroize_and_recycle_packet_vec(bufs);
+                break;
+            }
+            res = dev_down.send_queue(queue_idx, bufs.drain(..)) => res,
+        };
         ts_packet::pool::recycle_packet_vec(bufs);
         if let Err(e) = send_res {
             tracing::warn!(error = %e, queue = queue_idx, "tun multiqueue send error");
         }
     }
-
-    if let Some(p) = pending.take() {
-        ts_packet::pool::zeroize_and_recycle_packet_vec(p);
-    }
-    drain_and_zeroize_lane_rx(&mut lane_rx);
 }
 
 /// Demultiplex decrypted inbound batches from `OverlayFromDataplane` across `N` inner-flow-hashed
 /// TUN TX queues while driving periodic idle buffer trimming across all queues.
 pub(super) async fn down_dispatcher(
     dev_down: Arc<AsyncTunTransport>,
-    mut down: OverlayFromDataplane,
+    down: OverlayFromDataplane,
     lane_txs: Vec<tokio::sync::mpsc::Sender<Vec<ts_packet::PacketMut>>>,
+    direct_bridge: Option<Arc<crate::dataplane::DirectDatapathBridge>>,
+    mut shutdown: watch::Receiver<bool>,
     idle_trim_armed: Arc<std::sync::atomic::AtomicBool>,
     idle_trim_notify: Arc<tokio::sync::Notify>,
 ) {
     const MAX_DOWN_COALESCED_PKTS: usize = 128;
     const IDLE_TRIM_AFTER: std::time::Duration = ts_packet::pool::POOL_IDLE_TRIM;
     let n_queues = lane_txs.len();
+    let mut guard = DownDispatcherGuard::new(down);
+    let mut cached_dp: Option<std::sync::Weak<ts_dataplane::async_tokio::DataPlane>> = None;
     let mut idle_wait: Option<std::time::Duration> = None;
     let mut fast_turns: u8 = 0;
 
     loop {
-        let mut bufs = match down.try_recv() {
+        if *shutdown.borrow() || bridge_dataplane_halted(direct_bridge.as_ref(), &mut cached_dp) {
+            break;
+        }
+        let mut bufs = match guard.down.try_recv() {
             Ok(bufs) => {
+                guard.active = Some(bufs);
                 fast_turns = fast_turns.saturating_add(1);
                 if fast_turns >= 16 {
                     fast_turns = 0;
                     tokio::task::yield_now().await;
+                    if *shutdown.borrow()
+                        || bridge_dataplane_halted(direct_bridge.as_ref(), &mut cached_dp)
+                    {
+                        break;
+                    }
                 }
-                bufs
+                guard.active.take().unwrap_or_default()
             }
             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
                 fast_turns = 0;
                 if let Some(wait) = idle_wait {
-                    match tokio::time::timeout(wait, down.recv()).await {
-                        Ok(Some(bufs)) => bufs,
-                        Ok(None) => break,
-                        Err(_elapsed) => {
-                            idle_trim_armed.store(false, std::sync::atomic::Ordering::Release);
-                            idle_wait = dev_down.trim_idle_buffers().await;
-                            continue;
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => break,
+                        res = tokio::time::timeout(wait, guard.down.recv()) => match res {
+                            Ok(Some(bufs)) => bufs,
+                            Ok(None) => break,
+                            Err(_elapsed) => {
+                                idle_trim_armed.store(false, std::sync::atomic::Ordering::Release);
+                                idle_wait = dev_down.trim_idle_buffers().await;
+                                continue;
+                            }
                         }
                     }
                 } else if idle_trim_armed.load(std::sync::atomic::Ordering::Acquire) {
@@ -1347,7 +1566,9 @@ pub(super) async fn down_dispatcher(
                     continue;
                 } else {
                     tokio::select! {
-                        res = down.recv() => {
+                        biased;
+                        _ = shutdown.changed() => break,
+                        res = guard.down.recv() => {
                             let Some(bufs) = res else {
                                 break;
                             };
@@ -1361,9 +1582,13 @@ pub(super) async fn down_dispatcher(
                 }
             }
         };
+        if *shutdown.borrow() || bridge_dataplane_halted(direct_bridge.as_ref(), &mut cached_dp) {
+            ts_packet::pool::zeroize_and_recycle_packet_vec(bufs);
+            break;
+        }
 
         while bufs.len() < MAX_DOWN_COALESCED_PKTS {
-            match down.try_recv() {
+            match guard.down.try_recv() {
                 Ok(mut more) => {
                     bufs.append(&mut more);
                     ts_packet::pool::recycle_packet_vec(more);
@@ -1377,23 +1602,43 @@ pub(super) async fn down_dispatcher(
             continue;
         }
 
-        // Single-flow burst fast path: zero intermediate bucket moves when every packet in `bufs`
-        // maps to the same target TUN queue.
+        // Single-pass scan: zero intermediate bucket moves when all packets hash to `q0`, and zero
+        // duplicate prefix hashes when a batch mixes multiple flows (`[B-M1]`).
         let q0 = dev_down.select_tx_queue(bufs[0].as_ref()) % n_queues;
-        if bufs[1..]
-            .iter()
-            .all(|p| dev_down.select_tx_queue(p.as_ref()) % n_queues == q0)
-        {
+        let mut first_mismatch: Option<(usize, usize)> = None;
+        for (offset, pkt) in bufs[1..].iter().enumerate() {
+            let q = dev_down.select_tx_queue(pkt.as_ref()) % n_queues;
+            if q != q0 {
+                first_mismatch = Some((offset + 1, q));
+                break;
+            }
+        }
+        let Some((mismatch_idx, q_mismatch)) = first_mismatch else {
             if !try_send_plaintext_lane(&lane_txs[q0], bufs) {
                 break;
             }
             idle_wait = Some(IDLE_TRIM_AFTER);
             continue;
-        }
+        };
 
         let mut buckets: [Vec<ts_packet::PacketMut>; ts_transport::tun::MAX_TUN_QUEUES] =
             core::array::from_fn(|_| Vec::new());
-        for pkt in bufs.drain(..) {
+        let mut drain = bufs.drain(..);
+        let mut b0 = ts_packet::pool::acquire_packet_vec(mismatch_idx.max(16));
+        for _ in 0..mismatch_idx {
+            if let Some(pkt) = drain.next() {
+                b0.push(pkt);
+            }
+        }
+        buckets[q0] = b0;
+
+        if let Some(pkt) = drain.next() {
+            let mut bm = ts_packet::pool::acquire_packet_vec(16);
+            bm.push(pkt);
+            buckets[q_mismatch] = bm;
+        }
+
+        for pkt in drain {
             let q = dev_down.select_tx_queue(pkt.as_ref()) % n_queues;
             if buckets[q].is_empty() {
                 buckets[q] = ts_packet::pool::acquire_packet_vec(16);

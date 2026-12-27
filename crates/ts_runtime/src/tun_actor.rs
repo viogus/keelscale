@@ -1438,6 +1438,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         }
 
         let n_tun_queues = device.queue_count();
+        self.env.direct_bridge.configure_for_tun_queues(n_tun_queues);
         if n_tun_queues <= 1 {
             self._joinset.spawn(up_pump(
                 dev_up,
@@ -1644,13 +1645,20 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             for q in 0..n_tun_queues {
                 let (d_tx, d_rx) = tokio::sync::mpsc::channel(lane_cap);
                 down_txs.push(d_tx);
-                self._joinset
-                    .spawn(down_queue_worker(q, dev_down.clone(), d_rx));
+                self._joinset.spawn(down_queue_worker(
+                    q,
+                    dev_down.clone(),
+                    d_rx,
+                    Some(Arc::clone(&self.env.direct_bridge)),
+                    self.env.shutdown.clone(),
+                ));
             }
             self._joinset.spawn(down_dispatcher(
                 dev_down,
                 down,
                 down_txs,
+                Some(Arc::clone(&self.env.direct_bridge)),
+                self.env.shutdown.clone(),
                 idle_trim_armed,
                 idle_trim_notify,
             ));

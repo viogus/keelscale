@@ -17,6 +17,21 @@ pub(crate) const BUFFER_LEN: usize = 1600;
 pub(crate) const GRO_MAX_BATCH: usize = 16;
 pub(crate) const GRO_BUFFER_LEN: usize = 65536;
 
+/// Partition [`GRO_MAX_BATCH`] across `queue_count` (`1..=MAX_UDP_QUEUES`) so multi-queue
+/// `SO_REUSEPORT` sockets never multiply aggregate 64 KiB `UDP_GRO` buffer memory past `1.0 MiB`.
+#[inline]
+pub(crate) const fn per_queue_gro_max_batch(queue_count: usize) -> usize {
+    let q = if queue_count == 0 {
+        1
+    } else if queue_count > crate::MAX_UDP_QUEUES {
+        crate::MAX_UDP_QUEUES
+    } else {
+        queue_count
+    };
+    let div = GRO_MAX_BATCH / q;
+    if div < 2 { 2 } else { div }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Datagram {
     pub(crate) data: ts_packet::PacketMut,
@@ -365,6 +380,11 @@ pub(crate) struct Receiver {
         allow(dead_code)
     )]
     gro: bool,
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "linux")),
+        allow(dead_code)
+    )]
+    gro_max_batch: usize,
     max_dgram_len: usize,
     fallback_buf: Vec<u8>,
     /// Whether the kernel batch syscall is still worth trying; cleared on the first unsupported
@@ -380,7 +400,16 @@ impl Receiver {
 
     pub(crate) fn with_gro(gro: bool) -> Self {
         let slot_len = Self::slot_len_for(gro, usize::MAX);
-        Self::with_gro_slot_and_max(gro, slot_len, usize::MAX)
+        Self::with_gro_slot_and_max_inner(gro, GRO_MAX_BATCH, false, slot_len, usize::MAX)
+    }
+
+    /// Construct a `Receiver` whose `UDP_GRO` slot ceiling is partitioned across `queue_count`
+    /// sockets and whose 64 KiB slot buffers allocate lazily upon the first readable datagram.
+    pub(crate) fn with_gro_for_queues(gro: bool, queue_count: usize) -> Self {
+        let slot_len = Self::slot_len_for(gro, usize::MAX);
+        let gro_cap = per_queue_gro_max_batch(queue_count);
+        let lazy = queue_count > 1;
+        Self::with_gro_slot_and_max_inner(gro, gro_cap, lazy, slot_len, usize::MAX)
     }
 
     /// Construct a `Receiver` (optionally `UDP_GRO`-capable) that drops individual datagrams (or
@@ -392,7 +421,7 @@ impl Receiver {
     )]
     pub(crate) fn with_gro_and_max_datagram(gro: bool, max_dgram_len: usize) -> Self {
         let slot_len = Self::slot_len_for(gro, max_dgram_len);
-        Self::with_gro_slot_and_max(gro, slot_len, max_dgram_len)
+        Self::with_gro_slot_and_max_inner(gro, GRO_MAX_BATCH, false, slot_len, max_dgram_len)
     }
 
     #[inline]
@@ -412,18 +441,28 @@ impl Receiver {
     )]
     #[allow(dead_code)]
     pub(crate) fn with_slot_len(slot_len: usize) -> Self {
-        Self::with_gro_slot_and_max(false, slot_len, usize::MAX)
+        Self::with_gro_slot_and_max_inner(false, GRO_MAX_BATCH, false, slot_len, usize::MAX)
     }
 
-    fn with_gro_slot_and_max(gro: bool, slot_len: usize, max_dgram_len: usize) -> Self {
-        let batch_cap = if gro { GRO_MAX_BATCH } else { MAX_BATCH };
+    fn with_gro_slot_and_max_inner(
+        gro: bool,
+        gro_max_batch: usize,
+        lazy: bool,
+        slot_len: usize,
+        max_dgram_len: usize,
+    ) -> Self {
+        let batch_cap = if gro { gro_max_batch } else { MAX_BATCH };
         #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
-        let _ = (slot_len, batch_cap);
+        let _ = (slot_len, batch_cap, lazy);
         Self {
             #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-            buffers: (0..batch_cap)
-                .map(|_| BytesMut::with_capacity(slot_len))
-                .collect(),
+            buffers: if lazy {
+                Vec::new()
+            } else {
+                (0..batch_cap)
+                    .map(|_| BytesMut::with_capacity(slot_len))
+                    .collect()
+            },
             #[cfg(any(target_vendor = "apple", target_os = "linux"))]
             scratch_bufs: Vec::new(),
             #[cfg(target_os = "linux")]
@@ -431,6 +470,7 @@ impl Receiver {
             #[cfg(any(target_vendor = "apple", target_os = "linux"))]
             slot_len,
             gro,
+            gro_max_batch,
             max_dgram_len,
             // Allocated lazily only if the batch syscall falls back to single recvmsg.
             fallback_buf: Vec::new(),
@@ -451,9 +491,9 @@ impl Receiver {
         let slot_len = Self::slot_len_for(gro, self.max_dgram_len);
         #[cfg(any(target_vendor = "apple", target_os = "linux"))]
         {
-            let batch_cap = if gro { GRO_MAX_BATCH } else { MAX_BATCH };
+            let batch_cap = if gro { self.gro_max_batch } else { MAX_BATCH };
             self.slot_len = slot_len;
-            if self.kernel {
+            if self.kernel && !self.buffers.is_empty() {
                 self.buffers = (0..batch_cap)
                     .map(|_| BytesMut::with_capacity(slot_len))
                     .collect();
@@ -530,6 +570,36 @@ impl Receiver {
     ) -> io::Result<usize> {
         let before = out.len();
         if self.kernel {
+            if self.buffers.is_empty() {
+                // Probe readability with a zero-byte nonblocking `MSG_PEEK` before allocating
+                // 64 KiB `UDP_GRO` slots so idle sibling `SO_REUSEPORT` sockets consume 0 B of
+                // `buffers` heap across their entire idle lifetime.
+                #[cfg(unix)]
+                {
+                    use std::os::fd::AsRawFd as _;
+                    // SAFETY: `socket` owns a live open fd; a 0-length `MSG_PEEK | MSG_DONTWAIT`
+                    // reads no user memory and returns `EAGAIN` immediately when empty.
+                    let rc = unsafe {
+                        libc::recv(
+                            socket.as_raw_fd(),
+                            core::ptr::null_mut(),
+                            0,
+                            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                        )
+                    };
+                    if rc < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                let batch_cap = if self.gro {
+                    self.gro_max_batch
+                } else {
+                    MAX_BATCH
+                };
+                self.buffers = (0..batch_cap)
+                    .map(|_| BytesMut::with_capacity(self.slot_len))
+                    .collect();
+            }
             #[cfg(target_os = "linux")]
             let res = sys::batch_into_linux(
                 socket,

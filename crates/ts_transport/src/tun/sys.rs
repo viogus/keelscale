@@ -620,11 +620,24 @@ mod platform {
 
     fn open_tun_sibling(
         assigned_name: &str,
+        expected_ifindex: libc::c_uint,
         mtu: u16,
         vnet_hdr: bool,
         udp_gso: bool,
     ) -> Result<SyncTunDevice, Error> {
-        let (ifname_buf, _) = copy_ifname(assigned_name)?;
+        let (ifname_buf, ifname_cstr) = copy_ifname(assigned_name)?;
+        // Guard against an external `ip link del` deleting `assigned_name` between primary and
+        // sibling `TUNSETIFF`, which would otherwise recreate an unconfigured interface (`[A-M4]`).
+        if expected_ifindex != 0 {
+            // SAFETY: `ifname_cstr` is a valid NUL-terminated C string.
+            let before_idx = unsafe { libc::if_nametoindex(ifname_cstr.as_ptr()) };
+            if before_idx != expected_ifindex {
+                return Err(Error::IoError(io::Error::new(
+                    ErrorKind::NotFound,
+                    "primary TUN interface disappeared before sibling queue attach",
+                )));
+            }
+        }
         let fd = open_tun_char_fd()?;
 
         // SAFETY: zero-initialized `libc::ifreq` is valid before setting `ifr_name`/`ifru_flags`.
@@ -643,6 +656,17 @@ mod platform {
             )
         })
         .map_err(map_open_err)?;
+
+        if expected_ifindex != 0 {
+            // SAFETY: `ifname_cstr` is a valid NUL-terminated C string.
+            let after_idx = unsafe { libc::if_nametoindex(ifname_cstr.as_ptr()) };
+            if after_idx != expected_ifindex {
+                return Err(Error::IoError(io::Error::new(
+                    ErrorKind::NotFound,
+                    "TUN interface index changed during sibling queue attach",
+                )));
+            }
+        }
 
         if vnet_hdr {
             let mut mask = libc::TUN_F_CSUM | libc::TUN_F_TSO4 | libc::TUN_F_TSO6;
@@ -688,6 +712,22 @@ mod platform {
         open_tun_primary(name, mtu, offload, prefix, prefix_v6, false)
     }
 
+    fn is_multiqueue_unsupported_err(err: &Error) -> bool {
+        match err {
+            Error::RootUserRequired => false,
+            Error::IoError(e) => matches!(
+                e.raw_os_error(),
+                Some(
+                    libc::EINVAL
+                        | libc::EOPNOTSUPP
+                        | libc::EBUSY
+                        | libc::EEXIST
+                        | libc::ENOSYS
+                )
+            ),
+        }
+    }
+
     pub(super) fn open_tun_queues(
         name: Option<&str>,
         mtu: u16,
@@ -704,8 +744,7 @@ mod platform {
         }
         let primary = match open_tun_primary(name, mtu, offload, prefix, prefix_v6, true) {
             Ok(dev) => dev,
-            Err(Error::RootUserRequired) => return Err(Error::RootUserRequired),
-            Err(err) => {
+            Err(err) if is_multiqueue_unsupported_err(&err) => {
                 tracing::warn!(
                     error = %err,
                     requested_queues = queues,
@@ -714,14 +753,18 @@ mod platform {
                 return open_tun(name, mtu, offload, prefix, prefix_v6)
                     .map(|dev| alloc::vec![dev]);
             }
+            Err(err) => return Err(err),
         };
         let assigned_name = primary.name.clone();
+        let (_, assigned_cstr) = copy_ifname(&assigned_name)?;
+        // SAFETY: `assigned_cstr` is a valid NUL-terminated C string.
+        let primary_ifindex = unsafe { libc::if_nametoindex(assigned_cstr.as_ptr()) };
         let vnet_hdr = primary.vnet_hdr;
         let udp_gso = primary.udp_gso;
         let mut devs = alloc::vec::Vec::with_capacity(queues);
         devs.push(primary);
         for _ in 1..queues {
-            match open_tun_sibling(&assigned_name, mtu, vnet_hdr, udp_gso) {
+            match open_tun_sibling(&assigned_name, primary_ifindex, mtu, vnet_hdr, udp_gso) {
                 Ok(sib) => devs.push(sib),
                 Err(err) => {
                     tracing::warn!(

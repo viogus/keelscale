@@ -11095,3 +11095,54 @@ async fn multiqueue_rebind_swaps_entire_socket_group_and_delivers_across_queues(
 
     readers.abort_all();
 }
+
+#[tokio::test]
+async fn multiqueue_concurrent_pinned_port_binds_never_share_reuseport_group_and_scale_buffers() {
+    // Verify per-socket buffer and GRO slot scaling prevent M× memory amplification.
+    for q in 1..=crate::MAX_UDP_QUEUES {
+        let per_sock = super::bind::per_socket_buffer_size(q);
+        assert!(per_sock >= (1 << 20));
+        assert!(per_sock * q <= (8 << 20));
+        let gro_slots = crate::receive_batch::per_queue_gro_max_batch(q);
+        assert!(gro_slots >= 2);
+        assert!(
+            gro_slots * q <= crate::receive_batch::GRO_MAX_BATCH,
+            "aggregate UDP_GRO recvmmsg slots ({}) across {q} queues must never exceed 16 (1 MiB)",
+            gro_slots * q
+        );
+    }
+
+    // Grab a free port, release it, then race 8 concurrent multi-queue binds on that exact port:
+    // at most ONE instance may succeed (zero TOCTOU sharing of an SO_REUSEPORT group).
+    let probe = UdpSocket::bind(localhost()).await.unwrap();
+    let target = probe.local_addr().unwrap();
+    drop(probe);
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(8));
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let b = Arc::clone(&barrier);
+        tasks.spawn(async move {
+            b.wait().await;
+            MagicSock::bind_with_queues(
+                target,
+                DiscoPrivateKey::random(),
+                ts_keys::NodePrivateKey::random().public_key(),
+                4,
+            )
+            .await
+        });
+    }
+
+    let mut winners = Vec::new();
+    while let Some(res) = tasks.join_next().await {
+        if let Ok(sock) = res.unwrap() {
+            winners.push(sock);
+        }
+    }
+    assert!(
+        winners.len() <= 1,
+        "concurrent pinned-port binds must never allow >1 MagicSock to share {target} (got {} winners)",
+        winners.len()
+    );
+}

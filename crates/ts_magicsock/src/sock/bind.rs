@@ -57,11 +57,12 @@ pub(super) struct ReceiveState {
 }
 
 impl ReceiveState {
-    pub(super) fn new(
+    pub(super) fn new_for_queues(
         connected: Option<mpsc::Receiver<crate::connected::Received>>,
         rebound: tokio::sync::watch::Receiver<Option<Arc<UdpSocket>>>,
         sock_gro: Arc<AtomicBool>,
         udp_gro: bool,
+        queue_count: usize,
     ) -> Self {
         Self {
             connected,
@@ -73,7 +74,7 @@ impl ReceiveState {
             udp_gro,
             ordinary_buffer: Vec::new(),
             receiver: crate::receive_batch::enabled()
-                .then(|| crate::receive_batch::Receiver::with_gro(udp_gro)),
+                .then(|| crate::receive_batch::Receiver::with_gro_for_queues(udp_gro, queue_count)),
             rebound,
             last_activity: ([None; 16], 0),
             connected_streak: 0,
@@ -507,6 +508,47 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Netns-scoped exclusive advisory lock held for the lifetime of a Linux multi-queue
+/// `SO_REUSEPORT` socket group so two concurrent [`MagicSock`] / `keelscaled` instances can never
+/// pass `probe_exclusive_udp_port` in lockstep (TOCTOU) and share an `SO_REUSEPORT` group.
+pub(super) struct PortLockGuard {
+    #[cfg(target_os = "linux")]
+    _sock: std::os::unix::net::UnixDatagram,
+}
+
+impl Drop for PortLockGuard {
+    fn drop(&mut self) {}
+}
+
+#[cfg(target_os = "linux")]
+fn acquire_linux_port_lock(port: u16) -> std::io::Result<Option<PortLockGuard>> {
+    use std::os::{
+        linux::net::SocketAddrExt as _,
+        unix::net::{SocketAddr as UnixSocketAddr, UnixDatagram},
+    };
+
+    if port == 0 {
+        return Ok(None);
+    }
+    let name = format!("keelscale-udp-port:{port}");
+    let addr = UnixSocketAddr::from_abstract_name(name.as_bytes())?;
+    match UnixDatagram::bind_addr(&addr) {
+        Ok(sock) => Ok(Some(PortLockGuard { _sock: sock })),
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => Err(err),
+        Err(err) => {
+            tracing::debug!(error = %err, port, "magicsock: abstract AF_UNIX bind skipped; continuing");
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn acquire_linux_port_lock(_port: u16) -> std::io::Result<Option<PortLockGuard>> {
+    Ok(None)
+}
+
+pub(super) type BoundUnderlayGroup = (Vec<(UdpSocket, bool)>, Option<PortLockGuard>);
+
 /// Bind a fresh underlay UDP socket group (`1..=MAX_UDP_QUEUES`) for [`MagicSock::rebind`],
 /// preferring `prefer_port` (so the advertised endpoint stays stable across a link change) and
 /// falling back to an ephemeral port if it's taken. Honors the same family rule as the original
@@ -517,7 +559,7 @@ pub(super) async fn rebind_socket_group(
     want_v6: bool,
     connected_reuse_port: bool,
     queues: usize,
-) -> std::io::Result<Vec<(UdpSocket, bool)>> {
+) -> std::io::Result<BoundUnderlayGroup> {
     use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
     let bind = |a| bind_underlay_group(a, connected_reuse_port, queues);
 
@@ -648,15 +690,59 @@ pub(super) async fn bind_underlay(
     Ok((udp, udp_gro))
 }
 
+/// Create a Linux `SO_REUSEPORT` UDP socket WITHOUT `SO_REUSEADDR` (avoiding address-stealing
+/// semantics while allowing sibling sockets of this process's multi-queue group to share the port).
+///
+/// Security boundary note: Linux `SO_REUSEPORT` restricts subsequent binds on the port to
+/// processes sharing the same effective UID (`uid_eq`). [`acquire_linux_port_lock`] prevents
+/// concurrent `keelscaled` instances from accidentally sharing a port; deployments running
+/// untrusted third-party code under the same non-root UID as `keelscaled` can set
+/// `KEEL_UDP_QUEUES=1` to force a single non-`SO_REUSEPORT` socket.
+#[cfg(target_os = "linux")]
+fn linux_reuseport_udp_socket(addr: SocketAddr) -> std::io::Result<socket2::Socket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let s = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    if addr.is_ipv6() {
+        s.set_only_v6(false)?;
+    }
+    s.set_reuse_port(true)?;
+    try_set_so_mark(&s);
+    s.set_nonblocking(true)?;
+    s.bind(&addr.into())?;
+    Ok(s)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_reuseport_udp_socket(addr: SocketAddr) -> std::io::Result<socket2::Socket> {
+    crate::connected::reuse_port_socket(addr)
+}
+
+fn is_reuseport_unsupported_err(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+    ) || matches!(
+        err.raw_os_error(),
+        Some(
+            libc::ENOPROTOOPT
+                | libc::EOPNOTSUPP
+                | libc::EINVAL
+                | libc::EPERM
+                | libc::ENOSYS
+        )
+    )
+}
+
 /// Bind `1..=MAX_UDP_QUEUES` underlay UDP sockets sharing a single `(IP, port)` via Linux
-/// `SO_REUSEPORT` (falling back to a single socket on non-Linux or when `connected_reuse_port` is
-/// active). Every socket in the group receives `SO_MARK`, `IP_PKTINFO`/`IPV6_PKTINFO`, `UDP_GRO`,
-/// and `SOCKET_BUFFER_SIZE` tuning.
+/// `SO_REUSEPORT` (falling back gracefully to a single socket on non-Linux, when
+/// `connected_reuse_port` is active, or if the kernel/sandbox rejects `SO_REUSEPORT`).
+/// Every socket in the group receives `SO_MARK`, `IP_PKTINFO`/`IPV6_PKTINFO`, `UDP_GRO`, and
+/// queue-partitioned [`per_socket_buffer_size`] tuning.
 pub(super) async fn bind_underlay_group(
     addr: SocketAddr,
     connected_reuse_port: bool,
     requested_queues: usize,
-) -> std::io::Result<Vec<(UdpSocket, bool)>> {
+) -> std::io::Result<BoundUnderlayGroup> {
     let effective_queues = if cfg!(target_os = "linux") && !connected_reuse_port {
         requested_queues.clamp(1, MAX_UDP_QUEUES)
     } else {
@@ -664,25 +750,67 @@ pub(super) async fn bind_underlay_group(
     };
     if effective_queues <= 1 {
         let (sock, gro) = bind_underlay(addr, connected_reuse_port).await?;
-        tune_socket_buffers(&sock);
-        return Ok(vec![(sock, gro)]);
+        tune_socket_buffers_for_queues(&sock, 1);
+        return Ok((vec![(sock, gro)], None));
     }
 
-    // Refuse to silently join an already-running same-UID `SO_REUSEPORT` group when `port != 0`.
-    probe_exclusive_udp_port(addr)?;
+    // Atomically lock `addr.port()` across all processes in this Linux netns BEFORE probing and
+    // binding `SO_REUSEPORT`, eliminating TOCTOU port-sharing races (`[A-I1]`, `[RT-I1]`).
+    let mut port_lock = acquire_linux_port_lock(addr.port())?;
+    if addr.port() != 0 {
+        probe_exclusive_udp_port(addr)?;
+    }
 
-    let primary = UdpSocket::from_std(crate::connected::reuse_port_socket(addr)?.into())?;
-    let bound_addr = primary.local_addr()?;
+    let mut ephemeral_attempts = 0u8;
+    let (primary, bound_addr) = loop {
+        let primary =
+            match linux_reuseport_udp_socket(addr).and_then(|s| UdpSocket::from_std(s.into())) {
+                Ok(s) => s,
+                Err(err) if is_reuseport_unsupported_err(&err) => {
+                    drop(port_lock);
+                    tracing::warn!(
+                        %addr,
+                        requested_queues = effective_queues,
+                        error = %err,
+                        "magicsock: SO_REUSEPORT unavailable; falling back to single underlay UDP socket"
+                    );
+                    let (sock, gro) = bind_underlay(addr, false).await?;
+                    tune_socket_buffers_for_queues(&sock, 1);
+                    return Ok((vec![(sock, gro)], None));
+                }
+                Err(err) => return Err(err),
+            };
+        let bound_addr = primary.local_addr()?;
+        if port_lock.is_none() {
+            // Ephemeral `:0` resolved to `bound_addr.port()`: hold the netns port lock for its
+            // lifetime (retrying `:0` if another instance concurrently locked that port).
+            match acquire_linux_port_lock(bound_addr.port()) {
+                Ok(guard) => {
+                    port_lock = guard;
+                    break (primary, bound_addr);
+                }
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::AddrInUse && ephemeral_attempts < 3 =>
+                {
+                    ephemeral_attempts += 1;
+                    drop(primary);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            break (primary, bound_addr);
+        }
+    };
     crate::pktinfo::enable_pktinfo(&primary, bound_addr.is_ipv6());
     let gro0 = crate::pktinfo::enable_udp_gro(&primary);
-    tune_socket_buffers(&primary);
 
-    let mut out = Vec::with_capacity(effective_queues);
-    out.push((primary, gro0));
+    let mut raw_socks = Vec::with_capacity(effective_queues);
+    raw_socks.push((primary, gro0));
 
     for _ in 1..effective_queues {
-        let sib_res = crate::connected::reuse_port_socket(bound_addr)
-            .and_then(|s| UdpSocket::from_std(s.into()));
+        let sib_res =
+            linux_reuseport_udp_socket(bound_addr).and_then(|s| UdpSocket::from_std(s.into()));
         match sib_res {
             Ok(sib) => {
                 if sib.local_addr().ok() != Some(bound_addr) {
@@ -694,13 +822,12 @@ pub(super) async fn bind_underlay_group(
                 }
                 crate::pktinfo::enable_pktinfo(&sib, bound_addr.is_ipv6());
                 let gro = crate::pktinfo::enable_udp_gro(&sib);
-                tune_socket_buffers(&sib);
-                out.push((sib, gro));
+                raw_socks.push((sib, gro));
             }
             Err(err) => {
                 tracing::warn!(
                     %bound_addr,
-                    attached_queues = out.len(),
+                    attached_queues = raw_socks.len(),
                     requested_queues = effective_queues,
                     error = %err,
                     "magicsock: attaching additional SO_REUSEPORT queue failed; continuing with attached sockets"
@@ -709,47 +836,58 @@ pub(super) async fn bind_underlay_group(
             }
         }
     }
-    Ok(out)
+    let actual_queues = raw_socks.len();
+    for (sock, _) in &raw_socks {
+        tune_socket_buffers_for_queues(sock, actual_queues);
+    }
+    Ok((raw_socks, port_lock))
 }
 
 /// Underlay socket buffer size, both directions (Go magicsock's `socketBufferSize`).
 pub(super) const SOCKET_BUFFER_SIZE: usize = 7 << 20;
 
+/// Per-socket kernel send/receive buffer target when `queue_count` sockets share one port, keeping
+/// aggregate `SO_SNDBUFFORCE` / `SO_RCVBUFFORCE` memory bounded (`<= 7..8 MiB` per direction
+/// instead of `7 MiB * M`).
+#[inline]
+pub(super) const fn per_socket_buffer_size(queue_count: usize) -> usize {
+    let q = if queue_count == 0 { 1 } else { queue_count };
+    let div = SOCKET_BUFFER_SIZE / q;
+    if div < (1 << 20) { 1 << 20 } else { div }
+}
+
 /// How long a default-mode [`MagicSock::rebind`] waits for the old socket's last clone to be
-/// released before it gives up on keeping the port (see [`MagicSock::wait_for_release`]).
+/// released before it gives up on keeping the port (see [`MagicSock::wait_for_release_all`]).
 pub(super) const REBIND_RELEASE_WAIT: Duration = Duration::from_millis(500);
 
-/// Raise the underlay socket's send and receive buffers to [`SOCKET_BUFFER_SIZE`], as Go's magicsock
-/// does. The defaults are small (macOS: a 9216-byte UDP send buffer, about seven WireGuard packets),
-/// so a burst overflows them and the excess is dropped (`ENOBUFS` on send), which TCP inside the
-/// tunnel then has to recover from. Best effort: the kernel may clamp the size, and a failure only
-/// costs throughput.
-///
-/// On Linux the portable options are capped at `net.core.{w,r}mem_max`, so like Go
-/// (`net/sockopts/sockopts_linux.go`) this first tries `SO_SNDBUFFORCE` / `SO_RCVBUFFORCE`, which
-/// need `CAP_NET_ADMIN`, and falls back to the portable options when that fails.
+/// Raise a single underlay socket's send and receive buffers to [`SOCKET_BUFFER_SIZE`].
 pub(crate) fn tune_socket_buffers(sock: &UdpSocket) {
+    tune_socket_buffers_for_queues(sock, 1);
+}
+
+pub(crate) fn tune_socket_buffers_for_queues(sock: &UdpSocket, queue_count: usize) {
+    let target_bytes = per_socket_buffer_size(queue_count);
     let s = socket2::SockRef::from(sock);
     #[cfg(target_os = "linux")]
     let (send_forced, recv_forced) = (
-        force_buffer_size(sock, libc::SO_SNDBUFFORCE),
-        force_buffer_size(sock, libc::SO_RCVBUFFORCE),
+        force_buffer_size(sock, libc::SO_SNDBUFFORCE, target_bytes),
+        force_buffer_size(sock, libc::SO_RCVBUFFORCE, target_bytes),
     );
     #[cfg(not(target_os = "linux"))]
     let (send_forced, recv_forced) = (false, false);
-    if !send_forced && let Err(e) = s.set_send_buffer_size(SOCKET_BUFFER_SIZE) {
+    if !send_forced && let Err(e) = s.set_send_buffer_size(target_bytes) {
         tracing::debug!(error = %e, "magicsock: could not raise UDP send buffer");
     }
-    if !recv_forced && let Err(e) = s.set_recv_buffer_size(SOCKET_BUFFER_SIZE) {
+    if !recv_forced && let Err(e) = s.set_recv_buffer_size(target_bytes) {
         tracing::debug!(error = %e, "magicsock: could not raise UDP receive buffer");
     }
 }
 
 /// Set a socket buffer with a Linux `*BUFFORCE` option; `false` if the kernel refused it.
 #[cfg(target_os = "linux")]
-fn force_buffer_size(sock: &UdpSocket, option: libc::c_int) -> bool {
+fn force_buffer_size(sock: &UdpSocket, option: libc::c_int, bytes: usize) -> bool {
     use std::os::fd::AsRawFd;
-    let size = SOCKET_BUFFER_SIZE as libc::c_int;
+    let size = bytes.min(libc::c_int::MAX as usize) as libc::c_int;
     // SAFETY: `sock` is an open socket for the duration of the call; the option value points at a
     // live `c_int` and its exact size is passed.
     let r = unsafe {
