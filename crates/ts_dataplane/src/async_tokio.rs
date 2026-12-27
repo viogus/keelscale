@@ -190,6 +190,8 @@ pub type AuthenticatedUdpRxHook =
 
 #[derive(Clone)]
 struct AsyncDataplaneSnap {
+    version: u64,
+    outbound_policy_gen: u64,
     dp: DataplaneSnap,
     overlay_transports: Arc<HashMap<OverlayTransportId, DataplaneToOverlay>>,
     underlay_transports: Arc<HashMap<UnderlayTransportId, DataplaneToUnderlay>>,
@@ -210,8 +212,15 @@ struct TransportConfig {
 }
 
 impl TransportConfig {
-    fn build_async_snap(&self, dp: DataplaneSnap) -> Arc<AsyncDataplaneSnap> {
+    fn build_async_snap(
+        &self,
+        version: u64,
+        outbound_policy_gen: u64,
+        dp: DataplaneSnap,
+    ) -> Arc<AsyncDataplaneSnap> {
         Arc::new(AsyncDataplaneSnap {
+            version,
+            outbound_policy_gen,
             dp,
             overlay_transports: Arc::new(self.overlay_transports.clone()),
             underlay_transports: Arc::new(self.underlay_transports.clone()),
@@ -316,6 +325,10 @@ pub struct DataPlane {
     /// Immutable routing/filter/transport snapshot read lock-free via `snap_gen` + [`SnapCache`].
     snapshot: std::sync::RwLock<Arc<AsyncDataplaneSnap>>,
     snap_gen: AtomicU64,
+    /// Monotonic generation bumped only when outbound security/routing policy (`or_out`,
+    /// `src_filter_out`, `packet_filter`, `set_node_key`) changes, so pure DERP <-> Direct
+    /// `ur_out` upgrades never drop in-flight encrypted TX batches.
+    outbound_policy_gen: AtomicU64,
 
     tx_poll: Mutex<TxPollState>,
     rx_poll: Mutex<RxPollState>,
@@ -462,13 +475,14 @@ impl DataPlane {
         let acl_drops = sync.acl_drops.clone();
         let acl_drop_log = sync.acl_drop_log.clone();
         let ctrl = TransportConfig::default();
-        let initial_snap = ctrl.build_async_snap(sync.build_snap());
+        let initial_snap = ctrl.build_async_snap(1, 1, sync.build_snap());
 
         Self {
             fast_dp: std::sync::Mutex::new(Some(sync)),
             control_lock: Mutex::new(ctrl),
             snapshot: std::sync::RwLock::new(initial_snap),
             snap_gen: AtomicU64::new(1),
+            outbound_policy_gen: AtomicU64::new(1),
 
             tx_poll: Mutex::new(TxPollState {
                 from_overlay: overlay_down,
@@ -510,7 +524,10 @@ impl DataPlane {
         self.pump_halted.load(Ordering::Acquire)
     }
 
-    /// Synchronously trip the fail-closed inline packet-processing gate.
+    /// Synchronously trip the fail-closed inline packet-processing gate for direct inline callers.
+    ///
+    /// Production supervision (`PacketPumpAbort::abort` and `DataplaneActor::drop`) pairs this
+    /// with aborting the `run_arc` task handle so background channel loops stop together.
     #[inline]
     pub fn halt(&self) {
         self.pump_halted.store(true, Ordering::Release);
@@ -525,7 +542,7 @@ impl DataPlane {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            cache.version = cur_gen;
+            cache.version = fresh.version;
             cache.snap = Some(fresh);
         }
         match cache.snap.as_ref() {
@@ -534,26 +551,62 @@ impl DataPlane {
         }
     }
 
-    fn publish_snap(&self, snap: Arc<AsyncDataplaneSnap>) {
+    #[inline]
+    fn latest_snap_if_changed(&self, snap: &Arc<AsyncDataplaneSnap>) -> Arc<AsyncDataplaneSnap> {
+        if self.snap_gen.load(Ordering::Acquire) == snap.version {
+            Arc::clone(snap)
+        } else {
+            self.snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    fn publish_built_snap(&self, ctrl: &TransportConfig, dp_snap: DataplaneSnap, bump_outbound_policy: bool) -> Arc<AsyncDataplaneSnap> {
+        let next_policy = if bump_outbound_policy {
+            self.outbound_policy_gen.fetch_add(1, Ordering::AcqRel) + 1
+        } else {
+            self.outbound_policy_gen.load(Ordering::Acquire)
+        };
+        let next_ver = self.snap_gen.load(Ordering::Relaxed) + 1;
+        let snap = ctrl.build_async_snap(next_ver, next_policy, dp_snap);
         *self
             .snapshot
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = snap;
-        self.snap_gen.fetch_add(1, Ordering::Release);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&snap);
+        self.snap_gen.store(next_ver, Ordering::Release);
+        snap
     }
 
+    /// Synchronize `cached_next_event_ns` INSIDE `fast_dp` so concurrent threads can never
+    /// overwrite an earlier timer with a stale timestamp, while skipping `dp.events` mutex locking
+    /// and cross-core atomic writes when no WireGuard timer mutated.
     #[inline]
-    fn store_next_event(&self, next: Option<Instant>) {
+    fn update_next_event_locked(&self, dp: &mut crate::DataPlane) -> bool {
+        let prev_raw = self.cached_next_event_ns.load(Ordering::Acquire);
+        if prev_raw != NEXT_EVENT_INVALID && dp.wg_timer_unchanged() {
+            return false;
+        }
+        let next = dp.sync_wg_next_event_and_get();
         let new_raw = encode_next_event(next);
-        let prev_raw = self.cached_next_event_ns.swap(new_raw, Ordering::AcqRel);
-        let wake_timer = new_raw == NEXT_EVENT_INVALID
+        if prev_raw == new_raw {
+            return false;
+        }
+        self.cached_next_event_ns.store(new_raw, Ordering::Release);
+        new_raw == NEXT_EVENT_INVALID
             || (new_raw != NEXT_EVENT_NONE
                 && (prev_raw == NEXT_EVENT_NONE
                     || prev_raw == NEXT_EVENT_INVALID
-                    || new_raw < prev_raw));
-        if wake_timer {
-            self.event_wake.notify_one();
-        }
+                    || new_raw < prev_raw))
+    }
+
+    #[inline]
+    fn is_checked_out(&self) -> bool {
+        self.fast_dp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
     }
 
     #[inline]
@@ -581,8 +634,8 @@ impl DataPlane {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(dp) = slot.as_mut() {
             let dp_snap = dp.build_snap();
-            drop(slot);
-            self.publish_snap(ctrl.build_async_snap(dp_snap));
+            // Publish updated snapshot BEFORE releasing `fast_dp` (`fast_dp -> snapshot` leaf).
+            self.publish_built_snap(ctrl, dp_snap, false);
         }
     }
 
@@ -590,7 +643,7 @@ impl DataPlane {
     /// rotation, keeping the lock-free `next_event` deadline cache synchronized.
     pub async fn set_node_key(&self, my_key: NodeKeyPair) -> bool {
         let ctrl = self.control_lock.lock().await;
-        let (changed, next_ev, dp_snap) = {
+        let (changed, wake_ev) = {
             let mut slot = self
                 .fast_dp
                 .lock()
@@ -598,14 +651,18 @@ impl DataPlane {
             let dp = slot.as_mut().expect("fast_dp present under control_lock");
             let changed = dp.set_node_key(my_key);
             if changed {
-                (true, dp.next_event(), Some(dp.build_snap()))
+                let dp_snap = dp.build_snap();
+                self.publish_built_snap(&ctrl, dp_snap, true);
+                let wake = self.update_next_event_locked(dp);
+                (true, wake)
             } else {
-                (false, None, None)
+                (false, false)
             }
         };
-        if let Some(dp_snap) = dp_snap {
-            self.publish_snap(ctrl.build_async_snap(dp_snap));
-            self.store_next_event(next_ev);
+        if changed {
+            if wake_ev {
+                self.event_wake.notify_one();
+            }
             drop(ctrl);
             self.transports_changed.notify_waiters();
         }
@@ -734,7 +791,7 @@ impl DataPlane {
         fallback_underlay_out: HashMap<PeerId, UnderlayTransportId>,
     ) {
         let ctrl = self.control_lock.lock().await;
-        let (to_peers, next_ev, dp_snap) = {
+        let (to_peers, wake_ev, async_snap) = {
             let mut slot = self
                 .fast_dp
                 .lock()
@@ -748,7 +805,7 @@ impl DataPlane {
                 })
                 .collect();
 
-            dp.or_out.swap(overlay_out);
+            dp.or_out.replace(overlay_out);
             dp.ur_out.table = underlay_out;
             dp.fallback_ur_out = fallback_underlay_out;
 
@@ -757,15 +814,18 @@ impl DataPlane {
             } else {
                 dp.retry_pending_handshakes(changed_peers)
             };
-            (retried, dp.next_event(), dp.build_snap())
+            let dp_snap = dp.build_snap();
+            let async_snap = self.publish_built_snap(&ctrl, dp_snap, true);
+            let wake_ev = self.update_next_event_locked(dp);
+            (retried, wake_ev, async_snap)
         };
-        let async_snap = ctrl.build_async_snap(dp_snap);
+        if wake_ev {
+            self.event_wake.notify_one();
+        }
         let notify_waiters = !to_peers.is_empty();
         for ((tid, peer_id), packets) in to_peers {
             send_one_underlay(&async_snap, tid, peer_id, packets);
         }
-        self.publish_snap(async_snap);
-        self.store_next_event(next_ev);
         drop(ctrl);
         if notify_waiters {
             self.transports_changed.notify_waiters();
@@ -777,20 +837,49 @@ impl DataPlane {
         if let Some(cached) = decode_next_event(self.cached_next_event_ns.load(Ordering::Acquire)) {
             return cached;
         }
-        let next = self
-            .with_dp_mut(|dp| dp.sync_wg_next_event_and_get())
+        let (next, wake) = self
+            .with_dp_mut(|dp| {
+                let next = dp.sync_wg_next_event_and_get();
+                let prev_raw = self.cached_next_event_ns.load(Ordering::Acquire);
+                let new_raw = encode_next_event(next);
+                let wake = if prev_raw != new_raw {
+                    self.cached_next_event_ns.store(new_raw, Ordering::Release);
+                    new_raw != NEXT_EVENT_NONE
+                        && new_raw != NEXT_EVENT_INVALID
+                        && (prev_raw == NEXT_EVENT_NONE
+                            || prev_raw == NEXT_EVENT_INVALID
+                            || new_raw < prev_raw)
+                } else {
+                    false
+                };
+                (next, wake)
+            })
             .await;
-        self.cached_next_event_ns
-            .store(encode_next_event(next), Ordering::Release);
+        if wake {
+            self.event_wake.notify_one();
+        }
         next
     }
 
     async fn execute_outbound_with_snap(
         &self,
-        snap: &AsyncDataplaneSnap,
+        initial_snap: &Arc<AsyncDataplaneSnap>,
         scratch: &mut TxInlineScratch,
         mut packets: Vec<PacketMut>,
-    ) -> FastOutboundResult {
+    ) -> (FastOutboundResult, Arc<AsyncDataplaneSnap>) {
+        // If `dp.inner().await` is currently checked out, wait for the control update to commit
+        // and evaluate `filter_and_track_outbound` + `or_out` against the newly published snapshot.
+        let mut snap = if self.is_checked_out() {
+            let _gate = self.control_lock.lock().await;
+            self.snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        } else {
+            self.latest_snap_if_changed(initial_snap)
+        };
+        let policy_gen = snap.outbound_policy_gen;
+
         snap.dp.filter_and_track_outbound(&mut packets);
 
         match snap
@@ -798,11 +887,14 @@ impl DataPlane {
             .or_out
             .route_vec_into(packets, &mut scratch.or_wg, &mut scratch.or_loopback)
         {
-            or::outbound::FastVecResult::Empty => FastOutboundResult {
-                to_peers: FastUnderlayOut::Empty,
-                loopback: FastOverlayIn::Empty,
-                active_peers: InlinePeers::Empty,
-            },
+            or::outbound::FastVecResult::Empty => (
+                FastOutboundResult {
+                    to_peers: FastUnderlayOut::Empty,
+                    loopback: FastOverlayIn::Empty,
+                    active_peers: InlinePeers::Empty,
+                },
+                snap,
+            ),
             or::outbound::FastVecResult::SingleWireguard(peer, pkts) => {
                 let active_peers = if pkts.is_empty() {
                     InlinePeers::Empty
@@ -811,25 +903,27 @@ impl DataPlane {
                 };
                 let wg_peer = ts_tunnel::PeerId(peer.0);
                 let now = Instant::now();
-                let (prepared, imm_ev) = self
+                let (prepared, wake_imm) = self
                     .with_dp_mut(|dp| {
+                        if self.outbound_policy_gen.load(Ordering::Acquire) != policy_gen {
+                            ts_packet::pool::recycle_packet_vec(pkts);
+                            return (ts_tunnel::PreparedSendSingle::Immediate(Vec::new()), false);
+                        }
                         let prep = dp.wireguard.prepare_send_single(wg_peer, pkts, now);
-                        let ev = match &prep {
+                        let wake = match &prep {
                             ts_tunnel::PreparedSendSingle::Immediate(_) => {
-                                Some(dp.sync_wg_next_event_and_get())
+                                self.update_next_event_locked(dp)
                             }
-                            ts_tunnel::PreparedSendSingle::Ready { .. } => None,
+                            ts_tunnel::PreparedSendSingle::Ready { .. } => false,
                         };
-                        (prep, ev)
+                        (prep, wake)
                     })
                     .await;
+                if wake_imm {
+                    self.event_wake.notify_one();
+                }
                 let encrypted = match prepared {
-                    ts_tunnel::PreparedSendSingle::Immediate(pkts) => {
-                        if let Some(ev) = imm_ev {
-                            self.store_next_event(ev);
-                        }
-                        pkts
-                    }
+                    ts_tunnel::PreparedSendSingle::Immediate(pkts) => pkts,
                     ts_tunnel::PreparedSendSingle::Ready {
                         session,
                         start_nonce,
@@ -838,17 +932,29 @@ impl DataPlane {
                     } => {
                         // Phase 2: AEAD seal runs completely unlocked in parallel with RX!
                         session.seal_prepared_slice(start_nonce, count, &mut packets);
-                        let next_ev = self
+                        let commit_now = Instant::now();
+                        let wake_ev = self
                             .with_dp_mut(|dp| {
-                                dp.wireguard
-                                    .commit_send_single(wg_peer, &session, &mut packets, now);
-                                dp.sync_wg_next_event_and_get()
+                                if self.outbound_policy_gen.load(Ordering::Acquire) != policy_gen {
+                                    ts_packet::pool::recycle_batch(packets.drain(..));
+                                    return false;
+                                }
+                                dp.wireguard.commit_send_single(
+                                    wg_peer,
+                                    &session,
+                                    &mut packets,
+                                    commit_now,
+                                );
+                                self.update_next_event_locked(dp)
                             })
                             .await;
-                        self.store_next_event(next_ev);
+                        if wake_ev {
+                            self.event_wake.notify_one();
+                        }
                         packets
                     }
                 };
+                snap = self.latest_snap_if_changed(&snap);
                 let to_peers = if encrypted.is_empty() {
                     ts_packet::pool::recycle_packet_vec(encrypted);
                     FastUnderlayOut::Empty
@@ -858,11 +964,14 @@ impl DataPlane {
                     ts_packet::pool::recycle_packet_vec(encrypted);
                     FastUnderlayOut::Empty
                 };
-                FastOutboundResult {
-                    to_peers,
-                    loopback: FastOverlayIn::Empty,
-                    active_peers,
-                }
+                (
+                    FastOutboundResult {
+                        to_peers,
+                        loopback: FastOverlayIn::Empty,
+                        active_peers,
+                    },
+                    snap,
+                )
             }
             or::outbound::FastVecResult::General => {
                 let active_peers = InlinePeers::from_wg_batches(&scratch.or_wg);
@@ -882,17 +991,24 @@ impl DataPlane {
                     let now = Instant::now();
                     let wg_send = &mut scratch.wg_send;
                     let send_jobs = &mut scratch.send_jobs;
-                    let (prep, imm_ev) = self
+                    let (prep, wake_prep) = self
                         .with_dp_mut(|dp| {
+                            if self.outbound_policy_gen.load(Ordering::Acquire) != policy_gen {
+                                for (_, pkts) in wg_send.iter_mut() {
+                                    ts_packet::pool::recycle_batch(pkts.drain(..));
+                                }
+                                return (None, false);
+                            }
                             let res = dp.wireguard.prepare_send_batch(now, wg_send, send_jobs);
-                            let ev = if res.is_none() {
-                                Some(dp.sync_wg_next_event_and_get())
-                            } else {
-                                None
-                            };
-                            (res, ev)
+                            // Always sync `cached_next_event_ns` after Phase 1 so cancelling
+                            // before Phase 3 can never leave a newly-armed handshake timer hidden.
+                            let wake = self.update_next_event_locked(dp);
+                            (res, wake)
                         })
                         .await;
+                    if wake_prep {
+                        self.event_wake.notify_one();
+                    }
                     if let Some((total_pkts, total_work)) = prep {
                         let (parallel_ran, any_err) = ts_tunnel::Endpoint::seal_prepared_batch(
                             &mut scratch.wg_send,
@@ -900,27 +1016,36 @@ impl DataPlane {
                             total_pkts,
                             total_work,
                         );
+                        let commit_now = Instant::now();
                         let wg_send = &mut scratch.wg_send;
                         let send_jobs = &mut scratch.send_jobs;
-                        let next_ev = self
+                        let wake_commit = self
                             .with_dp_mut(|dp| {
+                                if self.outbound_policy_gen.load(Ordering::Acquire) != policy_gen {
+                                    send_jobs.clear();
+                                    for (_, pkts) in wg_send.iter_mut() {
+                                        ts_packet::pool::recycle_batch(pkts.drain(..));
+                                    }
+                                    return false;
+                                }
                                 dp.wireguard.commit_send_batch(
-                                    now,
+                                    commit_now,
                                     wg_send,
                                     send_jobs,
                                     parallel_ran,
                                     any_err,
                                 );
-                                dp.sync_wg_next_event_and_get()
+                                self.update_next_event_locked(dp)
                             })
                             .await;
-                        self.store_next_event(next_ev);
-                    } else if let Some(ev) = imm_ev {
-                        self.store_next_event(ev);
+                        if wake_commit {
+                            self.event_wake.notify_one();
+                        }
                     }
                     if scratch.send_jobs.capacity() > 256 {
                         scratch.send_jobs = Vec::new();
                     }
+                    snap = self.latest_snap_if_changed(&snap);
                     let mut ur_batch = core::mem::take(&mut scratch.ur_out);
                     snap.dp.ur_out.route_into_vec(
                         scratch.wg_send.drain(..).map(|(k, v)| (PeerId(k.0), v)),
@@ -953,165 +1078,256 @@ impl DataPlane {
                 } else {
                     FastOverlayIn::BatchVec(core::mem::take(&mut scratch.or_loopback))
                 };
-                FastOutboundResult {
-                    to_peers,
-                    loopback,
-                    active_peers,
+                (
+                    FastOutboundResult {
+                        to_peers,
+                        loopback,
+                        active_peers,
+                    },
+                    snap,
+                )
+            }
+        }
+    }
+
+    async fn recv_single_session_two_phase(
+        &self,
+        wg_from: Option<ts_tunnel::PeerId>,
+        authenticated: bool,
+        sid: u32,
+        packets: Vec<PacketMut>,
+    ) -> ts_tunnel::FastRecvResult {
+        let now = Instant::now();
+        let (prep, wake_imm) = self
+            .with_dp_mut(|dp| {
+                let p = dp.wireguard.prepare_recv_single_session(
+                    wg_from,
+                    authenticated,
+                    sid,
+                    packets,
+                    now,
+                );
+                let wake = match &p {
+                    ts_tunnel::PreparedRecvSingle::Completed(_) => {
+                        self.update_next_event_locked(dp)
+                    }
+                    ts_tunnel::PreparedRecvSingle::Active { .. } => false,
+                };
+                (p, wake)
+            })
+            .await;
+        if wake_imm {
+            self.event_wake.notify_one();
+        }
+        match prep {
+            ts_tunnel::PreparedRecvSingle::Completed(done) => done,
+            ts_tunnel::PreparedRecvSingle::Active {
+                target_peer_id,
+                session,
+                tentative,
+                packets,
+            } => {
+                // Phase 2: 3-phase AEAD open runs completely outside `fast_dp`!
+                let decrypted = session.decrypt_shared(packets);
+                if decrypted.is_empty() {
+                    ts_packet::pool::recycle_packet_vec(decrypted);
+                    return ts_tunnel::FastRecvResult::default();
                 }
+                let commit_now = Instant::now();
+                let (committed, wake_ev) = self
+                    .with_dp_mut(|dp| {
+                        let r = dp.wireguard.commit_recv_single_session(
+                            target_peer_id,
+                            &session,
+                            tentative,
+                            decrypted,
+                            commit_now,
+                        );
+                        let wake = self.update_next_event_locked(dp);
+                        (r, wake)
+                    })
+                    .await;
+                if wake_ev {
+                    self.event_wake.notify_one();
+                }
+                committed
             }
         }
     }
 
     async fn execute_inbound_with_snap(
         &self,
-        snap: &AsyncDataplaneSnap,
+        initial_snap: &Arc<AsyncDataplaneSnap>,
         peer_id: PeerId,
         authenticated: bool,
         mut packets: Vec<PacketMut>,
-    ) -> FastInboundResult {
+    ) -> (FastInboundResult, Arc<AsyncDataplaneSnap>) {
         if packets.is_empty() {
             ts_packet::pool::recycle_packet_vec(packets);
-            return FastInboundResult {
-                to_local: FastOverlayIn::Empty,
-                to_peers: FastUnderlayOut::Empty,
-                learned_disco_keys: Vec::new(),
-                rejected_flows: Vec::new(),
-                handshake_responded_peers: Vec::new(),
-                authenticated_udp_peers: InlineAuthUdpPeers::Empty,
-            };
-        }
-
-        let first_kind =
-            ts_tunnel::prefilter_inbound_packet(&snap.dp.mac_receiver, packets[0].as_ref());
-        let single_sid = match first_kind {
-            ts_tunnel::InboundFrameKind::TransportData(sid)
-                if packets[1..].iter().all(|p| {
-                    ts_tunnel::prefilter_inbound_packet(&snap.dp.mac_receiver, p.as_ref())
-                        == ts_tunnel::InboundFrameKind::TransportData(sid)
-                }) =>
-            {
-                Some(sid)
-            }
-            _ => None,
-        };
-
-        let wg_from = Some(ts_tunnel::PeerId(peer_id.0));
-        let recv_res = if let Some(sid) = single_sid {
-            let now = Instant::now();
-            let (prep, imm_ev) = self
-                .with_dp_mut(|dp| {
-                    let p = dp.wireguard.prepare_recv_single_session(
-                        wg_from,
-                        authenticated,
-                        sid,
-                        packets,
-                        now,
-                    );
-                    let ev = match &p {
-                        ts_tunnel::PreparedRecvSingle::Completed(_) => {
-                            Some(dp.sync_wg_next_event_and_get())
-                        }
-                        ts_tunnel::PreparedRecvSingle::Active { .. } => None,
-                    };
-                    (p, ev)
-                })
-                .await;
-            match prep {
-                ts_tunnel::PreparedRecvSingle::Completed(done) => {
-                    if let Some(ev) = imm_ev {
-                        self.store_next_event(ev);
-                    }
-                    done
-                }
-                ts_tunnel::PreparedRecvSingle::Active {
-                    target_peer_id,
-                    session,
-                    packets,
-                } => {
-                    // Phase 2: AEAD open + ReplayWindow commit runs completely outside `fast_dp`!
-                    let decrypted = session.decrypt_shared(packets);
-                    if decrypted.is_empty() {
-                        ts_packet::pool::recycle_packet_vec(decrypted);
-                        return FastInboundResult {
-                            to_local: FastOverlayIn::Empty,
-                            to_peers: FastUnderlayOut::Empty,
-                            learned_disco_keys: Vec::new(),
-                            rejected_flows: Vec::new(),
-                            handshake_responded_peers: Vec::new(),
-                            authenticated_udp_peers: InlineAuthUdpPeers::Empty,
-                        };
-                    }
-                    let (committed, next_ev) = self
-                        .with_dp_mut(|dp| {
-                            let r = dp.wireguard.commit_recv_single_session(
-                                target_peer_id,
-                                &session,
-                                decrypted,
-                                now,
-                            );
-                            let ev = dp.sync_wg_next_event_and_get();
-                            (r, ev)
-                        })
-                        .await;
-                    self.store_next_event(next_ev);
-                    committed
-                }
-            }
-        } else {
-            // Prefilter malformed frames and bad-mac1 HandshakeInitiation/Response outside `fast_dp`.
-            let mut write = 0usize;
-            for read in 0..packets.len() {
-                if ts_tunnel::prefilter_inbound_packet(&snap.dp.mac_receiver, packets[read].as_ref())
-                    != ts_tunnel::InboundFrameKind::Drop
-                {
-                    if write != read {
-                        packets.swap(write, read);
-                    }
-                    write += 1;
-                }
-            }
-            if write < packets.len() {
-                ts_packet::pool::recycle_batch(packets.drain(write..));
-            }
-            if packets.is_empty() {
-                ts_packet::pool::recycle_packet_vec(packets);
-                return FastInboundResult {
+            return (
+                FastInboundResult {
                     to_local: FastOverlayIn::Empty,
                     to_peers: FastUnderlayOut::Empty,
                     learned_disco_keys: Vec::new(),
                     rejected_flows: Vec::new(),
                     handshake_responded_peers: Vec::new(),
                     authenticated_udp_peers: InlineAuthUdpPeers::Empty,
-                };
-            }
-            let (res, next_ev) = self
-                .with_dp_mut(|dp| {
-                    let r = dp
-                        .wireguard
-                        .recv_from_origin_fast(wg_from, authenticated, packets);
-                    let ev = dp.sync_wg_next_event_and_get();
-                    (r, ev)
-                })
-                .await;
-            self.store_next_event(next_ev);
-            res
+                },
+                Arc::clone(initial_snap),
+            );
+        }
+
+        // Single-pass prefilter outside `fast_dp`: drop malformed / bad-mac1 frames in place
+        // while tracking whether surviving frames are homogeneous `TransportData(sid)` or mixed.
+        const INLINE_KINDS: usize = 128;
+        let orig_len = packets.len();
+        let mut stack_kinds = [ts_tunnel::InboundFrameKind::Drop; INLINE_KINDS];
+        let mut heap_kinds: Vec<ts_tunnel::InboundFrameKind> = if orig_len > INLINE_KINDS {
+            vec![ts_tunnel::InboundFrameKind::Drop; orig_len]
+        } else {
+            Vec::new()
+        };
+        let kinds: &mut [ts_tunnel::InboundFrameKind] = if orig_len <= INLINE_KINDS {
+            &mut stack_kinds[..orig_len]
+        } else {
+            &mut heap_kinds[..orig_len]
         };
 
+        let mut write = 0usize;
+        let mut homogeneous_sid: Option<u32> = None;
+        let mut is_homogeneous_data = true;
+        for read in 0..orig_len {
+            let kind = ts_tunnel::prefilter_inbound_packet(
+                &initial_snap.dp.mac_receiver,
+                packets[read].as_ref(),
+            );
+            if kind == ts_tunnel::InboundFrameKind::Drop {
+                continue;
+            }
+            match kind {
+                ts_tunnel::InboundFrameKind::TransportData(sid) => match homogeneous_sid {
+                    None => homogeneous_sid = Some(sid),
+                    Some(prev) if prev != sid => is_homogeneous_data = false,
+                    Some(_) => {}
+                },
+                ts_tunnel::InboundFrameKind::ControlAllowed => {
+                    is_homogeneous_data = false;
+                }
+                ts_tunnel::InboundFrameKind::Drop => unreachable!(),
+            }
+            if write != read {
+                packets.swap(write, read);
+            }
+            kinds[write] = kind;
+            write += 1;
+        }
+        if write < packets.len() {
+            ts_packet::pool::recycle_batch(packets.drain(write..));
+        }
+        if packets.is_empty() {
+            ts_packet::pool::recycle_packet_vec(packets);
+            return (
+                FastInboundResult {
+                    to_local: FastOverlayIn::Empty,
+                    to_peers: FastUnderlayOut::Empty,
+                    learned_disco_keys: Vec::new(),
+                    rejected_flows: Vec::new(),
+                    handshake_responded_peers: Vec::new(),
+                    authenticated_udp_peers: InlineAuthUdpPeers::Empty,
+                },
+                Arc::clone(initial_snap),
+            );
+        }
+
+        let wg_from = Some(ts_tunnel::PeerId(peer_id.0));
+        let recv_res = if is_homogeneous_data
+            && let Some(sid) = homogeneous_sid
+        {
+            self.recv_single_session_two_phase(wg_from, authenticated, sid, packets)
+                .await
+        } else {
+            // Mixed control + data or multi-session (`recv` + `recv_prev`) batch: separate
+            // control frames from transport-data session buckets outside `fast_dp` so NO
+            // transport-data packet ever runs ChaCha20-Poly1305 AEAD decryption under `fast_dp`!
+            let surviving = packets.len();
+            let mut control_pkts: Vec<PacketMut> = Vec::new();
+            let mut data_buckets: Vec<(u32, Vec<PacketMut>)> = Vec::with_capacity(2);
+            for (pkt, &kind) in packets.drain(..).zip(kinds[..surviving].iter()) {
+                match kind {
+                    ts_tunnel::InboundFrameKind::ControlAllowed => {
+                        if control_pkts.is_empty() {
+                            control_pkts = ts_packet::pool::acquire_packet_vec(4);
+                        }
+                        control_pkts.push(pkt);
+                    }
+                    ts_tunnel::InboundFrameKind::TransportData(sid) => {
+                        if let Some((_, vec)) =
+                            data_buckets.iter_mut().find(|(k, _)| *k == sid)
+                        {
+                            vec.push(pkt);
+                        } else {
+                            let mut v = ts_packet::pool::acquire_packet_vec(surviving.min(64));
+                            v.push(pkt);
+                            data_buckets.push((sid, v));
+                        }
+                    }
+                    ts_tunnel::InboundFrameKind::Drop => {
+                        ts_packet::pool::recycle_packet(pkt);
+                    }
+                }
+            }
+            ts_packet::pool::recycle_packet_vec(packets);
+
+            let mut merged = if !control_pkts.is_empty() {
+                let (res, wake_ev) = self
+                    .with_dp_mut(|dp| {
+                        let r = dp.wireguard.recv_from_origin_fast(
+                            wg_from,
+                            authenticated,
+                            control_pkts,
+                        );
+                        let wake = self.update_next_event_locked(dp);
+                        (r, wake)
+                    })
+                    .await;
+                if wake_ev {
+                    self.event_wake.notify_one();
+                }
+                res
+            } else {
+                ts_tunnel::FastRecvResult::default()
+            };
+
+            for (sid, bucket_pkts) in data_buckets {
+                let part = self
+                    .recv_single_session_two_phase(wg_from, authenticated, sid, bucket_pkts)
+                    .await;
+                merged.merge(part);
+            }
+            merged
+        };
+
+        // Reload `snap` if any control-plane update (`PacketFilterState`, `SourceFilterState`,
+        // `SelfRouteUpdate`, `PeerRouteUpdate`) published while Phase 1/2/3 was in flight!
+        let snap = self.latest_snap_if_changed(initial_snap);
+
         // Post-decrypt source filter, ACL packet filter, FlowCache, and inbound BART routing
-        // all execute outside `fast_dp`!
+        // all execute outside `fast_dp` against the up-to-date `snap`!
         let (mut inbound_res, mut raw_to_peers, deferred_tsmp) =
             snap.dp.filter_and_route_inbound(authenticated, recv_res);
         if let Some(deferred) = deferred_tsmp {
-            let next_ev = self
+            let wake_ev = self
                 .with_dp_mut(|dp| {
                     dp.seal_deferred_inbound_tsmp(deferred, &mut raw_to_peers);
-                    dp.sync_wg_next_event_and_get()
+                    self.update_next_event_locked(dp)
                 })
                 .await;
-            self.store_next_event(next_ev);
+            if wake_ev {
+                self.event_wake.notify_one();
+            }
         }
         inbound_res.to_peers = snap.dp.route_inbound_underlay_replies(raw_to_peers);
-        inbound_res
+        (inbound_res, snap)
     }
 
     /// Zero-channel-hop outbound fast path for direct `TUN -> DataPlane -> MagicSock` execution.
@@ -1128,18 +1344,21 @@ impl DataPlane {
             ts_packet::pool::recycle_packet_vec(packets);
             return Err(DataplaneHalted);
         }
-        let snap = self.load_snap(snap_cache).clone();
-        let FastOutboundResult {
-            to_peers,
-            loopback,
-            active_peers,
-        } = self
-            .execute_outbound_with_snap(&snap, scratch, packets)
+        let initial_snap = self.load_snap(snap_cache).clone();
+        let (
+            FastOutboundResult {
+                to_peers,
+                loopback,
+                active_peers,
+            },
+            snap,
+        ) = self
+            .execute_outbound_with_snap(&initial_snap, scratch, packets)
             .await;
 
         if self.is_halted() {
-            drop_fast_underlay(to_peers, scratch);
-            drop_fast_overlay(loopback, scratch);
+            drop_fast_underlay(to_peers, Some(scratch));
+            drop_fast_overlay(loopback, Some(scratch));
             return Err(DataplaneHalted);
         }
 
@@ -1228,22 +1447,24 @@ impl DataPlane {
             ts_packet::pool::recycle_packet_vec(packets);
             return Err(DataplaneHalted);
         }
-        let snap = self.load_snap(snap_cache).clone();
-        let FastInboundResult {
-            to_local,
-            to_peers,
-            learned_disco_keys,
-            rejected_flows: _,
-            handshake_responded_peers,
-            authenticated_udp_peers,
-        } = self
-            .execute_inbound_with_snap(&snap, peer_id, authenticated, packets)
+        let initial_snap = self.load_snap(snap_cache).clone();
+        let (
+            FastInboundResult {
+                to_local,
+                to_peers,
+                learned_disco_keys,
+                rejected_flows: _,
+                handshake_responded_peers,
+                authenticated_udp_peers,
+            },
+            snap,
+        ) = self
+            .execute_inbound_with_snap(&initial_snap, peer_id, authenticated, packets)
             .await;
 
         if self.is_halted() {
-            let mut tmp = TxInlineScratch::default();
-            drop_fast_underlay(to_peers, &mut tmp);
-            drop_fast_overlay(to_local, &mut tmp);
+            drop_fast_underlay(to_peers, None);
+            drop_fast_overlay(to_local, None);
             return Err(DataplaneHalted);
         }
 
@@ -1336,13 +1557,16 @@ impl DataPlane {
                 coalesce_overlay_batches(first, from_overlay, pending_overlay)
             };
 
-            let snap = self.load_snap(&mut tx.snap_cache).clone();
-            let FastOutboundResult {
-                to_peers,
-                loopback,
-                active_peers,
-            } = self
-                .execute_outbound_with_snap(&snap, &mut tx.scratch, overlay_pkts)
+            let initial_snap = self.load_snap(&mut tx.snap_cache).clone();
+            let (
+                FastOutboundResult {
+                    to_peers,
+                    loopback,
+                    active_peers,
+                },
+                snap,
+            ) = self
+                .execute_outbound_with_snap(&initial_snap, &mut tx.scratch, overlay_pkts)
                 .await;
             write_fast_to_underlay(&snap, Some(&mut tx.scratch), to_peers);
             write_fast_to_overlay(&snap, Some(&mut tx.scratch), loopback);
@@ -1419,14 +1643,17 @@ impl DataPlane {
                 }
             };
 
-            let FastInboundResult {
-                to_local,
-                to_peers,
-                learned_disco_keys,
-                rejected_flows: _,
-                handshake_responded_peers,
-                authenticated_udp_peers,
-            } = self
+            let (
+                FastInboundResult {
+                    to_local,
+                    to_peers,
+                    learned_disco_keys,
+                    rejected_flows: _,
+                    handshake_responded_peers,
+                    authenticated_udp_peers,
+                },
+                snap,
+            ) = self
                 .execute_inbound_with_snap(&snap, peer_id, authenticated, underlay_pkts)
                 .await;
 
@@ -1454,14 +1681,16 @@ impl DataPlane {
             }
             let next_after_wake = self.read_next_event().await;
             if next_after_wake.is_some_and(|t| t <= Instant::now()) {
-                let (EventResult { to_peers }, next_ev) = self
+                let (EventResult { to_peers }, wake_ev) = self
                     .with_dp_mut(|dp| {
                         let res = dp.process_events();
-                        let ev = dp.next_event();
-                        (res, ev)
+                        let wake = self.update_next_event_locked(dp);
+                        (res, wake)
                     })
                     .await;
-                self.store_next_event(next_ev);
+                if wake_ev {
+                    self.event_wake.notify_one();
+                }
                 if !to_peers.is_empty() {
                     let snap = self.load_snap(&mut snap_cache).clone();
                     write_fast_to_underlay(&snap, None, FastUnderlayOut::Many(to_peers));
@@ -1680,15 +1909,18 @@ impl DataPlane {
         drop(rx);
         drop(cursor);
 
-        let snap = self.load_snap(&mut tx.snap_cache).clone();
+        let initial_snap = self.load_snap(&mut tx.snap_cache).clone();
         match select_result {
             SelectResult::OverlayDown(overlay_down) => {
-                let FastOutboundResult {
-                    to_peers,
-                    loopback,
-                    active_peers,
-                } = self
-                    .execute_outbound_with_snap(&snap, &mut tx.scratch, overlay_down)
+                let (
+                    FastOutboundResult {
+                        to_peers,
+                        loopback,
+                        active_peers,
+                    },
+                    snap,
+                ) = self
+                    .execute_outbound_with_snap(&initial_snap, &mut tx.scratch, overlay_down)
                     .await;
                 write_fast_to_underlay(&snap, Some(&mut tx.scratch), to_peers);
                 write_fast_to_overlay(&snap, Some(&mut tx.scratch), loopback);
@@ -1707,15 +1939,18 @@ impl DataPlane {
                 packets,
             } => {
                 drop(tx);
-                let FastInboundResult {
-                    to_local,
-                    to_peers,
-                    learned_disco_keys,
-                    rejected_flows: _,
-                    handshake_responded_peers,
-                    authenticated_udp_peers,
-                } = self
-                    .execute_inbound_with_snap(&snap, peer_id, authenticated, packets)
+                let (
+                    FastInboundResult {
+                        to_local,
+                        to_peers,
+                        learned_disco_keys,
+                        rejected_flows: _,
+                        handshake_responded_peers,
+                        authenticated_udp_peers,
+                    },
+                    snap,
+                ) = self
+                    .execute_inbound_with_snap(&initial_snap, peer_id, authenticated, packets)
                     .await;
                 write_fast_to_underlay(&snap, None, to_peers);
                 write_fast_to_overlay(&snap, None, to_local);
@@ -1728,22 +1963,27 @@ impl DataPlane {
             }
             SelectResult::Event => {
                 drop(tx);
-                let (EventResult { to_peers }, next_ev) = self
+                let (EventResult { to_peers }, wake_ev) = self
                     .with_dp_mut(|dp| {
                         let res = dp.process_events();
-                        let ev = dp.next_event();
-                        (res, ev)
+                        let wake = self.update_next_event_locked(dp);
+                        (res, wake)
                     })
                     .await;
-                self.store_next_event(next_ev);
+                if wake_ev {
+                    self.event_wake.notify_one();
+                }
+                let snap = self.latest_snap_if_changed(&initial_snap);
                 write_fast_to_underlay(&snap, None, FastUnderlayOut::Many(to_peers));
             }
             SelectResult::TransportsChanged => {
                 drop(tx);
-                let next_ev = self
-                    .with_dp_mut(|dp| dp.sync_wg_next_event_and_get())
+                let wake_ev = self
+                    .with_dp_mut(|dp| self.update_next_event_locked(dp))
                     .await;
-                self.store_next_event(next_ev);
+                if wake_ev {
+                    self.event_wake.notify_one();
+                }
             }
         }
     }
@@ -1771,13 +2011,14 @@ impl DataPlane {
                 if let Some(mut dp) = self.dp.take() {
                     dp.sync_wireguard_timers();
                     let dp_snap = dp.build_snap();
-                    let async_snap = self.ctrl.build_async_snap(dp_snap);
+                    // Publish the new snapshot BEFORE restoring `fast_dp = Some(dp)` so any caller
+                    // acquiring `fast_dp` immediately observes the matching `snap_gen` / `outbound_policy_gen`.
+                    self.slf.publish_built_snap(&self.ctrl, dp_snap, true);
                     *self
                         .slf
                         .fast_dp
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dp);
-                    self.slf.publish_snap(async_snap);
                 }
                 self.slf.event_wake.notify_one();
                 self.slf.transports_changed.notify_waiters();
@@ -1889,7 +2130,7 @@ fn dispatch_inbound_hooks(
     }
 }
 
-fn drop_fast_overlay(out: FastOverlayIn, scratch: &mut TxInlineScratch) {
+fn drop_fast_overlay(out: FastOverlayIn, scratch: Option<&mut TxInlineScratch>) {
     match out {
         FastOverlayIn::Empty => {}
         FastOverlayIn::Single(_, packets) => ts_packet::pool::recycle_packet_vec(packets),
@@ -1897,7 +2138,9 @@ fn drop_fast_overlay(out: FastOverlayIn, scratch: &mut TxInlineScratch) {
             for (_, packets) in batches.drain(..) {
                 ts_packet::pool::recycle_packet_vec(packets);
             }
-            scratch.reclaim_loopback(batches);
+            if let Some(s) = scratch {
+                s.reclaim_loopback(batches);
+            }
         }
         FastOverlayIn::Many(map) => {
             for (_, packets) in map {
@@ -1907,7 +2150,7 @@ fn drop_fast_overlay(out: FastOverlayIn, scratch: &mut TxInlineScratch) {
     }
 }
 
-fn drop_fast_underlay(out: FastUnderlayOut, scratch: &mut TxInlineScratch) {
+fn drop_fast_underlay(out: FastUnderlayOut, scratch: Option<&mut TxInlineScratch>) {
     match out {
         FastUnderlayOut::Empty => {}
         FastUnderlayOut::Single(_, packets) => ts_packet::pool::recycle_packet_vec(packets),
@@ -1915,7 +2158,9 @@ fn drop_fast_underlay(out: FastUnderlayOut, scratch: &mut TxInlineScratch) {
             for (_, packets) in batches.drain(..) {
                 ts_packet::pool::recycle_packet_vec(packets);
             }
-            scratch.reclaim_ur_out(batches);
+            if let Some(s) = scratch {
+                s.reclaim_ur_out(batches);
+            }
         }
         FastUnderlayOut::Many(map) => {
             for (_, packets) in map {
@@ -2660,5 +2905,259 @@ mod tests {
         .await
         .expect("forged mac1 flood must drop without waiting on checked-out DataPlane");
         assert!(outcome.is_ok_and(|opt| opt.is_none()));
+    }
+
+    #[tokio::test]
+    async fn direct_inner_zst_filter_swap_advances_flow_generation_without_aba() {
+        struct ZstAllowAll;
+        impl ts_packetfilter::Filter for ZstAllowAll {
+            fn match_for(
+                &self,
+                _pkt: &ts_packetfilter::PacketInfo,
+                _src_caps: ts_packetfilter::filter::CapIter,
+            ) -> Option<&str> {
+                Some("allow-all")
+            }
+        }
+
+        let dp = DataPlane::new(NodeKeyPair::new());
+        let gen0 = dp.inner().await.flows.current_generation();
+        {
+            let mut inner = dp.inner().await;
+            // Direct field assignment (not `set_packet_filter`) between two ZST filters (`DropAllFilter`
+            // and `ZstAllowAll`) must still flush `FlowCache` when `InnerGuard::drop` builds the snapshot!
+            inner.packet_filter = Arc::new(ZstAllowAll);
+        }
+        let gen1 = dp.inner().await.flows.current_generation();
+        assert!(
+            gen1 > gen0,
+            "direct inner().packet_filter replacement with another ZST filter must flush FlowCache without pointer ABA"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mixed_cookie_bad_mac1_and_stale_snapshot_across_lockdown_enforce_latest_policy() {
+        use std::net::Ipv4Addr;
+        use ts_bart::RoutingTable as _;
+
+        struct AllowAll;
+        impl ts_packetfilter::Filter for AllowAll {
+            fn match_for(
+                &self,
+                _pkt: &ts_packetfilter::PacketInfo,
+                _src_caps: ts_packetfilter::filter::CapIter,
+            ) -> Option<&str> {
+                Some("allow-all")
+            }
+        }
+        struct LockdownFilter;
+        impl ts_packetfilter::Filter for LockdownFilter {
+            fn match_for(
+                &self,
+                _pkt: &ts_packetfilter::PacketInfo,
+                _src_caps: ts_packetfilter::filter::CapIter,
+            ) -> Option<&str> {
+                None
+            }
+            fn is_lockdown(&self) -> bool {
+                true
+            }
+        }
+
+        let make_udp = |src: Ipv4Addr, dst: Ipv4Addr, sport: u16, dport: u16, seq: u16| {
+            let mut pkt = vec![0u8; 64];
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&64u16.to_be_bytes());
+            pkt[8] = 64;
+            pkt[9] = 17;
+            pkt[12..16].copy_from_slice(&src.octets());
+            pkt[16..20].copy_from_slice(&dst.octets());
+            pkt[20..22].copy_from_slice(&sport.to_be_bytes());
+            pkt[22..24].copy_from_slice(&dport.to_be_bytes());
+            pkt[24..26].copy_from_slice(&44u16.to_be_bytes());
+            pkt[28..30].copy_from_slice(&seq.to_be_bytes());
+            PacketMut::from(pkt.as_slice())
+        };
+
+        let key_a = NodeKeyPair::new();
+        let key_b = NodeKeyPair::new();
+        let dp_a = Arc::new(DataPlane::new(key_a.clone()));
+        let dp_b = Arc::new(DataPlane::new(key_b.clone()));
+        let (ov_a_id, _ov_a_tx, _ov_a_rx) = dp_a.new_overlay_transport().await;
+        let (ov_b_id, _ov_b_tx, _ov_b_rx) = dp_b.new_overlay_transport().await;
+        let (ur_a_id, mut ur_a_rx, _ur_a_tx) = dp_a.new_underlay_transport().await;
+        let (ur_b_id, mut ur_b_rx, _ur_b_tx) = dp_b.new_underlay_transport().await;
+        let peer_a = PeerId(1);
+        let peer_b = PeerId(2);
+        let a_ip = Ipv4Addr::new(100, 64, 0, 1);
+        let b_ip = Ipv4Addr::new(100, 64, 0, 2);
+
+        {
+            let mut ia = dp_a.inner().await;
+            ia.wireguard.upsert_peer(
+                ts_tunnel::PeerId(peer_b.0),
+                ts_tunnel::PeerConfig {
+                    key: key_b.public,
+                    psk: [0u8; 32].into(),
+                    persistent_keepalive_interval: None,
+                },
+            );
+            let mut or_in = ts_bart::Table::default();
+            or_in.insert(
+                ipnet::IpNet::V4(ipnet::Ipv4Net::new(a_ip, 32).unwrap()),
+                crate::or::inbound::RouteAction::ToOverlay(ov_a_id),
+            );
+            ia.or_in.replace(or_in);
+            let mut src_in = ts_bart::Table::default();
+            src_in.insert(
+                ipnet::IpNet::V4(ipnet::Ipv4Net::new(b_ip, 32).unwrap()),
+                Some(peer_b),
+            );
+            ia.src_filter_in = Arc::new(src_in);
+            ia.set_packet_filter(Arc::new(AllowAll));
+        }
+        {
+            let mut or_out = ts_bart::Table::default();
+            or_out.insert(
+                ipnet::IpNet::V4(ipnet::Ipv4Net::new(b_ip, 32).unwrap()),
+                crate::or::outbound::RouteAction::Wireguard(peer_b),
+            );
+            dp_a.apply_peer_routes(or_out, HashMap::from([(peer_b, ur_a_id)]))
+                .await;
+        }
+        {
+            let mut ib = dp_b.inner().await;
+            ib.wireguard.upsert_peer(
+                ts_tunnel::PeerId(peer_a.0),
+                ts_tunnel::PeerConfig {
+                    key: key_a.public,
+                    psk: [0u8; 32].into(),
+                    persistent_keepalive_interval: None,
+                },
+            );
+            let mut or_in = ts_bart::Table::default();
+            or_in.insert(
+                ipnet::IpNet::V4(ipnet::Ipv4Net::new(b_ip, 32).unwrap()),
+                crate::or::inbound::RouteAction::ToOverlay(ov_b_id),
+            );
+            ib.or_in.replace(or_in);
+            let mut src_in = ts_bart::Table::default();
+            src_in.insert(
+                ipnet::IpNet::V4(ipnet::Ipv4Net::new(a_ip, 32).unwrap()),
+                Some(peer_a),
+            );
+            ib.src_filter_in = Arc::new(src_in);
+            ib.set_packet_filter(Arc::new(AllowAll));
+        }
+        {
+            let mut or_out = ts_bart::Table::default();
+            or_out.insert(
+                ipnet::IpNet::V4(ipnet::Ipv4Net::new(a_ip, 32).unwrap()),
+                crate::or::outbound::RouteAction::Wireguard(peer_a),
+            );
+            dp_b.apply_peer_routes(or_out, HashMap::from([(peer_a, ur_b_id)]))
+                .await;
+        }
+
+        // Complete WireGuard handshake inline.
+        let mut scratch_a = TxInlineScratch::default();
+        let mut snap_a = SnapCache::default();
+        let mut scratch_b = TxInlineScratch::default();
+        let mut snap_b = SnapCache::default();
+        drop(
+            dp_a.process_outbound_inline(
+                &mut scratch_a,
+                &mut snap_a,
+                vec![make_udp(a_ip, b_ip, 1000, 2000, 1)],
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let (_, init_wire) = ur_a_rx.recv().await.unwrap();
+        drop(
+            dp_b.process_inbound_inline(&mut snap_b, peer_a, false, init_wire, Some(ov_b_id))
+                .await
+                .unwrap(),
+        );
+        let (_, resp_wire) = ur_b_rx.recv().await.unwrap();
+        drop(
+            dp_a.process_inbound_inline(&mut snap_a, peer_b, false, resp_wire, Some(ov_a_id))
+                .await
+                .unwrap(),
+        );
+        let (_, confirm_wire) = ur_a_rx.recv().await.unwrap();
+        drop(
+            dp_b.process_inbound_inline(&mut snap_b, peer_a, false, confirm_wire, Some(ov_b_id))
+                .await
+                .unwrap(),
+        );
+
+        // 1. Mixed batch containing forged bad-mac1 initiation + dummy 64B CookieReply +
+        //    8 valid encrypted TransportData packets must deliver all 8 packets cleanly!
+        let valid_batch: Vec<PacketMut> = (0..8u16)
+            .map(|i| make_udp(b_ip, a_ip, 2000, 1000, 10 + i))
+            .collect();
+        let DirectPeerBatches::Single(_, mut mixed_wire) = dp_b
+            .process_outbound_inline(&mut scratch_b, &mut snap_b, valid_batch, Some(ur_b_id))
+            .await
+            .unwrap()
+        else {
+            panic!("expected Single direct batch");
+        };
+        let mut bad_init = [0u8; 148];
+        bad_init[0] = 1;
+        let mut dummy_cookie = [0u8; 64];
+        dummy_cookie[0] = 3;
+        mixed_wire.insert(0, PacketMut::from(&bad_init[..]));
+        mixed_wire.insert(2, PacketMut::from(&dummy_cookie[..]));
+
+        let delivered = dp_a
+            .process_inbound_inline(&mut snap_a, peer_b, false, mixed_wire, Some(ov_a_id))
+            .await
+            .unwrap()
+            .expect("mixed batch must deliver valid TransportData");
+        assert_eq!(delivered.len(), 8);
+
+        // 2. Stale `SnapCache` holding `AllowAll` while `dp_a.inner().await` installs
+        //    `LockdownFilter` must NOT admit inbound packets or outbound packets under stale snap!
+        let DirectPeerBatches::Single(_, late_wire) = dp_b
+            .process_outbound_inline(
+                &mut scratch_b,
+                &mut snap_b,
+                vec![make_udp(b_ip, a_ip, 2000, 1000, 99)],
+                Some(ur_b_id),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Single");
+        };
+        {
+            let mut ia = dp_a.inner().await;
+            ia.set_packet_filter(Arc::new(LockdownFilter));
+            ia.src_filter_out = Some(Arc::new(ts_bart::Table::default()));
+        }
+        let post_lockdown_rx = dp_a
+            .process_inbound_inline(&mut snap_a, peer_b, false, late_wire, Some(ov_a_id))
+            .await
+            .unwrap();
+        assert!(
+            post_lockdown_rx.is_none_or(|v| v.is_empty()),
+            "lockdown filter must drop inbound packets immediately without stale snapshot bypass"
+        );
+        let post_lockdown_tx = dp_a
+            .process_outbound_inline(
+                &mut scratch_a,
+                &mut snap_a,
+                vec![make_udp(a_ip, b_ip, 1000, 2000, 100)],
+                Some(ur_a_id),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(post_lockdown_tx, DirectPeerBatches::Empty),
+            "empty src_filter_out must drop outbound packets immediately without stale snapshot bypass"
+        );
     }
 }

@@ -109,6 +109,7 @@ fn get_recv_validates_the_returned_sessions_own_expiry() {
     // expired recv_prev must be rejected (the bug returned it because it checked recv's expiry).
     let state = SessionState::Active {
         send: Arc::new(TransmitSession::new(random_session_key(), recv_id, now)),
+        send_prev: None,
         recv: Arc::new(ReceiveSession::new(random_session_key(), recv_id, now)),
         recv_prev: Some(Arc::new(ReceiveSession::new(
             random_session_key(),
@@ -131,6 +132,7 @@ fn get_recv_validates_the_returned_sessions_own_expiry() {
     // wrongly rejected it because the *current* recv (which it checked) was expired.
     let state = SessionState::Active {
         send: Arc::new(TransmitSession::new(random_session_key(), recv_id, now)),
+        send_prev: None,
         recv: Arc::new(ReceiveSession::new(random_session_key(), recv_id, old)),
         recv_prev: Some(Arc::new(ReceiveSession::new(
             random_session_key(),
@@ -163,6 +165,7 @@ fn keep_key_fresh_receiving_is_initiator_only_aged_and_one_shot() {
 
     let make = |is_initiator: bool| SessionState::Active {
         send: Arc::new(TransmitSession::new(random_session_key(), id, now)),
+        send_prev: None,
         recv: Arc::new(ReceiveSession::new(random_session_key(), id, now)),
         recv_prev: None,
         is_initiator,
@@ -220,6 +223,7 @@ fn encrypt_or_queue_frees_recv_ids_when_send_expired() {
     // sessions under the allocated ids.
     let mut state = SessionState::Active {
         send: Arc::new(TransmitSession::new(random_session_key(), recv_id, old)),
+        send_prev: None,
         recv: Arc::new(ReceiveSession::new(random_session_key(), recv_id, old)),
         recv_prev: Some(Arc::new(ReceiveSession::new(
             random_session_key(),
@@ -4872,12 +4876,14 @@ fn concurrent_tx_seal_and_rx_decrypt_preserve_nonces_and_replay_window() {
                     crate::PreparedRecvSingle::Active {
                         target_peer_id,
                         session,
+                        tentative,
                         packets,
                     } => {
                         let decrypted = session.decrypt_shared(packets);
                         let res = a_rx.lock().unwrap().commit_recv_single_session(
                             target_peer_id,
                             &session,
+                            tentative,
                             decrypted,
                             now,
                         );
@@ -4929,6 +4935,7 @@ fn revoked_session_drops_inflight_tx_and_rx_fail_closed_even_on_peer_id_reuse() 
     let crate::PreparedRecvSingle::Active {
         target_peer_id,
         session: rx_sess,
+        tentative,
         packets: rx_pkts,
     } = a.prepare_recv_single_session(Some(pid), false, sid, inbound_wire, now)
     else {
@@ -4961,8 +4968,13 @@ fn revoked_session_drops_inflight_tx_and_rx_fail_closed_even_on_peer_id_reuse() 
         "revoked TX session must drop in-flight packets fail-closed even when PeerId is reused"
     );
 
-    let rx_committed =
-        a.commit_recv_single_session(target_peer_id, &rx_sess, decrypted_before_revoke, now);
+    let rx_committed = a.commit_recv_single_session(
+        target_peer_id,
+        &rx_sess,
+        tentative,
+        decrypted_before_revoke,
+        now,
+    );
     assert!(
         rx_committed.single_local.is_none() && rx_committed.rest.to_local.is_empty(),
         "revoked RX session must drop in-flight plaintext fail-closed even when PeerId is reused"
@@ -5015,4 +5027,247 @@ fn active_rekey_preserves_inflight_previous_send_without_spurious_rehandshake() 
         &plain[0].as_ref()[..b"inflight-across-rekey".len()],
         b"inflight-across-rekey"
     );
+}
+
+#[test]
+fn rekey_then_remove_or_double_rekey_revokes_inflight_send_prev_even_on_peer_id_reuse() {
+    // Subcase 1: Phase 1 on `send_1` -> normal rekey (`send_1` displaced to `send_prev`) ->
+    // `remove_peer` + immediate `PeerId` reuse -> Phase 2 & Phase 3 must drop fail-closed!
+    {
+        let (mut a, mut b, pid, _) = establish_session(None, b"seed");
+        let now = Instant::now();
+
+        let crate::PreparedSendSingle::Ready {
+            session: send_1,
+            start_nonce,
+            count,
+            mut packets,
+        } = a.prepare_send_single(pid, vec![PacketMut::from(&b"must-not-leak"[..])], now)
+        else {
+            panic!("expected Ready");
+        };
+
+        // Rekey #1: B initiates -> A responds -> B confirms -> A activates `send_2`
+        let mut b_init = SendResult::default();
+        b.peers
+            .get_mut(&pid)
+            .unwrap()
+            .start_handshake(&mut b.state, &mut b_init, false);
+        let a_resp = a.recv_from(Some(pid), b_init.to_peers.remove(&pid).unwrap());
+        let b_confirm = b.recv_from(Some(pid), a_resp.to_peers.get(&pid).unwrap().clone());
+        drop(a.recv_from(Some(pid), b_confirm.to_peers.get(&pid).unwrap().clone()));
+        assert!(!send_1.is_revoked());
+
+        // Revoke `pid` and immediately reuse `pid` for a brand-new peer key.
+        assert!(a.remove_peer(pid));
+        let new_peer = NodeKeyPair::new();
+        a.upsert_peer(
+            pid,
+            PeerConfig {
+                key: new_peer.public,
+                psk: [0u8; 32].into(),
+                persistent_keepalive_interval: None,
+            },
+        );
+        assert!(
+            send_1.is_revoked(),
+            "displaced send_prev MUST be revoked when peer is deactivated/removed"
+        );
+        send_1.seal_prepared_slice(start_nonce, count, &mut packets);
+        a.commit_send_single(pid, &send_1, &mut packets, now);
+        assert!(packets.is_empty());
+        assert_eq!(
+            a.next_event(),
+            None,
+            "stale commit must never arm timers on reused PeerId"
+        );
+    }
+
+    // Subcase 2: Phase 1 on `send_1` -> Rekey #1 -> Rekey #2 evicts `send_1` from `send_prev` ->
+    // `send_1` must be revoked and dropped fail-closed!
+    {
+        let (mut a, mut b, pid, _) = establish_session(None, b"seed");
+        let now = Instant::now();
+
+        let crate::PreparedSendSingle::Ready {
+            session: send_1,
+            start_nonce,
+            count,
+            mut packets,
+        } = a.prepare_send_single(pid, vec![PacketMut::from(&b"double-rekey"[..])], now)
+        else {
+            panic!("expected Ready");
+        };
+
+        for _ in 0..2 {
+            let mut b_init = SendResult::default();
+            b.peers
+                .get_mut(&pid)
+                .unwrap()
+                .start_handshake(&mut b.state, &mut b_init, false);
+            let a_resp = a.recv_from(Some(pid), b_init.to_peers.remove(&pid).unwrap());
+            let b_confirm = b.recv_from(Some(pid), a_resp.to_peers.get(&pid).unwrap().clone());
+            drop(a.recv_from(Some(pid), b_confirm.to_peers.get(&pid).unwrap().clone()));
+        }
+
+        assert!(
+            send_1.is_revoked(),
+            "second rekey evicting send_prev MUST revoke send_1"
+        );
+        send_1.seal_prepared_slice(start_nonce, count, &mut packets);
+        a.commit_send_single(pid, &send_1, &mut packets, now);
+        assert!(packets.is_empty());
+    }
+}
+
+#[test]
+fn concurrent_multi_thread_decrypt_shared_on_same_session_preserves_replay_window() {
+    let (mut a, mut b, pid, _) = establish_session(None, b"seed");
+    let now = Instant::now();
+
+    let mut wire_even = Vec::new();
+    let mut wire_odd = Vec::new();
+    for i in 0..256u16 {
+        let mut msg = [0u8; 64];
+        msg[..2].copy_from_slice(&i.to_be_bytes());
+        let mut enc = b.send_single(pid, vec![PacketMut::from(&msg[..])]);
+        let pkt = enc.pop().unwrap();
+        if i % 2 == 0 {
+            wire_even.push(pkt);
+        } else {
+            wire_odd.push(pkt);
+        }
+    }
+    let crate::InboundFrameKind::TransportData(sid) =
+        crate::prefilter_inbound_packet(&a.mac_receiver(), wire_even[0].as_ref())
+    else {
+        panic!("expected TransportData");
+    };
+    let crate::PreparedRecvSingle::Active {
+        session: rx_sess,
+        packets: first_batch,
+        ..
+    } = a.prepare_recv_single_session(Some(pid), false, sid, wire_even, now)
+    else {
+        panic!("expected Active");
+    };
+
+    // Clone ciphertexts to also inject cross-thread replay duplicates concurrently.
+    let replay_dups: Vec<PacketMut> = first_batch
+        .iter()
+        .take(32)
+        .map(|p| PacketMut::from(p.as_ref()))
+        .collect();
+
+    let (n1, n2, n_dup) = std::thread::scope(|s| {
+        let s1 = Arc::clone(&rx_sess);
+        let s2 = Arc::clone(&rx_sess);
+        let s3 = Arc::clone(&rx_sess);
+        let h1 = s.spawn(move || {
+            let mut count = 0usize;
+            for chunk in first_batch.chunks(16) {
+                let v: Vec<PacketMut> = chunk.iter().map(|p| PacketMut::from(p.as_ref())).collect();
+                count += s1.decrypt_shared(v).len();
+            }
+            count
+        });
+        let h2 = s.spawn(move || {
+            let mut count = 0usize;
+            for chunk in wire_odd.chunks(16) {
+                let v: Vec<PacketMut> = chunk.iter().map(|p| PacketMut::from(p.as_ref())).collect();
+                count += s2.decrypt_shared(v).len();
+            }
+            count
+        });
+        let h3 = s.spawn(move || s3.decrypt_shared(replay_dups).len());
+        (h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap())
+    });
+
+    // Across `h1` and `h3` (which race on the first 32 even nonces), every unique nonce 0..256
+    // must be accepted AT MOST ONCE and AT LEAST ONCE (`n1 + n2 + n_dup == 256`)!
+    assert_eq!(n2, 128, "all 128 odd nonces must decrypt");
+    assert_eq!(
+        n1 + n_dup,
+        128,
+        "concurrent threads racing duplicate nonces on decrypt_shared must accept each nonce strictly once"
+    );
+}
+
+#[test]
+fn tentative_responder_confirm_runs_two_phase_outside_endpoint_lock() {
+    let key_a = NodeKeyPair::new();
+    let key_b = NodeKeyPair::new();
+    let mut a = Endpoint::new(key_a.clone());
+    let mut b = Endpoint::new(key_b.clone());
+    let pid = PeerId(1);
+    a.upsert_peer(
+        pid,
+        PeerConfig {
+            key: key_b.public,
+            psk: [0u8; 32].into(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    b.upsert_peer(
+        pid,
+        PeerConfig {
+            key: key_a.public,
+            psk: [0u8; 32].into(),
+            persistent_keepalive_interval: None,
+        },
+    );
+
+    // A initiates handshake -> B responds (B now holds a tentative responder session).
+    let a_init = a.send_single(pid, vec![PacketMut::from(&b"confirm-data"[..])]);
+    let b_resp = b.recv_from(Some(pid), a_init);
+    let a_confirm = a.recv_from(Some(pid), b_resp.to_peers.get(&pid).unwrap().clone());
+    let confirm_wire = a_confirm.to_peers.get(&pid).unwrap().clone();
+    let crate::InboundFrameKind::TransportData(sid) =
+        crate::prefilter_inbound_packet(&b.mac_receiver(), confirm_wire[0].as_ref())
+    else {
+        panic!("expected TransportData");
+    };
+
+    // 128 garbage packets carrying B's tentative `sid` MUST return `PreparedRecvSingle::Active`
+    // with `tentative: true` so their 128 failing AEAD opens execute outside `Endpoint`!
+    let garbage: Vec<PacketMut> = (0..128u8)
+        .map(|i| {
+            let mut buf = [0u8; 64];
+            buf[0] = 4;
+            buf[4..8].copy_from_slice(&sid.to_le_bytes());
+            buf[8] = i;
+            PacketMut::from(&buf[..])
+        })
+        .collect();
+    let now = Instant::now();
+    let crate::PreparedRecvSingle::Active {
+        session: tent_sess,
+        tentative,
+        packets: garbage_pkts,
+        ..
+    } = b.prepare_recv_single_session(Some(pid), false, sid, garbage, now)
+    else {
+        panic!("tentative responder must return Active(tentative=true) for unlocked AEAD");
+    };
+    assert!(tentative);
+    assert!(tent_sess.decrypt_shared(garbage_pkts).is_empty());
+
+    // Now confirm with the genuine encrypted packet via the two-phase unlocked path!
+    let crate::PreparedRecvSingle::Active {
+        target_peer_id,
+        session: tent_sess2,
+        tentative: tentative2,
+        packets: valid_pkts,
+    } = b.prepare_recv_single_session(Some(pid), false, sid, confirm_wire, now)
+    else {
+        panic!("tentative responder must still be Active(tentative=true)");
+    };
+    assert!(tentative2);
+    let decrypted = tent_sess2.decrypt_shared(valid_pkts);
+    assert_eq!(decrypted.len(), 1);
+    let committed =
+        b.commit_recv_single_session(target_peer_id, &tent_sess2, tentative2, decrypted, now);
+    let delivered = committed.single_local.expect("confirmed single_local").1;
+    assert_eq!(&delivered[0].as_ref()[..b"confirm-data".len()], b"confirm-data");
+    assert_eq!(committed.rest.sessions_established, vec![pid]);
 }

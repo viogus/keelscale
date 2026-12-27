@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use crate::scheduler::Handle;
 use aead::AeadInPlace;
@@ -442,6 +442,11 @@ pub struct SessionPair {
     pub recv: ReceiveSession,
 }
 
+pub(crate) struct ArcSessionPair {
+    pub(crate) send: Arc<TransmitSession>,
+    pub(crate) recv: Arc<ReceiveSession>,
+}
+
 /// A handshake with a peer.
 ///
 /// Both roles are tracked simultaneously. WireGuard handshakes are symmetric: either peer may
@@ -464,7 +469,7 @@ pub(crate) struct Handshake {
     /// Responder role: we responded to the peer's [`HandshakeInitiation`] and are awaiting an
     /// initial transport message to confirm the new session, alongside the `mac1` written onto our
     /// [`HandshakeResponse`] so an under-load [`CookieReply`] targeting `recv.id()` can be opened.
-    responded: Option<(Box<SessionPair>, Mac)>,
+    responded: Option<(ArcSessionPair, Mac)>,
 }
 
 impl Handshake {
@@ -476,10 +481,15 @@ impl Handshake {
         }
     }
 
-    /// Discard pending roles and cancel the initiation timer. The caller must free their IDs.
+    /// Discard pending roles, revoke any tentative responder sessions, and cancel the initiation
+    /// timer. The caller must free their IDs.
     pub(crate) fn cancel(self) {
         if let Some((_, timeout, _)) = self.initiated {
             timeout.cancel();
+        }
+        if let Some((tentative, _)) = self.responded {
+            tentative.send.revoke();
+            tentative.recv.revoke();
         }
     }
 
@@ -582,10 +592,15 @@ impl Handshake {
     ) -> (PacketMut, Option<SessionId>) {
         let (session, packet, mac1) =
             handshake.respond_with_mac(session_id, psk, cookie_sender, now);
-        let displaced = self
-            .responded
-            .replace((Box::new(session), mac1))
-            .map(|(old, _)| old.recv.id());
+        let arc_pair = ArcSessionPair {
+            send: Arc::new(session.send),
+            recv: Arc::new(session.recv),
+        };
+        let displaced = self.responded.replace((arc_pair, mac1)).map(|(old, _)| {
+            old.send.revoke();
+            old.recv.revoke();
+            old.recv.id()
+        });
         (packet, displaced)
     }
 
@@ -661,32 +676,69 @@ impl Handshake {
     ///
     /// Upon successful confirmation, returns the newly established sessions as well as the one
     /// or more packets that decrypted successfully
+    /// Clone the tentative responder [`ReceiveSession`] handle for unlocked two-phase confirmation
+    /// iff `session_id` matches and the tentative session has neither expired nor been revoked.
+    #[inline]
+    pub(crate) fn tentative_recv_arc_at(
+        &self,
+        session_id: SessionId,
+        now: Instant,
+    ) -> Option<Arc<ReceiveSession>> {
+        let (tentative, _) = self.responded.as_ref()?;
+        if tentative.recv.id() != session_id
+            || tentative.recv.expired(now)
+            || tentative.recv.is_revoked()
+        {
+            return None;
+        }
+        Some(Arc::clone(&tentative.recv))
+    }
+
+    /// Consume and return the tentative responder [`ArcSessionPair`] after unlocked decryption
+    /// succeeded on `expected_recv`, verifying it was not displaced, revoked, or expired.
+    #[inline]
+    pub(crate) fn take_confirmed_tentative(
+        &mut self,
+        expected_recv: &Arc<ReceiveSession>,
+        now: Instant,
+    ) -> Option<ArcSessionPair> {
+        let matches = self.responded.as_ref().is_some_and(|(tentative, _)| {
+            Arc::ptr_eq(&tentative.recv, expected_recv)
+                && !tentative.recv.expired(now)
+                && !tentative.recv.is_revoked()
+        });
+        if !matches {
+            return None;
+        }
+        self.responded.take().map(|(tentative, _)| tentative)
+    }
+
     pub(crate) fn confirm(
         &mut self,
         session_id: SessionId,
         mut packets: Vec<PacketMut>,
         now: Instant,
-    ) -> Option<(SessionPair, Vec<PacketMut>)> {
-        let (tentative, _) = self.responded.as_mut()?;
+    ) -> Option<(ArcSessionPair, Vec<PacketMut>)> {
+        let (tentative, _) = self.responded.as_ref()?;
 
         if tentative.recv.id() != session_id {
             return None;
         };
 
-        if tentative.recv.expired(now) {
+        if tentative.recv.expired(now) || tentative.recv.is_revoked() {
             // Stale tentative responder session: do not promote. Leave the slot intact so the id
             // is reclaimed on teardown/displacement/timeout rather than leaked.
             return None;
         }
 
-        packets = tentative.recv.decrypt(packets);
+        packets = tentative.recv.decrypt_shared(packets);
         if packets.is_empty() {
             return None;
         }
 
         let (tentative, _) = self.responded.take()?;
 
-        Some((*tentative, packets))
+        Some((tentative, packets))
     }
 }
 

@@ -1423,6 +1423,8 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             self_v4_rx,
             up_outbound_track,
             self.env.shutdown.clone(),
+            idle_trim_armed.clone(),
+            idle_trim_notify.clone(),
         ));
 
         // DOWN: dataplane -> device (diverting PeerAPI TCP into an in-datapath netstack on

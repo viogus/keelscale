@@ -181,21 +181,20 @@ async fn handoff_received_inline(
         // CRITICAL: inspect encrypted WireGuard frame header BEFORE in-place AEAD decryption!
         to_dataplane.note_activity(peer_id, &chunk);
 
+        // Check liveness without holding a strong `Arc<AsyncTunTransport>` across `process_inbound_inline`.
         #[cfg(feature = "tun")]
-        let upgraded_ov = {
+        let direct_ov_id = {
             let cur_ov_gen = bridge.overlay_gen();
             if inline_rx.overlay_gen != cur_ov_gen {
                 inline_rx.overlay_gen = cur_ov_gen;
                 inline_rx.overlay = bridge.weak_overlay();
             }
-            inline_rx.overlay.as_ref().and_then(|ov| {
-                ov.tun
-                    .upgrade()
-                    .map(|tun| (ov.id, tun, &ov.idle_trim_armed, &ov.idle_trim_notify))
-            })
+            inline_rx
+                .overlay
+                .as_ref()
+                .filter(|ov| ov.tun.strong_count() > 0)
+                .map(|ov| ov.id)
         };
-        #[cfg(feature = "tun")]
-        let direct_ov_id = upgraded_ov.as_ref().map(|(id, _, _, _)| *id);
         #[cfg(not(feature = "tun"))]
         let direct_ov_id: Option<ts_transport::OverlayTransportId> = None;
 
@@ -211,8 +210,16 @@ async fn handoff_received_inline(
 
         #[cfg(feature = "tun")]
         if let Some(mut tun_pkts) = direct_tun_pkts {
+            if dp.is_halted() {
+                ts_packet::pool::recycle_packet_vec(tun_pkts);
+                if let Some(tail) = more {
+                    ts_packet::pool::recycle_packet_vec(tail);
+                }
+                return false;
+            }
             if !tun_pkts.is_empty()
-                && let Some((_, tun_dev, weak_armed, weak_notify)) = upgraded_ov.as_ref()
+                && let Some(ov) = inline_rx.overlay.as_ref()
+                && let Some(tun_dev) = ov.tun.upgrade()
             {
                 if *shutdown.borrow() {
                     ts_packet::pool::recycle_packet_vec(tun_pkts);
@@ -240,10 +247,10 @@ async fn handoff_received_inline(
                         return false;
                     }
                 }
-                if let Some(armed) = weak_armed.upgrade()
+                if let Some(armed) = ov.idle_trim_armed.upgrade()
                     && !armed.load(Ordering::Relaxed)
                     && !armed.swap(true, Ordering::AcqRel)
-                    && let Some(notify) = weak_notify.upgrade()
+                    && let Some(notify) = ov.idle_trim_notify.upgrade()
                 {
                     notify.notify_one();
                 }
@@ -371,8 +378,9 @@ pub(super) async fn run_direct_rx(
                                     return;
                                 }
                             }
-                            PeerBuckets::Many(groups) => {
-                                for (peer_id, pkts) in groups {
+                            PeerBuckets::Many(mut groups) => {
+                                let mut iter = groups.drain();
+                                for (peer_id, pkts) in iter.by_ref() {
                                     if !handoff_received_inline(
                                         &to_dataplane,
                                         &mut inline_rx,
@@ -383,6 +391,9 @@ pub(super) async fn run_direct_rx(
                                     )
                                     .await
                                     {
+                                        for (_, rest_pkts) in iter {
+                                            ts_packet::pool::recycle_packet_vec(rest_pkts);
+                                        }
                                         tracing::error!("underlay receive channel closed");
                                         return;
                                     }

@@ -291,7 +291,7 @@ impl TransmitSession {
     }
 
     /// Seal `packets` in place using an already-reserved `[start_nonce, start_nonce + count)`
-    /// range outside the endpoint lock, recycling the batch fail-closed if revoked.
+    /// range outside the endpoint lock, zeroizing and recycling the batch fail-closed if revoked.
     pub fn seal_prepared_slice(
         &self,
         start_nonce: u64,
@@ -299,6 +299,10 @@ impl TransmitSession {
         packets: &mut Vec<PacketMut>,
     ) {
         if self.is_revoked() {
+            for p in packets.iter_mut() {
+                p.as_mut().zeroize();
+                p.truncate(0);
+            }
             ts_packet::pool::recycle_batch(packets.drain(..));
             return;
         }
@@ -313,6 +317,10 @@ impl TransmitSession {
         let sealed = self.seal_reserved_slice(start_nonce, &mut packets[..clamped]);
         packets.truncate(sealed);
         if self.is_revoked() {
+            for p in packets.iter_mut() {
+                p.as_mut().zeroize();
+                p.truncate(0);
+            }
             ts_packet::pool::recycle_batch(packets.drain(..));
         }
     }
@@ -547,23 +555,144 @@ impl ReceiveSession {
         Self::decrypt_with_state(&self.cipher, self.id, state, packets)
     }
 
-    /// Concurrent variant of [`Self::decrypt`] operating through `&self` outside the endpoint lock.
-    pub fn decrypt_shared(&self, packets: Vec<PacketMut>) -> Vec<PacketMut> {
-        if self.is_revoked() {
+    /// Three-phase concurrent variant of [`Self::decrypt`] operating through `&self` outside the
+    /// endpoint lock: `self.inner` is locked ONLY for Phase A (`ReplayWindow::check`, ~40 ns) and
+    /// Phase C (`ReplayWindow::try_accept`, ~40 ns), NEVER across Phase B ChaCha20-Poly1305 AEAD open.
+    pub fn decrypt_shared(&self, mut packets: Vec<PacketMut>) -> Vec<PacketMut> {
+        const INLINE_STATES: usize = 128;
+        let len = packets.len();
+        if len == 0 || self.is_revoked() {
             ts_packet::pool::recycle_packet_vec(packets);
             return Vec::new();
         }
-        let mut state = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let out = Self::decrypt_with_state(&self.cipher, self.id, &mut state, packets);
-        drop(state);
-        if self.is_revoked() {
-            ts_packet::pool::recycle_packet_vec(out);
+
+        let mut stack_states = [PackedSlotState::REJECT; INLINE_STATES];
+        let mut scratch: Vec<PackedSlotState>;
+        let mut candidates = 0usize;
+        let mut candidate_work = 0usize;
+
+        // Phase A (brief `self.inner` lock): header parse, receiver ID check, ReplayWindow precheck.
+        {
+            let mut win_state = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.is_revoked() {
+                drop(win_state);
+                ts_packet::pool::recycle_packet_vec(packets);
+                return Vec::new();
+            }
+            scratch = if len > INLINE_STATES {
+                let mut s = core::mem::take(&mut win_state.scratch_states);
+                s.clear();
+                s.resize(len, PackedSlotState::REJECT);
+                s
+            } else {
+                Vec::new()
+            };
+            let states: &mut [PackedSlotState] = if len <= INLINE_STATES {
+                &mut stack_states[..len]
+            } else {
+                &mut scratch[..len]
+            };
+            for (pkt, slot) in packets.iter_mut().zip(states.iter_mut()) {
+                let st = Self::precheck_slot_with_window(self.id, &win_state.window, pkt);
+                if st.is_candidate() {
+                    candidates += 1;
+                    candidate_work = candidate_work
+                        .saturating_add(AEAD_FIXED_OVERHEAD_BYTES.saturating_add(pkt.len()));
+                }
+                *slot = st;
+            }
+        }
+
+        if candidates == 0 || self.is_revoked() {
+            if !scratch.is_empty() && scratch.capacity() <= MAX_RETAINED_SCRATCH_STATES {
+                scratch.clear();
+                let mut win_state = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if win_state.scratch_states.is_empty() {
+                    win_state.scratch_states = scratch;
+                }
+            }
+            ts_packet::pool::recycle_packet_vec(packets);
             return Vec::new();
         }
-        out
+
+        // Phase B (completely unlocked): stateless ChaCha20-Poly1305 AEAD open in place.
+        {
+            let states: &mut [PackedSlotState] = if len <= INLINE_STATES {
+                &mut stack_states[..len]
+            } else {
+                &mut scratch[..len]
+            };
+            if candidates >= PARALLEL_AEAD_THRESHOLD
+                && let Some(pool) = CryptoPool::get()
+                && pool.should_parallelize(candidates, candidate_work)
+            {
+                pool.for_each_zip_mut_bytes(
+                    &mut packets,
+                    states,
+                    candidate_work,
+                    |_, pkt, state| {
+                        Self::open_slot_with_cipher(&self.cipher, state, pkt);
+                    },
+                );
+            } else {
+                for (pkt, state) in packets.iter_mut().zip(states.iter_mut()) {
+                    Self::open_slot_with_cipher(&self.cipher, state, pkt);
+                }
+            }
+        }
+
+        // Phase C (brief `self.inner` lock): atomic check-and-commit ReplayWindow in batch order.
+        let mut write = 0usize;
+        {
+            let states: &[PackedSlotState] = if len <= INLINE_STATES {
+                &stack_states[..len]
+            } else {
+                &scratch[..len]
+            };
+            let mut win_state = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !self.is_revoked() {
+                for (read, &st) in states.iter().enumerate() {
+                    if Self::accept_opened_with_window(&mut win_state.window, st) {
+                        if write != read {
+                            packets.swap(write, read);
+                        }
+                        write += 1;
+                    }
+                }
+            }
+            if !scratch.is_empty() && scratch.capacity() <= MAX_RETAINED_SCRATCH_STATES {
+                scratch.clear();
+                if win_state.scratch_states.is_empty() {
+                    win_state.scratch_states = scratch;
+                }
+            }
+        }
+
+        if write < packets.len() {
+            for pkt in &mut packets[write..] {
+                pkt.as_mut().zeroize();
+                pkt.truncate(0);
+            }
+            ts_packet::pool::recycle_batch(packets.drain(write..));
+        }
+        if self.is_revoked() {
+            for pkt in &mut packets {
+                pkt.as_mut().zeroize();
+                pkt.truncate(0);
+            }
+            ts_packet::pool::recycle_packet_vec(packets);
+            return Vec::new();
+        }
+        packets
     }
 
     fn decrypt_with_state(

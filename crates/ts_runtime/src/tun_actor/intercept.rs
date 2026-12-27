@@ -552,7 +552,6 @@ struct CachedDirectUnderlay {
     id: ts_transport::UnderlayTransportId,
     sock: std::sync::Weak<ts_magicsock::MagicSock>,
     lookup: crate::direct::CachedPeerToDisco,
-    peer_activity: crate::dataplane::PeerActivity,
 }
 
 #[derive(Default)]
@@ -571,7 +570,6 @@ async fn send_one_direct_peer(
     peer_id: ts_transport::PeerId,
     pkts: Vec<ts_packet::PacketMut>,
 ) {
-    underlay.peer_activity.note(peer_id, &pkts);
     if !*shutdown.borrow() {
         if let Some(disco_key) = underlay.lookup.resolve(peer_id) {
             tokio::select! {
@@ -590,12 +588,26 @@ async fn send_one_direct_peer(
     ts_packet::pool::recycle_packet_vec(pkts);
 }
 
+#[inline]
+fn arm_idle_trim(
+    idle_trim_armed: &std::sync::atomic::AtomicBool,
+    idle_trim_notify: &tokio::sync::Notify,
+) {
+    use std::sync::atomic::Ordering;
+    if !idle_trim_armed.load(Ordering::Relaxed) && !idle_trim_armed.swap(true, Ordering::AcqRel) {
+        idle_trim_notify.notify_one();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn flush_outbound_batch(
     outbound: &mut Vec<ts_packet::PacketMut>,
     up: &OverlayToDataplane,
     outbound_track: &Option<std::sync::Arc<std::sync::Mutex<PeerApiOutboundTable>>>,
     inline_tx: &mut InlineTxState,
     shutdown: &mut watch::Receiver<bool>,
+    idle_trim_armed: &std::sync::atomic::AtomicBool,
+    idle_trim_notify: &tokio::sync::Notify,
 ) -> bool {
     if outbound.is_empty() {
         return true;
@@ -639,15 +651,15 @@ async fn flush_outbound_batch(
             id: entry.id,
             sock: entry.sock,
             lookup: crate::direct::CachedPeerToDisco::new(entry.peer_db, entry.peer_db_gen),
-            peer_activity: entry.peer_activity,
         });
     }
 
-    let upgraded_sock = inline_tx
+    // Check liveness without holding a strong `Arc<MagicSock>` across `process_outbound_inline`.
+    let direct_tid = inline_tx
         .underlay
         .as_ref()
-        .and_then(|u| u.sock.upgrade().map(|sock| (u.id, sock)));
-    let direct_tid = upgraded_sock.as_ref().map(|(id, _)| *id);
+        .filter(|u| u.sock.strong_count() > 0)
+        .map(|u| u.id);
 
     up.note_activity();
     let Ok(direct_out) = dp
@@ -665,20 +677,31 @@ async fn flush_outbound_batch(
     match direct_out {
         ts_dataplane::async_tokio::DirectPeerBatches::Empty => {}
         ts_dataplane::async_tokio::DirectPeerBatches::Single(peer_id, pkts) => {
-            if let (Some((_, sock)), Some(u)) =
-                (upgraded_sock.as_ref(), inline_tx.underlay.as_mut())
+            if dp.is_halted() {
+                ts_packet::pool::recycle_packet_vec(pkts);
+                return false;
+            }
+            if let Some(u) = inline_tx.underlay.as_mut()
+                && let Some(sock) = u.sock.upgrade()
             {
-                send_one_direct_peer(sock, u, shutdown, peer_id, pkts).await;
+                send_one_direct_peer(&sock, u, shutdown, peer_id, pkts).await;
             } else {
                 ts_packet::pool::recycle_packet_vec(pkts);
             }
         }
         ts_dataplane::async_tokio::DirectPeerBatches::Many(mut peer_batches) => {
-            if let (Some((_, sock)), Some(u)) =
-                (upgraded_sock.as_ref(), inline_tx.underlay.as_mut())
+            if dp.is_halted() {
+                for (_, pkts) in peer_batches.drain(..) {
+                    ts_packet::pool::recycle_packet_vec(pkts);
+                }
+                inline_tx.scratch.reclaim_direct_peers(peer_batches);
+                return false;
+            }
+            if let Some(u) = inline_tx.underlay.as_mut()
+                && let Some(sock) = u.sock.upgrade()
             {
                 for (peer_id, pkts) in peer_batches.drain(..) {
-                    send_one_direct_peer(sock, u, shutdown, peer_id, pkts).await;
+                    send_one_direct_peer(&sock, u, shutdown, peer_id, pkts).await;
                 }
             } else {
                 for (_, pkts) in peer_batches.drain(..) {
@@ -688,6 +711,7 @@ async fn flush_outbound_batch(
             inline_tx.scratch.reclaim_direct_peers(peer_batches);
         }
     }
+    arm_idle_trim(idle_trim_armed, idle_trim_notify);
     true
 }
 
@@ -701,6 +725,8 @@ pub(super) async fn up_pump(
     self_v4_rx: watch::Receiver<Vec<Ipv4Addr>>,
     outbound_track: Option<std::sync::Arc<std::sync::Mutex<PeerApiOutboundTable>>>,
     mut shutdown: watch::Receiver<bool>,
+    idle_trim_armed: Arc<std::sync::atomic::AtomicBool>,
+    idle_trim_notify: Arc<tokio::sync::Notify>,
 ) {
     // In-flight MagicDNS forward tasks. The slow `Decision::Forward` overlay round-trip
     // (bounded only by a ~5s timeout) is SPAWNED here rather than awaited inline, so one
@@ -741,6 +767,8 @@ pub(super) async fn up_pump(
                 &outbound_track,
                 &mut inline_tx,
                 &mut shutdown,
+                &idle_trim_armed,
+                &idle_trim_notify,
             )
             .await
             {
@@ -753,7 +781,8 @@ pub(super) async fn up_pump(
         let mut slow_batch =
             core::mem::replace(&mut outbound, ts_packet::pool::acquire_packet_vec(64));
         let mut closed = false;
-        for p in slow_batch.drain(..) {
+        let mut drain = slow_batch.drain(..);
+        for p in drain.by_ref() {
             if !is_ipv4_service_ip(p.as_ref()) && !is_ipv6_service_ip(p.as_ref()) {
                 outbound.push(p);
                 continue;
@@ -794,6 +823,8 @@ pub(super) async fn up_pump(
                             &outbound_track,
                             &mut inline_tx,
                             &mut shutdown,
+                            &idle_trim_armed,
+                            &idle_trim_notify,
                         )
                         .await
                         {
@@ -814,6 +845,8 @@ pub(super) async fn up_pump(
                         &outbound_track,
                         &mut inline_tx,
                         &mut shutdown,
+                        &idle_trim_armed,
+                        &idle_trim_notify,
                     )
                     .await
                     {
@@ -846,6 +879,8 @@ pub(super) async fn up_pump(
                         &outbound_track,
                         &mut inline_tx,
                         &mut shutdown,
+                        &idle_trim_armed,
+                        &idle_trim_notify,
                     )
                     .await
                     {
@@ -871,6 +906,8 @@ pub(super) async fn up_pump(
                         &outbound_track,
                         &mut inline_tx,
                         &mut shutdown,
+                        &idle_trim_armed,
+                        &idle_trim_notify,
                     )
                     .await
                     {
@@ -900,6 +937,7 @@ pub(super) async fn up_pump(
                 }
             }
         }
+        ts_packet::pool::recycle_batch(drain);
         ts_packet::pool::recycle_packet_vec(slow_batch);
         if closed
             || !flush_outbound_batch(
@@ -908,6 +946,8 @@ pub(super) async fn up_pump(
                 &outbound_track,
                 &mut inline_tx,
                 &mut shutdown,
+                &idle_trim_armed,
+                &idle_trim_notify,
             )
             .await
         {

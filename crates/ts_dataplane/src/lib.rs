@@ -551,13 +551,11 @@ fn inbound_filter_verdict_with_caps(
     frag: Option<Fragment>,
     now: Instant,
 ) -> bool {
-    let mut batch_guard: Option<flowtrack::FlowGenGuard<'_>> = None;
     let mut stale = false;
     inbound_filter_verdict_with_flow_guard(
         filter,
         flows,
         None,
-        &mut batch_guard,
         &mut stale,
         peer_caps,
         peer_id,
@@ -571,11 +569,10 @@ fn inbound_filter_verdict_with_caps(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn inbound_filter_verdict_with_flow_guard<'a>(
+fn inbound_filter_verdict_with_flow_guard(
     filter: &(dyn ts_packetfilter::Filter + Send + Sync),
-    flows: &'a flowtrack::FlowCache,
+    flows: &flowtrack::FlowCache,
     flow_gen: Option<u64>,
-    flow_guard: &mut Option<flowtrack::FlowGenGuard<'a>>,
     flow_gen_stale: &mut bool,
     peer_caps: Option<&PeerCapsMap>,
     peer_id: PeerId,
@@ -692,16 +689,19 @@ fn inbound_filter_verdict_with_flow_guard<'a>(
     // name it: our source port was ephemeral. A miss falls straight through to the rule match
     // below, which is exactly what Go does — the cache only ever admits, it never denies.
     let cached_hit = if flowtrack::is_tracked(proto) && !*flow_gen_stale {
-        if flow_guard.is_none() {
-            match flow_gen {
-                Some(g) => match flows.lock_for_gen(g) {
-                    Some(guard) => *flow_guard = Some(guard),
-                    None => *flow_gen_stale = true,
-                },
-                None => *flow_guard = Some(flows.lock_unconditional()),
-            }
-        }
-        flow_guard
+        // Leaf-lock discipline: release `FlowGenGuard` immediately before rule matching,
+        // `AclDropLog`, `SystemTime::now()`, or `tracing::info!`.
+        let mut guard_opt = match flow_gen {
+            Some(g) => match flows.lock_for_gen(g) {
+                Some(guard) => Some(guard),
+                None => {
+                    *flow_gen_stale = true;
+                    None
+                }
+            },
+            None => Some(flows.lock_unconditional()),
+        };
+        guard_opt
             .as_mut()
             .is_some_and(|g| g.admits_inbound_at(proto, src, dst, now))
     } else {
@@ -1082,7 +1082,6 @@ fn filter_inbound_from_peer_with_caps_at_gen(
     acl_drop_log: Option<&AclDropLog>,
     now: Instant,
 ) {
-    let mut batch_flow_guard: Option<flowtrack::FlowGenGuard<'_>> = None;
     let mut flow_gen_stale = false;
     packets.retain(|packet| {
         let bytes = packet.as_ref();
@@ -1462,7 +1461,6 @@ fn filter_inbound_from_peer_with_caps_at_gen(
             filter,
             flows,
             flow_gen,
-            &mut batch_flow_guard,
             &mut flow_gen_stale,
             peer_caps,
             peer_id,
@@ -1954,9 +1952,10 @@ pub struct DataPlane {
     /// Local host addresses (self IPs + `100.100.100.100` + `service_vips`) for `FlowCache`
     /// self-origin classification without altering wire TSMP advertisements (`[M-12]`).
     pub local_flow_self_addrs: Vec<std::net::IpAddr>,
-    /// Pointer identity of `packet_filter` at last `FlowCache` flush, catching direct field
-    /// replacements made via `async_tokio::DataPlane::inner()`.
-    last_flushed_filter_ptr: usize,
+    /// `Weak` handle to the `packet_filter` active at the last `FlowCache` flush, pinning the
+    /// prior `ArcInner` allocation against heap-address ABA while still dropping the old `Filter`
+    /// immediately when `strong_count` reaches 0 (`[M-19]`).
+    last_flushed_filter: std::sync::Weak<dyn ts_packetfilter::Filter + Send + Sync>,
     /// Reusable multi-peer WireGuard send scratch buffer avoiding intermediate `SendResult`
     /// `HashMap` allocations while parallelizing multi-peer encryption across `CryptoPool`.
     wg_send_scratch: Vec<(ts_tunnel::PeerId, Vec<PacketMut>)>,
@@ -1974,7 +1973,7 @@ impl DataPlane {
     pub fn new(my_key: NodeKeyPair) -> Self {
         let packet_filter: Arc<dyn ts_packetfilter::Filter + Send + Sync> =
             Arc::new(ts_packetfilter::DropAllFilter);
-        let filter_ptr = Arc::as_ptr(&packet_filter) as *const () as usize;
+        let last_flushed_filter = Arc::downgrade(&packet_filter);
         DataPlane {
             wireguard: Endpoint::new(my_key),
             or_out: Default::default(),
@@ -1998,7 +1997,7 @@ impl DataPlane {
             acl_drop_log: Arc::new(AclDropLog::new()),
             peer_caps: Arc::new(HashMap::new()),
             local_flow_self_addrs: Vec::new(),
-            last_flushed_filter_ptr: filter_ptr,
+            last_flushed_filter,
             wg_send_scratch: Vec::new(),
         }
     }
@@ -2006,7 +2005,7 @@ impl DataPlane {
     /// Install a freshly compiled inbound [`ts_packetfilter::Filter`] and flush cached outbound
     /// UDP/SCTP reverse-flow state so revoked ACL flows cannot linger (`[M-19]`).
     pub fn set_packet_filter(&mut self, filter: Arc<dyn ts_packetfilter::Filter + Send + Sync>) {
-        self.last_flushed_filter_ptr = Arc::as_ptr(&filter) as *const () as usize;
+        self.last_flushed_filter = Arc::downgrade(&filter);
         self.packet_filter = filter;
         self.flows.clear();
     }
@@ -2029,15 +2028,21 @@ impl DataPlane {
     }
 
     #[inline]
+    pub(crate) fn wg_timer_unchanged(&self) -> bool {
+        let cur_tag = self.wireguard.scheduler_tag();
+        self.wg_sched_tag == Some(cur_tag) && self.wg_next.as_ref().is_none_or(Handle::is_pending)
+    }
+
+    #[inline]
     pub(crate) fn sync_wg_next_event_and_get(&mut self) -> Option<Instant> {
         self.sync_wg_next_event();
         self.next_event()
     }
 
     pub(crate) fn build_snap(&mut self) -> DataplaneSnap {
-        let cur_ptr = Arc::as_ptr(&self.packet_filter) as *const () as usize;
-        if cur_ptr != self.last_flushed_filter_ptr {
-            self.last_flushed_filter_ptr = cur_ptr;
+        let cur_weak = Arc::downgrade(&self.packet_filter);
+        if !std::sync::Weak::ptr_eq(&self.last_flushed_filter, &cur_weak) {
+            self.last_flushed_filter = cur_weak;
             self.flows.clear();
         }
         let filter_gen = self.flows.current_generation();
@@ -3129,6 +3134,9 @@ impl DataPlane {
         deferred: DeferredInboundTsmp,
         to_peers: &mut HashMap<ts_tunnel::PeerId, Vec<PacketMut>>,
     ) {
+        if self.packet_filter.is_lockdown() {
+            return;
+        }
         if !deferred.rejects_to_send.is_empty() {
             let mut by_peer: HashMap<ts_tunnel::PeerId, Vec<PacketMut>> = HashMap::new();
             for (peer, packet) in deferred.rejects_to_send {

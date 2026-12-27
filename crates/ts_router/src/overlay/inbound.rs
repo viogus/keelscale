@@ -236,6 +236,13 @@ impl Router {
         }
     }
 
+    /// Replaces the router's current routes with the provided ones without cloning any shared
+    /// snapshot table.
+    #[inline]
+    pub fn replace(&mut self, routes: Table<RouteAction>) {
+        self.table = Arc::new(routes);
+    }
+
     /// Replaces the router's current routes with the provided ones.
     ///
     /// Returns the previous set of routes.

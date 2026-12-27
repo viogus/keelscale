@@ -110,7 +110,6 @@ pub(crate) struct WeakDirectUnderlayEntry {
     pub(crate) sock: std::sync::Weak<ts_magicsock::MagicSock>,
     pub(crate) peer_db: Arc<std::sync::RwLock<Option<Arc<crate::peer_tracker::PeerDb>>>>,
     pub(crate) peer_db_gen: Arc<std::sync::atomic::AtomicU64>,
-    pub(crate) peer_activity: PeerActivity,
 }
 
 #[cfg(test)]
@@ -123,8 +122,6 @@ pub(crate) struct DirectUnderlayUpgrade {
     pub(crate) peer_db: Arc<std::sync::RwLock<Option<Arc<crate::peer_tracker::PeerDb>>>>,
     #[allow(dead_code)]
     pub(crate) peer_db_gen: Arc<std::sync::atomic::AtomicU64>,
-    #[allow(dead_code)]
-    pub(crate) peer_activity: PeerActivity,
 }
 
 #[cfg(feature = "tun")]
@@ -186,7 +183,6 @@ impl DirectDatapathBridge {
         sock: &Arc<ts_magicsock::MagicSock>,
         peer_db: Arc<std::sync::RwLock<Option<Arc<crate::peer_tracker::PeerDb>>>>,
         peer_db_gen: Arc<std::sync::atomic::AtomicU64>,
-        peer_activity: PeerActivity,
     ) {
         *self
             .underlay
@@ -196,7 +192,6 @@ impl DirectDatapathBridge {
             sock: Arc::downgrade(sock),
             peer_db,
             peer_db_gen,
-            peer_activity,
         });
         self.underlay_gen
             .fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -225,7 +220,6 @@ impl DirectDatapathBridge {
             sock,
             peer_db: entry.peer_db,
             peer_db_gen: entry.peer_db_gen,
-            peer_activity: entry.peer_activity,
         })
     }
 
@@ -1165,7 +1159,7 @@ impl Message<SelfRouteUpdate> for DataplaneActor {
     async fn handle(&mut self, msg: SelfRouteUpdate, _ctx: &mut Context<Self, Self::Reply>) {
         {
             let dp = &mut *self.dataplane.inner().await;
-            dp.or_in.swap(msg.overlay_in_routes.as_ref().clone());
+            dp.or_in.replace(msg.overlay_in_routes.as_ref().clone());
         }
 
         tracing::trace!("applied self route update");
@@ -2086,13 +2080,8 @@ mod tests {
         );
         let peer_db = Arc::new(std::sync::RwLock::new(None));
         let peer_db_gen = Arc::new(std::sync::atomic::AtomicU64::new(1));
-        env.direct_bridge.register_underlay(
-            ur_id,
-            &sock,
-            peer_db,
-            peer_db_gen,
-            env.peer_activity.clone(),
-        );
+        env.direct_bridge
+            .register_underlay(ur_id, &sock, peer_db, peer_db_gen);
         assert!(env.direct_bridge.upgrade_underlay().is_some());
         drop(sock);
         assert!(

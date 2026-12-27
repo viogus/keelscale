@@ -10,7 +10,7 @@ use ts_packet::{
 use ts_transport::{OverlayTransportId, PeerId};
 
 /// An outbound routing action.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteAction {
     /// Drop the packet.
     ///
@@ -433,6 +433,13 @@ impl Router {
                 }
             }
         }
+    }
+
+    /// Replaces the router's current routes with the provided ones without cloning any shared
+    /// snapshot table.
+    #[inline]
+    pub fn replace(&mut self, routes: Table<RouteAction>) {
+        self.table = Arc::new(routes);
     }
 
     /// Replaces the router's current routes with the provided ones.

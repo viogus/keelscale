@@ -20,8 +20,8 @@ use self::load::{HandshakeLoad, OriginPreDhBuckets, cookie_binding, refill_mt};
 use crate::{
     config::{PeerConfig, PeerId},
     handshake::{
-        Handshake, HandshakeParseError, PreSsLookup, ReceivedHandshake, SessionPair,
-        initiate_handshake,
+        ArcSessionPair, Handshake, HandshakeParseError, PreSsLookup, ReceivedHandshake,
+        SessionPair, initiate_handshake,
     },
     macs::{CookieGenerator, MACReceiver, MACSender},
     messages::{HandshakeResponse, Message, SessionId},
@@ -102,6 +102,7 @@ enum SessionState {
         recv: Arc<ReceiveSession>,
         recv_prev: Option<Arc<ReceiveSession>>,
         send: Arc<TransmitSession>,
+        send_prev: Option<Arc<TransmitSession>>,
         /// Whether *we* were the initiator of the handshake that produced this keypair. Only the
         /// original initiator may trigger a receive-path rekey (Go `keepKeyFreshReceiving` checks
         /// `keypair.isInitiator`); the responder must not, or both sides would initiate
@@ -132,16 +133,32 @@ impl SessionState {
         next: SessionPair,
         is_initiator: bool,
     ) -> Vec<PacketMut> {
-        tracing::trace!(recv_id = ?next.recv.id(), is_initiator, "activating new session");
+        self.activate_arcs(
+            endpoint,
+            Arc::new(next.send),
+            Arc::new(next.recv),
+            is_initiator,
+        )
+    }
+
+    fn activate_arcs(
+        &mut self,
+        endpoint: &mut EndpointState,
+        next_send: Arc<TransmitSession>,
+        next_recv: Arc<ReceiveSession>,
+        is_initiator: bool,
+    ) -> Vec<PacketMut> {
+        tracing::trace!(recv_id = ?next_recv.id(), is_initiator, "activating new session");
 
         match self.take() {
             SessionState::None(queue) => {
                 let mut ret: Vec<PacketMut> = queue.into();
-                let sealed = next.send.encrypt_slice(&mut ret);
+                let sealed = next_send.encrypt_slice(&mut ret);
                 ret.truncate(sealed);
                 *self = SessionState::Active {
-                    send: Arc::new(next.send),
-                    recv: Arc::new(next.recv),
+                    send: next_send,
+                    send_prev: None,
+                    recv: next_recv,
                     recv_prev: None,
                     is_initiator,
                     last_minute_handshake_sent: false,
@@ -151,15 +168,21 @@ impl SessionState {
             SessionState::Active {
                 recv,
                 mut recv_prev,
+                send,
+                mut send_prev,
                 ..
             } => {
+                if let Some(evicted_send) = send_prev.take() {
+                    evicted_send.revoke();
+                }
                 recv_prev.take().inspect(|recv_prev| {
                     recv_prev.revoke();
                     endpoint.ids.remove_session(recv_prev.id());
                 });
                 *self = SessionState::Active {
-                    send: Arc::new(next.send),
-                    recv: Arc::new(next.recv),
+                    send: next_send,
+                    send_prev: Some(send),
+                    recv: next_recv,
                     recv_prev: Some(recv),
                     is_initiator,
                     last_minute_handshake_sent: false,
@@ -195,10 +218,14 @@ impl SessionState {
             recv,
             mut recv_prev,
             send,
+            mut send_prev,
             ..
         } = self.take()
         {
             send.revoke();
+            if let Some(send_prev) = send_prev.take() {
+                send_prev.revoke();
+            }
             recv.revoke();
             endpoint.ids.remove_session(recv.id());
             recv_prev.as_mut().inspect(|recv_prev| {
@@ -317,6 +344,24 @@ impl SessionState {
                 } else {
                     None
                 }
+            }
+        }
+    }
+
+    #[inline]
+    fn has_live_send_arc(&self, target: &Arc<TransmitSession>, now: Instant) -> bool {
+        if target.is_revoked() || target.expired(now) {
+            return false;
+        }
+        match self {
+            SessionState::None(_) => false,
+            SessionState::Active {
+                send, send_prev, ..
+            } => {
+                Arc::ptr_eq(send, target)
+                    || send_prev
+                        .as_ref()
+                        .is_some_and(|prev| Arc::ptr_eq(prev, target) && !prev.expired(now))
             }
         }
     }
@@ -927,6 +972,42 @@ impl Peer {
         }
     }
 
+    fn finish_confirmed_responder_recv(
+        &mut self,
+        endpoint: &mut EndpointState,
+        tentative: ArcSessionPair,
+        packets: Vec<PacketMut>,
+        out: &mut impl RecvSink,
+    ) {
+        self.cancel_new_handshake();
+
+        let data_received = packets.iter().any(|p| !p.as_ref().is_empty());
+        for p in &packets {
+            out.note_authenticated_peer(self.id, p.direct_udp_src());
+        }
+        out.push_to_local_vec(self.id, packets);
+
+        // The peer initiated and we responded; this transport packet confirms the tentative
+        // responder session: we are the RESPONDER of this keypair (must not receive-rekey it).
+        let packets_for_peer = self.session.activate_arcs(
+            endpoint,
+            tentative.send,
+            tentative.recv,
+            /* is_initiator = */ false,
+        );
+        // A fresh send session is live (responder side): start the persistent-keepalive clock.
+        self.arm_persistent_keepalive(&mut endpoint.scheduler);
+        if !packets_for_peer.is_empty() {
+            self.cancel_keepalive();
+            self.arm_new_handshake(&mut endpoint.scheduler);
+            out.push_to_peer_vec(self.id, packets_for_peer);
+        } else if data_received {
+            self.schedule_keepalive(&mut endpoint.scheduler);
+        }
+
+        out.note_session_established(self.id);
+    }
+
     fn recv_transport_data_at(
         &mut self,
         endpoint: &mut EndpointState,
@@ -946,41 +1027,9 @@ impl Peer {
         }
 
         let Some((session, packets)) = self.handshake.confirm(session_id, packets, now) else {
-            // TODO: log
             return;
         };
-
-        // An authenticated transport packet confirmed a tentative responder session — peer is
-        // reachable, so cancel the "stopped hearing back" re-initiate timer (Go
-        // `timersAnyAuthenticatedPacketReceived`).
-        self.cancel_new_handshake();
-
-        let data_received = packets.iter().any(|p| !p.as_ref().is_empty());
-        for p in &packets {
-            out.note_authenticated_peer(self.id, p.direct_udp_src());
-        }
-        out.push_to_local_vec(self.id, packets);
-
-        // The peer initiated and we responded; this transport packet confirms the tentative
-        // responder session: we are the RESPONDER of this keypair (must not receive-rekey it).
-        let packets_for_peer = self
-            .session
-            .activate(endpoint, session, /* is_initiator = */ false);
-        // A fresh send session is live (responder side): start the persistent-keepalive clock.
-        self.arm_persistent_keepalive(&mut endpoint.scheduler);
-        if !packets_for_peer.is_empty() {
-            self.cancel_keepalive();
-            self.arm_new_handshake(&mut endpoint.scheduler);
-            out.push_to_peer_vec(self.id, packets_for_peer);
-        } else if data_received {
-            self.schedule_keepalive(&mut endpoint.scheduler);
-        }
-
-        // The responder's keypair becomes current the moment a transport packet authenticates on
-        // it, which is where wireguard-go calls `peer.SendPriorityMessage()` on this side
-        // (`device/receive.go`, inside the `peer.ReceivedWithKeypair(elem.keypair)` branch). The
-        // advertisement is symmetric: both ends send one around the same session establishment.
-        out.note_session_established(self.id);
+        self.finish_confirmed_responder_recv(endpoint, session, packets, out);
     }
 
     fn respond_to_handshake(
@@ -1339,13 +1388,14 @@ pub struct PreparedBatchJob {
 /// Two-phase single-session inbound preparation result allowing AEAD decryption and
 /// [`ReceiveSession`] replay-window updates outside the [`Endpoint`] lock.
 pub enum PreparedRecvSingle {
-    /// Active, non-expired receive session ready for [`ReceiveSession::decrypt_shared`].
+    /// Active or tentative non-expired receive session ready for [`ReceiveSession::decrypt_shared`].
     Active {
         target_peer_id: PeerId,
         session: Arc<ReceiveSession>,
+        tentative: bool,
         packets: Vec<PacketMut>,
     },
-    /// Completed synchronously under lock (dropped / tentative responder confirmation).
+    /// Completed synchronously under lock (unknown/cross-peer/expired drop).
     Completed(FastRecvResult),
 }
 
@@ -1647,8 +1697,8 @@ impl Endpoint {
         PreparedSendSingle::Immediate(single.packets)
     }
 
-    /// Phase 3 of lock-split single-peer TX: enforce revocation fence, update keepalive /
-    /// `new_handshake` timers, and append a rotation handshake initiation if `send` became stale.
+    /// Phase 3 of lock-split single-peer TX: enforce revocation & live-ownership fence, update
+    /// keepalive / `new_handshake` timers, and append a rotation handshake initiation if stale.
     pub fn commit_send_single(
         &mut self,
         peer_id: PeerId,
@@ -1664,6 +1714,10 @@ impl Endpoint {
             ts_packet::pool::recycle_batch(packets.drain(..));
             return;
         };
+        if !peer.session.has_live_send_arc(session, now) {
+            ts_packet::pool::recycle_batch(packets.drain(..));
+            return;
+        }
         if !packets.is_empty() {
             peer.cancel_keepalive();
             peer.arm_persistent_keepalive(&mut self.state.scheduler);
@@ -1754,7 +1808,11 @@ impl Endpoint {
                 }
             }
         }
-        Some((total_pkts, total_work))
+        if jobs.is_empty() {
+            None
+        } else {
+            Some((total_pkts, total_work))
+        }
     }
 
     /// Phase 2 of lock-split multi-peer TX: seal all prepared peer batches completely outside the
@@ -1839,6 +1897,10 @@ impl Endpoint {
             for job in jobs {
                 let pkts = &mut batches[job.batch_idx].1;
                 if job.session.is_revoked() {
+                    for p in pkts.iter_mut() {
+                        p.as_mut().zeroize();
+                        p.truncate(0);
+                    }
                     ts_packet::pool::recycle_batch(pkts.drain(..));
                     continue;
                 }
@@ -1851,8 +1913,8 @@ impl Endpoint {
         (parallel_ran, any_err)
     }
 
-    /// Phase 3 of lock-split multi-peer TX: enforce revocation fences, update timers, trigger
-    /// stale session rotations, and clear `jobs` while preserving its capacity.
+    /// Phase 3 of lock-split multi-peer TX: enforce revocation & live-ownership fences, update
+    /// timers, trigger stale session rotations, and clear `jobs` while preserving its capacity.
     pub fn commit_send_batch(
         &mut self,
         now: Instant,
@@ -1879,6 +1941,10 @@ impl Endpoint {
                 ts_packet::pool::recycle_batch(pkts.drain(..));
                 continue;
             };
+            if !peer.session.has_live_send_arc(&job.session, now) {
+                ts_packet::pool::recycle_batch(pkts.drain(..));
+                continue;
+            }
             if !pkts.is_empty() {
                 peer.cancel_keepalive();
                 peer.arm_persistent_keepalive(&mut self.state.scheduler);
@@ -1906,7 +1972,7 @@ impl Endpoint {
         now: Instant,
     ) -> PreparedRecvSingle {
         let session_id = SessionId::from(raw_session_id);
-        let mut ret = FastRecvResult::default();
+        let ret = FastRecvResult::default();
         let Some(&target_peer_id) = self.state.ids.get_by_session_id(&session_id) else {
             tracing::debug!(?session_id, "session not found");
             ts_packet::pool::recycle_packet_vec(packets);
@@ -1930,20 +1996,29 @@ impl Endpoint {
             return PreparedRecvSingle::Active {
                 target_peer_id,
                 session,
+                tentative: false,
                 packets,
             };
         }
-        // First transport packet confirming a tentative responder handshake (`handshake.confirm`).
-        peer.recv_transport_data_at(&mut self.state, session_id, packets, now, &mut ret);
+        if let Some(session) = peer.handshake.tentative_recv_arc_at(session_id, now) {
+            return PreparedRecvSingle::Active {
+                target_peer_id,
+                session,
+                tentative: true,
+                packets,
+            };
+        }
+        ts_packet::pool::recycle_packet_vec(packets);
         PreparedRecvSingle::Completed(ret)
     }
 
-    /// Phase 3 of lock-split single-session RX: enforce revocation & live-ownership fence, then
-    /// update receive-side keepalive and initiator `keep_key_fresh_receiving` rekey timers.
+    /// Phase 3 of lock-split single-session RX: enforce revocation & live-ownership fence, promote
+    /// tentative responder handshakes if applicable, and update receive-side keepalive / rekey timers.
     pub fn commit_recv_single_session(
         &mut self,
         target_peer_id: PeerId,
         session: &Arc<ReceiveSession>,
+        tentative: bool,
         decrypted: Vec<PacketMut>,
         now: Instant,
     ) -> FastRecvResult {
@@ -1956,6 +2031,12 @@ impl Endpoint {
             ts_packet::pool::recycle_packet_vec(decrypted);
             return ret;
         };
+        if tentative
+            && let Some(confirmed) = peer.handshake.take_confirmed_tentative(session, now)
+        {
+            peer.finish_confirmed_responder_recv(&mut self.state, confirmed, decrypted, &mut ret);
+            return ret;
+        }
         if !peer.session.has_live_recv_arc(session, now) {
             ts_packet::pool::recycle_packet_vec(decrypted);
             return ret;
@@ -3892,6 +3973,36 @@ pub struct FastRecvResult {
     pub single_auth_peer: Option<(PeerId, core::net::SocketAddr, Option<core::net::IpAddr>)>,
     /// Fallback/auxiliary multi-peer or control fields.
     pub rest: RecvResult,
+}
+
+impl FastRecvResult {
+    /// Merge `other` into `self`, preserving the zero-`HashMap` `single_local` / `single_auth_peer`
+    /// representation when all batches belong to the same peer.
+    pub fn merge(&mut self, other: FastRecvResult) {
+        let FastRecvResult {
+            single_local,
+            single_auth_peer,
+            rest,
+        } = other;
+        if let Some((peer, pkts)) = single_local {
+            self.push_to_local_vec(peer, pkts);
+        }
+        for (peer, pkts) in rest.to_local {
+            self.push_to_local_vec(peer, pkts);
+        }
+        for (peer, pkts) in rest.to_peers {
+            self.push_to_peer_vec(peer, pkts);
+        }
+        for peer in rest.sessions_established {
+            self.note_session_established(peer);
+        }
+        if let Some((peer, src, lip)) = single_auth_peer {
+            self.note_authenticated_peer(peer, Some((src, lip)));
+        }
+        for (peer, src, lip) in rest.authenticated_peers {
+            self.note_authenticated_peer(peer, Some((src, lip)));
+        }
+    }
 }
 
 impl QueueToPeer for FastRecvResult {

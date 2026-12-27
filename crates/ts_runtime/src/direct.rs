@@ -1877,7 +1877,6 @@ impl Actor for DirectManager {
             &sock,
             peer_db.clone(),
             peer_db_gen.clone(),
-            env.peer_activity.clone(),
         );
 
         tasks.spawn(run_direct_rx(
