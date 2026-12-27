@@ -27,11 +27,13 @@ use crate::{
 /// backpressure instead of letting userspace `Vec<PacketMut>` allocations grow without bound.
 pub const DATAPLANE_CHANNEL_CAP: usize = 512;
 
-/// Queue for packets leaving the data plane "up" into an overlay transport.
+/// Queue for packets entering the data plane "down" from an overlay transport.
 pub type DataplaneToOverlay = mpsc::Sender<Vec<PacketMut>>;
 
-/// Queue for packets entering the data plane "down" from an overlay transport.
-pub type DataplaneFromOverlay = mpsc::Receiver<Vec<PacketMut>>;
+/// Queue for decrypted plaintext packets leaving the data plane "up" into an overlay transport,
+/// wrapped in [`ts_packet::pool::PlaintextBatch`] so any batch left in a closing channel slot is
+/// deterministically zeroized and recycled on drop.
+pub type DataplaneFromOverlay = mpsc::Receiver<ts_packet::pool::PlaintextBatch>;
 
 /// Queue for packets leaving the data plane "down" into an underlay transport.
 pub type DataplaneToUnderlay = mpsc::Sender<(PeerId, Vec<PacketMut>)>;
@@ -193,7 +195,8 @@ struct AsyncDataplaneSnap {
     version: u64,
     outbound_policy_gen: u64,
     dp: DataplaneSnap,
-    overlay_transports: Arc<HashMap<OverlayTransportId, DataplaneToOverlay>>,
+    overlay_transports:
+        Arc<HashMap<OverlayTransportId, mpsc::Sender<ts_packet::pool::PlaintextBatch>>>,
     underlay_transports: Arc<HashMap<UnderlayTransportId, DataplaneToUnderlay>>,
     disco_key_sink: Option<DataplaneToDiscoKeySink>,
     outbound_activity_hook: Option<OutboundActivityHook>,
@@ -203,7 +206,7 @@ struct AsyncDataplaneSnap {
 
 #[derive(Default)]
 struct TransportConfig {
-    overlay_transports: HashMap<OverlayTransportId, DataplaneToOverlay>,
+    overlay_transports: HashMap<OverlayTransportId, mpsc::Sender<ts_packet::pool::PlaintextBatch>>,
     underlay_transports: HashMap<UnderlayTransportId, DataplaneToUnderlay>,
     disco_key_sink: Option<DataplaneToDiscoKeySink>,
     outbound_activity_hook: Option<OutboundActivityHook>,
@@ -292,7 +295,7 @@ pub enum DirectPeerBatches {
 }
 
 struct TxPollState {
-    from_overlay: DataplaneFromOverlay,
+    from_overlay: mpsc::Receiver<Vec<PacketMut>>,
     pending_overlay: Option<Vec<PacketMut>>,
     fast_turns: u8,
     scratch: TxInlineScratch,
@@ -346,6 +349,9 @@ pub struct DataPlane {
 
     underlay_down: DataplaneToUnderlay,
     auth_underlay_down: DataplaneToUnderlay,
+    auth_underlay_pending: AtomicBool,
+    auth_underlay_inflight: std::sync::atomic::AtomicUsize,
+    unauth_ctrl_derp_fair_sem: tokio::sync::Semaphore,
     overlay_up: DataplaneToOverlay,
 
     next_underlay_transport: AtomicU32,
@@ -356,6 +362,9 @@ pub struct DataPlane {
     cached_next_event_ns: AtomicU64,
     #[cfg(test)]
     fast_dp_locks: AtomicU64,
+    #[cfg(test)]
+    post_decrypt_pause:
+        std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
 
 static NEXT_EVENT_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -437,7 +446,7 @@ fn coalesce_same_peer_underlay(
 
 fn coalesce_overlay_batches(
     mut overlay_pkts: Vec<PacketMut>,
-    from_overlay: &mut DataplaneFromOverlay,
+    from_overlay: &mut mpsc::Receiver<Vec<PacketMut>>,
     pending_overlay: &mut Option<Vec<PacketMut>>,
 ) -> Vec<PacketMut> {
     if overlay_pkts.len() > MAX_COALESCED_PKTS {
@@ -462,6 +471,176 @@ fn coalesce_overlay_batches(
 }
 
 struct OwnedPumpHaltGuard(std::sync::Weak<DataPlane>);
+
+struct DecUsizeOnDrop<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for DecUsizeOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// RAII guard wiping and recycling an optional decrypted `Vec<PacketMut>` on task cancellation.
+struct PlaintextOptionVecGuard(Option<Vec<PacketMut>>);
+
+impl PlaintextOptionVecGuard {
+    #[inline]
+    fn take(&mut self) -> Vec<PacketMut> {
+        self.0.take().unwrap_or_default()
+    }
+
+    #[inline]
+    fn into_inner(mut self) -> Option<Vec<PacketMut>> {
+        self.0.take()
+    }
+}
+
+impl Drop for PlaintextOptionVecGuard {
+    fn drop(&mut self) {
+        if let Some(vec) = self.0.take() {
+            ts_packet::pool::zeroize_and_recycle_packet_vec(vec);
+        }
+    }
+}
+
+type DecryptedSessionBucket = (
+    ts_tunnel::PeerId,
+    Arc<ts_tunnel::ReceiveSession>,
+    bool,
+    Vec<PacketMut>,
+);
+
+/// RAII guard wiping and recycling unlocked Phase-2 decrypted session buckets if cancelled before
+/// Phase-3 `commit_recv_mixed` executes.
+struct DecryptedBucketsGuard(Vec<DecryptedSessionBucket>);
+
+impl Drop for DecryptedBucketsGuard {
+    fn drop(&mut self) {
+        for (_, _, _, dec) in self.0.drain(..) {
+            ts_packet::pool::zeroize_and_recycle_packet_vec(dec);
+        }
+    }
+}
+
+/// RAII guard wiping decrypted `to_local` packets and recycling `to_peers` packets inside an
+/// unconsumed [`ts_tunnel::FastRecvResult`] if cancelled while waiting on `control_lock`.
+struct FastRecvResultGuard(Option<ts_tunnel::FastRecvResult>);
+
+impl FastRecvResultGuard {
+    #[inline]
+    fn take(&mut self) -> ts_tunnel::FastRecvResult {
+        self.0.take().unwrap_or_default()
+    }
+
+    #[inline]
+    fn merge(&mut self, other: ts_tunnel::FastRecvResult) {
+        match &mut self.0 {
+            Some(existing) => existing.merge(other),
+            None => self.0 = Some(other),
+        }
+    }
+}
+
+impl Drop for FastRecvResultGuard {
+    fn drop(&mut self) {
+        if let Some(res) = self.0.take() {
+            if let Some((_, pkts)) = res.single_local {
+                ts_packet::pool::zeroize_and_recycle_packet_vec(pkts);
+            }
+            for (_, pkts) in res.rest.to_local {
+                ts_packet::pool::zeroize_and_recycle_packet_vec(pkts);
+            }
+            for (_, pkts) in res.rest.to_peers {
+                ts_packet::pool::recycle_packet_vec(pkts);
+            }
+        }
+    }
+}
+
+/// RAII guard wiping unencrypted outbound TSMP reject packets if cancelled before sealing.
+struct DeferredTsmpGuard(Option<crate::DeferredInboundTsmp>);
+
+impl Drop for DeferredTsmpGuard {
+    fn drop(&mut self) {
+        if let Some(def) = self.0.take() {
+            for (_, pkt) in def.rejects_to_send {
+                ts_packet::pool::zeroize_and_recycle_packet(pkt);
+            }
+        }
+    }
+}
+
+/// RAII guard wiping routed inbound local plaintext (`to_local`), unsealed TSMP rejects, and
+/// recycling `raw_to_peers` across post-filter `control_lock` / `with_dp_mut` `.await` points.
+struct InboundOutputsGuard {
+    active: bool,
+    inbound_res: FastInboundResult,
+    raw_to_peers: HashMap<ts_tunnel::PeerId, Vec<PacketMut>>,
+    deferred_tsmp: Option<crate::DeferredInboundTsmp>,
+}
+
+impl InboundOutputsGuard {
+    #[inline]
+    fn new(
+        inbound_res: FastInboundResult,
+        raw_to_peers: HashMap<ts_tunnel::PeerId, Vec<PacketMut>>,
+        deferred_tsmp: Option<crate::DeferredInboundTsmp>,
+    ) -> Self {
+        Self {
+            active: true,
+            inbound_res,
+            raw_to_peers,
+            deferred_tsmp,
+        }
+    }
+
+    fn abort(&mut self) {
+        drop_fast_overlay(
+            core::mem::replace(&mut self.inbound_res.to_local, FastOverlayIn::Empty),
+            None,
+        );
+        self.inbound_res.learned_disco_keys.clear();
+        self.inbound_res.rejected_flows.clear();
+        self.inbound_res.handshake_responded_peers.clear();
+        self.inbound_res.authenticated_udp_peers = InlineAuthUdpPeers::Empty;
+        for (_, pkts) in self.raw_to_peers.drain() {
+            ts_packet::pool::recycle_packet_vec(pkts);
+        }
+        if let Some(def) = self.deferred_tsmp.take() {
+            for (_, pkt) in def.rejects_to_send {
+                ts_packet::pool::zeroize_and_recycle_packet(pkt);
+            }
+        }
+    }
+
+    #[inline]
+    fn finish(mut self, dp_snap: &DataplaneSnap) -> FastInboundResult {
+        let routed_peers =
+            dp_snap.route_inbound_underlay_replies(core::mem::take(&mut self.raw_to_peers));
+        self.active = false;
+        let mut out = core::mem::replace(
+            &mut self.inbound_res,
+            FastInboundResult {
+                to_local: FastOverlayIn::Empty,
+                to_peers: FastUnderlayOut::Empty,
+                learned_disco_keys: Vec::new(),
+                rejected_flows: Vec::new(),
+                handshake_responded_peers: Vec::new(),
+                authenticated_udp_peers: InlineAuthUdpPeers::Empty,
+            },
+        );
+        out.to_peers = routed_peers;
+        out
+    }
+}
+
+impl Drop for InboundOutputsGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.abort();
+        }
+    }
+}
 
 impl Drop for OwnedPumpHaltGuard {
     fn drop(&mut self) {
@@ -516,6 +695,9 @@ impl DataPlane {
 
             underlay_down,
             auth_underlay_down,
+            auth_underlay_pending: AtomicBool::new(false),
+            auth_underlay_inflight: std::sync::atomic::AtomicUsize::new(0),
+            unauth_ctrl_derp_fair_sem: tokio::sync::Semaphore::const_new(1),
             overlay_up,
 
             next_overlay_transport: Default::default(),
@@ -525,6 +707,8 @@ impl DataPlane {
             cached_next_event_ns: AtomicU64::new(NEXT_EVENT_INVALID),
             #[cfg(test)]
             fast_dp_locks: AtomicU64::new(0),
+            #[cfg(test)]
+            post_decrypt_pause: std::sync::Mutex::new(None),
         }
     }
 
@@ -532,6 +716,21 @@ impl DataPlane {
     #[inline]
     pub fn is_halted(&self) -> bool {
         self.pump_halted.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn has_queued_auth_underlay(&self) -> bool {
+        self.auth_underlay_inflight.load(Ordering::Acquire) > 0
+            || self.auth_underlay_pending.load(Ordering::Acquire)
+            || self.auth_underlay_down.capacity() < self.auth_underlay_down.max_capacity()
+    }
+
+    #[inline]
+    fn sync_auth_underlay_pending(&self, has_pending: bool) {
+        if self.auth_underlay_pending.load(Ordering::Relaxed) != has_pending {
+            self.auth_underlay_pending
+                .store(has_pending, Ordering::Release);
+        }
     }
 
     /// Synchronously trip the fail-closed inline packet-processing gate for direct inline callers.
@@ -1270,6 +1469,22 @@ impl DataPlane {
                     ts_packet::pool::recycle_packet_vec(decrypted);
                     return ts_tunnel::FastRecvResult::default();
                 }
+                let mut dec_guard = PlaintextOptionVecGuard(Some(decrypted));
+                #[cfg(test)]
+                {
+                    let pause = self
+                        .post_decrypt_pause
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if let Some((reached, resume)) = pause {
+                        let resume_fut = resume.notified();
+                        tokio::pin!(resume_fut);
+                        resume_fut.as_mut().enable();
+                        reached.notify_one();
+                        resume_fut.await;
+                    }
+                }
                 let commit_now = Instant::now();
                 let (committed, wake_ev) = self
                     .with_dp_mut(|dp| {
@@ -1277,7 +1492,7 @@ impl DataPlane {
                             target_peer_id,
                             &session,
                             tentative,
-                            decrypted,
+                            dec_guard.take(),
                             commit_now,
                         );
                         let wake = self.update_next_event_locked(dp);
@@ -1297,6 +1512,7 @@ impl DataPlane {
         initial_snap: &Arc<AsyncDataplaneSnap>,
         peer_id: PeerId,
         authenticated: bool,
+        from_inline_unauth: bool,
         mut packets: Vec<PacketMut>,
     ) -> (FastInboundResult, Arc<AsyncDataplaneSnap>) {
         if packets.is_empty() {
@@ -1335,6 +1551,7 @@ impl DataPlane {
         let mut write = 0usize;
         let mut homogeneous_sid: Option<u32> = None;
         let mut is_homogeneous_data = true;
+        let mut has_control_frame = false;
         for read in 0..orig_len {
             let kind = ts_tunnel::prefilter_inbound_packet(
                 &snap.dp.mac_receiver,
@@ -1353,6 +1570,7 @@ impl DataPlane {
                 | ts_tunnel::InboundFrameKind::HandshakeResponse(_)
                 | ts_tunnel::InboundFrameKind::CookieReply(_) => {
                     is_homogeneous_data = false;
+                    has_control_frame = true;
                 }
                 ts_tunnel::InboundFrameKind::Drop => unreachable!(),
             }
@@ -1381,18 +1599,44 @@ impl DataPlane {
         }
 
         let wg_from = Some(ts_tunnel::PeerId(peer_id.0));
-        let recv_res = if is_homogeneous_data
+        let mut recv_res_guard = if is_homogeneous_data
             && let Some(sid) = homogeneous_sid
         {
-            self.recv_single_session_two_phase(wg_from, authenticated, sid, packets)
-                .await
+            // Cooperative scheduler yield when DERP frames are waiting so single-core hosts never
+            // starve `run_inbound_loop`, without holding any semaphore across unlocked multi-core
+            // Phase-2 AEAD decryption or post-decrypt ACL filtering (`[RT-I-2]`).
+            if from_inline_unauth && self.has_queued_auth_underlay() {
+                tokio::task::yield_now().await;
+            }
+            FastRecvResultGuard(Some(
+                self.recv_single_session_two_phase(wg_from, authenticated, sid, packets)
+                    .await,
+            ))
         } else {
             // Mixed control + data or multi-session (`recv` + `recv_prev`) batch:
-            // Phase 1 (ONE `fast_dp` lock): cap `CookieReply`s, process `ControlAllowed` frames,
-            // and validate/bucket only genuinely live `ReceiveSession`s (0 buckets for forged `sid`s).
+            // `[H-06]` / `[RT-I-2]`: Serialize ONLY Phase-1 `prepare_recv_mixed` across concurrent
+            // inline unauthenticated batches carrying control frames (`has_control_frame`) while
+            // DERP is queued/active so multi-queue UDP handshake/cookie floods cannot multiply
+            // per-batch parse caps by `M` against DERP, releasing the permit immediately before
+            // unlocked Phase-2 AEAD (and never blocking rekey-overlap data-only batches or
+            // `run_inbound_loop` itself)!
+            let ctrl_fair_permit = if from_inline_unauth && self.has_queued_auth_underlay() {
+                if has_control_frame {
+                    let permit = self.unauth_ctrl_derp_fair_sem.acquire().await.ok();
+                    if self.has_queued_auth_underlay() {
+                        tokio::task::yield_now().await;
+                    }
+                    permit
+                } else {
+                    tokio::task::yield_now().await;
+                    None
+                }
+            } else {
+                None
+            };
             let surviving = packets.len();
             let now = Instant::now();
-            let ((mut merged, buckets), wake_prep) = self
+            let ((merged, buckets), wake_prep) = self
                 .with_dp_mut(|dp| {
                     let prep = dp.wireguard.prepare_recv_mixed(
                         wg_from,
@@ -1405,27 +1649,50 @@ impl DataPlane {
                     (prep, wake)
                 })
                 .await;
+            drop(ctrl_fair_permit);
             if wake_prep {
                 self.event_wake.notify_one();
             }
+            let mut merged_guard = FastRecvResultGuard(Some(merged));
 
             if !buckets.is_empty() {
                 // Phase 2 (completely unlocked): 3-phase ChaCha20-Poly1305 AEAD open per live session.
-                let mut decrypted_buckets = Vec::with_capacity(buckets.len());
+                let mut decrypted_buckets = DecryptedBucketsGuard(Vec::with_capacity(buckets.len()));
                 for b in buckets {
                     let dec = b.session.decrypt_shared(b.packets);
                     if dec.is_empty() {
                         ts_packet::pool::recycle_packet_vec(dec);
                     } else {
-                        decrypted_buckets.push((b.target_peer_id, b.session, b.tentative, dec));
+                        decrypted_buckets.0.push((
+                            b.target_peer_id,
+                            b.session,
+                            b.tentative,
+                            dec,
+                        ));
                     }
                 }
                 // Phase 3 (ONE `fast_dp` lock): commit all non-empty decrypted buckets together.
-                if !decrypted_buckets.is_empty() {
+                if !decrypted_buckets.0.is_empty() {
+                    #[cfg(test)]
+                    {
+                        let pause = self
+                            .post_decrypt_pause
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        if let Some((reached, resume)) = pause {
+                            let resume_fut = resume.notified();
+                            tokio::pin!(resume_fut);
+                            resume_fut.as_mut().enable();
+                            reached.notify_one();
+                            resume_fut.await;
+                        }
+                    }
                     let commit_now = Instant::now();
                     let (committed, wake_commit) = self
                         .with_dp_mut(|dp| {
-                            let r = dp.wireguard.commit_recv_mixed(decrypted_buckets, commit_now);
+                            let taken = core::mem::take(&mut decrypted_buckets.0);
+                            let r = dp.wireguard.commit_recv_mixed(taken, commit_now);
                             let wake = self.update_next_event_locked(dp);
                             (r, wake)
                         })
@@ -1433,10 +1700,10 @@ impl DataPlane {
                     if wake_commit {
                         self.event_wake.notify_one();
                     }
-                    merged.merge(committed);
+                    merged_guard.merge(committed);
                 }
             }
-            merged
+            merged_guard
         };
 
         // Reload `snap` (and wait if `inner()` is actively checked out) before post-decrypt filter!
@@ -1449,30 +1716,10 @@ impl DataPlane {
 
         // Post-decrypt source filter, ACL packet filter, FlowCache, and inbound BART routing
         // execute outside `fast_dp`, fenced before & after against concurrent policy updates!
-        let (mut inbound_res, mut raw_to_peers, mut deferred_tsmp) =
-            snap.dp.filter_and_route_inbound(authenticated, recv_res);
-
-        let abort_inbound_outputs =
-            |inbound_res: &mut FastInboundResult,
-             raw_to_peers: &mut HashMap<ts_tunnel::PeerId, Vec<PacketMut>>,
-             deferred_tsmp: &mut Option<crate::DeferredInboundTsmp>| {
-                drop_fast_overlay(
-                    core::mem::replace(&mut inbound_res.to_local, FastOverlayIn::Empty),
-                    None,
-                );
-                inbound_res.learned_disco_keys.clear();
-                inbound_res.rejected_flows.clear();
-                inbound_res.handshake_responded_peers.clear();
-                inbound_res.authenticated_udp_peers = InlineAuthUdpPeers::Empty;
-                for (_, pkts) in raw_to_peers.drain() {
-                    ts_packet::pool::recycle_packet_vec(pkts);
-                }
-                if let Some(def) = deferred_tsmp.take() {
-                    for (_, pkt) in def.rejects_to_send {
-                        ts_packet::pool::zeroize_and_recycle_packet(pkt);
-                    }
-                }
-            };
+        let (inbound_res, raw_to_peers, deferred_tsmp) =
+            snap.dp
+                .filter_and_route_inbound(authenticated, recv_res_guard.take());
+        let mut outputs = InboundOutputsGuard::new(inbound_res, raw_to_peers, deferred_tsmp);
 
         if self.is_checked_out() || self.snap_gen.load(Ordering::Acquire) != filter_snap_ver {
             if self.is_checked_out() {
@@ -1480,20 +1727,25 @@ impl DataPlane {
             }
             self.refresh_snap_if_changed(&mut snap);
             if snap.outbound_policy_gen != filter_policy_gen {
-                abort_inbound_outputs(&mut inbound_res, &mut raw_to_peers, &mut deferred_tsmp);
+                outputs.abort();
             }
         }
 
-        if let Some(deferred) = deferred_tsmp.take() {
+        if let Some(deferred) = outputs.deferred_tsmp.take() {
+            let mut deferred_guard = DeferredTsmpGuard(Some(deferred));
+            let raw_to_peers_ref = &mut outputs.raw_to_peers;
             let (policy_ok, wake_ev) = self
                 .with_dp_mut(|dp| {
+                    let Some(def) = deferred_guard.0.take() else {
+                        return (false, false);
+                    };
                     if self.outbound_policy_gen.load(Ordering::Acquire) != filter_policy_gen {
-                        for (_, pkt) in deferred.rejects_to_send {
+                        for (_, pkt) in def.rejects_to_send {
                             ts_packet::pool::zeroize_and_recycle_packet(pkt);
                         }
                         return (false, false);
                     }
-                    dp.seal_deferred_inbound_tsmp(deferred, &mut raw_to_peers);
+                    dp.seal_deferred_inbound_tsmp(def, raw_to_peers_ref);
                     (true, self.update_next_event_locked(dp))
                 })
                 .await;
@@ -1509,17 +1761,16 @@ impl DataPlane {
                 }
                 self.refresh_snap_if_changed(&mut snap);
                 if !policy_ok || snap.outbound_policy_gen != filter_policy_gen {
-                    abort_inbound_outputs(&mut inbound_res, &mut raw_to_peers, &mut deferred_tsmp);
+                    outputs.abort();
                 }
             }
         } else {
             self.refresh_snap_if_changed(&mut snap);
             if snap.outbound_policy_gen != filter_policy_gen {
-                abort_inbound_outputs(&mut inbound_res, &mut raw_to_peers, &mut deferred_tsmp);
+                outputs.abort();
             }
         }
-        inbound_res.to_peers = snap.dp.route_inbound_underlay_replies(raw_to_peers);
-        (inbound_res, snap)
+        (outputs.finish(&snap.dp), snap)
     }
 
     /// Zero-channel-hop outbound fast path for direct `TUN -> DataPlane -> MagicSock` execution.
@@ -1655,7 +1906,7 @@ impl DataPlane {
                 ts_packet::pool::recycle_batch(packets.drain(MAX_INLINE_INBOUND_CALL_PKTS..));
             }
             let mut iter = packets.into_iter();
-            let mut combined: Option<Vec<PacketMut>> = None;
+            let mut combined = PlaintextOptionVecGuard(None);
             let mut first_chunk = true;
             while iter.len() > 0 {
                 if !first_chunk {
@@ -1675,8 +1926,8 @@ impl DataPlane {
                     )
                     .await
                 {
-                    Ok(Some(mut chunk_local)) => match &mut combined {
-                        None => combined = Some(chunk_local),
+                    Ok(Some(mut chunk_local)) => match &mut combined.0 {
+                        None => combined.0 = Some(chunk_local),
                         Some(acc) => {
                             acc.append(&mut chunk_local);
                             ts_packet::pool::recycle_packet_vec(chunk_local);
@@ -1685,14 +1936,11 @@ impl DataPlane {
                     Ok(None) => {}
                     Err(DataplaneHalted) => {
                         ts_packet::pool::recycle_batch(iter);
-                        if let Some(acc) = combined {
-                            ts_packet::pool::zeroize_and_recycle_packet_vec(acc);
-                        }
                         return Err(DataplaneHalted);
                     }
                 }
             }
-            return Ok(combined);
+            return Ok(combined.into_inner());
         }
         self.process_inbound_inline_chunk(
             snap_cache,
@@ -1728,7 +1976,13 @@ impl DataPlane {
             },
             snap,
         ) = self
-            .execute_inbound_with_snap(&initial_snap, peer_id, authenticated, packets)
+            .execute_inbound_with_snap(
+                &initial_snap,
+                peer_id,
+                authenticated,
+                !authenticated,
+                packets,
+            )
             .await;
 
         if self.is_halted() {
@@ -1852,6 +2106,7 @@ impl DataPlane {
 
     async fn run_inbound_loop(&self) -> Infallible {
         loop {
+            let mut _auth_inflight: Option<DecUsizeOnDrop<'_>> = None;
             let (peer_id, authenticated, underlay_pkts, snap) = {
                 let mut rx = self.rx_poll.lock().await;
                 if rx.fast_turns >= COOP_YIELD_TURNS {
@@ -1861,6 +2116,11 @@ impl DataPlane {
                     rx = self.rx_poll.lock().await;
                 }
                 if let Some((pid, auth, pkts)) = try_take_rx_underlay(&mut rx) {
+                    if auth {
+                        self.auth_underlay_inflight.fetch_add(1, Ordering::AcqRel);
+                        _auth_inflight = Some(DecUsizeOnDrop(&self.auth_underlay_inflight));
+                    }
+                    self.sync_auth_underlay_pending(rx.pending_auth_underlay.is_some());
                     let snap = self.load_snap(&mut rx.snap_cache).clone();
                     (pid, auth, pkts, snap)
                 } else {
@@ -1907,6 +2167,11 @@ impl DataPlane {
                             }
                         }
                     };
+                    if auth {
+                        self.auth_underlay_inflight.fetch_add(1, Ordering::AcqRel);
+                        _auth_inflight = Some(DecUsizeOnDrop(&self.auth_underlay_inflight));
+                    }
+                    self.sync_auth_underlay_pending(rx.pending_auth_underlay.is_some());
                     let snap = self.load_snap(&mut rx.snap_cache).clone();
                     (pid, auth, pkts, snap)
                 }
@@ -1923,7 +2188,7 @@ impl DataPlane {
                 },
                 snap,
             ) = self
-                .execute_inbound_with_snap(&snap, peer_id, authenticated, underlay_pkts)
+                .execute_inbound_with_snap(&snap, peer_id, authenticated, false, underlay_pkts)
                 .await;
 
             write_fast_to_underlay(&snap, None, to_peers);
@@ -2176,6 +2441,18 @@ impl DataPlane {
             }
         };
 
+        let _step_auth_inflight = matches!(
+            &select_result,
+            SelectResult::UnderlayUp {
+                authenticated: true,
+                ..
+            }
+        )
+        .then(|| {
+            self.auth_underlay_inflight.fetch_add(1, Ordering::AcqRel);
+            DecUsizeOnDrop(&self.auth_underlay_inflight)
+        });
+        self.sync_auth_underlay_pending(rx.pending_auth_underlay.is_some());
         drop(rx);
         drop(cursor);
 
@@ -2220,7 +2497,13 @@ impl DataPlane {
                     },
                     snap,
                 ) = self
-                    .execute_inbound_with_snap(&initial_snap, peer_id, authenticated, packets)
+                    .execute_inbound_with_snap(
+                        &initial_snap,
+                        peer_id,
+                        authenticated,
+                        false,
+                        packets,
+                    )
                     .await;
                 write_fast_to_underlay(&snap, None, to_peers);
                 write_fast_to_overlay(&snap, None, to_local);
@@ -2453,15 +2736,15 @@ fn drop_fast_underlay(out: FastUnderlayOut, scratch: Option<&mut TxInlineScratch
 fn send_one_overlay(snap: &AsyncDataplaneSnap, id: OverlayTransportId, packets: Vec<PacketMut>) {
     if let Some(queue) = snap.overlay_transports.get(&id) {
         tracing::trace!(overlay_id = ?id, n_packets = packets.len());
-        match queue.try_send(packets) {
+        match queue.try_send(ts_packet::pool::PlaintextBatch::new(packets)) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(dropped)) => {
                 tracing::trace!(overlay_id = ?id, n_packets = dropped.len(), "overlay queue full; tail-dropping batch");
-                ts_packet::pool::zeroize_and_recycle_packet_vec(dropped);
+                drop(dropped);
             }
             Err(mpsc::error::TrySendError::Closed(dropped)) => {
                 tracing::debug!(overlay_id = ?id, "overlay queue closed during send");
-                ts_packet::pool::zeroize_and_recycle_packet_vec(dropped);
+                drop(dropped);
             }
         }
     } else {
@@ -3932,6 +4215,387 @@ mod tests {
                 Instant::now(),
             ),
             "unknown-peer dropped UDP packet must not populate FlowCache"
+        );
+    }
+
+    #[tokio::test]
+    async fn aborted_process_inbound_inline_and_rejected_inbound_packets_zeroize_plaintext() {
+        use std::net::Ipv4Addr;
+        use ts_bart::RoutingTable as _;
+
+        struct AllowAll;
+        impl ts_packetfilter::Filter for AllowAll {
+            fn match_for(
+                &self,
+                _pkt: &ts_packetfilter::PacketInfo,
+                _src_caps: ts_packetfilter::filter::CapIter,
+            ) -> Option<&str> {
+                Some("allow-all")
+            }
+        }
+        struct AllowPort1000Only;
+        impl ts_packetfilter::Filter for AllowPort1000Only {
+            fn match_for(
+                &self,
+                pkt: &ts_packetfilter::PacketInfo,
+                _src_caps: ts_packetfilter::filter::CapIter,
+            ) -> Option<&str> {
+                (pkt.port == 1000).then_some("allow-1000")
+            }
+        }
+
+        fn make_sized_udp(
+            src: Ipv4Addr,
+            dst: Ipv4Addr,
+            sport: u16,
+            dport: u16,
+            payload_len: usize,
+        ) -> PacketMut {
+            let total_len = (28 + payload_len) as u16;
+            let udp_len = (8 + payload_len) as u16;
+            let mut buf = vec![0x5Au8; usize::from(total_len)];
+            buf[0] = 0x45;
+            buf[1] = 0;
+            buf[2..4].copy_from_slice(&total_len.to_be_bytes());
+            buf[4..8].fill(0);
+            buf[8] = 64;
+            buf[9] = 17;
+            buf[10..12].fill(0);
+            buf[12..16].copy_from_slice(&src.octets());
+            buf[16..20].copy_from_slice(&dst.octets());
+            let mut sum = 0u32;
+            for &[hi, lo] in buf[..20].as_chunks::<2>().0 {
+                sum += u32::from(u16::from_be_bytes([hi, lo]));
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            buf[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+            buf[20..22].copy_from_slice(&sport.to_be_bytes());
+            buf[22..24].copy_from_slice(&dport.to_be_bytes());
+            buf[24..26].copy_from_slice(&udp_len.to_be_bytes());
+            buf[26..28].fill(0);
+            PacketMut::from(&buf[..])
+        }
+
+        let key_a = NodeKeyPair::new();
+        let key_b = NodeKeyPair::new();
+        let dp_a = Arc::new(DataPlane::new(key_a.clone()));
+        let dp_b = Arc::new(DataPlane::new(key_b.clone()));
+        let (ov_a_id, _ov_a_tx, _ov_a_rx) = dp_a.new_overlay_transport().await;
+        let (ov_b_id, _ov_b_tx, _ov_b_rx) = dp_b.new_overlay_transport().await;
+        let (ur_a_id, mut ur_a_rx, _ur_a_tx) = dp_a.new_underlay_transport().await;
+        let (ur_b_id, mut ur_b_rx, _ur_b_tx) = dp_b.new_underlay_transport().await;
+        let peer_a = PeerId(1);
+        let peer_b = PeerId(2);
+        let a_ip = Ipv4Addr::new(100, 64, 0, 1);
+        let b_ip = Ipv4Addr::new(100, 64, 0, 2);
+        let spoof_ip = Ipv4Addr::new(100, 64, 99, 99);
+
+        {
+            let mut ia = dp_a.inner().await;
+            ia.wireguard.upsert_peer(
+                ts_tunnel::PeerId(peer_b.0),
+                ts_tunnel::PeerConfig {
+                    key: key_b.public,
+                    psk: [0u8; 32].into(),
+                    persistent_keepalive_interval: None,
+                },
+            );
+            let mut or_in = ts_bart::Table::default();
+            or_in.insert(
+                ipnet::IpNet::V4(ipnet::Ipv4Net::new(a_ip, 32).unwrap()),
+                crate::or::inbound::RouteAction::ToOverlay(ov_a_id),
+            );
+            ia.or_in.replace(or_in);
+            let mut src_in = ts_bart::Table::default();
+            src_in.insert(
+                ipnet::IpNet::V4(ipnet::Ipv4Net::new(b_ip, 32).unwrap()),
+                Some(peer_b),
+            );
+            ia.src_filter_in = Arc::new(src_in);
+            // Allow ONLY UDP destination port 1000 on `a_ip`; block all other ports (e.g. 9999).
+            ia.set_packet_filter(Arc::new(AllowPort1000Only));
+        }
+        {
+            let mut or_out = ts_bart::Table::default();
+            or_out.insert(
+                ipnet::IpNet::V4(ipnet::Ipv4Net::new(b_ip, 32).unwrap()),
+                crate::or::outbound::RouteAction::Wireguard(peer_b),
+            );
+            dp_a.apply_peer_routes(or_out, HashMap::from([(peer_b, ur_a_id)]))
+                .await;
+        }
+        {
+            let mut ib = dp_b.inner().await;
+            ib.wireguard.upsert_peer(
+                ts_tunnel::PeerId(peer_a.0),
+                ts_tunnel::PeerConfig {
+                    key: key_a.public,
+                    psk: [0u8; 32].into(),
+                    persistent_keepalive_interval: None,
+                },
+            );
+            let mut or_in = ts_bart::Table::default();
+            or_in.insert(
+                ipnet::IpNet::V4(ipnet::Ipv4Net::new(b_ip, 32).unwrap()),
+                crate::or::inbound::RouteAction::ToOverlay(ov_b_id),
+            );
+            ib.or_in.replace(or_in);
+            let mut src_in = ts_bart::Table::default();
+            src_in.insert(
+                ipnet::IpNet::V4(ipnet::Ipv4Net::new(a_ip, 32).unwrap()),
+                Some(peer_a),
+            );
+            ib.src_filter_in = Arc::new(src_in);
+            ib.set_packet_filter(Arc::new(AllowAll));
+        }
+        {
+            let mut or_out = ts_bart::Table::default();
+            or_out.insert(
+                ipnet::IpNet::V4(ipnet::Ipv4Net::new(a_ip, 32).unwrap()),
+                crate::or::outbound::RouteAction::Wireguard(peer_a),
+            );
+            dp_b.apply_peer_routes(or_out, HashMap::from([(peer_a, ur_b_id)]))
+                .await;
+        }
+
+        // Complete WireGuard handshake.
+        let mut scratch_a = TxInlineScratch::default();
+        let mut snap_a = SnapCache::default();
+        let mut scratch_b = TxInlineScratch::default();
+        let mut snap_b = SnapCache::default();
+        drop(
+            dp_a.process_outbound_inline(
+                &mut scratch_a,
+                &mut snap_a,
+                vec![make_sized_udp(a_ip, b_ip, 1000, 2000, 16)],
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let (_, init_wire) = ur_a_rx.recv().await.unwrap();
+        drop(
+            dp_b.process_inbound_inline(&mut snap_b, peer_a, false, init_wire, Some(ov_b_id))
+                .await
+                .unwrap(),
+        );
+        let (_, resp_wire) = ur_b_rx.recv().await.unwrap();
+        drop(
+            dp_a.process_inbound_inline(&mut snap_a, peer_b, false, resp_wire, Some(ov_a_id))
+                .await
+                .unwrap(),
+        );
+        let (_, confirm_wire) = ur_a_rx.recv().await.unwrap();
+        drop(
+            dp_b.process_inbound_inline(&mut snap_b, peer_a, false, confirm_wire, Some(ov_b_id))
+                .await
+                .unwrap(),
+        );
+
+        // 1. `[RT-I-2]`: Inbound decrypted packets rejected by `src_filter_in` (distinct length 111 B)
+        //    or `BartFilter` ACL (distinct length 127 B) must be volatile-zeroized & recycled while
+        //    admitted packets (length 96 B) are delivered intact!
+        let spoof_len = 111usize;
+        let acl_drop_len = 127usize;
+        let ok_len = 96usize;
+        let DirectPeerBatches::Single(_, filter_wire) = dp_b
+            .process_outbound_inline(
+                &mut scratch_b,
+                &mut snap_b,
+                vec![
+                    make_sized_udp(spoof_ip, a_ip, 2000, 1000, spoof_len - 28),
+                    make_sized_udp(b_ip, a_ip, 2000, 9999, acl_drop_len - 28),
+                    make_sized_udp(b_ip, a_ip, 2000, 1000, ok_len - 28),
+                ],
+                Some(ur_b_id),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected encrypted WireGuard batch");
+        };
+        let obs_filter = ts_packet::pool::ZeroizeObserver::new();
+        let delivered = dp_a
+            .process_inbound_inline(&mut snap_a, peer_b, false, filter_wire, Some(ov_a_id))
+            .await
+            .unwrap()
+            .expect("allowed packet must be delivered");
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].len(), ok_len);
+        // Note: WireGuard seals transport payload padded to 16B multiple, so `decrypt_shared`
+        // yields padded WireGuard plaintext length (`ceil_16(111) = 112`, `ceil_16(127) = 128`).
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                obs_filter.count_with_len(112) >= 1,
+                "src_filter_in-rejected decrypted packet must be zeroized before drop"
+            );
+            assert!(
+                obs_filter.count_with_len(128) >= 1,
+                "ACL-rejected decrypted packet must be zeroized before drop"
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = &obs_filter;
+        drop(obs_filter);
+        ts_packet::pool::zeroize_and_recycle_packet_vec(delivered);
+
+        // 2. `[RT-I-1]`: Aborting a task calling `process_inbound_inline` while parked on
+        //    `control_lock.lock().await` right after unlocked Phase-2 `decrypt_shared` (both
+        //    homogeneous single-session AND mixed control+data batches) must zeroize every
+        //    in-flight decrypted plaintext packet!
+        for is_mixed in [false, true] {
+            let unique_wg_padded_len = if is_mixed { 208usize } else { 192usize };
+            let plain_batch: Vec<PacketMut> = (0..3)
+                .map(|i| {
+                    make_sized_udp(b_ip, a_ip, 2100 + i, 1000, unique_wg_padded_len - 28)
+                })
+                .collect();
+            let DirectPeerBatches::Single(_, mut enc_batch) = dp_b
+                .process_outbound_inline(&mut scratch_b, &mut snap_b, plain_batch, Some(ur_b_id))
+                .await
+                .unwrap()
+            else {
+                panic!("expected encrypted WireGuard batch");
+            };
+            if is_mixed {
+                let mut dummy_cookie = [0u8; 64];
+                dummy_cookie[0] = 3;
+                enc_batch.insert(0, PacketMut::from(&dummy_cookie[..]));
+            }
+
+            let reached = Arc::new(tokio::sync::Notify::new());
+            let resume = Arc::new(tokio::sync::Notify::new());
+            let reached_fut = reached.notified();
+            tokio::pin!(reached_fut);
+            reached_fut.as_mut().enable();
+            *dp_a
+                .post_decrypt_pause
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some((Arc::clone(&reached), Arc::clone(&resume)));
+
+            let obs_abort = ts_packet::pool::ZeroizeObserver::new();
+            let dp_task = Arc::clone(&dp_a);
+            let handle = tokio::spawn(async move {
+                let mut sc = SnapCache::default();
+                dp_task
+                    .process_inbound_inline(&mut sc, peer_b, false, enc_batch, Some(ov_a_id))
+                    .await
+            });
+
+            // Wait until Phase-2 `decrypt_shared` has completed in-place plaintext decryption.
+            reached_fut.await;
+            *dp_a
+                .post_decrypt_pause
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+            // Check out `dp_a.inner()` so `fast_dp` is `None` and `control_lock` is held, then let
+            // the spawned task advance into Phase-3 `with_dp_mut` where it blocks on `control_lock`!
+            let hold_inner = dp_a.inner().await;
+            resume.notify_one();
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            handle.abort();
+            assert!(handle.await.unwrap_err().is_cancelled());
+            drop(hold_inner);
+
+            #[cfg(debug_assertions)]
+            assert!(
+                obs_abort.count_with_len(unique_wg_padded_len) >= 3,
+                "aborting process_inbound_inline (is_mixed={is_mixed}) at control_lock must zeroize all 3 decrypted packets"
+            );
+            #[cfg(not(debug_assertions))]
+            let _ = (&obs_abort, unique_wg_padded_len);
+        }
+
+        // 3. `[H-06]`: Authenticated DERP queue presence activates `has_queued_auth_underlay()`
+        //    and returns to zero-overhead inactive state immediately once drained.
+        let (_auth_id, _auth_rx, auth_tx) = dp_a.new_authenticated_underlay_transport().await;
+        assert!(
+            !dp_a.has_queued_auth_underlay(),
+            "DERP fairness gate must stay inactive (zero steady-state overhead) when auth_underlay is empty"
+        );
+        auth_tx
+            .try_send((peer_b, vec![PacketMut::from(&[0u8; 32][..])]))
+            .unwrap();
+        assert!(
+            dp_a.has_queued_auth_underlay(),
+            "queued DERP frame must activate [H-06] unauth control-frame fairness gate"
+        );
+        // `[RT-I-2]`: Even while DERP has queued frames, unlocked Phase-2 AEAD decryption of
+        // established `TransportData` batches must NOT be blocked by `unauth_ctrl_derp_fair_sem`!
+        let _held_ctrl_permit = dp_a.unauth_ctrl_derp_fair_sem.acquire().await.unwrap();
+        let DirectPeerBatches::Single(_, parallel_data_wire) = dp_b
+            .process_outbound_inline(
+                &mut scratch_b,
+                &mut snap_b,
+                vec![make_sized_udp(b_ip, a_ip, 2200, 1000, 68)],
+                Some(ur_b_id),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected encrypted TransportData batch");
+        };
+        let par_delivered = tokio::time::timeout(
+            Duration::from_secs(1),
+            dp_a.process_inbound_inline(
+                &mut snap_a,
+                peer_b,
+                false,
+                parallel_data_wire,
+                Some(ov_a_id),
+            ),
+        )
+        .await
+        .expect("homogeneous TransportData must never block on unauth_ctrl_derp_fair_sem")
+        .unwrap()
+        .expect("delivered data packet");
+        assert_eq!(par_delivered.len(), 1);
+        ts_packet::pool::zeroize_and_recycle_packet_vec(par_delivered);
+
+        // Conversely, an inline unauthenticated CONTROL batch (`CookieReply` passing prefilter)
+        // MUST serialize behind `_held_ctrl_permit` while `has_queued_auth_underlay()` is true,
+        // and proceed immediately once `_held_ctrl_permit` is released!
+        let mut cookie_wire = [0u8; 64];
+        cookie_wire[0] = 3; // WireGuard CookieReply (64 B, passes prefilter_inbound_packet without mac1)
+        let dp_ctrl = Arc::clone(&dp_a);
+        let mut ctrl_task = tokio::spawn(async move {
+            let mut sc = SnapCache::default();
+            dp_ctrl
+                .process_inbound_inline(
+                    &mut sc,
+                    peer_b,
+                    false,
+                    vec![PacketMut::from(&cookie_wire[..])],
+                    Some(ov_a_id),
+                )
+                .await
+        });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !ctrl_task.is_finished(),
+            "inline unauthenticated control batch must wait on unauth_ctrl_derp_fair_sem while DERP is queued"
+        );
+        drop(_held_ctrl_permit);
+        let ctrl_res = tokio::time::timeout(Duration::from_secs(1), &mut ctrl_task)
+            .await
+            .expect("inline control batch must complete once unauth_ctrl_derp_fair_sem releases")
+            .unwrap()
+            .unwrap();
+        assert!(ctrl_res.is_none());
+
+        dp_a.step().await;
+        assert!(
+            !dp_a.has_queued_auth_underlay(),
+            "draining DERP frame must immediately deactivate fairness gate"
         );
     }
 }

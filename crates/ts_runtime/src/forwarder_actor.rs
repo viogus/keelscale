@@ -1187,7 +1187,7 @@ mod tests {
                 {
                     batch.push(ts_packet::PacketMut::from(more.as_ref()));
                 }
-                if to_fwd.send(batch).await.is_err() {
+                if to_fwd.send(batch.into()).await.is_err() {
                     break;
                 }
             }

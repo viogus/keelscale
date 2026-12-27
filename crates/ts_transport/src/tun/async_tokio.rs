@@ -206,6 +206,7 @@ fn trim_ip_padding(packet: &mut PacketMut) {
         let ihl = ((b[0] & 0x0f) as usize) * 4;
         let total_len = u16::from_be_bytes([b[2], b[3]]) as usize;
         if ihl >= 20 && total_len >= ihl && total_len < b.len() {
+            ts_packet::pool::zeroize_slice(&mut packet.as_mut()[total_len..]);
             packet.truncate(total_len);
         }
     } else if b.len() >= 40 && (b[0] >> 4) == 6 {
@@ -213,6 +214,7 @@ fn trim_ip_padding(packet: &mut PacketMut) {
         if let Some(total_len) = 40usize.checked_add(payload_len)
             && total_len < b.len()
         {
+            ts_packet::pool::zeroize_slice(&mut packet.as_mut()[total_len..]);
             packet.truncate(total_len);
         }
     }
@@ -1304,19 +1306,39 @@ mod tests {
 
     #[test]
     fn trim_ip_padding_strips_wireguard_zero_pad_v4_and_v6() {
-        let mut v4 = vec![0u8; 64];
+        let mut v4 = vec![0xAAu8; 64];
         v4[0] = 0x45;
         v4[2..4].copy_from_slice(&52u16.to_be_bytes());
         let mut pkt4 = PacketMut::from(v4.as_slice());
         trim_ip_padding(&mut pkt4);
         assert_eq!(pkt4.len(), 52);
+        let mut raw4 = pkt4.into_bytes_mut();
+        let spare4 = &raw4.spare_capacity_mut()[..12];
+        // SAFETY: `[52..64]` (`spare_capacity_mut()[..12]`) was initialized to `0xAA` by
+        // `PacketMut::from` and wiped to `0x00` by `trim_ip_padding` before `truncate(52)`.
+        let wiped4: &[u8] =
+            unsafe { core::slice::from_raw_parts(spare4.as_ptr().cast::<u8>(), 12) };
+        assert!(
+            wiped4.iter().all(|&b| b == 0),
+            "trim_ip_padding must wipe trailing IPv4 padding bytes before truncation"
+        );
 
-        let mut v6 = vec![0u8; 80];
+        let mut v6 = vec![0xBBu8; 80];
         v6[0] = 0x60;
         v6[4..6].copy_from_slice(&24u16.to_be_bytes());
         let mut pkt6 = PacketMut::from(v6.as_slice());
         trim_ip_padding(&mut pkt6);
         assert_eq!(pkt6.len(), 64);
+        let mut raw6 = pkt6.into_bytes_mut();
+        let spare6 = &raw6.spare_capacity_mut()[..16];
+        // SAFETY: `[64..80]` (`spare_capacity_mut()[..16]`) was initialized to `0xBB` by
+        // `PacketMut::from` and wiped to `0x00` by `trim_ip_padding` before `truncate(64)`.
+        let wiped6: &[u8] =
+            unsafe { core::slice::from_raw_parts(spare6.as_ptr().cast::<u8>(), 16) };
+        assert!(
+            wiped6.iter().all(|&b| b == 0),
+            "trim_ip_padding must wipe trailing IPv6 padding bytes before truncation"
+        );
 
         let mut bad = vec![0u8; 32];
         bad[0] = 0x45;

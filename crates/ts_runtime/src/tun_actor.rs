@@ -906,6 +906,7 @@ fn configured_tun_queues() -> usize {
 }
 
 mod intercept;
+pub(crate) use intercept::{ZeroizingIter, arm_idle_trim, dispatch_plaintext_to_tun_lanes};
 use intercept::*;
 
 impl Actor for TunActor {
@@ -1426,20 +1427,23 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         > = None;
 
         let n_tun_queues = device.queue_count();
-        self.env.direct_bridge.configure_for_tun_queues(n_tun_queues);
         let idle_trim_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let idle_trim_notify = Arc::new(tokio::sync::Notify::new());
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Some(ov_id) = up.overlay_id() {
-            self.env.direct_bridge.register_overlay(
-                ov_id,
-                &device,
-                &idle_trim_armed,
-                &idle_trim_notify,
-            );
-        }
+        let overlay_id = up.overlay_id();
 
         if n_tun_queues <= 1 {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(ov_id) = overlay_id {
+                self.env.direct_bridge.register_overlay(
+                    ov_id,
+                    &device,
+                    None,
+                    &idle_trim_armed,
+                    &idle_trim_notify,
+                );
+            }
+            self.env.direct_bridge.configure_for_tun_queues(n_tun_queues);
             self._joinset.spawn(up_pump(
                 dev_up,
                 up,
@@ -1456,7 +1460,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             // DOWN: dataplane -> device (diverting PeerAPI TCP into an in-datapath netstack on
             // platforms without OS TUN interface pinning).
             let dev_down = device.clone();
-            let mut down = down;
+            let mut guard = DownDispatcherGuard::new(down);
             self._joinset.spawn(async move {
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 let mut peerapi_tasks: JoinSet<()> = JoinSet::new();
@@ -1469,53 +1473,78 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                 let mut idle_wait: Option<std::time::Duration> = None;
                 let mut fast_turns: u8 = 0;
                 loop {
-                    let mut bufs = match down.try_recv() {
-                        Ok(bufs) => {
-                            fast_turns = fast_turns.saturating_add(1);
-                            if fast_turns >= 16 {
-                                fast_turns = 0;
-                                tokio::task::yield_now().await;
-                            }
-                            bufs
-                        }
-                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
-                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    let mut bufs = if let Some(p) = guard.pending.take() {
+                        fast_turns = fast_turns.saturating_add(1);
+                        if fast_turns >= 16 {
                             fast_turns = 0;
-                            if let Some(wait) = idle_wait {
-                                match tokio::time::timeout(wait, down.recv()).await {
-                                    Ok(Some(bufs)) => bufs,
-                                    Ok(None) => break,
-                                    Err(_elapsed) => {
-                                        idle_trim_armed
-                                            .store(false, std::sync::atomic::Ordering::Release);
-                                        idle_wait = dev_down.trim_idle_buffers().await;
-                                        continue;
-                                    }
+                            guard.active = Some(p);
+                            tokio::task::yield_now().await;
+                            guard.active.take().unwrap_or_default()
+                        } else {
+                            p
+                        }
+                    } else {
+                        match guard.down.try_recv() {
+                            Ok(bufs) => {
+                                let bufs = bufs.into_vec();
+                                fast_turns = fast_turns.saturating_add(1);
+                                if fast_turns >= 16 {
+                                    fast_turns = 0;
+                                    guard.active = Some(bufs);
+                                    tokio::task::yield_now().await;
+                                    guard.active.take().unwrap_or_default()
+                                } else {
+                                    bufs
                                 }
-                            } else if idle_trim_armed.load(std::sync::atomic::Ordering::Acquire) {
-                                idle_wait = Some(IDLE_TRIM_AFTER);
-                                continue;
-                            } else {
-                                tokio::select! {
-                                    res = down.recv() => {
-                                        let Some(bufs) = res else {
-                                            break;
-                                        };
-                                        bufs
+                            }
+                            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                                fast_turns = 0;
+                                if let Some(wait) = idle_wait {
+                                    match tokio::time::timeout(wait, guard.down.recv()).await {
+                                        Ok(Some(bufs)) => bufs.into_vec(),
+                                        Ok(None) => break,
+                                        Err(_elapsed) => {
+                                            idle_trim_armed
+                                                .store(false, std::sync::atomic::Ordering::Release);
+                                            idle_wait = dev_down.trim_idle_buffers().await;
+                                            continue;
+                                        }
                                     }
-                                    () = idle_trim_notify.notified() => {
-                                        idle_wait = Some(IDLE_TRIM_AFTER);
-                                        continue;
+                                } else if idle_trim_armed.load(std::sync::atomic::Ordering::Acquire)
+                                {
+                                    idle_wait = Some(IDLE_TRIM_AFTER);
+                                    continue;
+                                } else {
+                                    tokio::select! {
+                                        res = guard.down.recv() => {
+                                            let Some(bufs) = res else {
+                                                break;
+                                            };
+                                            bufs.into_vec()
+                                        }
+                                        () = idle_trim_notify.notified() => {
+                                            idle_wait = Some(IDLE_TRIM_AFTER);
+                                            continue;
+                                        }
                                     }
                                 }
                             }
                         }
                     };
                     while bufs.len() < MAX_DOWN_COALESCED_PKTS {
-                        match down.try_recv() {
-                            Ok(mut more) => {
-                                bufs.append(&mut more);
-                                ts_packet::pool::recycle_packet_vec(more);
+                        match guard.down.try_recv() {
+                            Ok(more) => {
+                                let mut more = more.into_vec();
+                                let room = MAX_DOWN_COALESCED_PKTS - bufs.len();
+                                if more.len() <= room {
+                                    bufs.append(&mut more);
+                                    ts_packet::pool::recycle_packet_vec(more);
+                                } else {
+                                    bufs.extend(more.drain(..room));
+                                    guard.set_pending(more);
+                                    break;
+                                }
                             }
                             Err(_) => break,
                         }
@@ -1538,68 +1567,52 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                         let allowed = self_v4_rx.borrow().clone();
                         let self_v6 = *self_v6_rx.borrow();
                         let now = std::time::Instant::now();
-                        let mut to_tun = ts_packet::pool::acquire_packet_vec(bufs.len());
-                        for pkt in bufs.drain(..) {
-                            match peerapi_datapath.classify(
-                                pkt.as_ref(),
-                                &allowed,
-                                self_v6,
-                                port,
-                                now,
-                            ) {
-                                PeerApiDatapathAction::Pass => to_tun.push(pkt),
-                                PeerApiDatapathAction::Drop => {
-                                    ts_packet::pool::recycle_packet(pkt);
-                                }
-                                PeerApiDatapathAction::Divert => {
-                                    let tx = match &peerapi_tx {
-                                        Some(tx) => tx,
-                                        None => {
-                                            let marker = peerapi_datapath.established_marker();
-                                            let (up_tx, mut down_rx) = spawn_tun_peerapi_netstack(
-                                                &mut peerapi_tasks,
-                                                mtu,
-                                                port,
-                                                self_v4_rx.clone(),
-                                                view_rx.clone(),
-                                                filter_rx.clone(),
-                                                fwd_ch.clone(),
-                                                fwd_exit,
-                                                host_res,
-                                                exit_proxy.clone(),
-                                                Some(marker),
-                                            )
-                                            .await;
-                                            let up_reply = up_for_peerapi.clone();
-                                            peerapi_tasks.spawn(async move {
-                                                while let Some(buf) = down_rx.recv_async().await {
-                                                    if up_reply
-                                                        .send(vec![ts_packet::PacketMut::from(
-                                                            &buf[..],
-                                                        )])
-                                                        .is_err()
-                                                    {
-                                                        break;
-                                                    }
-                                                }
-                                            });
-                                            peerapi_tx.insert(up_tx)
+                        bufs = intercept::filter_and_divert_peerapi_down_batch(
+                            &mut peerapi_datapath,
+                            &mut peerapi_tx,
+                            bufs,
+                            &allowed,
+                            self_v6,
+                            port,
+                            now,
+                            Some(async |marker| {
+                                let (up_tx, mut down_rx) = spawn_tun_peerapi_netstack(
+                                    &mut peerapi_tasks,
+                                    mtu,
+                                    port,
+                                    self_v4_rx.clone(),
+                                    view_rx.clone(),
+                                    filter_rx.clone(),
+                                    fwd_ch.clone(),
+                                    fwd_exit,
+                                    host_res,
+                                    exit_proxy.clone(),
+                                    Some(marker),
+                                )
+                                .await;
+                                let up_reply = up_for_peerapi.clone();
+                                peerapi_tasks.spawn(async move {
+                                    while let Some(buf) = down_rx.recv_async().await {
+                                        if up_reply
+                                            .send(vec![ts_packet::PacketMut::from(&buf[..])])
+                                            .is_err()
+                                        {
+                                            break;
                                         }
-                                    };
-                                    let _ = tx.try_send(pkt.as_ref());
-                                    ts_packet::pool::recycle_packet(pkt);
-                                }
-                            }
-                        }
-                        ts_packet::pool::recycle_packet_vec(bufs);
-                        bufs = to_tun;
+                                    }
+                                });
+                                up_tx
+                            }),
+                        )
+                        .await;
                         if bufs.is_empty() {
                             ts_packet::pool::recycle_packet_vec(bufs);
                             idle_wait = Some(IDLE_TRIM_AFTER);
                             continue;
                         }
                     }
-                    let send_res = dev_down.send(bufs.drain(..)).await;
+                    let z_send = ZeroizingIter::new(bufs.drain(..));
+                    let send_res = dev_down.send(z_send).await;
                     ts_packet::pool::recycle_packet_vec(bufs);
                     if let Err(e) = send_res {
                         tracing::warn!(error = %e, "tun send error");
@@ -1610,6 +1623,11 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                 tracing::warn!("tun downlink shut down!");
             });
         } else {
+            // Keep both single-queue TX inline and multi-queue RX inline disabled until all
+            // `down_queue_worker` lanes and `down_dispatcher` (owning the sole strong
+            // `Arc<DirectOverlayDownLanes>`) are spawned and registered on `direct_bridge`.
+            self.env.direct_bridge.set_inline_enabled(false);
+            self.env.direct_bridge.set_rx_inline_enabled(false);
             let lane_cap = per_queue_lane_cap(n_tun_queues);
             let udp_tx_cap = per_queue_udp_tx_cap(n_tun_queues);
             let shared_dns_tcp = SharedDnsTcpService::new();
@@ -1650,27 +1668,62 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             drop(up);
 
             let dev_down = device.clone();
-            let mut down_txs = Vec::with_capacity(n_tun_queues);
+            let mq_inline_rx = self.env.direct_bridge.multiqueue_rx_inline_default();
+            let priority_cap = if mq_inline_rx {
+                per_queue_priority_lane_cap(n_tun_queues)
+            } else {
+                // `[RT-I-3]`: When `KEEL_DISABLE_MULTIQUEUE_INLINE_RX=1` disables inline RX, all
+                // inbound traffic routes through `down_dispatcher`; give `priority_txs` the full
+                // `512 / N` downlink budget and skip allocating unused `direct_rx` buffers.
+                lane_cap
+            };
+            let direct_down_cap = per_queue_direct_down_lane_cap(n_tun_queues);
+            let mut priority_txs = Vec::with_capacity(n_tun_queues);
+            let mut down_txs = mq_inline_rx.then(|| Vec::with_capacity(n_tun_queues));
             for q in 0..n_tun_queues {
-                let (d_tx, d_rx) = tokio::sync::mpsc::channel(lane_cap);
-                down_txs.push(d_tx);
+                let (p_tx, p_rx) = tokio::sync::mpsc::channel(priority_cap);
+                priority_txs.push(p_tx);
+                let d_rx = if let Some(ref mut d_vec) = down_txs {
+                    let (d_tx, d_rx) = tokio::sync::mpsc::channel(direct_down_cap);
+                    d_vec.push(d_tx);
+                    Some(d_rx)
+                } else {
+                    None
+                };
                 self._joinset.spawn(down_queue_worker(
                     q,
                     dev_down.clone(),
+                    p_rx,
                     d_rx,
                     Some(Arc::clone(&self.env.direct_bridge)),
                     self.env.shutdown.clone(),
+                    idle_trim_armed.clone(),
+                    idle_trim_notify.clone(),
                 ));
             }
+            let down_txs = down_txs.map(Arc::new);
             self._joinset.spawn(down_dispatcher(
                 dev_down,
                 down,
-                down_txs,
+                priority_txs,
+                down_txs.clone(),
                 Some(Arc::clone(&self.env.direct_bridge)),
                 self.env.shutdown.clone(),
-                idle_trim_armed,
-                idle_trim_notify,
+                Arc::clone(&idle_trim_armed),
+                Arc::clone(&idle_trim_notify),
             ));
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let (Some(ov_id), Some(down_txs_ref)) = (overlay_id, down_txs.as_ref()) {
+                self.env.direct_bridge.register_overlay(
+                    ov_id,
+                    &device,
+                    Some(down_txs_ref),
+                    &idle_trim_armed,
+                    &idle_trim_notify,
+                );
+            }
+            drop(down_txs);
+            self.env.direct_bridge.configure_for_tun_queues(n_tun_queues);
         }
 
         tracing::debug!(prefix = ?self_node.tailnet_address.ipv4, "TUN device created");

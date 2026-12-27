@@ -149,7 +149,7 @@ pub(crate) async fn pump_ingress_with_batch_wake(
     let mut processed = 0;
 
     while let Some(mut bufs) = from_dataplane.recv().await {
-        for buf in bufs.drain(..) {
+        while !bufs.is_empty() {
             if processed == 128 {
                 finish_batch();
                 if cooperative {
@@ -157,33 +157,36 @@ pub(crate) async fn pump_ingress_with_batch_wake(
                 }
                 processed = 0;
             }
-            processed += 1;
-            let buf: PacketMut = buf;
-            if admit(buf.as_ref()) {
-                if dropping {
-                    dropping = false;
-                    tracing::debug!(
-                        netstack = netstack_name,
-                        dropped_total = dropped,
-                        "netstack ingress queue has room again"
-                    );
+            let take = (128 - processed).min(bufs.len());
+            for buf in bufs.drain(..take) {
+                processed += 1;
+                let buf: PacketMut = buf;
+                if admit(buf.as_ref()) {
+                    if dropping {
+                        dropping = false;
+                        tracing::debug!(
+                            netstack = netstack_name,
+                            dropped_total = dropped,
+                            "netstack ingress queue has room again"
+                        );
+                    }
+                } else {
+                    dropped += 1;
+                    if !dropping {
+                        dropping = true;
+                        tracing::debug!(
+                            netstack = netstack_name,
+                            max_packets = INGRESS_QUEUE_PACKETS,
+                            "netstack ingress queue full; dropping inbound packets"
+                        );
+                    }
                 }
-            } else {
-                dropped += 1;
-                if !dropping {
-                    dropping = true;
-                    tracing::debug!(
-                        netstack = netstack_name,
-                        max_packets = INGRESS_QUEUE_PACKETS,
-                        "netstack ingress queue full; dropping inbound packets"
-                    );
-                }
+                // `admit` copies the packet bytes into the netstack pipe; zeroize decrypted
+                // overlay plaintext before returning the buffer to `ts_packet::pool`.
+                ts_packet::pool::zeroize_and_recycle_packet(buf);
             }
-            // `admit` copies the packet bytes into the netstack pipe; return the dataplane packet
-            // buffer to the recycle pool instead of dropping it and churning mallocng groups.
-            ts_packet::pool::recycle_packet(buf);
         }
-        ts_packet::pool::recycle_packet_vec(bufs);
+        ts_packet::pool::recycle_packet_vec(bufs.into_vec());
         finish_batch();
     }
 
@@ -553,7 +556,7 @@ mod tests {
             tokio::sync::mpsc::channel(super::INGRESS_QUEUE_PACKETS + extra);
         for _ in 0..super::INGRESS_QUEUE_PACKETS + extra {
             to_pump
-                .try_send(vec![ts_packet::PacketMut::from(vec![0u8; 40])])
+                .try_send(vec![ts_packet::PacketMut::from(vec![0u8; 40])].into())
                 .unwrap();
         }
         drop(to_pump);
@@ -586,7 +589,7 @@ mod tests {
             tokio::sync::mpsc::channel(ts_dataplane::async_tokio::DATAPLANE_CHANNEL_CAP);
         for _ in 0..sent {
             to_pump
-                .try_send(vec![ts_packet::PacketMut::from(vec![0u8; packet_len])])
+                .try_send(vec![ts_packet::PacketMut::from(vec![0u8; packet_len])].into())
                 .unwrap();
         }
         drop(to_pump);
@@ -648,7 +651,7 @@ mod tests {
         let client_to_server = tokio::spawn(async move {
             while let Some(pkt) = client_rx.recv_async().await {
                 if to_pump
-                    .send(vec![ts_packet::PacketMut::from(pkt.to_vec())])
+                    .send(vec![ts_packet::PacketMut::from(pkt.to_vec())].into())
                     .await
                     .is_err()
                 {
@@ -700,5 +703,62 @@ mod tests {
             dropped > 0,
             "the ingress queue overflowed, so the transfer exercised retransmission"
         );
+    }
+
+    #[tokio::test]
+    async fn pump_ingress_cooperative_splits_large_batch_and_zeroizes_tail_on_abort() {
+        let mut pooled = Vec::new();
+        ts_packet::pool::acquire_batch_with_space(&mut pooled, 200, 32, 46, 32);
+        let mut tail_ptrs = Vec::with_capacity(72);
+        for (i, pkt) in pooled.iter_mut().enumerate() {
+            pkt.as_mut().fill((i as u8) ^ 0x5C);
+            if i >= 128 {
+                tail_ptrs.push(pkt.as_ref().as_ptr() as usize);
+            }
+        }
+        let (to_pump, from_dataplane) = tokio::sync::mpsc::channel(4);
+        to_pump.try_send(pooled.into()).unwrap();
+
+        let reached_128 = std::sync::Arc::new(tokio::sync::Notify::new());
+        let reached_fut = reached_128.notified();
+        tokio::pin!(reached_fut);
+        reached_fut.as_mut().enable();
+        let reached_cl = std::sync::Arc::clone(&reached_128);
+        let admitted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let admitted_cl = std::sync::Arc::clone(&admitted);
+
+        let obs = ts_packet::pool::ZeroizeObserver::new();
+        let handle = tokio::spawn(async move {
+            super::pump_ingress_with_batch_wake(
+                from_dataplane,
+                |_| {
+                    admitted_cl.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    true
+                },
+                move || {
+                    reached_cl.notify_one();
+                },
+                "test-cancel",
+                true,
+            )
+            .await
+        });
+
+        // Wait until the first 128 packets are admitted and `finish_batch()` fires right before
+        // `tokio::task::yield_now().await`, then abort with 72 unconsumed packets still in `bufs`!
+        reached_fut.await;
+        assert_eq!(admitted.load(std::sync::atomic::Ordering::Relaxed), 128);
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+
+        #[cfg(debug_assertions)]
+        for &ptr in &tail_ptrs {
+            assert!(
+                obs.was_zeroized(ptr, 46),
+                "aborting pump_ingress across cooperative yield_now must zeroize remaining PlaintextBatch tail"
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = (&obs, &tail_ptrs);
     }
 }

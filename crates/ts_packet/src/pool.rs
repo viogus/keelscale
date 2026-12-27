@@ -611,12 +611,112 @@ pub fn zeroize_slice(buf: &mut [u8]) {
     buf.zeroize();
 }
 
+#[cfg(debug_assertions)]
+static ZEROIZE_OBSERVERS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[cfg(debug_assertions)]
+static ZEROIZE_RECORDS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+#[cfg(debug_assertions)]
+#[inline]
+fn record_zeroized_packet(pkt: &PacketMut) {
+    let slice = pkt.as_ref();
+    if slice.is_empty() || ZEROIZE_OBSERVERS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    debug_assert!(
+        slice.iter().all(|&b| b == 0),
+        "record_zeroized_packet called before zeroizing active packet bytes"
+    );
+    let mut records = ZEROIZE_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+    if ZEROIZE_OBSERVERS.load(Ordering::Relaxed) > 0 && records.len() < 65_536 {
+        records.push((slice.as_ptr() as usize, slice.len()));
+    }
+}
+
+/// Debug/test-only observer recording `(data_ptr, wiped_len)` of every non-empty [`PacketMut`]
+/// wiped via [`zeroize_and_recycle_packet`], [`zeroize_and_recycle_tail`], or
+/// [`zeroize_and_recycle_packet_vec`] (after verifying all active slice bytes are `0` prior to
+/// `truncate(0)`). Hot-path hooks are compiled out completely when `debug_assertions` is off.
+#[doc(hidden)]
+pub struct ZeroizeObserver {
+    #[cfg(debug_assertions)]
+    start_idx: usize,
+}
+
+impl Default for ZeroizeObserver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(debug_assertions)]
+impl ZeroizeObserver {
+    /// Begin observing non-empty packet zeroization events from the current log offset.
+    pub fn new() -> Self {
+        let mut records = ZEROIZE_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = ZEROIZE_OBSERVERS.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            records.clear();
+        }
+        Self {
+            start_idx: records.len(),
+        }
+    }
+
+    /// Return whether a packet with active slice pointer `data_ptr` and length `wiped_len` was
+    /// verified all-zero and recycled since this observer was created.
+    pub fn was_zeroized(&self, data_ptr: usize, wiped_len: usize) -> bool {
+        let records = ZEROIZE_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+        records
+            .get(self.start_idx..)
+            .is_some_and(|s| s.contains(&(data_ptr, wiped_len)))
+    }
+
+    /// Count how many observed wiped packets had active length `wiped_len` since creation.
+    pub fn count_with_len(&self, wiped_len: usize) -> usize {
+        let records = ZEROIZE_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+        records
+            .get(self.start_idx..)
+            .map_or(0, |s| s.iter().filter(|&&(_, l)| l == wiped_len).count())
+    }
+}
+
+#[cfg(not(debug_assertions))]
+impl ZeroizeObserver {
+    /// No-op observer stub in release/bench test builds (`zeroize_and_recycle_*` hot-path hooks
+    /// are compiled out completely when `debug_assertions` is false).
+    pub fn new() -> Self {
+        Self {}
+    }
+
+    pub fn was_zeroized(&self, _data_ptr: usize, _wiped_len: usize) -> bool {
+        true
+    }
+
+    pub fn count_with_len(&self, _wiped_len: usize) -> usize {
+        0
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for ZeroizeObserver {
+    fn drop(&mut self) {
+        let mut records = ZEROIZE_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+        if ZEROIZE_OBSERVERS.fetch_sub(1, Ordering::AcqRel) == 1 {
+            records.clear();
+            records.shrink_to_fit();
+        }
+    }
+}
+
 /// Zeroize a single [`PacketMut`]'s active slice and return it to the recycle pool.
 ///
 /// Use whenever `pkt` may contain unencrypted outbound or decrypted inbound plaintext.
 #[inline]
 pub fn zeroize_and_recycle_packet(mut pkt: PacketMut) {
     pkt.as_mut().zeroize();
+    #[cfg(debug_assertions)]
+    record_zeroized_packet(&pkt);
     pkt.truncate(0);
     recycle_packet(pkt);
 }
@@ -627,6 +727,8 @@ pub fn zeroize_and_recycle_tail(packets: &mut Vec<PacketMut>, from: usize) {
     if from < packets.len() {
         for pkt in &mut packets[from..] {
             pkt.as_mut().zeroize();
+            #[cfg(debug_assertions)]
+            record_zeroized_packet(pkt);
             pkt.truncate(0);
         }
         recycle_batch(packets.drain(from..));
@@ -638,9 +740,213 @@ pub fn zeroize_and_recycle_tail(packets: &mut Vec<PacketMut>, from: usize) {
 pub fn zeroize_and_recycle_packet_vec(mut vec: Vec<PacketMut>) {
     for pkt in &mut vec {
         pkt.as_mut().zeroize();
+        #[cfg(debug_assertions)]
+        record_zeroized_packet(pkt);
         pkt.truncate(0);
     }
     recycle_packet_vec(vec);
+}
+
+/// Single-packet RAII zeroization guard for a decrypted [`PacketMut`] held across `.await`
+/// boundaries or fallible classification branches.
+///
+/// Unless disarmed via [`Self::into_inner`], dropping [`PlaintextPacket`] volatile-zeroizes all
+/// initialized bytes and returns the buffer to [`recycle_packet`].
+pub struct PlaintextPacket(Option<PacketMut>);
+
+impl PlaintextPacket {
+    /// Wrap a plaintext packet in a drop-zeroizing handle.
+    #[inline]
+    pub fn new(pkt: PacketMut) -> Self {
+        Self(Some(pkt))
+    }
+
+    /// Take ownership of the inner [`PacketMut`], disarming the `Drop` zeroizer.
+    #[inline]
+    pub fn into_inner(mut self) -> PacketMut {
+        self.0
+            .take()
+            .unwrap_or_else(|| PacketMut::from(&[][..]))
+    }
+}
+
+impl core::ops::Deref for PlaintextPacket {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().map_or(&[], PacketMut::as_ref)
+    }
+}
+
+impl Drop for PlaintextPacket {
+    fn drop(&mut self) {
+        if let Some(pkt) = self.0.take() {
+            zeroize_and_recycle_packet(pkt);
+        }
+    }
+}
+
+/// Drop-zeroizing drain iterator produced by [`PlaintextBatch::drain`].
+///
+/// Any unyielded packets remaining when the drain iterator is dropped early (for example on panic
+/// or short-circuit return) are volatile-zeroized and returned to the packet pool.
+pub struct PlaintextBatchDrain<'a>(alloc::vec::Drain<'a, PacketMut>);
+
+impl Iterator for PlaintextBatchDrain<'_> {
+    type Item = PacketMut;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for PlaintextBatchDrain<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back()
+    }
+}
+
+impl ExactSizeIterator for PlaintextBatchDrain<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl Drop for PlaintextBatchDrain<'_> {
+    fn drop(&mut self) {
+        for pkt in self.0.by_ref() {
+            zeroize_and_recycle_packet(pkt);
+        }
+    }
+}
+
+/// Drop-zeroizing owning iterator produced by [`PlaintextBatch::into_iter`].
+pub struct PlaintextBatchIntoIter(alloc::vec::IntoIter<PacketMut>);
+
+impl Iterator for PlaintextBatchIntoIter {
+    type Item = PacketMut;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for PlaintextBatchIntoIter {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back()
+    }
+}
+
+impl ExactSizeIterator for PlaintextBatchIntoIter {
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl Drop for PlaintextBatchIntoIter {
+    fn drop(&mut self) {
+        for pkt in self.0.by_ref() {
+            zeroize_and_recycle_packet(pkt);
+        }
+    }
+}
+
+/// RAII wrapper around a plaintext `Vec<PacketMut>` batch travelling across bounded `mpsc`
+/// channels (`DataplaneFromOverlay` / `OverlayFromDataplane`, `tx_lane`, `priority_rx`, and
+/// `direct_rx`).
+///
+/// Guarantees deterministic volatile zeroization and pool return even if a concurrent
+/// `mpsc::Sender::try_send` acquires a channel permit before `Receiver::close()` and commits its
+/// batch into the ring slot after the consumer's `try_recv()` drain loop finishes.
+pub struct PlaintextBatch(Vec<PacketMut>);
+
+impl PlaintextBatch {
+    /// Wrap a plaintext packet vector in a drop-zeroizing batch handle.
+    #[inline]
+    pub fn new(vec: Vec<PacketMut>) -> Self {
+        Self(vec)
+    }
+
+    /// Append a plaintext packet to the guarded batch.
+    #[inline]
+    pub fn push(&mut self, pkt: PacketMut) {
+        self.0.push(pkt);
+    }
+
+    /// Take ownership of the inner `Vec<PacketMut>`, disarming the `Drop` zeroizer.
+    #[inline]
+    pub fn into_vec(mut self) -> Vec<PacketMut> {
+        core::mem::take(&mut self.0)
+    }
+
+    /// Drain a range of packets out of the batch while retaining the backing vector capacity and
+    /// zeroizing any unconsumed elements if the returned iterator is dropped early.
+    #[inline]
+    pub fn drain<R: core::ops::RangeBounds<usize>>(
+        &mut self,
+        range: R,
+    ) -> PlaintextBatchDrain<'_> {
+        PlaintextBatchDrain(self.0.drain(range))
+    }
+}
+
+impl core::ops::Deref for PlaintextBatch {
+    type Target = [PacketMut];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for PlaintextBatch {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl From<Vec<PacketMut>> for PlaintextBatch {
+    #[inline]
+    fn from(vec: Vec<PacketMut>) -> Self {
+        Self(vec)
+    }
+}
+
+impl IntoIterator for PlaintextBatch {
+    type Item = PacketMut;
+    type IntoIter = PlaintextBatchIntoIter;
+
+    #[inline]
+    fn into_iter(mut self) -> Self::IntoIter {
+        PlaintextBatchIntoIter(core::mem::take(&mut self.0).into_iter())
+    }
+}
+
+impl Drop for PlaintextBatch {
+    fn drop(&mut self) {
+        let vec = core::mem::take(&mut self.0);
+        if !vec.is_empty() || vec.capacity() > 0 {
+            zeroize_and_recycle_packet_vec(vec);
+        }
+    }
 }
 
 /// Return a `Vec<PacketMut>` to the batch-container pool. Any packets still inside it are

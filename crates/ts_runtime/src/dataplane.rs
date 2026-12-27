@@ -125,12 +125,44 @@ pub(crate) struct DirectUnderlayUpgrade {
 }
 
 #[cfg(feature = "tun")]
+pub(crate) use ts_packet::pool::PlaintextBatch;
+
+#[cfg(feature = "tun")]
+pub(crate) type DirectOverlayDownLanes = Vec<mpsc::Sender<PlaintextBatch>>;
+
+#[cfg(feature = "tun")]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+#[derive(Clone)]
+pub(crate) enum WeakDirectOverlayTarget {
+    SingleQueue {
+        tun: std::sync::Weak<ts_transport::tun::AsyncTunTransport>,
+        idle_trim_armed: std::sync::Weak<std::sync::atomic::AtomicBool>,
+        idle_trim_notify: std::sync::Weak<tokio::sync::Notify>,
+    },
+    MultiQueue {
+        tun: Option<std::sync::Weak<ts_transport::tun::AsyncTunTransport>>,
+        lanes: std::sync::Weak<DirectOverlayDownLanes>,
+    },
+}
+
+#[cfg(feature = "tun")]
+impl WeakDirectOverlayTarget {
+    #[inline]
+    pub(crate) fn is_alive(&self) -> bool {
+        match self {
+            Self::SingleQueue { tun, .. } => tun.strong_count() > 0,
+            Self::MultiQueue { tun, lanes } => {
+                lanes.strong_count() > 0 && tun.as_ref().is_none_or(|w| w.strong_count() > 0)
+            }
+        }
+    }
+}
+
+#[cfg(feature = "tun")]
 #[derive(Clone)]
 pub(crate) struct WeakDirectOverlayEntry {
     pub(crate) id: OverlayTransportId,
-    pub(crate) tun: std::sync::Weak<ts_transport::tun::AsyncTunTransport>,
-    pub(crate) idle_trim_armed: std::sync::Weak<std::sync::atomic::AtomicBool>,
-    pub(crate) idle_trim_notify: std::sync::Weak<tokio::sync::Notify>,
+    pub(crate) target: WeakDirectOverlayTarget,
 }
 
 /// Zero-hop inline datapath registry bridging `TunActor` (`AsyncTunTransport`), `DataplaneActor`
@@ -138,33 +170,34 @@ pub(crate) struct WeakDirectOverlayEntry {
 /// [`std::sync::Weak`] handles so no device, socket, or channel lifetime is ever extended past
 /// its owning actor's teardown.
 pub(crate) struct DirectDatapathBridge {
-    inline_enabled: std::sync::atomic::AtomicBool,
-    #[cfg_attr(not(feature = "tun"), allow(dead_code))]
+    tx_inline_enabled: std::sync::atomic::AtomicBool,
+    rx_inline_enabled: std::sync::atomic::AtomicBool,
+    #[cfg_attr(not(any(feature = "tun", test)), allow(dead_code))]
     single_queue_inline_default: bool,
+    #[cfg_attr(not(any(feature = "tun", test)), allow(dead_code))]
+    multiqueue_rx_inline_default: bool,
     dataplane: std::sync::RwLock<Option<std::sync::Weak<ts_dataplane::async_tokio::DataPlane>>>,
     underlay: std::sync::RwLock<Option<WeakDirectUnderlayEntry>>,
     underlay_gen: std::sync::atomic::AtomicU64,
     #[cfg(feature = "tun")]
-    overlay: std::sync::RwLock<Option<WeakDirectOverlayEntry>>,
+    overlay: std::sync::RwLock<(u64, Option<WeakDirectOverlayEntry>)>,
     #[cfg(feature = "tun")]
     overlay_gen: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "tun")]
+    dead_overlay_gen: std::sync::atomic::AtomicU64,
+}
+
+#[inline]
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 impl Default for DirectDatapathBridge {
     fn default() -> Self {
-        let inline_single = std::env::var("KEEL_INLINE_SINGLE_QUEUE")
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        Self {
-            inline_enabled: std::sync::atomic::AtomicBool::new(inline_single),
-            single_queue_inline_default: inline_single,
-            dataplane: std::sync::RwLock::new(None),
-            underlay: std::sync::RwLock::new(None),
-            underlay_gen: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(feature = "tun")]
-            overlay: std::sync::RwLock::new(None),
-            #[cfg(feature = "tun")]
-            overlay_gen: std::sync::atomic::AtomicU64::new(0),
-        }
+        let inline_single = env_flag_enabled("KEEL_INLINE_SINGLE_QUEUE");
+        let multiqueue_rx = cfg!(any(target_os = "linux", target_os = "macos"))
+            && !env_flag_enabled("KEEL_DISABLE_MULTIQUEUE_INLINE_RX");
+        Self::new_with_defaults(inline_single, multiqueue_rx)
     }
 }
 
@@ -176,36 +209,89 @@ impl core::fmt::Debug for DirectDatapathBridge {
 }
 
 impl DirectDatapathBridge {
-    /// Report whether single-queue inline zero-channel-hop execution is active (off by default on
-    /// single-queue TUN/UDP so 3-stage multi-core pipelining and 128-packet stage coalescing stay
-    /// active; opt-in via `KEEL_INLINE_SINGLE_QUEUE=1`; multi-queue `tx_lane_worker` lanes bypass
-    /// this flag via `force_inline = true` and disable single-queue inline mode on the shared
-    /// bridge so single-queue inbound/outbound helpers never interleave with multi-queue workers).
+    pub(crate) fn new_with_defaults(
+        single_queue_inline_default: bool,
+        multiqueue_rx_inline_default: bool,
+    ) -> Self {
+        Self {
+            tx_inline_enabled: std::sync::atomic::AtomicBool::new(single_queue_inline_default),
+            rx_inline_enabled: std::sync::atomic::AtomicBool::new(single_queue_inline_default),
+            single_queue_inline_default,
+            multiqueue_rx_inline_default,
+            dataplane: std::sync::RwLock::new(None),
+            underlay: std::sync::RwLock::new(None),
+            underlay_gen: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "tun")]
+            overlay: std::sync::RwLock::new((0, None)),
+            #[cfg(feature = "tun")]
+            overlay_gen: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "tun")]
+            dead_overlay_gen: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Report whether single-queue outbound inline zero-channel-hop execution is active (off by
+    /// default on single-queue TUN/UDP so 3-stage multi-core pipelining and 128-packet stage
+    /// coalescing stay active; opt-in via `KEEL_INLINE_SINGLE_QUEUE=1`; multi-queue
+    /// `tx_lane_worker` lanes bypass this flag via `force_inline = true` and keep single-queue TX
+    /// inline disabled on the shared bridge).
     #[inline]
     #[cfg_attr(not(any(feature = "tun", test)), allow(dead_code))]
     pub(crate) fn is_inline_enabled(&self) -> bool {
-        self.inline_enabled
+        self.tx_inline_enabled
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Configure inline zero-channel-hop execution at transport startup before worker pumps begin
-    /// (toggling live during active traffic could reorder one transition burst across paths).
+    /// Report whether inbound direct/PeerRelay UDP receive workers execute
+    /// `DataPlane::process_inbound_inline` directly (enabled by default on multi-queue TUN so all
+    /// `SO_REUSEPORT` UDP queues decrypt in parallel directly into flow-hashed `down_queue_worker`
+    /// lanes unless `KEEL_DISABLE_MULTIQUEUE_INLINE_RX=1` is set; follows
+    /// `KEEL_INLINE_SINGLE_QUEUE=1` on single-queue TUN).
     #[inline]
-    #[cfg_attr(not(feature = "tun"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tun", test)), allow(dead_code))]
+    pub(crate) fn is_rx_inline_enabled(&self) -> bool {
+        self.rx_inline_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    #[cfg_attr(not(any(feature = "tun", test)), allow(dead_code))]
+    pub(crate) fn multiqueue_rx_inline_default(&self) -> bool {
+        self.multiqueue_rx_inline_default
+    }
+
+    /// Configure single-queue outbound inline execution at transport startup before worker pumps
+    /// begin (toggling live during active traffic could reorder one transition burst across paths).
+    #[inline]
+    #[cfg_attr(not(any(feature = "tun", test)), allow(dead_code))]
     pub(crate) fn set_inline_enabled(&self, enabled: bool) {
-        self.inline_enabled
+        self.tx_inline_enabled
             .store(enabled, std::sync::atomic::Ordering::Release);
     }
 
-    /// Synchronize single-queue inline bridge state with the active TUN device's `n_tun_queues`
-    /// before worker pumps spawn (`false` whenever `n_tun_queues > 1`).
+    /// Configure inbound inline execution at transport startup once overlay downlink lanes (or
+    /// single-queue TUN handles) are registered (toggling live during active traffic could reorder
+    /// one transition burst across paths).
     #[inline]
-    #[cfg_attr(not(feature = "tun"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tun", test)), allow(dead_code))]
+    pub(crate) fn set_rx_inline_enabled(&self, enabled: bool) {
+        self.rx_inline_enabled
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Synchronize decoupled TX and RX inline bridge flags with the active TUN device's
+    /// `n_tun_queues` (`tx_inline_enabled = false` and `rx_inline_enabled =
+    /// multiqueue_rx_inline_default` whenever `n_tun_queues > 1`, restoring both to
+    /// `single_queue_inline_default` when `n_tun_queues <= 1`).
+    #[inline]
+    #[cfg_attr(not(any(feature = "tun", test)), allow(dead_code))]
     pub(crate) fn configure_for_tun_queues(&self, n_tun_queues: usize) {
         if n_tun_queues > 1 {
             self.set_inline_enabled(false);
-        } else if self.single_queue_inline_default {
-            self.set_inline_enabled(true);
+            self.set_rx_inline_enabled(self.multiqueue_rx_inline_default);
+        } else {
+            self.set_inline_enabled(self.single_queue_inline_default);
+            self.set_rx_inline_enabled(self.single_queue_inline_default);
         }
     }
 
@@ -282,20 +368,54 @@ impl DirectDatapathBridge {
         &self,
         id: OverlayTransportId,
         tun: &Arc<ts_transport::tun::AsyncTunTransport>,
+        down_lanes: Option<&Arc<DirectOverlayDownLanes>>,
         idle_trim_armed: &Arc<std::sync::atomic::AtomicBool>,
         idle_trim_notify: &Arc<tokio::sync::Notify>,
     ) {
-        *self
+        let target = match down_lanes {
+            Some(lanes) => WeakDirectOverlayTarget::MultiQueue {
+                tun: Some(Arc::downgrade(tun)),
+                lanes: Arc::downgrade(lanes),
+            },
+            None => WeakDirectOverlayTarget::SingleQueue {
+                tun: Arc::downgrade(tun),
+                idle_trim_armed: Arc::downgrade(idle_trim_armed),
+                idle_trim_notify: Arc::downgrade(idle_trim_notify),
+            },
+        };
+        let mut guard = self
             .overlay
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(WeakDirectOverlayEntry {
-            id,
-            tun: Arc::downgrade(tun),
-            idle_trim_armed: Arc::downgrade(idle_trim_armed),
-            idle_trim_notify: Arc::downgrade(idle_trim_notify),
-        });
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next_gen = guard.0.wrapping_add(1).max(1);
+        *guard = (next_gen, Some(WeakDirectOverlayEntry { id, target }));
         self.overlay_gen
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+            .store(next_gen, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(all(test, feature = "tun"))]
+    pub(crate) fn register_multiqueue_overlay_for_test(
+        &self,
+        id: OverlayTransportId,
+        lanes: &Arc<DirectOverlayDownLanes>,
+    ) {
+        let mut guard = self
+            .overlay
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next_gen = guard.0.wrapping_add(1).max(1);
+        *guard = (
+            next_gen,
+            Some(WeakDirectOverlayEntry {
+                id,
+                target: WeakDirectOverlayTarget::MultiQueue {
+                    tun: None,
+                    lanes: Arc::downgrade(lanes),
+                },
+            }),
+        );
+        self.overlay_gen
+            .store(next_gen, std::sync::atomic::Ordering::Release);
     }
 
     #[cfg(feature = "tun")]
@@ -305,11 +425,35 @@ impl DirectDatapathBridge {
     }
 
     #[cfg(feature = "tun")]
-    pub(crate) fn weak_overlay(&self) -> Option<WeakDirectOverlayEntry> {
+    #[inline]
+    pub(crate) fn mark_overlay_gen_dead(&self, ov_gen: u64) {
+        if ov_gen != 0 {
+            self.dead_overlay_gen
+                .fetch_max(ov_gen, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    #[cfg(feature = "tun")]
+    #[inline]
+    pub(crate) fn is_overlay_gen_dead(&self, ov_gen: u64) -> bool {
+        ov_gen != 0
+            && ov_gen
+                <= self
+                    .dead_overlay_gen
+                    .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(feature = "tun")]
+    pub(crate) fn overlay_snapshot(&self) -> (u64, Option<WeakDirectOverlayEntry>) {
         self.overlay
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    #[cfg(all(test, feature = "tun"))]
+    pub(crate) fn weak_overlay(&self) -> Option<WeakDirectOverlayEntry> {
+        self.overlay_snapshot().1
     }
 }
 
@@ -391,7 +535,7 @@ impl OverlayToDataplane {
     /// [`send`](Self::send) path (and thus the real activity recording) without standing up the
     /// dataplane actor.
     #[cfg(test)]
-    pub(crate) fn for_test(activity: DatapathActivity) -> (Self, OverlayFromDataplane) {
+    pub(crate) fn for_test(activity: DatapathActivity) -> (Self, mpsc::Receiver<Vec<PacketMut>>) {
         let (tx, rx) = mpsc::channel(DATAPLANE_CHANNEL_CAP);
         (
             Self {
@@ -405,8 +549,8 @@ impl OverlayToDataplane {
     }
 }
 
-/// Queue for packets entering the overlay from the dataplane.
-pub type OverlayFromDataplane = mpsc::Receiver<Vec<PacketMut>>;
+/// Queue for decrypted plaintext packets entering the overlay from the dataplane.
+pub type OverlayFromDataplane = mpsc::Receiver<ts_packet::pool::PlaintextBatch>;
 
 /// Which peers have had WireGuard traffic lately — the input to Go magicsock's per-endpoint
 /// `lastSendExt`, which `endpoint.send` stamps for every packet WireGuard hands it.
@@ -715,6 +859,22 @@ impl UnderlayToDataplane {
                 tx,
                 activity,
                 direct_bridge: None,
+            },
+            rx,
+        )
+    }
+
+    #[cfg(all(test, feature = "tun"))]
+    pub(crate) fn for_test_with_bridge(
+        activity: PeerActivity,
+        direct_bridge: Arc<DirectDatapathBridge>,
+    ) -> (Self, mpsc::Receiver<(PeerId, Vec<PacketMut>)>) {
+        let (tx, rx) = mpsc::channel(DATAPLANE_CHANNEL_CAP);
+        (
+            Self {
+                tx,
+                activity,
+                direct_bridge: Some(direct_bridge),
             },
             rx,
         )
@@ -2171,5 +2331,74 @@ mod tests {
                 .is_err()
         );
         dp_actor.kill();
+    }
+
+    #[test]
+    fn multiqueue_tun_decouples_tx_and_rx_inline_flags_and_holds_weak_down_lanes() {
+        let platform_mq_default = cfg!(any(target_os = "linux", target_os = "macos"));
+        let hermetic = DirectDatapathBridge::new_with_defaults(false, platform_mq_default);
+        hermetic.configure_for_tun_queues(4);
+        assert!(
+            !hermetic.is_inline_enabled(),
+            "single-queue TX inline flag must stay disabled when n_tun_queues > 1"
+        );
+        assert_eq!(hermetic.is_rx_inline_enabled(), platform_mq_default);
+
+        // `DirectDatapathBridge::default()` honors `multiqueue_rx_inline_default` and
+        // `single_queue_inline_default` regardless of runner environment variables.
+        let bridge = DirectDatapathBridge::default();
+        bridge.configure_for_tun_queues(4);
+        assert!(!bridge.is_inline_enabled());
+        assert_eq!(
+            bridge.is_rx_inline_enabled(),
+            bridge.multiqueue_rx_inline_default
+        );
+
+        // Transitioning back to single-queue must restore BOTH flags to single-queue defaults.
+        bridge.configure_for_tun_queues(1);
+        assert_eq!(bridge.is_inline_enabled(), bridge.single_queue_inline_default);
+        assert_eq!(
+            bridge.is_rx_inline_enabled(),
+            bridge.single_queue_inline_default
+        );
+
+        // Explicit `KEEL_DISABLE_MULTIQUEUE_INLINE_RX=1` killswitch (`multiqueue_rx_inline_default = false`)
+        // keeps `rx_inline_enabled == false` when `n_tun_queues > 1` even if `single_queue_inline_default == true`.
+        let killswitched = DirectDatapathBridge::new_with_defaults(true, false);
+        assert!(killswitched.is_inline_enabled());
+        assert!(killswitched.is_rx_inline_enabled());
+        killswitched.configure_for_tun_queues(4);
+        assert!(!killswitched.is_inline_enabled());
+        assert!(!killswitched.is_rx_inline_enabled());
+        killswitched.configure_for_tun_queues(1);
+        assert!(killswitched.is_inline_enabled());
+        assert!(killswitched.is_rx_inline_enabled());
+
+        #[cfg(feature = "tun")]
+        {
+            let (l0_tx, _l0_rx) = mpsc::channel(4);
+            let (l1_tx, _l1_rx) = mpsc::channel(4);
+            let lanes = Arc::new(vec![l0_tx, l1_tx]);
+            bridge.register_multiqueue_overlay_for_test(OverlayTransportId(0), &lanes);
+            assert_eq!(
+                Arc::strong_count(&lanes),
+                1,
+                "DirectDatapathBridge must store only Weak down_lanes"
+            );
+            assert!(
+                bridge
+                    .weak_overlay()
+                    .as_ref()
+                    .is_some_and(|ov| ov.target.is_alive())
+            );
+            drop(lanes);
+            assert!(
+                bridge
+                    .weak_overlay()
+                    .as_ref()
+                    .is_some_and(|ov| !ov.target.is_alive()),
+                "dropping strong down_lanes Arc must immediately mark multi-queue overlay target dead"
+            );
+        }
     }
 }

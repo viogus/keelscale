@@ -134,7 +134,7 @@ pub(super) fn direct_rx_backoff(consecutive: u32) -> Option<Duration> {
 }
 
 #[derive(Default)]
-struct InlineRxState {
+pub(super) struct InlineRxState {
     dp_weak: Option<std::sync::Weak<ts_dataplane::async_tokio::DataPlane>>,
     snap_cache: ts_dataplane::async_tokio::SnapCache,
     #[cfg(feature = "tun")]
@@ -143,7 +143,7 @@ struct InlineRxState {
     overlay: Option<crate::dataplane::WeakDirectOverlayEntry>,
 }
 
-async fn handoff_received_inline(
+pub(super) async fn handoff_received_inline(
     to_dataplane: &UnderlayToDataplane,
     inline_rx: &mut InlineRxState,
     #[cfg_attr(not(feature = "tun"), allow(unused_variables))]
@@ -155,7 +155,7 @@ async fn handoff_received_inline(
     debug_assert!(limit > 0);
     let Some(bridge) = to_dataplane
         .direct_bridge()
-        .filter(|b| b.is_inline_enabled())
+        .filter(|b| b.is_rx_inline_enabled())
     else {
         return handoff_received(to_dataplane, peer_id, packets, limit).await;
     };
@@ -228,19 +228,24 @@ async fn handoff_received_inline(
         // CRITICAL: inspect encrypted WireGuard frame header BEFORE in-place AEAD decryption!
         to_dataplane.note_activity(peer_id, &chunk);
 
-        // Check liveness without holding a strong `Arc<AsyncTunTransport>` across `process_inbound_inline`.
+        // Check liveness without holding strong `Arc` handles across `process_inbound_inline`.
         #[cfg(feature = "tun")]
         let direct_ov_id = {
             let cur_ov_gen = bridge.overlay_gen();
             if inline_rx.overlay_gen != cur_ov_gen {
-                inline_rx.overlay_gen = cur_ov_gen;
-                inline_rx.overlay = bridge.weak_overlay();
+                let (snap_gen, snap_ov) = bridge.overlay_snapshot();
+                inline_rx.overlay_gen = snap_gen;
+                inline_rx.overlay = snap_ov;
             }
-            inline_rx
-                .overlay
-                .as_ref()
-                .filter(|ov| ov.tun.strong_count() > 0)
-                .map(|ov| ov.id)
+            if bridge.is_overlay_gen_dead(inline_rx.overlay_gen) {
+                None
+            } else {
+                inline_rx
+                    .overlay
+                    .as_ref()
+                    .filter(|ov| ov.target.is_alive())
+                    .map(|ov| ov.id)
+            }
         };
         #[cfg(not(feature = "tun"))]
         let direct_ov_id: Option<ts_transport::OverlayTransportId> = None;
@@ -255,43 +260,71 @@ async fn handoff_received_inline(
 
         #[cfg(feature = "tun")]
         if let Some(mut tun_pkts) = direct_tun_pkts {
-            if dp.is_halted() {
+            if dp.is_halted() || *shutdown.borrow() {
                 ts_packet::pool::zeroize_and_recycle_packet_vec(tun_pkts);
                 source.recycle_remaining();
                 return false;
             }
-            if !tun_pkts.is_empty()
-                && let Some(ov) = inline_rx.overlay.as_ref()
-                && let Some(tun_dev) = ov.tun.upgrade()
-            {
-                if *shutdown.borrow() {
-                    ts_packet::pool::zeroize_and_recycle_packet_vec(tun_pkts);
-                    source.recycle_remaining();
-                    return false;
-                }
-                use ts_transport::OverlayTransport as _;
-                let send_res = tokio::select! {
-                    biased;
-                    res = tun_dev.send(tun_pkts.drain(..)) => Some(res),
-                    _ = shutdown.changed() => None,
-                };
-                ts_packet::pool::zeroize_and_recycle_packet_vec(tun_pkts);
-                match send_res {
-                    Some(Ok(())) => {}
-                    Some(Err(e)) => {
-                        tracing::warn!(error = %e, "tun inline send error");
+            if tun_pkts.is_empty() {
+                ts_packet::pool::recycle_packet_vec(tun_pkts);
+            } else if let Some(ov) = inline_rx.overlay.as_ref() {
+                match &ov.target {
+                    crate::dataplane::WeakDirectOverlayTarget::SingleQueue {
+                        tun: weak_tun,
+                        idle_trim_armed,
+                        idle_trim_notify,
+                    } => {
+                        if let Some(tun_dev) = weak_tun.upgrade() {
+                            use ts_transport::OverlayTransport as _;
+                            let z_drain =
+                                crate::tun_actor::ZeroizingIter::new(tun_pkts.drain(..));
+                            let send_res = tokio::select! {
+                                biased;
+                                _ = shutdown.changed() => None,
+                                res = tun_dev.send(z_drain) => Some(res),
+                            };
+                            ts_packet::pool::recycle_packet_vec(tun_pkts);
+                            match send_res {
+                                Some(Ok(())) => {}
+                                Some(Err(e)) => {
+                                    tracing::warn!(error = %e, "tun inline send error");
+                                }
+                                None => {
+                                    source.recycle_remaining();
+                                    return false;
+                                }
+                            }
+                            if let (Some(armed), Some(notify)) =
+                                (idle_trim_armed.upgrade(), idle_trim_notify.upgrade())
+                            {
+                                crate::tun_actor::arm_idle_trim(&armed, &notify);
+                            }
+                        } else {
+                            ts_packet::pool::zeroize_and_recycle_packet_vec(tun_pkts);
+                        }
                     }
-                    None => {
-                        source.recycle_remaining();
-                        return false;
+                    crate::dataplane::WeakDirectOverlayTarget::MultiQueue { tun, lanes } => {
+                        // `down_queue_worker` arms `idle_trim_armed` after consuming & recycling
+                        // each batch, eliminating both lost post-trim wakeups and per-batch
+                        // `idle_trim_armed` / `idle_trim_notify` `Weak::upgrade()` traffic on RX.
+                        let tun_ok = tun.as_ref().is_none_or(|w| w.strong_count() > 0);
+                        if tun_ok && let Some(lanes) = lanes.upgrade() {
+                            if !crate::tun_actor::dispatch_plaintext_to_tun_lanes(&lanes, tun_pkts)
+                            {
+                                bridge.mark_overlay_gen_dead(inline_rx.overlay_gen);
+                                tracing::debug!(
+                                    overlay_gen = inline_rx.overlay_gen,
+                                    "tun multiqueue lane closed; falling back inline RX to overlay channel"
+                                );
+                            }
+                        } else {
+                            tracing::debug!(
+                                overlay_gen = inline_rx.overlay_gen,
+                                "tun multiqueue overlay expired mid-chunk; zeroizing batch"
+                            );
+                            ts_packet::pool::zeroize_and_recycle_packet_vec(tun_pkts);
+                        }
                     }
-                }
-                if let Some(armed) = ov.idle_trim_armed.upgrade()
-                    && !armed.load(Ordering::Relaxed)
-                    && !armed.swap(true, Ordering::AcqRel)
-                    && let Some(notify) = ov.idle_trim_notify.upgrade()
-                {
-                    notify.notify_one();
                 }
             } else {
                 ts_packet::pool::zeroize_and_recycle_packet_vec(tun_pkts);
@@ -320,15 +353,7 @@ pub(super) async fn run_direct_rx_queue(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let batching = receive_batching_enabled();
-    let handoff_limit = if (cfg!(target_os = "linux") && batching)
-        || to_dataplane
-            .direct_bridge()
-            .is_some_and(|b| b.is_inline_enabled())
-    {
-        128
-    } else {
-        usize::MAX
-    };
+    let linux_batched = cfg!(target_os = "linux") && batching;
     if *shutdown.borrow() {
         return;
     }
@@ -380,6 +405,15 @@ pub(super) async fn run_direct_rx_queue(
         if *shutdown.borrow() {
             break;
         }
+        let handoff_limit = if linux_batched
+            || to_dataplane
+                .direct_bridge()
+                .is_some_and(|b| b.is_rx_inline_enabled())
+        {
+            128
+        } else {
+            usize::MAX
+        };
         if batching {
             let received = tokio::select! {
                 biased;

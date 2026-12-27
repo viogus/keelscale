@@ -2281,3 +2281,484 @@ async fn relay_allocator_wakes_on_warm_wake_grace_expiry_to_reallocate_dead_vni(
     allocator.await.unwrap();
     pump_a.abort();
 }
+
+#[cfg(feature = "tun")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multiqueue_inline_rx_decrypts_in_parallel_into_flow_hashed_down_lanes_and_handles_lane_teardown()
+ {
+    use ts_bart::RoutingTable as _;
+    use ts_dataplane::async_tokio::{DataPlane, DirectPeerBatches, SnapCache, TxInlineScratch};
+    use ts_transport::tun::select_tun_tx_queue;
+    use ts_tunnel::NodeKeyPair;
+
+    fn allow_all_udp_filter() -> Arc<dyn ts_packetfilter::Filter + Send + Sync> {
+        use ts_packetfilter::FilterStorageExt as _;
+        let mut f = ts_packetfilter::bart::BartFilter::default();
+        f.insert(
+            ts_packetfilter::DEFAULT_RULESET_NAME,
+            vec![ts_packetfilter::Rule {
+                src: ts_packetfilter::SrcMatch {
+                    pfxs: vec!["0.0.0.0/0".parse().unwrap()],
+                    caps: vec![],
+                },
+                protos: vec![ts_packetfilter::IpProto::UDP],
+                dst: vec![ts_packetfilter::DstMatch {
+                    ips: vec!["0.0.0.0/0".parse().unwrap()],
+                    ports: 0..=65535,
+                }],
+            }],
+        );
+        Arc::new(f)
+    }
+
+    fn make_v4_udp(
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        sport: u16,
+        dport: u16,
+        seq: u16,
+    ) -> ts_packet::PacketMut {
+        let mut buf = [0u8; 30];
+        buf[0] = 0x45;
+        buf[2..4].copy_from_slice(&30u16.to_be_bytes());
+        buf[8] = 64;
+        buf[9] = 17;
+        buf[12..16].copy_from_slice(&src.octets());
+        buf[16..20].copy_from_slice(&dst.octets());
+        let mut sum = 0u32;
+        for &[hi, lo] in buf[..20].as_chunks::<2>().0 {
+            sum += u32::from(u16::from_be_bytes([hi, lo]));
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        let csum = !(sum as u16);
+        buf[10..12].copy_from_slice(&csum.to_be_bytes());
+        buf[20..22].copy_from_slice(&sport.to_be_bytes());
+        buf[22..24].copy_from_slice(&dport.to_be_bytes());
+        buf[24..26].copy_from_slice(&10u16.to_be_bytes());
+        buf[28..30].copy_from_slice(&seq.to_be_bytes());
+        ts_packet::PacketMut::from(&buf[..])
+    }
+
+    let key_a = NodeKeyPair::new();
+    let key_b = NodeKeyPair::new();
+    let key_c = NodeKeyPair::new();
+    let dp_a = Arc::new(DataPlane::new(key_a.clone()));
+    let dp_b = Arc::new(DataPlane::new(key_b.clone()));
+    let dp_c = Arc::new(DataPlane::new(key_c.clone()));
+    let (ov_a_id, _ov_a_tx, mut ov_a_rx) = dp_a.new_overlay_transport().await;
+    let (ov_b_id, _ov_b_tx, _ov_b_rx) = dp_b.new_overlay_transport().await;
+    let (ov_c_id, _ov_c_tx, _ov_c_rx) = dp_c.new_overlay_transport().await;
+    let (ur_a_id, mut ur_a_rx, _ur_a_tx) = dp_a.new_underlay_transport().await;
+    let (ur_b_id, mut ur_b_rx, _ur_b_tx) = dp_b.new_underlay_transport().await;
+    let (ur_c_id, mut ur_c_rx, _ur_c_tx) = dp_c.new_underlay_transport().await;
+
+    let peer_a = PeerId(1);
+    let peer_b = PeerId(2);
+    let peer_c = PeerId(3);
+    let a_ip = Ipv4Addr::new(100, 64, 0, 1);
+    let b_ip = Ipv4Addr::new(100, 64, 0, 2);
+    let c_ip = Ipv4Addr::new(100, 64, 0, 3);
+
+    {
+        let mut ia = dp_a.inner().await;
+        for (pid, pubkey) in [(peer_b, key_b.public), (peer_c, key_c.public)] {
+            ia.wireguard.upsert_peer(
+                ts_tunnel::PeerId(pid.0),
+                ts_tunnel::PeerConfig {
+                    key: pubkey,
+                    psk: [0u8; 32].into(),
+                    persistent_keepalive_interval: None,
+                },
+            );
+        }
+        let mut or_in = ts_bart::Table::default();
+        or_in.insert(
+            ipnet::IpNet::V4(ipnet::Ipv4Net::new(a_ip, 32).unwrap()),
+            ts_router::overlay::inbound::RouteAction::ToOverlay(ov_a_id),
+        );
+        ia.or_in.replace(or_in);
+        let mut src_in = ts_bart::Table::default();
+        src_in.insert(
+            ipnet::IpNet::V4(ipnet::Ipv4Net::new(b_ip, 32).unwrap()),
+            Some(peer_b),
+        );
+        src_in.insert(
+            ipnet::IpNet::V4(ipnet::Ipv4Net::new(c_ip, 32).unwrap()),
+            Some(peer_c),
+        );
+        ia.src_filter_in = Arc::new(src_in);
+        ia.set_packet_filter(allow_all_udp_filter());
+
+        let mut or_out = ts_bart::Table::default();
+        or_out.insert(
+            ipnet::IpNet::V4(ipnet::Ipv4Net::new(b_ip, 32).unwrap()),
+            ts_router::overlay::outbound::RouteAction::Wireguard(peer_b),
+        );
+        or_out.insert(
+            ipnet::IpNet::V4(ipnet::Ipv4Net::new(c_ip, 32).unwrap()),
+            ts_router::overlay::outbound::RouteAction::Wireguard(peer_c),
+        );
+        drop(ia);
+        dp_a.apply_peer_routes(
+            or_out,
+            HashMap::from([(peer_b, ur_a_id), (peer_c, ur_a_id)]),
+        )
+        .await;
+    }
+
+    for (dp_peer, peer_ov, peer_ur, peer_ip) in [
+        (&dp_b, ov_b_id, ur_b_id, b_ip),
+        (&dp_c, ov_c_id, ur_c_id, c_ip),
+    ] {
+        let mut ip = dp_peer.inner().await;
+        ip.wireguard.upsert_peer(
+            ts_tunnel::PeerId(peer_a.0),
+            ts_tunnel::PeerConfig {
+                key: key_a.public,
+                psk: [0u8; 32].into(),
+                persistent_keepalive_interval: None,
+            },
+        );
+        let mut or_in = ts_bart::Table::default();
+        or_in.insert(
+            ipnet::IpNet::V4(ipnet::Ipv4Net::new(peer_ip, 32).unwrap()),
+            ts_router::overlay::inbound::RouteAction::ToOverlay(peer_ov),
+        );
+        ip.or_in.replace(or_in);
+        let mut src_in = ts_bart::Table::default();
+        src_in.insert(
+            ipnet::IpNet::V4(ipnet::Ipv4Net::new(a_ip, 32).unwrap()),
+            Some(peer_a),
+        );
+        ip.src_filter_in = Arc::new(src_in);
+        ip.set_packet_filter(allow_all_udp_filter());
+        drop(ip);
+
+        let mut or_out = ts_bart::Table::default();
+        or_out.insert(
+            ipnet::IpNet::V4(ipnet::Ipv4Net::new(a_ip, 32).unwrap()),
+            ts_router::overlay::outbound::RouteAction::Wireguard(peer_a),
+        );
+        dp_peer
+            .apply_peer_routes(or_out, HashMap::from([(peer_a, peer_ur)]))
+            .await;
+    }
+
+    // Complete WireGuard handshakes `A <-> B` and `A <-> C`.
+    let mut scratch_a = TxInlineScratch::default();
+    let mut snap_a = SnapCache::default();
+    let mut scratch_b = TxInlineScratch::default();
+    let mut snap_b = SnapCache::default();
+    let mut scratch_c = TxInlineScratch::default();
+    let mut snap_c = SnapCache::default();
+    for (target_ip, target_peer, dp_peer, snap_peer, peer_ov, peer_ur_rx) in [
+        (b_ip, peer_b, &dp_b, &mut snap_b, ov_b_id, &mut ur_b_rx),
+        (c_ip, peer_c, &dp_c, &mut snap_c, ov_c_id, &mut ur_c_rx),
+    ] {
+        drop(
+            dp_a.process_outbound_inline(
+                &mut scratch_a,
+                &mut snap_a,
+                vec![make_v4_udp(a_ip, target_ip, 1000, 2000, 1)],
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let (_, init_wire) = ur_a_rx.recv().await.unwrap();
+        drop(
+            dp_peer
+                .process_inbound_inline(snap_peer, peer_a, false, init_wire, Some(peer_ov))
+                .await
+                .unwrap(),
+        );
+        let (_, resp_wire) = peer_ur_rx.recv().await.unwrap();
+        drop(
+            dp_a.process_inbound_inline(&mut snap_a, target_peer, false, resp_wire, Some(ov_a_id))
+                .await
+                .unwrap(),
+        );
+        let (_, confirm_wire) = ur_a_rx.recv().await.unwrap();
+        drop(
+            dp_peer
+                .process_inbound_inline(snap_peer, peer_a, false, confirm_wire, Some(peer_ov))
+                .await
+                .unwrap(),
+        );
+    }
+    while ov_a_rx.try_recv().is_ok() {}
+
+    // Wire `DirectDatapathBridge` hermetically in 4-queue multi-queue mode (`n_tun_queues = 4`)
+    // so this behavioral test runs deterministically across Linux, macOS, FreeBSD, and any env.
+    let bridge = Arc::new(crate::dataplane::DirectDatapathBridge::new_with_defaults(
+        false, true,
+    ));
+    bridge.register_dataplane(&dp_a);
+    let n_queues = 4usize;
+    let mut down_txs = Vec::with_capacity(n_queues);
+    let mut down_rxs = Vec::with_capacity(n_queues);
+    for _ in 0..n_queues {
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        down_txs.push(tx);
+        down_rxs.push(rx);
+    }
+    let down_lanes = Arc::new(down_txs);
+    bridge.register_multiqueue_overlay_for_test(ov_a_id, &down_lanes);
+    bridge.configure_for_tun_queues(n_queues);
+    assert!(!bridge.is_inline_enabled());
+    assert!(bridge.is_rx_inline_enabled());
+
+    let peer_activity = PeerActivity::default();
+    let (to_dp, mut hop1_ur_rx) =
+        UnderlayToDataplane::for_test_with_bridge(peer_activity.clone(), Arc::clone(&bridge));
+
+    // Encrypt 4 batches across 2 peers (`peer_b` and `peer_c`) and 4 inner UDP 5-tuples, then
+    // drive `handoff_received_inline` concurrently across 4 parallel RX workers!
+    let mut worker_inputs = Vec::new();
+    for (w_idx, (src_ip, src_peer, dp_src, scratch_src, snap_src, ur_src_id)) in [
+        (b_ip, peer_b, &dp_b, &mut scratch_b, &mut snap_b, ur_b_id),
+        (c_ip, peer_c, &dp_c, &mut scratch_c, &mut snap_c, ur_c_id),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for sub in 0..2u16 {
+            let flow_dport = 30000 + (w_idx as u16) * 10 + sub;
+            let plain: Vec<ts_packet::PacketMut> = (0..16u16)
+                .map(|seq| make_v4_udp(src_ip, a_ip, 9000 + sub, flow_dport, seq))
+                .collect();
+            let DirectPeerBatches::Single(_, encrypted) = dp_src
+                .process_outbound_inline(scratch_src, snap_src, plain, Some(ur_src_id))
+                .await
+                .unwrap()
+            else {
+                panic!("expected encrypted WireGuard batch");
+            };
+            worker_inputs.push((src_peer, flow_dport, encrypted));
+        }
+    }
+
+    let (_sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+    let mut handles = Vec::new();
+    for (src_peer, _dport, encrypted) in worker_inputs {
+        let to_dp_w = to_dp.clone();
+        let mut sd_w = sd_rx.clone();
+        handles.push(tokio::spawn(async move {
+            let mut inline_rx = peer_sync::InlineRxState::default();
+            peer_sync::handoff_received_inline(
+                &to_dp_w,
+                &mut inline_rx,
+                &mut sd_w,
+                src_peer,
+                encrypted,
+                64,
+            )
+            .await
+        }));
+    }
+    for h in handles {
+        assert!(h.await.unwrap(), "handoff_received_inline must succeed");
+    }
+
+    // Zero packets traversed Hop-1 (`UnderlayToDataplane`) or Hop-2 (`OverlayFromDataplane`)!
+    assert!(
+        hop1_ur_rx.try_recv().is_err(),
+        "multi-queue inline RX must bypass Hop-1 UnderlayToDataplane channel"
+    );
+    assert!(
+        ov_a_rx.try_recv().is_err(),
+        "multi-queue inline RX must bypass Hop-2 OverlayFromDataplane channel"
+    );
+
+    // Every decrypted packet must land on `down_rxs[select_tun_tx_queue(pkt, 4)]` in per-flow FIFO order!
+    let mut per_flow_seqs: HashMap<u16, Vec<u16>> = HashMap::new();
+    let mut total_delivered = 0usize;
+    for (q, rx) in down_rxs.iter_mut().enumerate() {
+        while let Ok(batch) = rx.try_recv() {
+            for pkt in batch.into_vec() {
+                let bytes = pkt.as_ref();
+                assert_eq!(select_tun_tx_queue(bytes, n_queues), q);
+                let dport = u16::from_be_bytes([bytes[22], bytes[23]]);
+                let seq = u16::from_be_bytes([bytes[28], bytes[29]]);
+                per_flow_seqs.entry(dport).or_default().push(seq);
+                total_delivered += 1;
+            }
+        }
+    }
+    assert_eq!(total_delivered, 64);
+    assert_eq!(per_flow_seqs.len(), 4);
+    for seqs in per_flow_seqs.values() {
+        assert_eq!(seqs, &(0..16u16).collect::<Vec<_>>());
+    }
+
+    // PeerActivity was recorded BEFORE in-place AEAD decryption.
+    let active_batch = peer_activity.next_batch().await;
+    assert!(active_batch.active.contains(&peer_b));
+    assert!(active_batch.active.contains(&peer_c));
+
+    // Multi-chunk (`160 > 128` packets with `limit = 64`) mixed-flow batch through
+    // `handoff_received_inline` exercises `ChunkSource::Multi`, inter-chunk `yield_now()`, and
+    // mixed-flow lane splitting across guaranteed-distinct queues while preserving FIFO order.
+    let port_f0 = 31001u16;
+    let q_f0 = select_tun_tx_queue(make_v4_udp(b_ip, a_ip, 9100, port_f0, 0).as_ref(), n_queues);
+    let mut port_f1 = 31002u16;
+    while select_tun_tx_queue(make_v4_udp(b_ip, a_ip, 9101, port_f1, 0).as_ref(), n_queues) == q_f0
+    {
+        port_f1 += 1;
+    }
+    let mut mixed_160 = Vec::with_capacity(160);
+    for seq in 0..80u16 {
+        mixed_160.push(make_v4_udp(b_ip, a_ip, 9100, port_f0, seq));
+        mixed_160.push(make_v4_udp(b_ip, a_ip, 9101, port_f1, seq));
+    }
+    let DirectPeerBatches::Single(_, enc_160) = dp_b
+        .process_outbound_inline(&mut scratch_b, &mut snap_b, mixed_160, Some(ur_b_id))
+        .await
+        .unwrap()
+    else {
+        panic!("expected encrypted 160-packet WireGuard batch");
+    };
+    let mut multi_chunk_rx = peer_sync::InlineRxState::default();
+    let mut sd_multi = sd_rx.clone();
+    assert!(
+        peer_sync::handoff_received_inline(
+            &to_dp,
+            &mut multi_chunk_rx,
+            &mut sd_multi,
+            peer_b,
+            enc_160,
+            64,
+        )
+        .await
+    );
+    let mut multi_seqs: HashMap<u16, Vec<u16>> = HashMap::new();
+    for (q, rx) in down_rxs.iter_mut().enumerate() {
+        while let Ok(batch) = rx.try_recv() {
+            for pkt in batch.into_vec() {
+                let bytes = pkt.as_ref();
+                assert_eq!(select_tun_tx_queue(bytes, n_queues), q);
+                let dport = u16::from_be_bytes([bytes[22], bytes[23]]);
+                let seq = u16::from_be_bytes([bytes[28], bytes[29]]);
+                multi_seqs.entry(dport).or_default().push(seq);
+            }
+        }
+    }
+    assert_eq!(
+        multi_seqs.get(&port_f0),
+        Some(&(0..80u16).collect::<Vec<_>>())
+    );
+    assert_eq!(
+        multi_seqs.get(&port_f1),
+        Some(&(0..80u16).collect::<Vec<_>>())
+    );
+
+    // Teardown safety:
+    // 1. If a single lane receiver closes while `down_lanes` strong `Arc` is still alive,
+    //    `handoff_received_inline` must NOT return `false` (must keep `run_direct_rx_queue` alive)
+    //    and must fall back subsequent batches to `OverlayFromDataplane` (`ov_a_rx`)!
+    let closed_q = select_tun_tx_queue(make_v4_udp(b_ip, a_ip, 9099, 40001, 0).as_ref(), n_queues);
+    drop(down_rxs.remove(closed_q));
+
+    let DirectPeerBatches::Single(_, enc_closed) = dp_b
+        .process_outbound_inline(
+            &mut scratch_b,
+            &mut snap_b,
+            vec![make_v4_udp(b_ip, a_ip, 9099, 40001, 1)],
+            Some(ur_b_id),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected encrypted WireGuard batch");
+    };
+    let DirectPeerBatches::Single(_, enc_followup) = dp_b
+        .process_outbound_inline(
+            &mut scratch_b,
+            &mut snap_b,
+            vec![make_v4_udp(b_ip, a_ip, 9099, 40001, 2)],
+            Some(ur_b_id),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected encrypted WireGuard batch");
+    };
+    let mut inline_rx = peer_sync::InlineRxState::default();
+    let mut sd_teardown = sd_rx.clone();
+    assert!(
+        peer_sync::handoff_received_inline(
+            &to_dp,
+            &mut inline_rx,
+            &mut sd_teardown,
+            peer_b,
+            enc_closed,
+            64,
+        )
+        .await,
+        "closed TUN lane must not terminate run_direct_rx_queue"
+    );
+    // A separate sibling RX worker (`sibling_inline_rx`) must ALSO observe the shared
+    // `bridge.is_overlay_gen_dead` immediately without dropping an extra batch of its own!
+    let mut sibling_inline_rx = peer_sync::InlineRxState::default();
+    assert!(
+        peer_sync::handoff_received_inline(
+            &to_dp,
+            &mut sibling_inline_rx,
+            &mut sd_teardown,
+            peer_b,
+            enc_followup,
+            64,
+        )
+        .await
+    );
+    let fallback_batch = ov_a_rx
+        .try_recv()
+        .expect("follow-up batch after lane closure must fall back to OverlayFromDataplane");
+    assert_eq!(fallback_batch.len(), 1);
+    assert_eq!(
+        u16::from_be_bytes([fallback_batch[0].as_ref()[28], fallback_batch[0].as_ref()[29]]),
+        2,
+        "enc_closed (seq 1) must be zeroized/dropped on closed lane while enc_followup (seq 2) lands on OverlayFromDataplane"
+    );
+
+    // 2. Dropping `down_lanes` strong `Arc` (`TunActor` teardown) immediately causes new inline
+    //    workers to route via `OverlayFromDataplane` without touching single-queue TUN queue 0.
+    drop(down_lanes);
+    let DirectPeerBatches::Single(_, enc_after_drop) = dp_b
+        .process_outbound_inline(
+            &mut scratch_b,
+            &mut snap_b,
+            vec![make_v4_udp(b_ip, a_ip, 9099, 40002, 3)],
+            Some(ur_b_id),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected encrypted WireGuard batch");
+    };
+    let mut fresh_inline_rx = peer_sync::InlineRxState::default();
+    assert!(
+        peer_sync::handoff_received_inline(
+            &to_dp,
+            &mut fresh_inline_rx,
+            &mut sd_teardown,
+            peer_b,
+            enc_after_drop,
+            64,
+        )
+        .await
+    );
+    let after_drop_batch = ov_a_rx
+        .try_recv()
+        .expect("dropped down_lanes Arc must fall back cleanly to OverlayFromDataplane");
+    assert_eq!(after_drop_batch.len(), 1);
+    assert_eq!(
+        u16::from_be_bytes([
+            after_drop_batch[0].as_ref()[28],
+            after_drop_batch[0].as_ref()[29]
+        ]),
+        3
+    );
+}

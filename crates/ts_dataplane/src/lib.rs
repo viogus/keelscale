@@ -1067,6 +1067,23 @@ fn filter_inbound_from_peer_with_caps(
     );
 }
 
+#[inline]
+fn zeroize_retain_packets(
+    packets: &mut Vec<PacketMut>,
+    mut keep: impl FnMut(&PacketMut) -> bool,
+) {
+    let mut write = 0usize;
+    for read in 0..packets.len() {
+        if keep(&packets[read]) {
+            if write != read {
+                packets.swap(write, read);
+            }
+            write += 1;
+        }
+    }
+    ts_packet::pool::zeroize_and_recycle_tail(packets, write);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn filter_inbound_from_peer_with_caps_at_gen(
     filter: &(dyn ts_packetfilter::Filter + Send + Sync),
@@ -1083,7 +1100,7 @@ fn filter_inbound_from_peer_with_caps_at_gen(
     now: Instant,
 ) {
     let mut flow_gen_stale = false;
-    packets.retain(|packet| {
+    zeroize_retain_packets(packets, |packet| {
         let bytes = packet.as_ref();
         if !filter.is_lockdown() && fast_accept_inbound_tcp_non_syn(bytes) {
             return true;
@@ -2430,7 +2447,7 @@ impl DataPlane {
                     .entered();
 
                     let mut cached_src: Option<(std::net::IpAddr, bool)> = None;
-                    packets.retain(|packet| {
+                    zeroize_retain_packets(&mut packets, |packet| {
                     let Some(src) = packet.get_src_addr() else {
                         tracing::trace!("does not look like ip packet");
                         return false;
@@ -3044,7 +3061,7 @@ impl DataplaneSnap {
         let mut filter_peer_packets =
             |peer_id: ts_tunnel::PeerId, mut packets: Vec<PacketMut>| -> Vec<PacketMut> {
                 let mut cached_src: Option<(std::net::IpAddr, bool)> = None;
-                packets.retain(|packet| {
+                zeroize_retain_packets(&mut packets, |packet| {
                     let Some(src) = packet.get_src_addr() else {
                         return false;
                     };

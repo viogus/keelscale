@@ -3923,7 +3923,7 @@ fn multiqueue_plaintext_lane_try_send_zeroizes_on_full_and_closed() {
     assert!(per_queue_lane_cap(4) * 4 <= ts_dataplane::async_tokio::DATAPLANE_CHANNEL_CAP);
     assert!(per_queue_max_forwards(4) * 4 <= 256);
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<ts_packet::PacketMut>>(1);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::dataplane::PlaintextBatch>(1);
     let pkt1 = ts_packet::PacketMut::from(&b"secret-1"[..]);
     let pkt2 = ts_packet::PacketMut::from(&b"secret-2"[..]);
     assert!(try_send_plaintext_lane(&tx, vec![pkt1]));
@@ -3936,6 +3936,314 @@ fn multiqueue_plaintext_lane_try_send_zeroizes_on_full_and_closed() {
     let pkt3 = ts_packet::PacketMut::from(&b"secret-3"[..]);
     // Channel closed: must return `false` and zeroize/recycle `pkt3`.
     assert!(!try_send_plaintext_lane(&tx, vec![pkt3]));
+
+    // `[RT-I-1]`: Even if a concurrent `try_send` committed a `PlaintextBatch` into `mpsc` right
+    // as `Receiver` drops WITHOUT `drain_and_zeroize_lane_rx` seeing it, dropping `Receiver`
+    // directly MUST still zeroize and recycle every packet via `PlaintextBatch::drop`!
+    let (race_tx, race_rx) = tokio::sync::mpsc::channel::<crate::dataplane::PlaintextBatch>(2);
+    let mut race_pooled = Vec::new();
+    ts_packet::pool::acquire_batch_with_space(&mut race_pooled, 1, 32, 42, 32);
+    let mut race_pkt = race_pooled.pop().unwrap();
+    race_pkt.as_mut().fill(0x7E);
+    let race_ptr = race_pkt.as_ref().as_ptr() as usize;
+    let obs_race = ts_packet::pool::ZeroizeObserver::new();
+    assert!(try_send_plaintext_lane(&race_tx, vec![race_pkt]));
+    drop(race_rx);
+    #[cfg(debug_assertions)]
+    assert!(
+        obs_race.was_zeroized(race_ptr, 42),
+        "dropping mpsc::Receiver<PlaintextBatch> directly must still zeroize queued plaintext"
+    );
+    #[cfg(not(debug_assertions))]
+    let _ = (&obs_race, race_ptr);
+
+    // `[RT-I-2]` & `[RT-I-3]`: Combined `priority + direct` per-queue downlink budget stays
+    // `<= DATAPLANE_CHANNEL_CAP` across all `1..=MAX_TUN_QUEUES`, while `per_queue_lane_cap`
+    // retains the full `512 / q` budget for uplink TX and `KEEL_DISABLE_MULTIQUEUE_INLINE_RX=1`.
+    use crate::tun_actor::intercept::{
+        DownQueueWorkerGuard, per_queue_direct_down_lane_cap, per_queue_priority_lane_cap,
+    };
+    for q in 1..=ts_transport::tun::MAX_TUN_QUEUES {
+        assert!(
+            (per_queue_direct_down_lane_cap(q) + per_queue_priority_lane_cap(q)) * q
+                <= ts_dataplane::async_tokio::DATAPLANE_CHANNEL_CAP
+        );
+        assert_eq!(
+            per_queue_lane_cap(q),
+            ts_dataplane::async_tokio::DATAPLANE_CHANNEL_CAP / q
+        );
+    }
+    let (prio_tx, prio_rx) = tokio::sync::mpsc::channel(2);
+    let (dir_tx, dir_rx) = tokio::sync::mpsc::channel(2);
+    // Flood `dir_tx` past capacity (3 sends into cap 2 -> 3rd tail-drops cleanly).
+    for tag in [10u8, 11, 12] {
+        assert!(try_send_plaintext_lane(
+            &dir_tx,
+            vec![ts_packet::PacketMut::from(&[tag][..])]
+        ));
+    }
+    // `prio_tx` (`down_dispatcher` / authenticated DERP) remains completely unaffected!
+    for tag in [1u8, 2] {
+        assert!(try_send_plaintext_lane(
+            &prio_tx,
+            vec![ts_packet::PacketMut::from(&[tag][..])]
+        ));
+    }
+    let mut dq_guard = DownQueueWorkerGuard::new(prio_rx, Some(dir_rx));
+    let (p1, b1) = dq_guard.try_take_next().unwrap().expect("turn 1: priority");
+    assert!(p1 && b1[0].as_ref()[0] == 1);
+    let (p2, b2) = dq_guard.try_take_next().unwrap().expect("turn 2: direct");
+    assert!(!p2 && b2[0].as_ref()[0] == 10);
+    let (p3, b3) = dq_guard.try_take_next().unwrap().expect("turn 3: priority");
+    assert!(p3 && b3[0].as_ref()[0] == 2);
+    let (p4, b4) = dq_guard.try_take_next().unwrap().expect("turn 4: direct");
+    assert!(!p4 && b4[0].as_ref()[0] == 11);
+    assert!(dq_guard.try_take_next().unwrap().is_none());
+
+    // Priority-only mode (`direct_rx = None`, when `KEEL_DISABLE_MULTIQUEUE_INLINE_RX=1` is set):
+    // consumes priority batches with zero dummy `direct_rx` channel allocations and reports
+    // `Err(())` cleanly once `prio_only_tx` disconnects.
+    let (prio_only_tx, prio_only_rx) = tokio::sync::mpsc::channel(2);
+    assert!(try_send_plaintext_lane(
+        &prio_only_tx,
+        vec![ts_packet::PacketMut::from(&[77u8][..])]
+    ));
+    drop(prio_only_tx);
+    let mut prio_only_guard = DownQueueWorkerGuard::new(prio_only_rx, None);
+    let (from_p, b_only) = prio_only_guard
+        .try_take_next()
+        .unwrap()
+        .expect("priority-only batch");
+    assert!(from_p && b_only[0].as_ref()[0] == 77);
+    assert!(
+        prio_only_guard.try_take_next().is_err(),
+        "priority-only guard must report clean disconnect once priority_rx closes"
+    );
+
+    // Early-dropped `PlaintextBatch::drain(..)` and `PlaintextBatch::into_iter()` must still
+    // zeroize unconsumed packets rather than disarming `PlaintextBatch::drop`!
+    let mut drain_pooled = Vec::new();
+    ts_packet::pool::acquire_batch_with_space(&mut drain_pooled, 2, 32, 37, 32);
+    let mut dp0 = drain_pooled.pop().unwrap();
+    dp0.as_mut().fill(0x91);
+    let mut dp1 = drain_pooled.pop().unwrap();
+    dp1.as_mut().fill(0x92);
+    let dp1_ptr = dp1.as_ref().as_ptr() as usize;
+    let obs_drain = ts_packet::pool::ZeroizeObserver::new();
+    {
+        let mut pb = crate::dataplane::PlaintextBatch::new(vec![dp0, dp1]);
+        let mut dr = pb.drain(..);
+        let first = dr.next().unwrap();
+        ts_packet::pool::zeroize_and_recycle_packet(first);
+        // Drop `dr` with `dp1` unconsumed!
+    }
+    #[cfg(debug_assertions)]
+    assert!(
+        obs_drain.was_zeroized(dp1_ptr, 37),
+        "early drop of PlaintextBatch::drain must zeroize unconsumed tail packets"
+    );
+    #[cfg(not(debug_assertions))]
+    let _ = (&obs_drain, dp1_ptr);
+    drop(obs_drain);
+
+    let mut iter_pooled = Vec::new();
+    ts_packet::pool::acquire_batch_with_space(&mut iter_pooled, 2, 32, 39, 32);
+    let mut ip0 = iter_pooled.pop().unwrap();
+    ip0.as_mut().fill(0x81);
+    let mut ip1 = iter_pooled.pop().unwrap();
+    ip1.as_mut().fill(0x82);
+    let ip1_ptr = ip1.as_ref().as_ptr() as usize;
+    let obs_iter = ts_packet::pool::ZeroizeObserver::new();
+    {
+        let mut it = crate::dataplane::PlaintextBatch::new(vec![ip0, ip1]).into_iter();
+        let first = it.next().unwrap();
+        ts_packet::pool::zeroize_and_recycle_packet(first);
+    }
+    #[cfg(debug_assertions)]
+    assert!(
+        obs_iter.was_zeroized(ip1_ptr, 39),
+        "early drop of PlaintextBatch::into_iter must zeroize unconsumed tail packets"
+    );
+    #[cfg(not(debug_assertions))]
+    let _ = (&obs_iter, ip1_ptr);
+}
+
+#[tokio::test]
+async fn peerapi_divert_zeroizes_active_packet_and_batch_on_cancellation_across_lazy_spawn() {
+    fn make_ipv4_tcp_syn(
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        sport: u16,
+        dport: u16,
+    ) -> [u8; 44] {
+        let mut buf = [0u8; 44];
+        buf[0] = 0x45;
+        buf[2..4].copy_from_slice(&44u16.to_be_bytes());
+        buf[8] = 64;
+        buf[9] = 6; // TCP
+        buf[12..16].copy_from_slice(&src.octets());
+        buf[16..20].copy_from_slice(&dst.octets());
+        buf[20..22].copy_from_slice(&sport.to_be_bytes());
+        buf[22..24].copy_from_slice(&dport.to_be_bytes());
+        buf[32] = 0x60; // data offset = 24 bytes (6 words)
+        buf[33] = 0x02; // pure SYN
+        buf[40..44].fill(0xAB);
+        buf
+    }
+
+    let self_ip = Ipv4Addr::new(100, 64, 0, 1);
+    let peer_ip = Ipv4Addr::new(100, 64, 0, 2);
+    let port = 53880u16;
+
+    // 0. Steady-state `Pass`-only and post-init `Divert` batches must NOT allocate or clone
+    //    `established_marker()` (`validated_flows` `Arc` strong count stays `1` before lazy init
+    //    and `2` across subsequent `Divert` batches once `marker` is retained by the service).
+    {
+        let outbound = Arc::new(std::sync::Mutex::new(
+            crate::tun_actor::intercept::PeerApiOutboundTable::new(),
+        ));
+        let mut dp = crate::tun_actor::intercept::PeerApiDatapathTable::new(outbound);
+        assert_eq!(dp.validated_flows_strong_count(), 1);
+        let mut tx_slot = None;
+        let mut steady_udp = [0u8; 32];
+        steady_udp[0] = 0x45;
+        steady_udp[2..4].copy_from_slice(&32u16.to_be_bytes());
+        steady_udp[9] = 17;
+        steady_udp[12..16].copy_from_slice(&peer_ip.octets());
+        steady_udp[16..20].copy_from_slice(&self_ip.octets());
+        let out = crate::tun_actor::intercept::filter_and_divert_peerapi_down_batch(
+            &mut dp,
+            &mut tx_slot,
+            vec![ts_packet::PacketMut::from(&steady_udp[..])],
+            &[self_ip],
+            None,
+            port,
+            std::time::Instant::now(),
+            Some(async |_marker| panic!("init_tx must not run on Pass-only batch")),
+        )
+        .await;
+        assert_eq!(out.len(), 1);
+        assert_eq!(dp.validated_flows_strong_count(), 1);
+        ts_packet::pool::zeroize_and_recycle_packet_vec(out);
+
+        let (_peer_pipe, caller_pipe) = netstack::WakingPipe::ingress_bounded(8, 8 * 1024);
+        let mut held_marker = None;
+        let syn1 = make_ipv4_tcp_syn(peer_ip, self_ip, 50101, port);
+        let out1 = crate::tun_actor::intercept::filter_and_divert_peerapi_down_batch(
+            &mut dp,
+            &mut tx_slot,
+            vec![ts_packet::PacketMut::from(&syn1[..])],
+            &[self_ip],
+            None,
+            port,
+            std::time::Instant::now(),
+            Some(async |marker| {
+                held_marker = Some(marker);
+                caller_pipe.tx
+            }),
+        )
+        .await;
+        assert!(out1.is_empty());
+        assert!(held_marker.is_some());
+        assert_eq!(dp.validated_flows_strong_count(), 2);
+
+        let syn2 = make_ipv4_tcp_syn(peer_ip, self_ip, 50102, port);
+        let out2 = crate::tun_actor::intercept::filter_and_divert_peerapi_down_batch(
+            &mut dp,
+            &mut tx_slot,
+            vec![ts_packet::PacketMut::from(&syn2[..])],
+            &[self_ip],
+            None,
+            port,
+            std::time::Instant::now(),
+            Some(async |_marker| panic!("init_tx must not run once peerapi_tx is initialized")),
+        )
+        .await;
+        assert!(out2.is_empty());
+        assert_eq!(dp.validated_flows_strong_count(), 2);
+    }
+
+    // Allocate 3 distinct-length pooled plaintext packets: `[Pass(31B), Divert(44B), Pass(35B)]`.
+    let mut p0_pool = Vec::new();
+    ts_packet::pool::acquire_batch_with_space(&mut p0_pool, 1, 32, 31, 32);
+    let mut pass0 = p0_pool.pop().unwrap();
+    pass0.as_mut().fill(0x33);
+    pass0.as_mut()[0] = 0x45;
+    pass0.as_mut()[2..4].copy_from_slice(&31u16.to_be_bytes());
+    pass0.as_mut()[9] = 17; // UDP -> Pass
+    pass0.as_mut()[12..16].copy_from_slice(&peer_ip.octets());
+    pass0.as_mut()[16..20].copy_from_slice(&self_ip.octets());
+    let pass0_ptr = pass0.as_ref().as_ptr() as usize;
+
+    let mut div_pool = Vec::new();
+    ts_packet::pool::acquire_batch_with_space(&mut div_pool, 1, 32, 44, 32);
+    let mut divert_pkt = div_pool.pop().unwrap();
+    divert_pkt
+        .as_mut()
+        .copy_from_slice(&make_ipv4_tcp_syn(peer_ip, self_ip, 50123, port));
+    let divert_ptr = divert_pkt.as_ref().as_ptr() as usize;
+
+    let mut p2_pool = Vec::new();
+    ts_packet::pool::acquire_batch_with_space(&mut p2_pool, 1, 32, 35, 32);
+    let mut pass2 = p2_pool.pop().unwrap();
+    pass2.as_mut().fill(0x77);
+    pass2.as_mut()[0] = 0x45;
+    pass2.as_mut()[2..4].copy_from_slice(&35u16.to_be_bytes());
+    pass2.as_mut()[9] = 17; // UDP -> Pass
+    pass2.as_mut()[12..16].copy_from_slice(&peer_ip.octets());
+    pass2.as_mut()[16..20].copy_from_slice(&self_ip.octets());
+    let pass2_ptr = pass2.as_ref().as_ptr() as usize;
+
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let reached_fut = reached.notified();
+    tokio::pin!(reached_fut);
+    reached_fut.as_mut().enable();
+    let reached_cl = Arc::clone(&reached);
+
+    let obs = ts_packet::pool::ZeroizeObserver::new();
+    let handle = tokio::spawn(async move {
+        let outbound = Arc::new(std::sync::Mutex::new(
+            crate::tun_actor::intercept::PeerApiOutboundTable::new(),
+        ));
+        let mut dp = crate::tun_actor::intercept::PeerApiDatapathTable::new(outbound);
+        let mut tx_slot = None;
+        crate::tun_actor::intercept::filter_and_divert_peerapi_down_batch(
+            &mut dp,
+            &mut tx_slot,
+            vec![pass0, divert_pkt, pass2],
+            &[self_ip],
+            None,
+            port,
+            std::time::Instant::now(),
+            Some(async |_marker| {
+                reached_cl.notify_one();
+                core::future::pending::<netstack::WakingPipeSender>().await
+            }),
+        )
+        .await
+    });
+
+    reached_fut.await;
+    handle.abort();
+    assert!(handle.await.unwrap_err().is_cancelled());
+
+    #[cfg(debug_assertions)]
+    {
+        assert!(
+            obs.was_zeroized(pass0_ptr, 31),
+            "already-classified to_tun packet must be zeroized on lazy-spawn abort"
+        );
+        assert!(
+            obs.was_zeroized(divert_ptr, 44),
+            "active Divert PeerAPI packet must be zeroized on lazy-spawn abort ([I-R5-1])"
+        );
+        assert!(
+            obs.was_zeroized(pass2_ptr, 35),
+            "unyielded tail packet in ZeroizingIter must be zeroized on lazy-spawn abort"
+        );
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = (&obs, pass0_ptr, divert_ptr, pass2_ptr);
 }
 
 #[tokio::test]
@@ -3990,13 +4298,15 @@ async fn multiqueue_aborted_lane_worker_guard_zeroizes_queued_plaintext_and_dns_
     // 1. Aborting a task holding `LaneWorkerGuard` at an `.await` point must drain and zeroize
     //    both `pending` and queued `lane_rx` plaintext batches in `Drop` and return their
     //    `DEFAULT_BUF_CAP` buffers to `ts_packet::pool`.
-    let (lane_tx, lane_rx) = tokio::sync::mpsc::channel::<Vec<ts_packet::PacketMut>>(4);
+    let (lane_tx, lane_rx) = tokio::sync::mpsc::channel::<crate::dataplane::PlaintextBatch>(4);
     let mut seeded = Vec::new();
     ts_packet::pool::acquire_batch_with_space(&mut seeded, 2, 32, 64, 32);
     let mut secret_queued = seeded.pop().unwrap();
     secret_queued.as_mut().fill(0xA5);
     let queued_base = secret_queued.as_ref().as_ptr() as usize - 32;
-    lane_tx.try_send(vec![secret_queued]).unwrap();
+    lane_tx
+        .try_send(crate::dataplane::PlaintextBatch::new(vec![secret_queued]))
+        .unwrap();
 
     let mut secret_pending = seeded.pop().unwrap();
     secret_pending.as_mut().fill(0x5A);
@@ -4064,5 +4374,239 @@ async fn multiqueue_aborted_lane_worker_guard_zeroizes_queued_plaintext_and_dns_
         inits.load(Ordering::SeqCst),
         2,
         "SharedDnsTcpService must detect exited service task and re-initialize cleanly"
+    );
+}
+
+#[test]
+fn dispatch_plaintext_to_tun_lanes_preserves_per_flow_fifo_splits_mixed_batches_and_zeroizes_on_full_or_closed()
+ {
+    use core::net::Ipv6Addr;
+    use ts_transport::tun::select_tun_tx_queue;
+
+    fn make_v4_udp(
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        sport: u16,
+        dport: u16,
+        seq: u16,
+    ) -> ts_packet::PacketMut {
+        let mut buf = [0u8; 30];
+        buf[0] = 0x45;
+        buf[2..4].copy_from_slice(&30u16.to_be_bytes());
+        buf[8] = 64;
+        buf[9] = 17;
+        buf[12..16].copy_from_slice(&src.octets());
+        buf[16..20].copy_from_slice(&dst.octets());
+        let mut sum = 0u32;
+        for &[hi, lo] in buf[..20].as_chunks::<2>().0 {
+            sum += u32::from(u16::from_be_bytes([hi, lo]));
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        let csum = !(sum as u16);
+        buf[10..12].copy_from_slice(&csum.to_be_bytes());
+        buf[20..22].copy_from_slice(&sport.to_be_bytes());
+        buf[22..24].copy_from_slice(&dport.to_be_bytes());
+        buf[24..26].copy_from_slice(&10u16.to_be_bytes());
+        buf[28..30].copy_from_slice(&seq.to_be_bytes());
+        ts_packet::PacketMut::from(&buf[..])
+    }
+
+    fn make_v6_udp(
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
+        sport: u16,
+        dport: u16,
+        seq: u16,
+    ) -> ts_packet::PacketMut {
+        let mut buf = [0u8; 50];
+        buf[0] = 0x60;
+        buf[4..6].copy_from_slice(&10u16.to_be_bytes());
+        buf[6] = 17;
+        buf[7] = 64;
+        buf[8..24].copy_from_slice(&src.octets());
+        buf[24..40].copy_from_slice(&dst.octets());
+        buf[40..42].copy_from_slice(&sport.to_be_bytes());
+        buf[42..44].copy_from_slice(&dport.to_be_bytes());
+        buf[44..46].copy_from_slice(&10u16.to_be_bytes());
+        buf[46..48].copy_from_slice(&1u16.to_be_bytes());
+        buf[48..50].copy_from_slice(&seq.to_be_bytes());
+        ts_packet::PacketMut::from(&buf[..])
+    }
+
+    let n_queues = 4usize;
+    let mut txs = Vec::with_capacity(n_queues);
+    let mut rxs = Vec::with_capacity(n_queues);
+    for _ in 0..n_queues {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        txs.push(tx);
+        rxs.push(rx);
+    }
+
+    let src4 = Ipv4Addr::new(100, 64, 0, 2);
+    let dst4 = Ipv4Addr::new(100, 64, 0, 1);
+    let src6: Ipv6Addr = "fd7a:115c:a1e0::2".parse().unwrap();
+    let dst6: Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
+
+    // 1. Single-flow batch: arrives as one intact batch on `q0` in exact FIFO order.
+    let single_batch: Vec<ts_packet::PacketMut> = (0..16u16)
+        .map(|seq| make_v4_udp(src4, dst4, 443, 52001, seq))
+        .collect();
+    let q0 = select_tun_tx_queue(single_batch[0].as_ref(), n_queues);
+    assert!(super::dispatch_plaintext_to_tun_lanes(&txs, single_batch));
+    let got_single = rxs[q0].try_recv().expect("single-flow batch on q0").into_vec();
+    let seqs: Vec<u16> = got_single
+        .iter()
+        .map(|p| u16::from_be_bytes([p.as_ref()[28], p.as_ref()[29]]))
+        .collect();
+    assert_eq!(seqs, (0..16u16).collect::<Vec<_>>());
+    for (q, rx) in rxs.iter_mut().enumerate() {
+        assert!(rx.try_recv().is_err(), "unexpected extra batch on lane {q}");
+    }
+
+    // 2. Mixed IPv4 + IPv6 multi-flow batch: find two ports hashing to distinct queues, interleave
+    //    packets across flows, and verify per-queue placement + per-flow FIFO order.
+    let mut distinct_port = 52002u16;
+    while select_tun_tx_queue(
+        make_v4_udp(src4, dst4, 443, distinct_port, 0).as_ref(),
+        n_queues,
+    ) == q0
+    {
+        distinct_port += 1;
+    }
+    let q1 = select_tun_tx_queue(
+        make_v4_udp(src4, dst4, 443, distinct_port, 0).as_ref(),
+        n_queues,
+    );
+    let q6 = select_tun_tx_queue(make_v6_udp(src6, dst6, 8443, 60001, 0).as_ref(), n_queues);
+
+    let mut mixed = Vec::new();
+    for seq in 0..12u16 {
+        mixed.push(make_v4_udp(src4, dst4, 443, 52001, seq));
+        mixed.push(make_v4_udp(src4, dst4, 443, distinct_port, 100 + seq));
+        mixed.push(make_v6_udp(src6, dst6, 8443, 60001, 200 + seq));
+    }
+    assert!(super::dispatch_plaintext_to_tun_lanes(&txs, mixed));
+
+    let mut seen_f0 = Vec::new();
+    let mut seen_f1 = Vec::new();
+    let mut seen_f6 = Vec::new();
+    for (q, rx) in rxs.iter_mut().enumerate() {
+        while let Ok(batch) = rx.try_recv() {
+            for pkt in batch.into_vec() {
+                let bytes = pkt.as_ref();
+                assert_eq!(select_tun_tx_queue(bytes, n_queues), q);
+                let seq = u16::from_be_bytes([bytes[bytes.len() - 2], bytes[bytes.len() - 1]]);
+                if seq < 100 {
+                    assert_eq!(q, q0);
+                    seen_f0.push(seq);
+                } else if seq < 200 {
+                    assert_eq!(q, q1);
+                    seen_f1.push(seq);
+                } else {
+                    assert_eq!(q, q6);
+                    seen_f6.push(seq);
+                }
+            }
+        }
+    }
+    assert_eq!(seen_f0, (0..12u16).collect::<Vec<_>>());
+    assert_eq!(seen_f1, (100..112u16).collect::<Vec<_>>());
+    assert_eq!(seen_f6, (200..212u16).collect::<Vec<_>>());
+
+    // 3. `Full` overloaded lane tail-drops & zeroizes only its batch while delivering sibling lanes
+    //    and returning `true`; `Closed` lane zeroizes its batch and returns `false`.
+    let mut cap1_txs = Vec::with_capacity(n_queues);
+    let mut cap1_rxs = Vec::with_capacity(n_queues);
+    for _ in 0..n_queues {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        cap1_txs.push(tx);
+        cap1_rxs.push(rx);
+    }
+    // Fill `q0` to capacity (1 batch).
+    cap1_txs[q0]
+        .try_send(crate::dataplane::PlaintextBatch::new(vec![make_v4_udp(
+            src4, dst4, 443, 52001, 999,
+        )]))
+        .unwrap();
+
+    let mut pooled = Vec::new();
+    ts_packet::pool::acquire_batch_with_space(&mut pooled, 2, 32, 30, 32);
+    let mut full_pkt = pooled.pop().unwrap();
+    full_pkt
+        .as_mut()
+        .copy_from_slice(make_v4_udp(src4, dst4, 443, 52001, 1).as_ref());
+    let full_ptr = full_pkt.as_ref().as_ptr() as usize;
+
+    let mut open_pkt = pooled.pop().unwrap();
+    open_pkt
+        .as_mut()
+        .copy_from_slice(make_v4_udp(src4, dst4, 443, distinct_port, 2).as_ref());
+
+    let obs_full = ts_packet::pool::ZeroizeObserver::new();
+    assert!(
+        super::dispatch_plaintext_to_tun_lanes(&cap1_txs, vec![full_pkt, open_pkt]),
+        "Full lane must tail-drop without signalling fatal closure"
+    );
+    let delivered_open = cap1_rxs[q1]
+        .try_recv()
+        .expect("sibling open lane receives")
+        .into_vec();
+    assert_eq!(delivered_open.len(), 1);
+    #[cfg(debug_assertions)]
+    assert!(
+        obs_full.was_zeroized(full_ptr, 30),
+        "Full lane tail-drop must zeroize all 30 plaintext bytes before pool return"
+    );
+    #[cfg(not(debug_assertions))]
+    let _ = (&obs_full, full_ptr);
+    drop(obs_full);
+
+    // Close `q1` receiver and verify `dispatch_plaintext_to_tun_lanes` returns `false` and
+    // zeroizes using a fresh `ZeroizeObserver` and distinct payload length (34 B) so LIFO pool
+    // reuse of `full_pkt` can never mask a missing `Closed`-lane zeroize!
+    drop(cap1_rxs.remove(q1));
+    let mut closed_pooled = Vec::new();
+    ts_packet::pool::acquire_batch_with_space(&mut closed_pooled, 1, 32, 34, 32);
+    let mut closed_pkt = closed_pooled.pop().unwrap();
+    closed_pkt.as_mut()[..30]
+        .copy_from_slice(make_v4_udp(src4, dst4, 443, distinct_port, 3).as_ref());
+    closed_pkt.as_mut()[30..34].fill(0xEE);
+    let closed_ptr = closed_pkt.as_ref().as_ptr() as usize;
+    let obs_closed = ts_packet::pool::ZeroizeObserver::new();
+    assert!(
+        !super::dispatch_plaintext_to_tun_lanes(&cap1_txs, vec![closed_pkt]),
+        "Closed lane must return false"
+    );
+    #[cfg(debug_assertions)]
+    assert!(
+        obs_closed.was_zeroized(closed_ptr, 34),
+        "Closed lane drop must zeroize all 34 plaintext bytes before pool return"
+    );
+    #[cfg(not(debug_assertions))]
+    let _ = (&obs_closed, closed_ptr);
+    drop(obs_closed);
+
+    // 4. `arm_idle_trim` wakes `idle_trim_notify` on `false -> true` transitions and re-arms
+    //    cleanly after `down_dispatcher` stores `false` with `Ordering::Release`.
+    let armed = std::sync::atomic::AtomicBool::new(false);
+    let notify = tokio::sync::Notify::new();
+    super::arm_idle_trim(&armed, &notify);
+    assert!(armed.load(std::sync::atomic::Ordering::Acquire));
+    // Subsequent call while already armed is a read-only no-op; clearing with `Release` re-enables wakeup.
+    armed.store(false, std::sync::atomic::Ordering::Release);
+    let fut = notify.notified();
+    tokio::pin!(fut);
+    fut.as_mut().enable();
+    super::arm_idle_trim(&armed, &notify);
+    assert!(armed.load(std::sync::atomic::Ordering::Acquire));
+    assert!(
+        core::future::Future::poll(
+            fut.as_mut(),
+            &mut core::task::Context::from_waker(core::task::Waker::noop()),
+        )
+        .is_ready(),
+        "post-consume arm_idle_trim after Release reset must immediately wake idle_trim_notify"
     );
 }
