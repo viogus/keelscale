@@ -7,7 +7,7 @@
 #   3. Optional Headscale single-use preauth key minting (never printed or passed via argv)
 #   4. Atomic remote binary/init (or .apk) installation & service activation
 #   5. `keel up` registration with KEEL_AUTHKEY delivered strictly over stdin
-#   6. Immediate Headscale standby + DERP allowlist synchronization (`authorized_keys`)
+#   6. Immediate private DERP allowlist synchronization (`scripts/sync-derp-keys.sh`)
 #
 # Usage:
 #   onboard-node.sh --ssh <target> --name <hostname> [options]
@@ -113,7 +113,7 @@ Usage: $0 --ssh <target> --name <hostname> [options]
   --advertise-exit-node[=B]  Advertise this node as an exit node
   --preferred-derp ID        Pin preferred DERP region id (or auto/0)
   --force-reauth             Force NodeKey rotation / re-registration
-  --skip-derp-sync           Skip post-up Headscale/DERP authorized_keys sync
+  --skip-derp-sync           Skip post-up DERP authorized_keys sync (`scripts/sync-derp-keys.sh`)
   --dry-run                  Read-only preflight check (mints no key, edits nothing)
   -h, --help                 Show this help
 EOF
@@ -1401,7 +1401,6 @@ fi
 # Probe control host status (read-only) before any changes.
 CTRL_SUDO=""
 CTRL_BIN=""
-CTRL_HAS_SYNC=0
 if [ "$AUTH_KEY_ENV" = "0" ]; then
   # shellcheck disable=SC2016
   CTRL_PROBE=$(ssh_resolved_n "$CONTROL_SSH" '
@@ -1416,16 +1415,47 @@ if [ "$AUTH_KEY_ENV" = "0" ]; then
       fi
     fi
     paused=0
-    has_sync=0
     kmanifest=""
     if [ "$sudo_ok" = "1" ]; then
       ${pfx}test -e /etc/headscale/SYNC_PAUSED && paused=1
-      # Optional external standby/DERP sync helper deployed on legacy Headscale hosts.
-      ${pfx}test -x /usr/local/bin/headscale-sync-standby && has_sync=1
-      if ${pfx}test -f /etc/keelscale/tailnet.hujson; then
-        kmanifest=/etc/keelscale/tailnet.hujson
-      elif ${pfx}test -f /usr/local/etc/keelscale/tailnet.hujson; then
-        kmanifest=/usr/local/etc/keelscale/tailnet.hujson
+      for _he in /etc/keelscale/ha.env /usr/local/etc/keelscale/ha.env; do
+        if [ -z "$kmanifest" ] && ${pfx}test -f "$_he" && ! ${pfx}test -L "$_he"; then
+          _hm=$(${pfx}awk "BEGIN { sq = sprintf(\"%c\", 39); dq = sprintf(\"%c\", 34); cr = sprintf(\"%c\", 13); v = \"\" }
+            /^[[:space:]]*(export[[:space:]]+)?KEEL_HA_MANIFEST=/ {
+              line = \$0
+              if (substr(line, length(line), 1) == cr) line = substr(line, 1, length(line) - 1)
+              sub(/^[[:space:]]*(export[[:space:]]+)?KEEL_HA_MANIFEST=/, \"\", line)
+              sub(/^[[:space:]]+/, \"\", line)
+              c1 = substr(line, 1, 1)
+              if (c1 == sq || c1 == dq) {
+                q = c1
+                rest = substr(line, 2)
+                qi = index(rest, q)
+                if (qi > 0) {
+                  tail = substr(rest, qi + 1)
+                  if (tail ~ /^[[:space:]]*(#.*)?\$/) v = substr(rest, 1, qi - 1)
+                }
+              } else {
+                sub(/[[:space:]]+#.*\$/, \"\", line)
+                sub(/[[:space:]]+\$/, \"\", line)
+                v = line
+              }
+            }
+            END { if (v != \"\") print v }" "$_he" 2>/dev/null || true)
+          case "$_hm" in
+            ""|*[!A-Za-z0-9._/-]*) _hm="" ;;
+          esac
+          if [ -n "$_hm" ] && ${pfx}test -f "$_hm" && ! ${pfx}test -L "$_hm"; then
+            kmanifest="$_hm"
+          fi
+        fi
+      done
+      if [ -z "$kmanifest" ]; then
+        if ${pfx}test -f /etc/keelscale/tailnet.hujson; then
+          kmanifest=/etc/keelscale/tailnet.hujson
+        elif ${pfx}test -f /usr/local/etc/keelscale/tailnet.hujson; then
+          kmanifest=/usr/local/etc/keelscale/tailnet.hujson
+        fi
       fi
     fi
     mode=headscale
@@ -1437,20 +1467,19 @@ if [ "$AUTH_KEY_ENV" = "0" ]; then
     done
     if [ -n "$kmanifest" ]; then
       mode=keel
-      has_sync=0
     fi
-    echo "$uid $paused $has_sync $sudo_ok $mode ${kmanifest:-none} ${kbin:-none}"
+    echo "$uid $paused $sudo_ok $mode ${kmanifest:-none} ${kbin:-none}"
   ') || die "SSH probe failed for control host '$CONTROL_HOST' ($CONTROL_SSH)"
   set -f
   # shellcheck disable=SC2086
   set -- $CTRL_PROBE
   set +f
-  [ "$#" -eq 7 ] || die "Unexpected probe from control host '$CONTROL_HOST': '$CTRL_PROBE'"
-  [ "$4" = "1" ] || die "Control host user uid=$1 lacks passwordless sudo -n"
+  [ "$#" -eq 6 ] || die "Unexpected probe from control host '$CONTROL_HOST': '$CTRL_PROBE'"
+  [ "$3" = "1" ] || die "Control host user uid=$1 lacks passwordless sudo -n"
   [ "$1" = "0" ] || CTRL_SUDO="sudo -n "
-  CTRL_MODE="$5"
-  CTRL_MANIFEST="$6"
-  CTRL_BIN="$7"
+  CTRL_MODE="$4"
+  CTRL_MANIFEST="$5"
+  CTRL_BIN="$6"
   [ "$CTRL_MANIFEST" = "none" ] && CTRL_MANIFEST=""
   [ "$CTRL_BIN" = "none" ] && CTRL_BIN=""
   case "$CTRL_MODE" in
@@ -1459,6 +1488,17 @@ if [ "$AUTH_KEY_ENV" = "0" ]; then
   esac
   if [ "$CTRL_MODE" = "keel" ]; then
     [ -n "$CTRL_MANIFEST" ] || die "Keel control host '$CONTROL_HOST' has no tailnet.hujson manifest"
+    case "${CTRL_MANIFEST}/" in
+      /*/*)
+        case "${CTRL_MANIFEST}/" in
+          */../*|*/./*|*//*) die "Unsafe keel-control manifest path '$CTRL_MANIFEST' on '$CONTROL_HOST'" ;;
+        esac
+        case "$CTRL_MANIFEST" in
+          *[!A-Za-z0-9._/-]*) die "Unsafe keel-control manifest path '$CTRL_MANIFEST' on '$CONTROL_HOST'" ;;
+        esac
+        ;;
+      *) die "Unsafe keel-control manifest path '$CTRL_MANIFEST' on '$CONTROL_HOST'" ;;
+    esac
     case "$CTRL_BIN" in
       /*) case "$CTRL_BIN" in *[!A-Za-z0-9._/-]*) die "Unsafe keel-control binary path '$CTRL_BIN' on '$CONTROL_HOST'" ;; esac ;;
       *) die "Keel control host '$CONTROL_HOST' has no trusted keel-control binary at /usr/local/bin, /usr/local/sbin, or /usr/bin" ;;
@@ -1494,7 +1534,6 @@ if [ "$AUTH_KEY_ENV" = "0" ]; then
   else
     [ "$2" = "0" ] || die "Control host '$CONTROL_HOST' has /etc/headscale/SYNC_PAUSED; refusing to mint key there (pass active standby via --control-host)"
   fi
-  CTRL_HAS_SYNC="$3"
 fi
 
 if [ "$DRY_RUN" = "1" ]; then
@@ -1510,7 +1549,7 @@ if [ "$DRY_RUN" = "1" ]; then
   if [ "$AUTH_KEY_ENV" = "1" ]; then
     log "  authkey      : from KEEL_AUTHKEY/TS_AUTHKEY env (read-only verified)"
   else
-    log "  control-host : $CONTROL_HOST ($CONTROL_SSH) mode=$CTRL_MODE sync_paused=0 has_sync_standby=$CTRL_HAS_SYNC (no key minted in --dry-run)"
+    log "  control-host : $CONTROL_HOST ($CONTROL_SSH) mode=$CTRL_MODE (no key minted in --dry-run)"
   fi
   RAW_AUTHKEY=""
   exit 0
@@ -1567,15 +1606,15 @@ ONBOARD_ROLLBACK_EOF
 log "Installing restore helper on '$TARGET_SSH_RAW'..."
 ssh_resolved_io "$TARGET_SSH" "${T_SUDO}sh -eu -c '
   dst=/var/run/keelscale-onboard.restore.sh
-  [ ! -L "\$dst" ] && [ ! -d "\$dst" ]
+  [ ! -L \"\$dst\" ] && [ ! -d \"\$dst\" ]
   umask 077
   tmp=\$(mktemp /var/run/.keelscale-onboard-restore.XXXXXX)
-  cleanup_restore() { [ -z "\${tmp:-}" ] || rm -f "\$tmp"; }
+  cleanup_restore() { [ -z \"\${tmp:-}\" ] || rm -f \"\$tmp\"; }
   trap cleanup_restore EXIT
-  cat > "\$tmp"
-  chmod 0700 "\$tmp"
-  mv -f "\$tmp" "\$dst"
-  tmp=""
+  cat > \"\$tmp\"
+  chmod 0700 \"\$tmp\"
+  mv -f \"\$tmp\" \"\$dst\"
+  tmp=\"\"
 '" < "$RESTORE_HELPER_SRC" || die "Failed to install restore helper on '$TARGET_SSH_RAW'"
 ONBOARD_ROLLBACK_ARMED=1
 
@@ -2041,27 +2080,48 @@ KEY=""
 
 ONBOARD_DEGRADED=0
 if [ "$SKIP_DERP_SYNC" = "0" ]; then
-  if [ "$CTRL_HAS_SYNC" = "1" ]; then
-    log "Syncing standbys & private DERP authorized_keys via '$CONTROL_HOST'..."
-    if ! ssh_resolved_n "$CONTROL_SSH" "${CTRL_SUDO}/usr/local/bin/headscale-sync-standby"; then
-      warn "headscale-sync-standby returned non-zero on '$CONTROL_HOST'; run ./scripts/hs-failover.sh sync-derp-keys"
-      ONBOARD_DEGRADED=1
-    fi
-  elif [ "${FLEET_CONFIGURED:-0}" = "1" ]; then
-    log "Syncing private DERP authorized_keys via hs-failover.sh..."
+  if [ "${CTRL_MODE:-keel}" = "headscale" ] && [ "$AUTH_KEY_ENV" = "0" ]; then
+    warn "Control host '$CONTROL_HOST' is running upstream Headscale; pass --skip-derp-sync or sync DERP allowlists separately"
+    ONBOARD_DEGRADED=1
+  elif [ "${FLEET_CONFIGURED:-0}" = "1" ] && [ -n "${FLEET_DERP_RELAYS:-}" ]; then
+    log "Syncing private DERP authorized_keys via scripts/sync-derp-keys.sh..."
+    _from_in_fleet=0
     if [ -n "$CONTROL_HOST" ]; then
-      if ! KEEL_FLEET_ENV="$FLEET_ENV" "$REPO_ROOT/scripts/hs-failover.sh" sync-derp-keys --from "$CONTROL_HOST"; then
-        warn "hs-failover.sh sync-derp-keys returned non-zero"
+      for _fch in \
+        "${KEEL_HA_PRIMARY_HOST:-${HS_PRIMARY_HOST:-}}" \
+        "${KEEL_HA_STANDBY_CN_HOST:-${HS_STANDBY_CN_HOST:-}}" \
+        "${KEEL_HA_STANDBY_INTL_HOST:-${HS_STANDBY_INTL_HOST:-}}"; do
+        if [ -n "$_fch" ] && [ "$CONTROL_HOST" = "$_fch" ]; then
+          _from_in_fleet=1
+          break
+        fi
+      done
+    fi
+    if [ "$CONTROL_HOST_EXPLICIT" = "1" ]; then
+      if [ "$_from_in_fleet" = "1" ]; then
+        if ! KEEL_FLEET_ENV="$FLEET_ENV" "$REPO_ROOT/scripts/sync-derp-keys.sh" --from "$CONTROL_HOST"; then
+          warn "scripts/sync-derp-keys.sh returned non-zero"
+          ONBOARD_DEGRADED=1
+        fi
+      else
+        warn "Explicit --control-host '$CONTROL_HOST' is not in ${FLEET_ENV}; run ./scripts/sync-derp-keys.sh manually or pass --skip-derp-sync"
+        ONBOARD_DEGRADED=1
+      fi
+    elif [ "${CTRL_HA_ROLE:-}" = "legacy" ] && [ "$_from_in_fleet" = "1" ]; then
+      if ! KEEL_FLEET_ENV="$FLEET_ENV" "$REPO_ROOT/scripts/sync-derp-keys.sh" --from "$CONTROL_HOST"; then
+        warn "scripts/sync-derp-keys.sh returned non-zero"
         ONBOARD_DEGRADED=1
       fi
     else
-      if ! KEEL_FLEET_ENV="$FLEET_ENV" "$REPO_ROOT/scripts/hs-failover.sh" sync-derp-keys; then
-        warn "hs-failover.sh sync-derp-keys returned non-zero"
+      if ! KEEL_FLEET_ENV="$FLEET_ENV" "$REPO_ROOT/scripts/sync-derp-keys.sh"; then
+        warn "scripts/sync-derp-keys.sh returned non-zero"
         ONBOARD_DEGRADED=1
       fi
     fi
+  elif [ "${FLEET_CONFIGURED:-0}" = "1" ]; then
+    log "FLEET_DERP_RELAYS is empty; skipping private DERP allowlist sync"
   else
-    warn "No headscale-sync-standby or fleet.env configured; run ./scripts/hs-failover.sh sync-derp-keys to propagate DERP allowlists"
+    warn "No fleet.env configured; run ./scripts/sync-derp-keys.sh (or pass --skip-derp-sync) to propagate DERP allowlists"
     ONBOARD_DEGRADED=1
   fi
 fi

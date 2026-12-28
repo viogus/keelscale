@@ -474,92 +474,160 @@ fn state_node_rows(
     manifest: &ValidatedManifest,
     state: Option<&PersistedControlState>,
 ) -> Vec<Value> {
-    let mut rows = Vec::new();
-    for sn in &manifest.nodes {
-        if manifest.raw.revoked_node_ids.contains(&sn.id) {
+    use std::{
+        collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+        sync::Arc,
+    };
+    use crate::{
+        state::{DEFAULT_NODE_CAP, MAX_DYNAMIC_NODES},
+        state_helpers::NodeRecord,
+        state_restore::restore_persisted_dynamic_nodes,
+        wire::WireHostInfo,
+    };
+
+    let now = Utc::now();
+    let mut manifest_arc = Arc::new(manifest.clone());
+    let mut nodes: BTreeMap<i64, NodeRecord> = BTreeMap::new();
+    let mut key_to_id = HashMap::new();
+    let mut used_v4 = HashSet::new();
+    let mut used_v6 = HashSet::new();
+    let mut used_names = HashSet::new();
+
+    for sn in &manifest_arc.nodes {
+        if manifest_arc.raw.revoked_node_ids.contains(&sn.id) {
             continue;
         }
-        let bound = state.and_then(|st| st.static_machine_bindings.get(&sn.node_key).copied());
-        let mut approved_routes = sn.approved_routes.clone();
-        for r in manifest.raw.route_approvals_for_owner(&sn.node_key) {
-            if !approved_routes.contains(&r) {
-                approved_routes.push(r);
-            }
+        let restored_bound_mk = sn.machine_key.or_else(|| {
+            state
+                .and_then(|ps| ps.static_machine_bindings.get(&sn.node_key).copied())
+                .filter(|mk| ts_keys::is_contributory_x25519_public(&mk.to_bytes()))
+        });
+        let rec = NodeRecord {
+            id: sn.id,
+            is_static: true,
+            allow_tofu: sn.allow_tofu,
+            ephemeral: false,
+            bootstrap_key_digest: None,
+            name: sn.name.clone(),
+            user_id: sn.user_id,
+            node_key: sn.node_key,
+            pinned_machine_key: sn.machine_key,
+            bound_machine_key: restored_bound_mk,
+            disco_key: None,
+            ipv4: sn.ipv4,
+            ipv6: sn.ipv6,
+            tags: sn.tags.clone(),
+            static_approved_routes: sn.approved_routes.clone(),
+            advertised_routes: Vec::new(),
+            has_reported_hostinfo: false,
+            hostinfo: WireHostInfo::default(),
+            endpoints: Vec::new(),
+            home_derp: None,
+            cap: DEFAULT_NODE_CAP,
+            created: now,
+            last_seen: None,
+            active_stream_ids: BTreeSet::new(),
+            persist_in_flight: false,
+            expired: false,
+            node_rev: 1,
+        };
+        used_v4.insert(rec.ipv4);
+        if let Some(v6) = rec.ipv6 {
+            used_v6.insert(v6);
         }
-        rows.push(json!({
-            "id": sn.id,
-            "name": sn.name,
-            "nodeKey": sn.node_key,
-            "machineKey": sn.machine_key.or(bound),
-            "ipAddresses": std::iter::once(sn.ipv4.to_string()).chain(sn.ipv6.map(|v| v.to_string())).collect::<Vec<_>>(),
-            "addresses": std::iter::once(sn.ipv4.to_string()).chain(sn.ipv6.map(|v| v.to_string())).collect::<Vec<_>>(),
-            "approvedRoutes": approved_routes,
-            "tags": sn.tags,
-            "user": sn.user_id,
-            "static": true,
-            "expired": false,
-        }));
+        used_names.insert(rec.name.clone());
+        key_to_id.insert(rec.node_key, rec.id);
+        nodes.insert(rec.id, rec);
     }
-    if let Some(st) = state {
-        for n in &st.dynamic_nodes {
-            if manifest.raw.revoked_node_ids.contains(&n.id) {
-                continue;
+
+    if let Some(ps) = state {
+        restore_persisted_dynamic_nodes(
+            ps,
+            &manifest_arc,
+            &mut nodes,
+            &mut key_to_id,
+            &mut used_v4,
+            &mut used_v6,
+            &mut used_names,
+            MAX_DYNAMIC_NODES,
+            DEFAULT_NODE_CAP,
+        );
+        let mut updated = (*manifest_arc).clone();
+        if updated.raw.remap_route_approvals_by_owner(&key_to_id) {
+            manifest_arc = Arc::new(updated);
+        }
+    }
+
+    let mut rows = Vec::with_capacity(nodes.len());
+    for rec in nodes.values() {
+        let ips: Vec<String> = std::iter::once(rec.ipv4.to_string())
+            .chain(rec.ipv6.map(|v| v.to_string()))
+            .collect();
+        if rec.is_static {
+            let mut approved_routes = rec.static_approved_routes.clone();
+            for r in manifest_arc.raw.route_approvals_for_owner(&rec.node_key) {
+                if !approved_routes.contains(&r) {
+                    approved_routes.push(r);
+                }
             }
-            let stored_digest = n
-                .bootstrap_key_sha256
-                .strip_prefix("sha256:")
-                .unwrap_or(&n.bootstrap_key_sha256);
-            let bk = manifest.bootstrap_keys.iter().find(|b| {
-                let hex = format_sha256_hex(&b.digest);
-                let hex = hex.strip_prefix("sha256:").unwrap_or(&hex);
-                hex.eq_ignore_ascii_case(stored_digest)
-            });
-            let tags: Vec<String> = bk.map(|b| b.tags.clone()).unwrap_or_default();
-            let user_id = bk.map(|b| b.user_id).unwrap_or(0);
-            let mut static_approved: Vec<IpNet> = bk
-                .map(|b| b.auto_approve_routes.clone())
-                .unwrap_or_default();
-            for r in manifest.raw.route_approvals_for_owner(&n.node_key) {
+            rows.push(json!({
+                "id": rec.id,
+                "name": rec.name,
+                "nodeKey": rec.node_key,
+                "machineKey": rec.bound_machine_key,
+                "ipAddresses": ips,
+                "addresses": ips,
+                "approvedRoutes": approved_routes,
+                "tags": rec.tags,
+                "user": rec.user_id,
+                "static": true,
+                "expired": false,
+            }));
+        } else {
+            let mut static_approved = rec.static_approved_routes.clone();
+            for r in manifest_arc.raw.route_approvals_for_owner(&rec.node_key) {
                 if !static_approved.contains(&r) {
                     static_approved.push(r);
                 }
             }
             let pn = PolicyNode {
-                id: n.id,
+                id: rec.id,
                 is_static: false,
-                name: n.name.clone(),
-                user_id,
-                user_logins: user_logins_for(manifest, user_id),
-                ipv4: n.ipv4,
-                ipv6: n.ipv6,
-                tags: tags.clone(),
+                name: rec.name.clone(),
+                user_id: rec.user_id,
+                user_logins: user_logins_for(&manifest_arc, rec.user_id),
+                ipv4: rec.ipv4,
+                ipv6: rec.ipv6,
+                tags: rec.tags.clone(),
                 approved_routes: static_approved.clone(),
             };
-            let approved_routes: Vec<IpNet> =
-                compute_approved_routes(manifest, &pn, &static_approved, &n.advertised_routes)
-                    .into_iter()
-                    .filter(|r| n.advertised_routes.contains(r))
-                    .collect();
-            let routes = &n.advertised_routes;
+            let approved_routes: Vec<IpNet> = compute_approved_routes(
+                &manifest_arc,
+                &pn,
+                &static_approved,
+                &rec.advertised_routes,
+            )
+            .into_iter()
+            .filter(|r| rec.advertised_routes.contains(r))
+            .collect();
             rows.push(json!({
-                "id": n.id,
-                "name": n.name,
-                "nodeKey": n.node_key,
-                "machineKey": n.machine_key,
-                "ipAddresses": std::iter::once(n.ipv4.to_string()).chain(n.ipv6.map(|v| v.to_string())).collect::<Vec<_>>(),
-                "addresses": std::iter::once(n.ipv4.to_string()).chain(n.ipv6.map(|v| v.to_string())).collect::<Vec<_>>(),
-                "advertisedRoutes": routes,
+                "id": rec.id,
+                "name": rec.name,
+                "nodeKey": rec.node_key,
+                "machineKey": rec.bound_machine_key,
+                "ipAddresses": ips,
+                "addresses": ips,
+                "advertisedRoutes": rec.advertised_routes,
                 "approvedRoutes": approved_routes,
-                "tags": tags,
-                "user": user_id,
+                "tags": rec.tags,
+                "user": rec.user_id,
                 "static": false,
-                "expired": n.expired,
-                "lastSeen": n.last_seen,
-                "created": n.created,
+                "expired": rec.expired,
+                "lastSeen": rec.last_seen,
+                "created": rec.created,
             }));
         }
     }
-    rows.sort_by_key(|r| r.get("id").and_then(Value::as_i64).unwrap_or(i64::MAX));
     rows
 }
 
@@ -1223,6 +1291,98 @@ mod tests {
             TailnetManifest::parse_and_validate(&fs::read_to_string(&path).unwrap()).unwrap();
         assert!(after.nodes.is_empty());
         assert!(after.raw.revoked_node_ids.contains(&implicit_id));
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn nodes_list_excludes_dynamic_nodes_revoked_by_bootstrap_key_or_pool_removal() {
+        use crate::persist::{PersistedControlState, PersistedDynamicNode, save_persisted_state};
+
+        let (dir, path) = temp_manifest("nodes_list_revoked_bk");
+        let noise_key = dir.join("control-noise.key");
+        let state_path = dir.join("control-state.json");
+
+        execute_preauthkeys_create(&path, "alice@test.internal", true, false, &[], None, true)
+            .unwrap();
+        execute_preauthkeys_create(&path, "alice@test.internal", true, true, &[], None, true)
+            .unwrap();
+        let manifest = load_manifest_raw(&path).unwrap();
+        let active_digest = manifest.bootstrap_keys[0].key_sha256.clone();
+        let ephem_digest = manifest.bootstrap_keys[1].key_sha256.clone();
+        let revoked_digest =
+            "sha256:2222222222222222222222222222222222222222222222222222222222222222".to_string();
+
+        let valid_nk = ts_keys::NodePrivateKey::random().public_key();
+        let valid_mk = ts_keys::MachinePrivateKey::random().public_key();
+        let revoked_nk = ts_keys::NodePrivateKey::random().public_key();
+        let revoked_mk = ts_keys::MachinePrivateKey::random().public_key();
+        let ephem_nk = ts_keys::NodePrivateKey::random().public_key();
+        let ephem_mk = ts_keys::MachinePrivateKey::random().public_key();
+
+        let ps = PersistedControlState {
+            version: 1,
+            static_machine_bindings: std::collections::BTreeMap::new(),
+            consumed_bootstrap_digests: std::collections::BTreeSet::new(),
+            dynamic_nodes: vec![
+                PersistedDynamicNode {
+                    id: 100,
+                    name: "valid-dyn".to_string(),
+                    node_key: valid_nk,
+                    machine_key: valid_mk,
+                    ipv4: "100.64.0.10".parse().unwrap(),
+                    ipv6: None,
+                    bootstrap_key_sha256: active_digest,
+                    advertised_routes: Vec::new(),
+                    home_derp: None,
+                    disco_key: None,
+                    cap: 130,
+                    created: chrono::Utc::now(),
+                    last_seen: None,
+                    expired: false,
+                },
+                PersistedDynamicNode {
+                    id: 101,
+                    name: "revoked-bk-dyn".to_string(),
+                    node_key: revoked_nk,
+                    machine_key: revoked_mk,
+                    ipv4: "100.64.0.11".parse().unwrap(),
+                    ipv6: None,
+                    bootstrap_key_sha256: revoked_digest,
+                    advertised_routes: Vec::new(),
+                    home_derp: None,
+                    disco_key: None,
+                    cap: 130,
+                    created: chrono::Utc::now(),
+                    last_seen: None,
+                    expired: false,
+                },
+                PersistedDynamicNode {
+                    id: 102,
+                    name: "ephem-bk-dyn".to_string(),
+                    node_key: ephem_nk,
+                    machine_key: ephem_mk,
+                    ipv4: "100.64.0.12".parse().unwrap(),
+                    ipv6: None,
+                    bootstrap_key_sha256: ephem_digest,
+                    advertised_routes: Vec::new(),
+                    home_derp: None,
+                    disco_key: None,
+                    cap: 130,
+                    created: chrono::Utc::now(),
+                    last_seen: None,
+                    expired: false,
+                },
+            ],
+        };
+        save_persisted_state(&state_path, &ps).unwrap();
+
+        let out = execute_nodes_list(&path, Some(&state_path), &noise_key, true).unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+        let keys: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| r.get("nodeKey").and_then(serde_json::Value::as_str))
+            .collect();
+        assert_eq!(keys, vec![valid_nk.to_string()]);
         drop(fs::remove_dir_all(&dir));
     }
 }

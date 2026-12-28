@@ -70,6 +70,7 @@ jobs:
           sh scripts/test-apk-validator.sh
           sh scripts/test-keel-control-ha.sh
           sh scripts/test-deploy-fleet-control.sh
+          sh scripts/test-sync-derp-keys.sh
           sh scripts/test-ci-bench.sh
           python3 -c '
           import glob, json, pathlib, re

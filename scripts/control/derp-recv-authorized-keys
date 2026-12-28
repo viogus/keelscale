@@ -1,14 +1,14 @@
 #!/bin/sh
-# Atomically install validated Headscale node public keys for `keel-derper --authorized-keys-file`
+# Atomically install validated tailnet node public keys for `keel-derper --authorized-keys-file`
 # and SIGHUP-reload the DERP daemon if the file changed.
-# Usage: derp-recv-authorized-keys <dst_path> <systemd|openrc|none> <service_name>
+# Usage: derp-recv-authorized-keys <dst_path> <systemd|openrc|freebsd|none> <service_name>
 set -eu
 umask 077
 CDPATH=''
 unset CDPATH
 
 if [ "$#" -ne 3 ]; then
-    echo "Usage: $0 <dst_path> <systemd|openrc|none> <service_name>" >&2
+    echo "Usage: $0 <dst_path> <systemd|openrc|freebsd|none> <service_name>" >&2
     exit 2
 fi
 
@@ -27,9 +27,38 @@ case "$DST_PATH" in
     ""|*[!A-Za-z0-9./_-]*) echo "Invalid dst_path characters: $DST_PATH" >&2; exit 2 ;;
 esac
 
+TEST_MODE=0
+TEST_ROOT_PFX=""
+EXPECTED_UID="0"
+if [ -n "${KEEL_DERP_RECV_TEST_ROOT:-}" ]; then
+    TEST_ROOT_PFX="$KEEL_DERP_RECV_TEST_ROOT"
+    case "$TEST_ROOT_PFX" in
+        /tmp/?*) ;;
+        *) echo "Refusing KEEL_DERP_RECV_TEST_ROOT outside /tmp/*: $TEST_ROOT_PFX" >&2; exit 2 ;;
+    esac
+    case "$TEST_ROOT_PFX" in
+        */|*[!A-Za-z0-9./_-]*) echo "Invalid KEEL_DERP_RECV_TEST_ROOT: $TEST_ROOT_PFX" >&2; exit 2 ;;
+    esac
+    case "${TEST_ROOT_PFX}/" in
+        */../*|*/./*|*//*) echo "Invalid KEEL_DERP_RECV_TEST_ROOT traversal: $TEST_ROOT_PFX" >&2; exit 2 ;;
+    esac
+    case "$DST_PATH" in
+        "${TEST_ROOT_PFX}/"?*) ;;
+        *) echo "Refusing dst_path outside KEEL_DERP_RECV_TEST_ROOT: $DST_PATH" >&2; exit 2 ;;
+    esac
+    EXPECTED_UID="${KEEL_DERP_RECV_TEST_UID:-0}"
+    case "$EXPECTED_UID" in
+        ""|*[!0-9]*) echo "Invalid KEEL_DERP_RECV_TEST_UID: $EXPECTED_UID" >&2; exit 2 ;;
+    esac
+    TEST_MODE=1
+elif [ -n "${KEEL_DERP_RECV_TEST_UID:-}" ]; then
+    echo "Refusing KEEL_DERP_RECV_TEST_UID without valid KEEL_DERP_RECV_TEST_ROOT" >&2
+    exit 2
+fi
+
 case "$INIT_SYS" in
-    systemd|openrc|none) ;;
-    *) echo "Unsupported init system '$INIT_SYS' (expected systemd|openrc|none)" >&2; exit 2 ;;
+    systemd|openrc|freebsd|none) ;;
+    *) echo "Unsupported init system '$INIT_SYS' (expected systemd|openrc|freebsd|none)" >&2; exit 2 ;;
 esac
 
 case "$SERVICE" in
@@ -40,7 +69,7 @@ case "$SERVICE" in
 esac
 _SVC_BASE=${SERVICE%%@*}
 case "$INIT_SYS" in
-    systemd|openrc)
+    systemd|openrc|freebsd)
         case "$_SVC_BASE" in
             *derp*) ;;
             *) echo "Refusing non-DERP service '$SERVICE' for init system '$INIT_SYS'" >&2; exit 2 ;;
@@ -61,21 +90,57 @@ case "$INIT_SYS" in
         ;;
 esac
 
+file_uid() {
+    stat -c '%u' "$1" 2>/dev/null || stat -f '%u' "$1" 2>/dev/null || true
+}
+
+file_uid_deref() {
+    stat -Lc '%u' "$1" 2>/dev/null || stat -Lf '%u' "$1" 2>/dev/null || true
+}
+
+file_mode_octal() {
+    stat -c '%a' "$1" 2>/dev/null || stat -f '%Mp%Lp' "$1" 2>/dev/null || true
+}
+
+file_mode_octal_deref() {
+    stat -Lc '%a' "$1" 2>/dev/null || stat -Lf '%Mp%Lp' "$1" 2>/dev/null || true
+}
+
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    elif [ -x /sbin/sha256 ]; then
+        /sbin/sha256 -q "$1"
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$1" | awk '{print $NF}'
+    else
+        echo "No SHA-256 tool available (sha256sum/shasum/sha256/openssl)" >&2
+        exit 1
+    fi
+}
+
 check_root_owned_dir() {
     _crod_path="$1"
-    _crod_st=$(stat -c '%u %a' "$_crod_path" 2>/dev/null || true)
-    _crod_uid=""
-    _crod_mode=""
-    if [ -n "$_crod_st" ]; then
-        _crod_uid=${_crod_st%% *}
-        _crod_mode=${_crod_st#* }
+    _crod_uid=$(file_uid "$_crod_path")
+    _crod_mode=$(file_mode_octal "$_crod_path")
+    if [ -z "$_crod_uid" ] || [ -z "$_crod_mode" ]; then
+        echo "Refusing unreadable ancestor metadata: $_crod_path" >&2
+        exit 1
     fi
-    if [ -z "$_crod_st" ] || [ -z "$_crod_mode" ] || [ "$_crod_uid" != "0" ]; then
+    if [ "$_crod_uid" != "0" ] && [ "$_crod_uid" != "$EXPECTED_UID" ]; then
         echo "Refusing ancestor not owned by root: $_crod_path" >&2
         exit 1
     fi
     case "$_crod_mode" in
         *[2367]|*[2367]?)
+            # Only in /tmp/*-confined test mode, allow root-owned sticky /tmp itself (1777).
+            if [ "$TEST_MODE" = "1" ] && [ "$_crod_path" = "/tmp" ] && [ "$_crod_uid" = "0" ]; then
+                case "$_crod_mode" in
+                    1???) return 0 ;;
+                esac
+            fi
             echo "Refusing group/world-writable destination ancestor ($_crod_mode): $_crod_path" >&2
             exit 1
             ;;
@@ -97,9 +162,30 @@ validate_secure_dir() {
     for _vsd_seg in $_vsd_dir; do
         [ -n "$_vsd_seg" ] || continue
         _vsd_cur="${_vsd_cur}/${_vsd_seg}"
-        if [ -L "$_vsd_cur" ] || [ ! -d "$_vsd_cur" ]; then
+        if [ -L "$_vsd_cur" ]; then
+            if [ "$TEST_MODE" = "1" ] && [ "$_vsd_cur" = "/tmp" ] && [ "$(file_uid "/tmp")" = "0" ]; then
+                # Allow root-owned OS /tmp -> private/tmp symlink on macOS in /tmp/* test mode only,
+                # verifying the dereferenced /tmp target directory is root-owned and sticky (1???) or non-writable.
+                _tmp_tuid=$(file_uid_deref "/tmp")
+                _tmp_tmode=$(file_mode_octal_deref "/tmp")
+                if [ -d "/tmp/." ] && [ "$_tmp_tuid" = "0" ] && [ -n "$_tmp_tmode" ]; then
+                    case "$_tmp_tmode" in
+                        *[2367]|*[2367]?)
+                            case "$_tmp_tmode" in
+                                1???) continue ;;
+                            esac
+                            ;;
+                        *) continue ;;
+                    esac
+                fi
+            fi
             set +f; IFS="$_vsd_old_ifs"
             echo "Missing or symlinked destination ancestor (${_vsd_label}): $_vsd_cur" >&2
+            exit 1
+        fi
+        if [ ! -d "$_vsd_cur" ]; then
+            set +f; IFS="$_vsd_old_ifs"
+            echo "Missing or non-directory destination ancestor (${_vsd_label}): $_vsd_cur" >&2
             exit 1
         fi
         check_root_owned_dir "$_vsd_cur"
@@ -108,18 +194,39 @@ validate_secure_dir() {
     IFS="$_vsd_old_ifs"
 }
 
-dest_stat_is() {
-    _dsi_got=$(stat -c '%u:%g:%h:%a' "$1" 2>/dev/null || true)
-    [ "$_dsi_got" = "$2" ]
+dest_stat_is_0600_single() {
+    _dsi_p="$1"
+    [ ! -L "$_dsi_p" ] && [ -f "$_dsi_p" ] || return 1
+    _dsi_got=$(stat -c '%u:%g:%h:%a' "$_dsi_p" 2>/dev/null || stat -f '%u:%g:%l:%Mp%Lp' "$_dsi_p" 2>/dev/null || true)
+    if [ "$EXPECTED_UID" = "0" ]; then
+        [ "$_dsi_got" = "0:0:1:600" ] || [ "$_dsi_got" = "0:0:1:0600" ]
+    else
+        case "$_dsi_got" in
+            "${EXPECTED_UID}:"*":1:600"|"${EXPECTED_UID}:"*":1:0600") return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
 }
 
 DST_DIR=$(dirname "$DST_PATH")
+DST_CHECK_DIR="$DST_DIR"
+if [ "$TEST_MODE" = "1" ]; then
+    DST_CHECK_DIR="${DST_DIR#"$TEST_ROOT_PFX"}"
+fi
 DST_BASE=$(basename "$DST_PATH")
-case "$DST_DIR" in
-    /etc/derper|/etc/derper/*|/etc/keelscale|/etc/keelscale/*|/var/lib/derper|/var/lib/derper/*|/var/lib/keelscale|/var/lib/keelscale/*) ;;
-    *) echo "Refusing destination directory outside DERP allowlist: $DST_DIR" >&2; exit 2 ;;
+case "$DST_CHECK_DIR" in
+    /etc/derper|/etc/derper/*|/etc/derper-?*|\
+    /etc/keelscale|/etc/keelscale/*|/etc/keelscale-?*|\
+    /var/lib/derper|/var/lib/derper/*|/var/lib/derper-?*|\
+    /var/lib/keelscale|/var/lib/keelscale/*|/var/lib/keelscale-?*|\
+    /usr/local/etc/derper|/usr/local/etc/derper/*|/usr/local/etc/derper-?*|\
+    /usr/local/etc/keelscale|/usr/local/etc/keelscale/*|/usr/local/etc/keelscale-?*|\
+    /var/db/derper|/var/db/derper/*|/var/db/derper-?*|\
+    /var/db/keelscale|/var/db/keelscale/*|/var/db/keelscale-?*) ;;
+    *) echo "Refusing destination directory outside DERP allowlist: $DST_CHECK_DIR" >&2; exit 2 ;;
 esac
 case "$DST_BASE" in
+    .*) echo "Refusing hidden destination filename: $DST_BASE" >&2; exit 2 ;;
     *authorized*keys*) ;;
     *) echo "Refusing destination filename outside authorized_keys allowlist: $DST_BASE" >&2; exit 2 ;;
 esac
@@ -128,42 +235,58 @@ esac
 validate_secure_dir "dst_path" "$DST_DIR"
 [ ! -L "$DST_PATH" ] && [ ! -d "$DST_PATH" ] || { echo "Refusing symlink/directory destination: $DST_PATH" >&2; exit 1; }
 if [ -e "$DST_PATH" ]; then
-    _duid=$(stat -c '%u' "$DST_PATH" 2>/dev/null || true)
-    if [ "$_duid" != "0" ]; then
-        echo "Refusing existing destination not owned by root: $DST_PATH" >&2
+    _duid=$(file_uid "$DST_PATH")
+    if [ "$_duid" != "$EXPECTED_UID" ]; then
+        echo "Refusing existing destination not owned by uid $EXPECTED_UID: $DST_PATH" >&2
         exit 1
     fi
 fi
 
 revalidate_destinations() {
     validate_secure_dir "dst_path" "$DST_DIR"
-    if [ -e "$DST_PATH" ] || [ -L "$DST_PATH" ]; then
-        _rvd_st=$(stat -c '%F:%u' "$DST_PATH" 2>/dev/null || true)
-        [ "$_rvd_st" = "regular file:0" ] || {
-            echo "Refusing symlink/directory/non-root destination: $DST_PATH" >&2
+    if [ -L "$DST_PATH" ]; then
+        echo "Refusing symlink destination: $DST_PATH" >&2
+        exit 1
+    fi
+    if [ -e "$DST_PATH" ]; then
+        if [ ! -f "$DST_PATH" ] || [ "$(file_uid "$DST_PATH")" != "$EXPECTED_UID" ]; then
+            echo "Refusing non-regular or untrusted-owner destination: $DST_PATH" >&2
             exit 1
-        }
+        fi
     fi
 }
 
 if command -v sha256sum >/dev/null 2>&1; then
     LOCK_KEY=$(printf '%s' "$DST_PATH" | sha256sum | awk '{print substr($1,1,16)}')
+elif command -v shasum >/dev/null 2>&1; then
+    LOCK_KEY=$(printf '%s' "$DST_PATH" | shasum -a 256 | awk '{print substr($1,1,16)}')
 else
     LOCK_KEY=$(printf '%s' "$DST_PATH" | cksum | awk '{print $1}')
 fi
 HAS_LOCK=0
 if command -v flock >/dev/null 2>&1; then
-    exec 8>"/run/derp-authkeys-${LOCK_KEY}.lock"
-    _w=0
-    while ! flock -n 8; do
-        _w=$((_w + 1))
-        if [ "$_w" -ge 30 ]; then
-            echo "Timed out waiting for lock /run/derp-authkeys-${LOCK_KEY}.lock" >&2
-            exit 1
-        fi
-        sleep 1
-    done
-    HAS_LOCK=1
+    _lock_root=""
+    if [ "$TEST_MODE" = "1" ]; then
+        validate_secure_dir "test_lock_root" "$TEST_ROOT_PFX"
+        _lock_root="$TEST_ROOT_PFX"
+    elif [ -d /run ] && [ ! -L /run ]; then
+        _lock_root="/run"
+    elif [ -d /var/run ] && [ ! -L /var/run ]; then
+        _lock_root="/var/run"
+    fi
+    if [ -n "$_lock_root" ]; then
+        exec 8>"${_lock_root}/derp-authkeys-${LOCK_KEY}.lock"
+        _w=0
+        while ! flock -n 8; do
+            _w=$((_w + 1))
+            if [ "$_w" -ge 30 ]; then
+                echo "Timed out waiting for lock ${_lock_root}/derp-authkeys-${LOCK_KEY}.lock" >&2
+                exit 1
+            fi
+            sleep 1
+        done
+        HAS_LOCK=1
+    fi
 fi
 
 STAGE_DIR=""
@@ -177,7 +300,13 @@ trap 'exit 130' INT
 trap 'exit 141' PIPE
 trap 'exit 143' HUP TERM
 
-STAGE_DIR=$(mktemp -d /run/derp-authkeys.XXXXXX 2>/dev/null || mktemp -d /tmp/derp-authkeys.XXXXXX)
+if [ "$TEST_MODE" = "1" ]; then
+    STAGE_DIR=$(mktemp -d "${TEST_ROOT_PFX}/.derp-authkeys.XXXXXX")
+else
+    STAGE_DIR=$(mktemp -d /run/derp-authkeys.XXXXXX 2>/dev/null \
+        || mktemp -d /var/run/derp-authkeys.XXXXXX 2>/dev/null \
+        || mktemp -d "${DST_DIR}/.derp-authkeys-stage.XXXXXX")
+fi
 chmod 0700 "$STAGE_DIR"
 
 TMP_RAW="$STAGE_DIR/raw"
@@ -222,12 +351,12 @@ COUNT=$(printf '%s' "$COUNT" | tr -d ' ' 2>/dev/null || true)
 case "$COUNT" in
     ''|*[!0-9]*) echo "Cannot determine authorized keys line count" >&2; exit 1 ;;
 esac
-NEW_SHA=$(sha256sum "$TMP_NORM" | awk '{print $1}')
+NEW_SHA=$(sha256_file "$TMP_NORM")
 
 if [ -f "$DST_PATH" ]; then
     revalidate_destinations
-    OLD_SHA=$(sha256sum "$DST_PATH" | awk '{print $1}')
-    if [ "$OLD_SHA" = "$NEW_SHA" ] && dest_stat_is "$DST_PATH" "0:0:1:600"; then
+    OLD_SHA=$(sha256_file "$DST_PATH")
+    if [ "$OLD_SHA" = "$NEW_SHA" ] && dest_stat_is_0600_single "$DST_PATH"; then
         printf 'UNCHANGED count=%s\n' "$COUNT"
         exit 0
     fi
@@ -236,10 +365,12 @@ fi
 revalidate_destinations
 TMP_DST=$(mktemp "${DST_DIR}/.$(basename "$DST_PATH").tmp.XXXXXX")
 cp "$TMP_NORM" "$TMP_DST"
-chown 0:0 "$TMP_DST"
+if [ "$EXPECTED_UID" = "0" ]; then
+    chown 0:0 "$TMP_DST"
+fi
 chmod 0600 "$TMP_DST"
 revalidate_destinations
-dest_stat_is "$TMP_DST" "0:0:1:600" || { echo "Temp authorized keys file ownership/mode/nlink check failed: $TMP_DST" >&2; exit 1; }
+dest_stat_is_0600_single "$TMP_DST" || { echo "Temp authorized keys file ownership/mode/nlink check failed: $TMP_DST" >&2; exit 1; }
 mv -f "$TMP_DST" "$DST_PATH"
 TMP_DST=""
 
@@ -250,12 +381,14 @@ if [ "$HAS_LOCK" -eq 1 ]; then
     case "$INIT_SYS" in
         systemd) systemctl reload "$SERVICE" 8>&- || systemctl reload-or-restart "$SERVICE" 8>&- ;;
         openrc)  rc-service "$SERVICE" reload 8>&- || rc-service "$SERVICE" restart 8>&- ;;
-        none)    exec 8>&- ;;
+        freebsd) service "$SERVICE" reload 8>&- || service "$SERVICE" restart 8>&- ;;
+        none)    exec 8>&- || true ;;
     esac
 else
     case "$INIT_SYS" in
         systemd) systemctl reload "$SERVICE" || systemctl reload-or-restart "$SERVICE" ;;
         openrc)  rc-service "$SERVICE" reload || rc-service "$SERVICE" restart ;;
+        freebsd) service "$SERVICE" reload || service "$SERVICE" restart ;;
         none)    ;;
     esac
 fi
