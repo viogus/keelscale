@@ -107,6 +107,20 @@ pub(crate) struct MagicsockMetrics {
     pub recv_data_peer_relay: &'static Metric,
     /// Bytes received over a peer-relay path (`magicsock_recv_data_peer_relay_bytes`).
     pub recv_data_peer_relay_bytes: &'static Metric,
+    /// Direct candidates flagged for differential `1200 B` MTU blackhole (`magicsock_mtu_blackhole_detected`).
+    pub mtu_blackhole_detected: &'static Metric,
+    /// Direct candidates that cleared `mtu_blackhole` after consecutive `1200 B` recovery pongs (`magicsock_mtu_blackhole_cleared`).
+    pub mtu_blackhole_cleared: &'static Metric,
+    /// 1-RTT Geneve warm-wake Disco pings emitted on dormant `PeerRelay` slots (`magicsock_peer_relay_warm_wake_sent`).
+    pub peer_relay_warm_wake_sent: &'static Metric,
+    /// Frames sent by the DERP underlay client (`magicsock_derp_send_packets`).
+    pub derp_send_packets: &'static Metric,
+    /// Payload bytes sent by the DERP underlay client (`magicsock_derp_send_bytes`).
+    pub derp_send_bytes: &'static Metric,
+    /// Frames received by the DERP underlay client (`magicsock_derp_recv_packets`).
+    pub derp_recv_packets: &'static Metric,
+    /// Payload bytes received by the DERP underlay client (`magicsock_derp_recv_bytes`).
+    pub derp_recv_bytes: &'static Metric,
 }
 
 /// Access the global magicsock counter set, registering it on first use.
@@ -144,5 +158,53 @@ pub(crate) fn metrics() -> &'static MagicsockMetrics {
         send_peer_relay_bytes: Metric::new_counter("magicsock_send_peer_relay_bytes"),
         recv_data_peer_relay: Metric::new_counter("magicsock_recv_data_peer_relay"),
         recv_data_peer_relay_bytes: Metric::new_counter("magicsock_recv_data_peer_relay_bytes"),
+        mtu_blackhole_detected: Metric::new_counter("magicsock_mtu_blackhole_detected"),
+        mtu_blackhole_cleared: Metric::new_counter("magicsock_mtu_blackhole_cleared"),
+        peer_relay_warm_wake_sent: Metric::new_counter("magicsock_peer_relay_warm_wake_sent"),
+        derp_send_packets: Metric::new_counter("magicsock_derp_send_packets"),
+        derp_send_bytes: Metric::new_counter("magicsock_derp_send_bytes"),
+        derp_recv_packets: Metric::new_counter("magicsock_derp_recv_packets"),
+        derp_recv_bytes: Metric::new_counter("magicsock_derp_recv_bytes"),
     })
+}
+
+/// Ensure every `magicsock_*` counter is registered into `ts_metrics` (initialized to `0`) before
+/// a Prometheus scrape runs, even if no packet has crossed the underlay yet.
+#[inline]
+pub fn ensure_metrics_registered() {
+    let _ = metrics();
+}
+
+/// Record outbound frames and payload bytes transmitted over a DERP client session.
+#[inline]
+pub fn record_derp_send(packets: u64, bytes: u64) {
+    if packets == 0 && bytes == 0 {
+        return;
+    }
+    let m = metrics();
+    if packets > 0 {
+        m.derp_send_packets
+            .add(i64::try_from(packets).unwrap_or(i64::MAX));
+    }
+    if bytes > 0 {
+        m.derp_send_bytes
+            .add(i64::try_from(bytes).unwrap_or(i64::MAX));
+    }
+}
+
+/// Record inbound frames and payload bytes received over a DERP client session.
+#[inline]
+pub fn record_derp_recv(packets: u64, bytes: u64) {
+    if packets == 0 && bytes == 0 {
+        return;
+    }
+    let m = metrics();
+    if packets > 0 {
+        m.derp_recv_packets
+            .add(i64::try_from(packets).unwrap_or(i64::MAX));
+    }
+    if bytes > 0 {
+        m.derp_recv_bytes
+            .add(i64::try_from(bytes).unwrap_or(i64::MAX));
+    }
 }

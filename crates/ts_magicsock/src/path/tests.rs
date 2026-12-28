@@ -2693,3 +2693,74 @@ fn prune_expired_pings_evaluates_small_ping_losses_before_mtu_probes_determinist
         );
     }
 }
+
+#[test]
+fn v098_smart_path_and_derp_metrics_counters_increment() {
+    crate::ensure_metrics_registered();
+    let m = crate::metrics::metrics();
+    let detected_before = m.mtu_blackhole_detected.value();
+    let cleared_before = m.mtu_blackhole_cleared.value();
+    let derp_tx_pkts_before = m.derp_send_packets.value();
+    let derp_tx_bytes_before = m.derp_send_bytes.value();
+    let derp_rx_pkts_before = m.derp_recv_packets.value();
+    let derp_rx_bytes_before = m.derp_recv_bytes.value();
+
+    let ep: SocketAddr = "198.51.100.77:41641".parse().unwrap();
+    let mut p = PeerPaths::default();
+    p.add_netmap_candidates([ep]);
+    let mut ts = Instant::now();
+    p.note_active(ts);
+    p.note_data_tx(ts);
+    p.note_ping_sent(tx(1), ep, ts);
+    p.note_pong(tx(1), ep, ts + Duration::from_millis(5));
+
+    for r in 0..3u8 {
+        ts += Duration::from_secs(2);
+        p.note_active(ts);
+        p.note_data_tx(ts);
+        p.prune_expired_pings(ts);
+        p.note_ping_sent(tx(10 + r), ep, ts);
+        p.note_mtu_probe_sent(tx(20 + r), ep, ts);
+        p.note_pong(tx(10 + r), ep, ts + Duration::from_millis(5));
+    }
+    ts += Duration::from_secs(2);
+    p.prune_expired_pings(ts);
+    assert!(p.is_best_mtu_blackholed(ts));
+    assert_eq!(m.mtu_blackhole_detected.value(), detected_before + 1);
+    assert_eq!(m.mtu_blackhole_cleared.value(), cleared_before);
+
+    ts += Duration::from_secs(31);
+    p.note_active(ts);
+    p.note_data_tx(ts);
+    p.note_mtu_probe_sent(tx(30), ep, ts);
+    p.note_pong(tx(30), ep, ts + Duration::from_millis(5));
+    assert_eq!(m.mtu_blackhole_cleared.value(), cleared_before);
+
+    ts += Duration::from_secs(2);
+    p.note_active(ts);
+    p.note_data_tx(ts);
+    p.note_mtu_probe_sent(tx(31), ep, ts);
+    p.note_pong(tx(31), ep, ts + Duration::from_millis(5));
+    assert!(!p.is_best_mtu_blackholed(ts + Duration::from_millis(10)));
+    assert_eq!(m.mtu_blackhole_cleared.value(), cleared_before + 1);
+
+    crate::record_derp_send(3, 1500);
+    crate::record_derp_recv(2, 900);
+    assert_eq!(m.derp_send_packets.value(), derp_tx_pkts_before + 3);
+    assert_eq!(m.derp_send_bytes.value(), derp_tx_bytes_before + 1500);
+    assert_eq!(m.derp_recv_packets.value(), derp_rx_pkts_before + 2);
+    assert_eq!(m.derp_recv_bytes.value(), derp_rx_bytes_before + 900);
+
+    let rendered = ts_metrics::write_prometheus();
+    for expected in [
+        "magicsock_mtu_blackhole_detected",
+        "magicsock_mtu_blackhole_cleared",
+        "magicsock_peer_relay_warm_wake_sent",
+        "magicsock_derp_send_packets",
+        "magicsock_derp_send_bytes",
+        "magicsock_derp_recv_packets",
+        "magicsock_derp_recv_bytes",
+    ] {
+        assert!(rendered.contains(expected), "missing metric {expected}");
+    }
+}

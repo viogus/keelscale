@@ -287,6 +287,7 @@ Usage: keel debug <COMMAND>
 
 Commands:
   drops    Inspect inbound ACL / shields-up packet drop records
+  metrics  Export lock-free node and magicsock counters in Prometheus 0.0.4 text format
 
 Options:
       --socket <SOCKET>
@@ -302,6 +303,17 @@ Usage: keel debug drops [OPTIONS]
 Options:
       --json             Output machine-readable JSON
       --clear            Clear retained drop records after reading
+      --socket <SOCKET>
+  -h, --help
+"
+        }
+        "debug metrics" => {
+            "\
+Export lock-free node and magicsock counters in Prometheus 0.0.4 text format
+
+Usage: keel debug metrics [OPTIONS]
+
+Options:
       --socket <SOCKET>
   -h, --help
 "
@@ -433,6 +445,8 @@ pub enum CliCommand {
         /// Drain retained ring-buffer entries after reading.
         clear: bool,
     },
+    /// Export lock-free runtime and datapath counters in Prometheus 0.0.4 text format.
+    DebugMetrics,
     /// Probe DERP latencies and STUN reflexive endpoints.
     Netcheck {
         /// Output machine-readable JSON.
@@ -704,6 +718,11 @@ fn parse_help_subcommand(args: &[String], idx: &mut usize, socket: &mut PathBuf)
         }
         if topic == Some("debug") && tok == "drops" {
             topic = Some("debug drops");
+            *idx += 1;
+            continue;
+        }
+        if topic == Some("debug") && tok == "metrics" {
+            topic = Some("debug metrics");
             *idx += 1;
             continue;
         }
@@ -1391,6 +1410,7 @@ fn parse_debug(
         }
         sub = Some(match tok.as_str() {
             "drops" => "drops",
+            "metrics" => "metrics",
             other => {
                 return Err(CliParseError::invalid(format!(
                     "error: unrecognized debug subcommand '{other}'\n\n{}",
@@ -1432,6 +1452,10 @@ fn parse_debug(
                 *idx += 1;
             }
             Ok(CliCommand::DebugDrops { json, clear })
+        }
+        "metrics" => {
+            parse_no_args(args, idx, socket, "debug metrics")?;
+            Ok(CliCommand::DebugMetrics)
         }
         _ => unreachable!(),
     }
@@ -1606,6 +1630,7 @@ pub async fn run_cli(argv: Vec<String>) -> Result<(), String> {
             json,
         } => path_cmd::run_path(&socket, &target, probe, json).await,
         CliCommand::DebugDrops { json, clear } => run_debug_drops(&socket, json, clear).await,
+        CliCommand::DebugMetrics => run_debug_metrics(&socket).await,
     }
 }
 
@@ -1995,6 +2020,20 @@ async fn run_debug_drops(socket: &Path, json: bool, clear: bool) -> Result<(), S
     Ok(())
 }
 
+async fn run_debug_metrics(socket: &Path) -> Result<(), String> {
+    let payload = expect_ok(send_request(socket, &IpcRequest::Metrics).await?)?;
+    let ResponsePayload::Metrics { text } = payload else {
+        return Err("unexpected IPC response payload for debug metrics".to_string());
+    };
+    let safe = clean_term_multiline(&text);
+    if safe.ends_with('\n') {
+        print!("{safe}");
+    } else {
+        println!("{safe}");
+    }
+    Ok(())
+}
+
 fn print_acl_drops(d: &AclDropsPayload) {
     println!(
         "ACL drops: total={} retained={}/{} cleared={}",
@@ -2129,6 +2168,12 @@ async fn print_version(socket: &Path) -> Result<(), String> {
 pub(crate) fn clean_term(s: &str) -> String {
     s.chars()
         .filter(|c| !ts_control::is_terminal_unsafe_char(*c))
+        .collect()
+}
+
+pub(crate) fn clean_term_multiline(s: &str) -> String {
+    s.chars()
+        .filter(|&c| c == '\n' || !ts_control::is_terminal_unsafe_char(c))
         .collect()
 }
 

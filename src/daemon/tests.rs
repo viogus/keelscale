@@ -418,11 +418,15 @@ async fn handle_up_force_reauth_without_key_preserves_state_and_cancel_latch() {
             tun_mtu: DEFAULT_TUN_MTU,
             wg_port: 0,
             preferred_derp: None,
+            metrics_listen: None,
+            metrics_token_file: None,
+            allow_insecure_metrics_http: false,
         },
         started_at: Instant::now(),
         state: Mutex::new(initial),
         state_write_lock: Arc::new(AsyncMutex::new(())),
         device: RwLock::new(None),
+        metrics_state: StdRwLock::new(DaemonMetricsState::default()),
         lifecycle_lock: AsyncMutex::new(()),
         starting: AtomicBool::new(false),
         auto_boot_cancelled: AtomicBool::new(true),
@@ -516,11 +520,15 @@ async fn validate_tags_and_failed_cross_server_up_preserve_window_b_and_cancel_l
             tun_mtu: DEFAULT_TUN_MTU,
             wg_port: 0,
             preferred_derp: None,
+            metrics_listen: None,
+            metrics_token_file: None,
+            allow_insecure_metrics_http: false,
         },
         started_at: Instant::now(),
         state: Mutex::new(initial),
         state_write_lock: Arc::new(AsyncMutex::new(())),
         device: RwLock::new(None),
+        metrics_state: StdRwLock::new(DaemonMetricsState::default()),
         lifecycle_lock: AsyncMutex::new(()),
         starting: AtomicBool::new(false),
         auto_boot_cancelled: AtomicBool::new(true),
@@ -599,11 +607,15 @@ async fn validate_tags_and_failed_cross_server_up_preserve_window_b_and_cancel_l
             tun_mtu: DEFAULT_TUN_MTU,
             wg_port: 0,
             preferred_derp: None,
+            metrics_listen: None,
+            metrics_token_file: None,
+            allow_insecure_metrics_http: false,
         },
         started_at: Instant::now(),
         state: Mutex::new(fresh_st),
         state_write_lock: Arc::new(AsyncMutex::new(())),
         device: RwLock::new(None),
+        metrics_state: StdRwLock::new(DaemonMetricsState::default()),
         lifecycle_lock: AsyncMutex::new(()),
         starting: AtomicBool::new(false),
         auto_boot_cancelled: AtomicBool::new(true),
@@ -746,11 +758,15 @@ async fn verify_peer_key_ipc_fails_closed_when_device_not_running() {
             tun_mtu: DEFAULT_TUN_MTU,
             wg_port: 41641,
             preferred_derp: None,
+            metrics_listen: None,
+            metrics_token_file: None,
+            allow_insecure_metrics_http: false,
         },
         started_at: Instant::now(),
         state: Mutex::new(KeelState::default()),
         state_write_lock: Arc::new(AsyncMutex::new(())),
         device: RwLock::new(None),
+        metrics_state: StdRwLock::new(DaemonMetricsState::default()),
         lifecycle_lock: AsyncMutex::new(()),
         starting: AtomicBool::new(false),
         auto_boot_cancelled: AtomicBool::new(false),
@@ -837,11 +853,15 @@ async fn handle_set_offline_updates_and_clears_prefs_without_starting_device() {
             tun_mtu: DEFAULT_TUN_MTU,
             wg_port: 0,
             preferred_derp: None,
+            metrics_listen: None,
+            metrics_token_file: None,
+            allow_insecure_metrics_http: false,
         },
         started_at: Instant::now(),
         state: Mutex::new(initial),
         state_write_lock: Arc::new(AsyncMutex::new(())),
         device: RwLock::new(None),
+        metrics_state: StdRwLock::new(DaemonMetricsState::default()),
         lifecycle_lock: AsyncMutex::new(()),
         starting: AtomicBool::new(false),
         auto_boot_cancelled: AtomicBool::new(true),
@@ -1530,6 +1550,9 @@ fn post_e7ead44_reconcile_standby_dns_accept_dns_fallback_merge() {
         tun_mtu: DEFAULT_TUN_MTU,
         wg_port: 0,
         preferred_derp: None,
+        metrics_listen: None,
+        metrics_token_file: None,
+        allow_insecure_metrics_http: false,
     };
 
     let cleared = PersistedPrefs {
@@ -1574,6 +1597,9 @@ fn post_33064f1_arm_standby_fallback_and_offline_rollback_preserve_accept_dns() 
         tun_mtu: DEFAULT_TUN_MTU,
         wg_port: 0,
         preferred_derp: None,
+        metrics_listen: None,
+        metrics_token_file: None,
+        allow_insecure_metrics_http: false,
     };
     let guard = DaemonExitGuard::default();
     let prev = PersistedPrefs {
@@ -1616,5 +1642,174 @@ fn post_7f7a06a_state_dir_lock_and_cleanup_standby_guard() {
     crate::state::save_state_atomic(&crate::state::state_file_path(&dir), &st).unwrap();
     assert!(crate::cli::check_cleanup_standby_allowed(&dir, false).is_err());
     assert!(crate::cli::check_cleanup_standby_allowed(&dir, true).is_ok());
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn v098_daemon_ipc_metrics_zero_pii_and_metrics_http_policy() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "ks_metrics_{}_{}",
+        std::process::id(),
+        nanos % 100_000
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut initial_state = KeelState::default();
+    initial_state.prefs.hostname = Some("secret-host-pii.example.internal".to_string());
+    initial_state.prefs.control_url = "https://secret-control-pii.example.internal".to_string();
+
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let ctx = Arc::new(DaemonCtx {
+        args: DaemonArgs {
+            state_dir: dir.clone(),
+            socket_path: dir.join("keel.sock"),
+            tun_name: None,
+            tun_mtu: DEFAULT_TUN_MTU,
+            wg_port: 0,
+            preferred_derp: None,
+            metrics_listen: None,
+            metrics_token_file: None,
+            allow_insecure_metrics_http: false,
+        },
+        started_at: Instant::now(),
+        state: Mutex::new(initial_state),
+        state_write_lock: Arc::new(AsyncMutex::new(())),
+        device: RwLock::new(None),
+        metrics_state: StdRwLock::new(DaemonMetricsState {
+            prior_acl_drops: 7,
+            live_handle: None,
+        }),
+        lifecycle_lock: AsyncMutex::new(()),
+        starting: AtomicBool::new(false),
+        auto_boot_cancelled: AtomicBool::new(false),
+        env_auto_boot_active: AtomicBool::new(false),
+        ipc_sem: Arc::new(Semaphore::new(8)),
+        exit_guard: crate::daemon_exit_guard::DaemonExitGuard::default(),
+        shutdown_rx: shutdown_rx.clone(),
+    });
+
+    let resp = dispatch_request(&ctx, IpcRequest::Metrics).await;
+    let text = match resp {
+        IpcResponse::Ok(payload) => match *payload {
+            ResponsePayload::Metrics { text } => text,
+            other => panic!("expected ResponsePayload::Metrics, got {other:?}"),
+        },
+        IpcResponse::Error { message } => panic!("unexpected IPC error: {message}"),
+    };
+    for expected in [
+        "keelscaled_build_info{version=\"",
+        "keelscaled_uptime_seconds ",
+        "keelscaled_up 0",
+        "keelscaled_acl_drops_total 7",
+        "keelscaled_tun_queues 0",
+        "keelscaled_peers_total 0",
+        "keelscaled_peers_online 0",
+        "magicsock_send_udp ",
+        "magicsock_mtu_blackhole_detected ",
+        "magicsock_peer_relay_warm_wake_sent ",
+        "magicsock_derp_send_packets ",
+        "tstun_out_to_wg_drop_tsmp ",
+    ] {
+        assert!(text.contains(expected), "missing {expected} in:\n{text}");
+    }
+    assert!(!text.contains("secret-host-pii"));
+    assert!(!text.contains("secret-control-pii"));
+    assert!(!text.contains("nodekey:"));
+
+    // Non-loopback on keelscaled MUST refuse without token AND without --allow-insecure-metrics-http.
+    let tok_path = dir.join("metrics.token");
+    std::fs::write(&tok_path, "valid-metrics-bearer-token-012345\n").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let non_loop: SocketAddr = "0.0.0.0:0".parse().unwrap();
+    assert!(
+        crate::metrics_http::validate_and_prepare_metrics_listener(
+            &crate::metrics_http::MetricsServerConfig {
+                listen: Some(non_loop),
+                token_file: None,
+                allow_insecure_http: true,
+                conflict_listen: None,
+                tls_acceptor: None,
+                realm: "keelscaled-metrics",
+            },
+        )
+        .is_err(),
+        "non-loopback without token must fail closed"
+    );
+    assert!(
+        crate::metrics_http::validate_and_prepare_metrics_listener(
+            &crate::metrics_http::MetricsServerConfig {
+                listen: Some(non_loop),
+                token_file: Some(tok_path.clone()),
+                allow_insecure_http: false,
+                conflict_listen: None,
+                tls_acceptor: None,
+                realm: "keelscaled-metrics",
+            },
+        )
+        .is_err(),
+        "non-loopback keelscaled without TLS or --allow-insecure-metrics-http must fail closed"
+    );
+
+    // Loopback plain HTTP + Bearer token enforcement + 404/405/431 checks.
+    let prepared = crate::metrics_http::validate_and_prepare_metrics_listener(
+        &crate::metrics_http::MetricsServerConfig {
+            listen: Some("127.0.0.1:0".parse().unwrap()),
+            token_file: Some(tok_path),
+            allow_insecure_http: false,
+            conflict_listen: None,
+            tls_acceptor: None,
+            realm: "keelscaled-metrics",
+        },
+    )
+    .unwrap()
+    .expect("prepared listener");
+    let bound = prepared.bound_addr;
+    let (m_sd_tx, m_sd_rx) = watch::channel(false);
+    let ctx_render = Arc::clone(&ctx);
+    let srv = tokio::spawn(crate::metrics_http::serve_metrics_listener(
+        prepared,
+        Arc::new(move || build_daemon_prometheus_metrics(&ctx_render)),
+        m_sd_rx,
+    ));
+
+    // Missing token -> 401
+    let mut s401 = tokio::net::TcpStream::connect(bound).await.unwrap();
+    s401.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut r401 = String::new();
+    s401.read_to_string(&mut r401).await.unwrap();
+    assert!(r401.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "got: {r401}");
+
+    // Valid token -> 200 OK
+    let mut s200 = tokio::net::TcpStream::connect(bound).await.unwrap();
+    s200.write_all(
+        b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer valid-metrics-bearer-token-012345\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut r200 = String::new();
+    s200.read_to_string(&mut r200).await.unwrap();
+    assert!(r200.starts_with("HTTP/1.1 200 OK\r\n"), "got: {r200}");
+    assert!(r200.contains("keelscaled_acl_drops_total 7"));
+
+    // Oversized header (> 4 KiB) -> 431
+    let mut s431 = tokio::net::TcpStream::connect(bound).await.unwrap();
+    let big_hdr = format!("GET /metrics HTTP/1.1\r\nX-Pad: {}\r\n\r\n", "a".repeat(5000));
+    drop(s431.write_all(big_hdr.as_bytes()).await);
+    let mut r431 = String::new();
+    s431.read_to_string(&mut r431).await.unwrap();
+    assert!(r431.starts_with("HTTP/1.1 431 "), "got: {r431}");
+
+    m_sd_tx.send(true).unwrap();
+    srv.await.unwrap();
     drop(std::fs::remove_dir_all(&dir));
 }

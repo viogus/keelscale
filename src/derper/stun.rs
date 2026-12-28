@@ -11,7 +11,7 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::{net::UdpSocket, sync::watch};
 use ts_magicsock::stun::{encode_binding_response, parse_binding_request};
 
-use super::{fallback_v4_addr, should_fallback_ipv6_to_v4};
+use super::{fallback_v4_addr, metrics::DerperMetrics, should_fallback_ipv6_to_v4};
 
 const MAX_STUN_DGRAM: usize = 1500;
 const MAX_STUN_REQ_BYTES: usize = 256;
@@ -104,7 +104,16 @@ fn bind_udp_once(addr: SocketAddr) -> std::io::Result<(UdpSocket, SocketAddr)> {
     Ok((tokio_sock, local))
 }
 
-pub(crate) async fn run_stun_loop(sock: UdpSocket, mut shutdown_rx: watch::Receiver<bool>) {
+#[cfg(test)]
+pub(crate) async fn run_stun_loop(sock: UdpSocket, shutdown_rx: watch::Receiver<bool>) {
+    run_stun_loop_with_metrics(sock, None, shutdown_rx).await;
+}
+
+pub(crate) async fn run_stun_loop_with_metrics(
+    sock: UdpSocket,
+    metrics: Option< std::sync::Arc<DerperMetrics> >,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
     let mut buf = [0u8; MAX_STUN_DGRAM];
     let hasher_state = RandomState::new();
     let now0 = Instant::now();
@@ -145,6 +154,9 @@ pub(crate) async fn run_stun_loop(sock: UdpSocket, mut shutdown_rx: watch::Recei
             continue;
         }
 
+        if let Some(ref m) = metrics {
+            m.record_stun_request();
+        }
         let resp = encode_binding_response(tx_id, peer);
         if let Err(err) = sock.send_to(resp.as_bytes(), peer).await {
             tracing::trace!(error = %err, %peer, "STUN send_to transient error");

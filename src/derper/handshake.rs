@@ -16,61 +16,91 @@ pub(super) async fn perform_derp_handshake<R, W>(
     fw: &mut FramedWrite<W, Codec>,
     state: &DerpServerState,
     peer_ip: IpAddr,
-) -> Result<(NodePublicKey, bool), DerperError>
+) -> Result<(NodePublicKey, bool), (crate::derper::metrics::DerpHandshakeResult, DerperError)>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
+    use crate::derper::{
+        metrics::DerpHandshakeResult,
+        verify::{PrecheckOutcome, VerifyOutcome},
+    };
+    let err_proto = |msg: String| (DerpHandshakeResult::Error, DerperError::Protocol(msg));
+
     let server_key = ServerKey {
         magic: Magic::MAGIC,
         key: state.keypair.public,
     };
     let sk_raw = RawFrame::from_body(&server_key, 0)
-        .map_err(|e| DerperError::Protocol(format!("build ServerKey frame: {e}")))?;
-    fw.send((sk_raw, &[][..]))
-        .await
-        .map_err(|source| DerperError::Io {
-            context: "send ServerKey",
-            source,
-        })?;
+        .map_err(|e| err_proto(format!("build ServerKey frame: {e}")))?;
+    fw.send((sk_raw, &[][..])).await.map_err(|source| {
+        (
+            DerpHandshakeResult::Error,
+            DerperError::Io {
+                context: "send ServerKey",
+                source,
+            },
+        )
+    })?;
 
     let first_frame = fr
         .next()
         .await
-        .ok_or_else(|| DerperError::Protocol("EOF before ClientInfo".into()))?
-        .map_err(|source| DerperError::Io {
-            context: "read ClientInfo",
-            source,
+        .ok_or_else(|| err_proto("EOF before ClientInfo".into()))?
+        .map_err(|source| {
+            (
+                DerpHandshakeResult::Error,
+                DerperError::Io {
+                    context: "read ClientInfo",
+                    source,
+                },
+            )
         })?;
     let raw_ci = first_frame.get();
     let (ci, ciphertext) = raw_ci
         .as_type::<ClientInfo>()
-        .ok_or_else(|| DerperError::Protocol("expected ClientInfo frame".into()))?;
+        .ok_or_else(|| err_proto("expected ClientInfo frame".into()))?;
     if ci.key.to_bytes() == [0u8; 32] {
-        return Err(DerperError::Protocol(
-            "rejecting all-zero client node key".into(),
-        ));
+        return Err(err_proto("rejecting all-zero client node key".into()));
     }
     if ciphertext.len() > MAX_CLIENT_INFO_CIPHERTEXT {
-        return Err(DerperError::Protocol(format!(
+        return Err(err_proto(format!(
             "ClientInfo ciphertext exceeds {MAX_CLIENT_INFO_CIPHERTEXT} bytes"
         )));
     }
     if !state.verifier.check_static(&ci.key) {
-        return Err(DerperError::Policy(format!(
-            "peer {} rejected by --authorized-keys-file",
-            ci.key
-        )));
+        return Err((
+            DerpHandshakeResult::Unauthorized,
+            DerperError::Policy(format!(
+                "peer {} rejected by --authorized-keys-file",
+                ci.key
+            )),
+        ));
     }
     let source_bucket = handshake_rate_bucket(peer_ip);
-    let Some(precheck_charged) = state
+    let precheck_charged = match state
         .verifier
-        .precheck_before_crypto(&ci.key, source_bucket)
-    else {
-        return Err(DerperError::Policy(format!(
-            "peer {} rejected or throttled prior to handshake crypto",
-            ci.key
-        )));
+        .precheck_before_crypto_outcome(&ci.key, source_bucket)
+    {
+        PrecheckOutcome::Admitted { charged_miss } => charged_miss,
+        PrecheckOutcome::Denied => {
+            return Err((
+                DerpHandshakeResult::Unauthorized,
+                DerperError::Policy(format!(
+                    "peer {} rejected prior to handshake crypto",
+                    ci.key
+                )),
+            ));
+        }
+        PrecheckOutcome::RateLimited => {
+            return Err((
+                DerpHandshakeResult::RateLimited,
+                DerperError::Policy(format!(
+                    "peer {} throttled prior to handshake crypto",
+                    ci.key
+                )),
+            ));
+        }
     };
     if !ts_keys::is_contributory_x25519_public(&ci.key.to_bytes())
         || ci.key.to_bytes() == state.keypair.public.to_bytes()
@@ -79,7 +109,7 @@ where
             &ci.key.to_bytes(),
         )
     {
-        return Err(DerperError::Protocol(
+        return Err(err_proto(
             "rejecting non-canonical, low-order, or self-equivalent Curve25519 client node key"
                 .into(),
         ));
@@ -88,33 +118,50 @@ where
     let cbox = SalsaBox::new(&(&ci.key).into(), &(&state.keypair.private).into());
     let plaintext = cbox
         .decrypt(&ci.nonce.into(), ciphertext)
-        .map_err(|e| DerperError::Protocol(format!("decrypt ClientInfo: {e}")))?;
+        .map_err(|e| err_proto(format!("decrypt ClientInfo: {e}")))?;
     let info: ClientInfoPayload = serde_json::from_slice(&plaintext)
-        .map_err(|e| DerperError::Protocol(format!("decode ClientInfo JSON: {e}")))?;
+        .map_err(|e| err_proto(format!("decode ClientInfo JSON: {e}")))?;
 
     if info.version != PROTOCOL_VERSION as i32 {
-        return Err(DerperError::Protocol(format!(
+        return Err(err_proto(format!(
             "unsupported client DERP protocol version {}",
             info.version
         )));
     }
     if info.mesh_key.as_deref().is_some_and(|k| !k.is_empty()) {
-        return Err(DerperError::Protocol(
+        return Err(err_proto(
             "mesh connections are disabled on this DERP server".into(),
         ));
     }
 
     let post_bucket = (!precheck_charged).then_some(source_bucket);
-    if state
+    match state
         .verifier
         .verify_peer_with_ip(ci.key, post_bucket, false, false)
         .await
-        != crate::derper::verify::VerifyOutcome::Admitted
     {
-        return Err(DerperError::Policy(format!(
-            "peer {} rejected by --verify-socket",
-            ci.key
-        )));
+        VerifyOutcome::Admitted => {}
+        VerifyOutcome::Denied => {
+            return Err((
+                DerpHandshakeResult::Unauthorized,
+                DerperError::Policy(format!("peer {} rejected by --verify-socket", ci.key)),
+            ));
+        }
+        VerifyOutcome::RateLimited => {
+            return Err((
+                DerpHandshakeResult::RateLimited,
+                DerperError::Policy(format!(
+                    "peer {} verify-socket lookup rate-limited",
+                    ci.key
+                )),
+            ));
+        }
+        VerifyOutcome::TransientError => {
+            return Err((
+                DerpHandshakeResult::Error,
+                DerperError::Policy(format!("peer {} verify-socket transient error", ci.key)),
+            ));
+        }
     }
 
     let server_info_payload = serde_json::to_vec(&ServerInfoPayload {
@@ -122,22 +169,25 @@ where
         token_bucket_bytes_per_second: None,
         token_bucket_bytes_burst: None,
     })
-    .map_err(|e| DerperError::Protocol(format!("encode ServerInfo JSON: {e}")))?;
+    .map_err(|e| err_proto(format!("encode ServerInfo JSON: {e}")))?;
     let nonce = SalsaBox::generate_nonce(&mut OsRng);
     let encrypted_si = cbox
         .encrypt(&nonce, &server_info_payload[..])
-        .map_err(|e| DerperError::Protocol(format!("encrypt ServerInfo: {e}")))?;
+        .map_err(|e| err_proto(format!("encrypt ServerInfo: {e}")))?;
     let si_header = ServerInfo {
         nonce: nonce.into(),
     };
     let si_raw = RawFrame::from_body(&si_header, encrypted_si.len())
-        .map_err(|e| DerperError::Protocol(format!("build ServerInfo frame: {e}")))?;
-    fw.send((si_raw, &encrypted_si[..]))
-        .await
-        .map_err(|source| DerperError::Io {
-            context: "send ServerInfo",
-            source,
-        })?;
+        .map_err(|e| err_proto(format!("build ServerInfo frame: {e}")))?;
+    fw.send((si_raw, &encrypted_si[..])).await.map_err(|source| {
+        (
+            DerpHandshakeResult::Error,
+            DerperError::Io {
+                context: "send ServerInfo",
+                source,
+            },
+        )
+    })?;
 
     Ok((ci.key, info.can_ack_pings))
 }

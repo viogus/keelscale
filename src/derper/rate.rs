@@ -1,6 +1,18 @@
-//! Rate-limiting constants, token-bucket helpers, and capacity bounds for the DERP server.
+//! Rate-limiting constants, token-bucket helpers, inflight queues, and route caching for the DERP server.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use bytes::Bytes;
+use tokio::sync::mpsc;
+use ts_derp::frame::PeerGoneReason;
+use ts_keys::NodePublicKey;
+
+use super::{RATE_SHARDS, ROUTE_CACHE_SLOTS};
 
 pub(super) const DERP_DISCO_TX_BURST_MT: u64 = 16_000;
 pub(super) const DERP_DISCO_TX_REFILL_PER_SEC: u64 = 16;
@@ -104,5 +116,436 @@ pub(super) fn prune_rate_map<K: Copy + Eq + std::hash::Hash>(
             .map(|(&k, _)| k)
     {
         map.remove(&oldest);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum InflightKey {
+    Sender(NodePublicKey),
+    OpenIp(IpAddr),
+    OpenS48([u8; 6]),
+}
+
+pub(super) struct InflightTracker {
+    counts: Mutex<HashMap<InflightKey, u8>>,
+}
+
+impl InflightTracker {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            counts: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub(super) fn try_acquire(
+        self: &Arc<Self>,
+        key: InflightKey,
+        cap: u8,
+    ) -> Option<InflightSlotGuard> {
+        let mut counts = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cur = counts.get(&key).copied().unwrap_or(0);
+        if cur >= cap {
+            return None;
+        }
+        counts.insert(key, cur.saturating_add(1));
+        Some(InflightSlotGuard {
+            tracker: Arc::clone(self),
+            key,
+        })
+    }
+}
+
+pub(super) struct InflightSlotGuard {
+    tracker: Arc<InflightTracker>,
+    key: InflightKey,
+}
+
+impl Drop for InflightSlotGuard {
+    fn drop(&mut self) {
+        let mut counts = self
+            .tracker
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cnt) = counts.get_mut(&self.key) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                counts.remove(&self.key);
+            }
+        }
+    }
+}
+
+pub(super) struct OutboundPacket {
+    pub(super) src: NodePublicKey,
+    pub(super) data: Bytes,
+    pub(super) _slots: Vec<InflightSlotGuard>,
+}
+
+#[derive(Debug)]
+pub(super) enum ControlFrame {
+    ServerPing([u8; 8]),
+    Pong([u8; 8]),
+    PeerGone {
+        key: NodePublicKey,
+        reason: PeerGoneReason,
+    },
+}
+
+#[derive(Clone)]
+pub(super) struct TargetHandles {
+    pub(super) send_tx: mpsc::Sender<OutboundPacket>,
+    pub(super) data_inflight: Arc<InflightTracker>,
+    pub(super) disco_tx: mpsc::Sender<OutboundPacket>,
+    pub(super) disco_inflight: Arc<InflightTracker>,
+}
+
+impl TargetHandles {
+    pub(super) fn enqueue(
+        &self,
+        src: NodePublicKey,
+        src_open_ip_bucket: Option<(IpAddr, Option<[u8; 6]>)>,
+        is_disco: bool,
+        data: &[u8],
+    ) -> bool {
+        let (tx, tracker, sender_cap, open_origin_cap) = if is_disco {
+            (
+                &self.disco_tx,
+                &self.disco_inflight,
+                MAX_DISCO_INFLIGHT_PER_SENDER,
+                MAX_OPEN_ORIGIN_DISCO_INFLIGHT,
+            )
+        } else {
+            (
+                &self.send_tx,
+                &self.data_inflight,
+                MAX_DATA_INFLIGHT_PER_SENDER,
+                MAX_OPEN_ORIGIN_DATA_INFLIGHT,
+            )
+        };
+        let mut slots = Vec::with_capacity(3);
+        let Some(sender_slot) = tracker.try_acquire(InflightKey::Sender(src), sender_cap) else {
+            return false;
+        };
+        slots.push(sender_slot);
+        if let Some((ip_b, opt_s48)) = src_open_ip_bucket {
+            let Some(ip_slot) = tracker.try_acquire(InflightKey::OpenIp(ip_b), open_origin_cap)
+            else {
+                return false;
+            };
+            slots.push(ip_slot);
+            if let Some(s48) = opt_s48 {
+                let Some(s48_slot) =
+                    tracker.try_acquire(InflightKey::OpenS48(s48), open_origin_cap)
+                else {
+                    return false;
+                };
+                slots.push(s48_slot);
+            }
+        }
+        tx.try_send(OutboundPacket {
+            src,
+            data: Bytes::copy_from_slice(data),
+            _slots: slots,
+        })
+        .is_ok()
+    }
+}
+
+#[derive(Clone)]
+struct CachedRoute {
+    dst: NodePublicKey,
+    epoch: u64,
+    handles: TargetHandles,
+}
+
+#[derive(Default)]
+pub(crate) struct RouteCache {
+    slots: [Option<CachedRoute>; ROUTE_CACHE_SLOTS],
+    cursor: usize,
+    hits: u64,
+}
+
+impl RouteCache {
+    #[inline]
+    pub(super) fn lookup(&mut self, dst: &NodePublicKey, cur_epoch: u64) -> Option<TargetHandles> {
+        for slot in &mut self.slots {
+            if let Some(entry) = slot {
+                if entry.epoch != cur_epoch {
+                    *slot = None;
+                } else if entry.dst == *dst {
+                    self.hits = self.hits.wrapping_add(1);
+                    return Some(entry.handles.clone());
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, dst: NodePublicKey, epoch: u64, handles: TargetHandles) {
+        for slot in &mut self.slots {
+            if let Some(entry) = slot
+                && entry.dst == dst
+            {
+                entry.epoch = epoch;
+                entry.handles = handles;
+                return;
+            }
+        }
+        for slot in &mut self.slots {
+            if slot.is_none() {
+                *slot = Some(CachedRoute {
+                    dst,
+                    epoch,
+                    handles,
+                });
+                return;
+            }
+        }
+        let idx = self.cursor % ROUTE_CACHE_SLOTS;
+        self.cursor = self.cursor.wrapping_add(1);
+        self.slots[idx] = Some(CachedRoute {
+            dst,
+            epoch,
+            handles,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hits(&self) -> u64 {
+        self.hits
+    }
+}
+
+#[derive(Default)]
+struct RateShard {
+    disco_sender_rates: HashMap<NodePublicKey, (u64, std::time::Instant)>,
+    disco_ip_rates: HashMap<IpAddr, (u64, std::time::Instant)>,
+    disco_s48_rates: HashMap<[u8; 6], (u64, std::time::Instant)>,
+    data_sender_rates: HashMap<NodePublicKey, (u64, std::time::Instant)>,
+    data_ip_rates: HashMap<IpAddr, (u64, std::time::Instant)>,
+    data_s48_rates: HashMap<[u8; 6], (u64, std::time::Instant)>,
+}
+
+pub(crate) struct ShardedRateTable {
+    shards: [Mutex<RateShard>; RATE_SHARDS],
+}
+
+impl Default for ShardedRateTable {
+    fn default() -> Self {
+        Self {
+            shards: core::array::from_fn(|_| Mutex::new(RateShard::default())),
+        }
+    }
+}
+
+impl ShardedRateTable {
+    #[inline]
+    fn shard_index(
+        src: &NodePublicKey,
+        src_open_ip_bucket: Option<(IpAddr, Option<[u8; 6]>)>,
+    ) -> usize {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let feed = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x100000001b3);
+            }
+        };
+        match src_open_ip_bucket {
+            Some((_, Some(s48))) => feed(&mut h, &s48),
+            Some((IpAddr::V4(v4), None)) => feed(&mut h, &v4.octets()),
+            Some((IpAddr::V6(v6), None)) => feed(&mut h, &v6.octets()),
+            None => feed(&mut h, &src.to_bytes()),
+        }
+        (h as usize) & (RATE_SHARDS - 1)
+    }
+
+    pub(super) fn check_and_debit(
+        &self,
+        src: NodePublicKey,
+        src_open_ip_bucket: Option<(IpAddr, Option<[u8; 6]>)>,
+        is_disco: bool,
+        data_len: usize,
+        now: std::time::Instant,
+    ) -> bool {
+        let idx = Self::shard_index(&src, src_open_ip_bucket);
+        let mut shard = self.shards[idx]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if is_disco {
+            if let Some((ip_bucket, opt_s48)) = src_open_ip_bucket {
+                if let Some(s48) = opt_s48 {
+                    prune_rate_map(&mut shard.disco_s48_rates, &s48);
+                    let s48_st = shard
+                        .disco_s48_rates
+                        .entry(s48)
+                        .or_insert((DERP_DISCO_S48_BURST_MT, now));
+                    refill_disco_bucket_mt(
+                        s48_st,
+                        DERP_DISCO_S48_BURST_MT,
+                        DERP_DISCO_S48_REFILL_PER_SEC,
+                        now,
+                    );
+                    if s48_st.0 < 1_000 {
+                        return false;
+                    }
+                }
+                prune_rate_map(&mut shard.disco_ip_rates, &ip_bucket);
+                let ip_st = shard
+                    .disco_ip_rates
+                    .entry(ip_bucket)
+                    .or_insert((DERP_DISCO_TX_BURST_MT, now));
+                refill_disco_bucket_mt(
+                    ip_st,
+                    DERP_DISCO_TX_BURST_MT,
+                    DERP_DISCO_TX_REFILL_PER_SEC,
+                    now,
+                );
+                if ip_st.0 < 1_000 {
+                    return false;
+                }
+            }
+            prune_rate_map(&mut shard.disco_sender_rates, &src);
+            let src_st = shard
+                .disco_sender_rates
+                .entry(src)
+                .or_insert((DERP_DISCO_TX_BURST_MT, now));
+            refill_disco_bucket_mt(
+                src_st,
+                DERP_DISCO_TX_BURST_MT,
+                DERP_DISCO_TX_REFILL_PER_SEC,
+                now,
+            );
+            if src_st.0 < 1_000 {
+                return false;
+            }
+            src_st.0 -= 1_000;
+            if let Some((ip_b, opt_s48)) = src_open_ip_bucket {
+                if let Some(st) = shard.disco_ip_rates.get_mut(&ip_b) {
+                    st.0 -= 1_000;
+                }
+                if let Some(s48) = opt_s48
+                    && let Some(st) = shard.disco_s48_rates.get_mut(&s48)
+                {
+                    st.0 -= 1_000;
+                }
+            }
+            true
+        } else {
+            let billed = (data_len as u64)
+                .saturating_add(DERP_DATA_MIN_FRAME_BYTES)
+                .max(DERP_DATA_MIN_FRAME_BYTES);
+            if let Some((ip_bucket, opt_s48)) = src_open_ip_bucket {
+                if let Some(s48) = opt_s48 {
+                    prune_rate_map(&mut shard.data_s48_rates, &s48);
+                    let s48_st = shard
+                        .data_s48_rates
+                        .entry(s48)
+                        .or_insert((DERP_DATA_TX_BURST_BYTES.saturating_mul(2), now));
+                    refill_bucket(
+                        s48_st,
+                        DERP_DATA_TX_BURST_BYTES.saturating_mul(2),
+                        DERP_DATA_TX_BYTES_PER_SEC.saturating_mul(2),
+                        now,
+                    );
+                    if s48_st.0 < billed {
+                        return false;
+                    }
+                }
+                prune_rate_map(&mut shard.data_ip_rates, &ip_bucket);
+                let ip_st = shard
+                    .data_ip_rates
+                    .entry(ip_bucket)
+                    .or_insert((DERP_DATA_TX_BURST_BYTES, now));
+                refill_bucket(
+                    ip_st,
+                    DERP_DATA_TX_BURST_BYTES,
+                    DERP_DATA_TX_BYTES_PER_SEC,
+                    now,
+                );
+                if ip_st.0 < billed {
+                    return false;
+                }
+            }
+            prune_rate_map(&mut shard.data_sender_rates, &src);
+            let src_st = shard
+                .data_sender_rates
+                .entry(src)
+                .or_insert((DERP_DATA_TX_BURST_BYTES, now));
+            refill_bucket(
+                src_st,
+                DERP_DATA_TX_BURST_BYTES,
+                DERP_DATA_TX_BYTES_PER_SEC,
+                now,
+            );
+            if src_st.0 < billed {
+                return false;
+            }
+            src_st.0 -= billed;
+            if let Some((ip_b, opt_s48)) = src_open_ip_bucket {
+                if let Some(st) = shard.data_ip_rates.get_mut(&ip_b) {
+                    st.0 -= billed;
+                }
+                if let Some(s48) = opt_s48
+                    && let Some(st) = shard.data_s48_rates.get_mut(&s48)
+                {
+                    st.0 -= billed;
+                }
+            }
+            true
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_disco_sender_for_test(
+        &self,
+        src: NodePublicKey,
+        val: (u64, std::time::Instant),
+    ) {
+        let idx = Self::shard_index(&src, None);
+        self.shards[idx]
+            .lock()
+            .unwrap()
+            .disco_sender_rates
+            .insert(src, val);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disco_sender_tokens_for_test(&self, src: &NodePublicKey) -> u64 {
+        let idx = Self::shard_index(src, None);
+        self.shards[idx].lock().unwrap().disco_sender_rates[src].0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn data_sender_tokens_for_test(&self, src: &NodePublicKey) -> u64 {
+        let idx = Self::shard_index(src, None);
+        self.shards[idx].lock().unwrap().data_sender_rates[src].0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disco_ip_tokens_for_test(
+        &self,
+        ip: IpAddr,
+        s48: Option<[u8; 6]>,
+        src: &NodePublicKey,
+    ) -> u64 {
+        let idx = Self::shard_index(src, Some((ip, s48)));
+        self.shards[idx].lock().unwrap().disco_ip_rates[&ip].0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disco_s48_tokens_for_test(
+        &self,
+        s48: [u8; 6],
+        ip: IpAddr,
+        src: &NodePublicKey,
+    ) -> u64 {
+        let idx = Self::shard_index(src, Some((ip, Some(s48))));
+        self.shards[idx].lock().unwrap().disco_s48_rates[&s48].0
     }
 }

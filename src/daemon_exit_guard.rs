@@ -621,6 +621,9 @@ mod tests {
             tun_mtu: DEFAULT_TUN_MTU,
             wg_port: 41641,
             preferred_derp: None,
+            metrics_listen: None,
+            metrics_token_file: None,
+            allow_insecure_metrics_http: false,
         }
     }
 

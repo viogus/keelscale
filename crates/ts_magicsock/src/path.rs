@@ -2065,6 +2065,7 @@ impl PeerPaths {
                             cand.mtu_blackhole_episodes =
                                 cand.mtu_blackhole_episodes.saturating_add(1).min(8);
                             *mtu_state_changed = true;
+                            crate::metrics::metrics().mtu_blackhole_detected.inc();
                         }
                     } else {
                         cand.mtu_probe_failures = 0;
@@ -2147,6 +2148,7 @@ impl PeerPaths {
                         cand.mtu_verified = false;
                         cand.mtu_verified_streak = 0;
                         self.mtu_state_changed = true;
+                        crate::metrics::metrics().mtu_blackhole_cleared.inc();
                     } else if self.best != Some(to) {
                         count_direct_rx = false;
                     }

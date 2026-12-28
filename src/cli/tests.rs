@@ -770,3 +770,71 @@ fn post_44e71b3_try_lock_existing_state_dir_rejects_fifo_without_blocking() {
     assert!(err.contains("non-regular"), "got: {err}");
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[test]
+fn v098_parses_debug_metrics_and_help_and_rejects_extra_args() {
+    let parsed =
+        CliArgs::try_parse_from(["keel", "--socket", "/tmp/k.sock", "debug", "metrics"]).unwrap();
+    assert_eq!(parsed.socket, PathBuf::from("/tmp/k.sock"));
+    assert!(matches!(parsed.command, CliCommand::DebugMetrics));
+
+    let help = CliArgs::try_parse_from(["keel", "debug", "metrics", "--help"]).unwrap_err();
+    assert_eq!(help.kind(), CliErrorKind::DisplayHelp);
+    assert!(help.to_string().contains("Prometheus"));
+
+    let help_topic = CliArgs::try_parse_from(["keel", "help", "debug", "metrics"]).unwrap_err();
+    assert_eq!(help_topic.kind(), CliErrorKind::DisplayHelp);
+    assert!(help_topic.to_string().contains("debug metrics"));
+
+    let bad = CliArgs::try_parse_from(["keel", "debug", "metrics", "--json"]).unwrap_err();
+    assert_eq!(bad.kind(), CliErrorKind::InvalidArgs);
+
+    let raw_prom = "# HELP keelscaled_up 1\r\n\x1b[31m# TYPE keelscaled_up gauge\nkeelscaled_up\u{202e} 1\n";
+    let sanitized = super::clean_term_multiline(raw_prom);
+    assert_eq!(
+        sanitized,
+        "# HELP keelscaled_up 1\n[31m# TYPE keelscaled_up gauge\nkeelscaled_up 1\n"
+    );
+    assert_eq!(sanitized.lines().count(), 3);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn v098_run_debug_metrics_round_trips_over_unix_socket() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let dir = std::env::temp_dir().join(format!(
+        "keel-cli-metrics-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock_path = dir.join("keelscaled.sock");
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let srv = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (rd, mut wr) = stream.into_split();
+        let mut line = String::new();
+        BufReader::new(rd).read_line(&mut line).await.unwrap();
+        let req: IpcRequest = serde_json::from_str(line.trim()).unwrap();
+        assert!(matches!(req, IpcRequest::Metrics));
+        let resp = IpcResponse::Ok(Box::new(ResponsePayload::Metrics {
+            text: "# HELP keelscaled_up 1\n# TYPE keelscaled_up gauge\nkeelscaled_up 1\n"
+                .to_string(),
+        }));
+        let mut encoded = serde_json::to_vec(&resp).unwrap();
+        encoded.push(b'\n');
+        wr.write_all(&encoded).await.unwrap();
+    });
+
+    super::run_debug_metrics(&sock_path).await.unwrap();
+    srv.await.unwrap();
+    drop(std::fs::remove_dir_all(&dir));
+}

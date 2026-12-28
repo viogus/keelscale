@@ -1,7 +1,8 @@
 use std::{
+    fmt::Write as _,
     net::{IpAddr, SocketAddr},
     path::Path,
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, LazyLock, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -16,6 +17,76 @@ use crate::{
 };
 
 const ACL_DROP_RING_CAPACITY: usize = 64;
+
+static DAEMON_VERSION_ESCAPED: LazyLock<String> =
+    LazyLock::new(|| crate::metrics_http::escape_prom_label_value(env!("CARGO_PKG_VERSION")));
+
+pub(super) fn build_daemon_prometheus_metrics(ctx: &DaemonCtx) -> String {
+    let (is_up, acl_drops_total, tun_queues, (peers_total, peers_online)) = {
+        let m = ctx
+            .metrics_state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match m.live_handle {
+            Some(ref h) => (
+                h.device_state() == keelscale_engine::DeviceState::Running,
+                m.prior_acl_drops.saturating_add(h.acl_drops()),
+                h.tun_queues(),
+                h.peer_counts(),
+            ),
+            None => (false, m.prior_acl_drops, 0, (0, 0)),
+        }
+    };
+
+    let datapath_prom = keelscale_engine::write_prometheus_metrics();
+    let mut out = String::with_capacity(1024 + datapath_prom.len());
+    let version_escaped = DAEMON_VERSION_ESCAPED.as_str();
+
+    let _ = writeln!(
+        out,
+        "# HELP keelscaled_build_info Static build metadata for keelscaled.\n\
+         # TYPE keelscaled_build_info gauge\n\
+         keelscaled_build_info{{version=\"{version_escaped}\"}} 1"
+    );
+    let _ = writeln!(
+        out,
+        "# HELP keelscaled_uptime_seconds Monotonic seconds elapsed since keelscaled started.\n\
+         # TYPE keelscaled_uptime_seconds gauge\n\
+         keelscaled_uptime_seconds {}",
+        ctx.started_at.elapsed().as_secs()
+    );
+    let _ = writeln!(
+        out,
+        "# HELP keelscaled_up 1 if the tailnet engine is in Running state, 0 otherwise.\n\
+         # TYPE keelscaled_up gauge\n\
+         keelscaled_up {}",
+        u8::from(is_up)
+    );
+    let _ = writeln!(
+        out,
+        "# HELP keelscaled_acl_drops_total Monotonic count of inbound packets dropped by the compiled ACL / shields-up packet filter.\n\
+         # TYPE keelscaled_acl_drops_total counter\n\
+         keelscaled_acl_drops_total {acl_drops_total}"
+    );
+    let _ = writeln!(
+        out,
+        "# HELP keelscaled_tun_queues Active kernel TUN queues attached to the interface (0 in userspace mode or when stopped).\n\
+         # TYPE keelscaled_tun_queues gauge\n\
+         keelscaled_tun_queues {tun_queues}"
+    );
+    let _ = writeln!(
+        out,
+        "# HELP keelscaled_peers_total Active non-expired peers in the current netmap.\n\
+         # TYPE keelscaled_peers_total gauge\n\
+         keelscaled_peers_total {peers_total}\n\
+         # HELP keelscaled_peers_online Active non-expired peers currently marked online by control.\n\
+         # TYPE keelscaled_peers_online gauge\n\
+         keelscaled_peers_online {peers_online}"
+    );
+
+    out.push_str(&datapath_prom);
+    out
+}
 
 pub(super) async fn build_status(ctx: &Arc<DaemonCtx>) -> Result<StatusPayload, String> {
     let (control_url, prefs_snapshot) = {

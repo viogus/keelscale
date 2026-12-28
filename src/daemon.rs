@@ -4,7 +4,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock as StdRwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -54,6 +54,9 @@ pub struct DaemonArgs {
     pub tun_mtu: u16,
     pub wg_port: u16,
     pub preferred_derp: Option<u16>,
+    pub metrics_listen: Option<SocketAddr>,
+    pub metrics_token_file: Option<PathBuf>,
+    pub allow_insecure_metrics_http: bool,
 }
 
 struct RunningDevice {
@@ -83,12 +86,19 @@ fn lock_state_recover_prefs(ctx: &DaemonCtx) -> (PersistedPrefs, bool) {
     }
 }
 
+#[derive(Default)]
+pub(super) struct DaemonMetricsState {
+    pub(super) prior_acl_drops: u64,
+    pub(super) live_handle: Option<keelscale_engine::DeviceQueryHandle>,
+}
+
 struct DaemonCtx {
     args: DaemonArgs,
     started_at: Instant,
     state: Mutex<KeelState>,
     state_write_lock: Arc<AsyncMutex<()>>,
     device: RwLock<Option<RunningDevice>>,
+    metrics_state: StdRwLock<DaemonMetricsState>,
     lifecycle_lock: AsyncMutex<()>,
     starting: AtomicBool,
     auto_boot_cancelled: AtomicBool,
@@ -135,6 +145,17 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
     let _socket_lock = crate::daemon_socket::acquire_socket_lock(&args.socket_path)?;
     crate::daemon_socket::ensure_socket_available(&args.socket_path).await?;
 
+    let prepared_metrics = crate::metrics_http::validate_and_prepare_metrics_listener(
+        &crate::metrics_http::MetricsServerConfig {
+            listen: args.metrics_listen,
+            token_file: args.metrics_token_file.clone(),
+            allow_insecure_http: args.allow_insecure_metrics_http,
+            conflict_listen: None,
+            tls_acceptor: None,
+            realm: "keelscaled-metrics",
+        },
+    )?;
+
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {
         wait_for_shutdown_signal().await;
@@ -147,6 +168,7 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
         state: Mutex::new(initial_state),
         state_write_lock: Arc::new(AsyncMutex::new(())),
         device: RwLock::new(None),
+        metrics_state: StdRwLock::new(DaemonMetricsState::default()),
         lifecycle_lock: AsyncMutex::new(()),
         starting: AtomicBool::new(false),
         auto_boot_cancelled: AtomicBool::new(false),
@@ -231,6 +253,19 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
         spawn_boot_retry_loop(Arc::clone(&ctx), auth);
     }
 
+    let metrics_task = prepared_metrics.map(|prepared| {
+        tracing::info!(
+            metrics_listen = %prepared.bound_addr,
+            "keelscaled Prometheus /metrics listener ready"
+        );
+        let ctx_m = Arc::clone(&ctx);
+        tokio::spawn(crate::metrics_http::serve_metrics_listener(
+            prepared,
+            Arc::new(move || build_daemon_prometheus_metrics(&ctx_m)),
+            shutdown_rx.clone(),
+        ))
+    });
+
     tracing::info!(
         socket = %ctx.args.socket_path.display(),
         state_dir = %ctx.args.state_dir.display(),
@@ -266,6 +301,9 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
 
     crate::daemon_socket::unlink_socket_if_inode_matches(&ctx.args.socket_path, sock_inode);
     drop(listener);
+    if let Some(task) = metrics_task {
+        drop(task.await);
+    }
 
     let _lifecycle = ctx.lifecycle_lock.lock().await;
     let (mut pre_shutdown_prefs_val, pre_shutdown_poisoned) = lock_state_recover_prefs(&ctx);
@@ -425,6 +463,9 @@ async fn dispatch_request(ctx: &Arc<DaemonCtx>, req: IpcRequest) -> IpcResponse 
             Ok(payload) => IpcResponse::Ok(Box::new(ResponsePayload::AclDrops(payload))),
             Err(message) => IpcResponse::Error { message },
         },
+        IpcRequest::Metrics => IpcResponse::Ok(Box::new(ResponsePayload::Metrics {
+            text: build_daemon_prometheus_metrics(ctx),
+        })),
         IpcRequest::Down => {
             let _lifecycle = ctx.lifecycle_lock.lock().await;
             let (pre_down_prefs_val, _) = lock_state_recover_prefs(ctx);
@@ -1644,6 +1685,7 @@ async fn start_or_replace_device_with_prefs_inner(
         let pre_abort_prefs = Some(pre_abort_prefs_val);
         let mut clean = true;
         if let Some(dev) = device {
+            let abort_qh = dev.query_handle();
             crate::daemon_exit_guard::configure_device_standby_on_shutdown(
                 &dev,
                 &ctx.args,
@@ -1659,6 +1701,14 @@ async fn start_or_replace_device_with_prefs_inner(
                 shutdown_and_sync_keys(ctx, dev, Duration::from_secs(3), Some(active_control_url))
                     .await
             };
+            let aborted_drops = abort_qh.acl_drops();
+            if aborted_drops > 0 {
+                let mut m = ctx
+                    .metrics_state
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                m.prior_acl_drops = m.prior_acl_drops.saturating_add(aborted_drops);
+            }
         }
         let has_exit_fallback =
             crate::daemon_exit_guard::standby_exit_host_routes(&ctx.args, target_prefs).is_some()
@@ -1898,7 +1948,19 @@ async fn start_or_replace_device_with_prefs_inner(
     } else {
         DEFAULT_TUN_MTU
     };
+    let live_qh = device.query_handle();
     let mut guard = ctx.device.write().await;
+    {
+        let prev_drops = guard
+            .take()
+            .map_or(0, |prev| prev.device.query_handle().acl_drops());
+        let mut m = ctx
+            .metrics_state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        m.prior_acl_drops = m.prior_acl_drops.saturating_add(prev_drops);
+        m.live_handle = Some(live_qh);
+    }
     *guard = Some(RunningDevice {
         device,
         key_persist_cancel_tx,

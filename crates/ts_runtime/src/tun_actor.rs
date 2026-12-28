@@ -175,6 +175,8 @@ pub struct TunActor {
     /// backend such as `systemd-resolved`, OpenWrt `dnsmasq`, macOS `scutil`, or FreeBSD
     /// `openresolv`, or cleanly disabled) vs. deferred (`Some(false)`) to `/etc/resolv.conf`.
     tun_dns_handled_tx: watch::Sender<Option<bool>>,
+    /// Publishes the active kernel TUN queue count (`1..=MAX_TUN_QUEUES`, or `0` before bring-up).
+    tun_queues_tx: watch::Sender<usize>,
     /// Optional standby pre-TUN exit kill-switch routes to preserve in-place on `HostGuard::drop`
     /// during live daemon rebuilds / failed-startup rollbacks (`[H-04]`).
     preserve_standby: StandbyExitPreserveCell,
@@ -921,6 +923,7 @@ impl Actor for TunActor {
         watch::Sender<Option<String>>,
         watch::Sender<Option<String>>,
         watch::Sender<Option<bool>>,
+        watch::Sender<usize>,
         crate::packetfilter::LiveFilterRx,
         StandbyExitPreserveCell,
     );
@@ -936,6 +939,7 @@ impl Actor for TunActor {
             tun_error_tx,
             tun_dns_warning_tx,
             tun_dns_handled_tx,
+            tun_queues_tx,
             live_filter_rx,
             preserve_standby,
         ): Self::Args,
@@ -1054,6 +1058,7 @@ impl Actor for TunActor {
             tun_error_tx,
             tun_dns_warning_tx,
             tun_dns_handled_tx,
+            tun_queues_tx,
             preserve_standby,
         })
     }
@@ -1427,6 +1432,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         > = None;
 
         let n_tun_queues = device.queue_count();
+        self.tun_queues_tx.send_replace(n_tun_queues);
         let idle_trim_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let idle_trim_notify = Arc::new(tokio::sync::Notify::new());
         #[cfg(any(target_os = "linux", target_os = "macos"))]

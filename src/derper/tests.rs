@@ -1749,3 +1749,187 @@ fn m01_pending_handoff_guard_disarm_prevents_double_release_and_drop_releases_ar
     state.clients.lock().unwrap().release_pending_handoff(&k);
     assert!(!state.clients.lock().unwrap().has_key(&k));
 }
+
+#[tokio::test]
+async fn v098_derper_metrics_listener_enforces_tls_bearer_and_counts_live_events() {
+    let dir = TempDirGuard::new("derper_v098_metrics");
+    let (crt_path, key_path, cert_sha256, _) = generate_cert_pair(&dir.path, "derp");
+    let resolver = Arc::new(ReloadableCertResolver::load(crt_path.clone(), key_path.clone()).unwrap());
+    let tls_acceptor = build_tls_acceptor(Arc::clone(&resolver)).unwrap();
+
+    let k1 = NodeKeyPair::new();
+    let k2 = NodeKeyPair::new();
+    let k_unauth = NodeKeyPair::new();
+    let ak_path = dir.path.join("authorized_keys");
+    fs::write(&ak_path, format!("{}\n{}\n", k1.public, k2.public)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&ak_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let auth_keys = Arc::new(ReloadableAuthorizedKeys::load(ak_path.clone()).unwrap());
+    let verifier = Arc::new(PeerVerifier::new(None, Some(Arc::clone(&auth_keys))));
+    let server_keys = load_or_init_server_key(&dir.path.join("derper.key")).unwrap();
+    let state = Arc::new(DerpServerState::new(server_keys, verifier));
+
+    let (derp_listener, derp_addr) =
+        bind_tcp_listener("127.0.0.1:0".parse().unwrap(), false).unwrap();
+    let (stun_sock, stun_addr) = bind_udp_socket("127.0.0.1:0".parse().unwrap(), false).unwrap();
+
+    // Conflicting metrics_listen with derp_addr must fail closed.
+    let tok_path = dir.path.join("metrics.token");
+    fs::write(&tok_path, "derper-metrics-secret-token-987654\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert!(
+        crate::metrics_http::validate_and_prepare_metrics_listener(
+            &crate::metrics_http::MetricsServerConfig {
+                listen: Some(derp_addr),
+                token_file: Some(tok_path.clone()),
+                allow_insecure_http: false,
+                conflict_listen: Some(derp_addr),
+                tls_acceptor: Some(tls_acceptor.clone()),
+                realm: "keel-derper-metrics",
+            },
+        )
+        .is_err()
+    );
+
+    // Non-loopback bind (0.0.0.0:0) with token + TLS acceptor wraps /metrics in TLS automatically!
+    let prepared = crate::metrics_http::validate_and_prepare_metrics_listener(
+        &crate::metrics_http::MetricsServerConfig {
+            listen: Some("0.0.0.0:0".parse().unwrap()),
+            token_file: Some(tok_path),
+            allow_insecure_http: false,
+            conflict_listen: Some(derp_addr),
+            tls_acceptor: Some(tls_acceptor.clone()),
+            realm: "keel-derper-metrics",
+        },
+    )
+    .unwrap()
+    .expect("prepared derper metrics listener");
+    assert!(prepared.tls_acceptor.is_some());
+    let metrics_port = prepared.bound_addr.port();
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let accept_task = tokio::spawn(run_accept_loop(
+        derp_listener,
+        tls_acceptor,
+        Arc::clone(&state),
+        shutdown_rx.clone(),
+    ));
+    let stun_task = tokio::spawn(super::stun::run_stun_loop_with_metrics(
+        stun_sock,
+        Some(Arc::clone(&state.metrics)),
+        shutdown_rx.clone(),
+    ));
+    let st_m = Arc::clone(&state);
+    let cr_m = Arc::clone(&resolver);
+    let ak_m = Arc::clone(&auth_keys);
+    let metrics_task = tokio::spawn(crate::metrics_http::serve_metrics_listener(
+        prepared,
+        Arc::new(move || {
+            super::metrics::render_derper_prometheus_metrics(
+                &st_m,
+                Some(ak_m.as_ref()),
+                &cr_m,
+                crate::metrics_http::now_unix_secs(),
+            )
+        }),
+        shutdown_rx.clone(),
+    ));
+
+    let server_info = [ServerConnInfo {
+        hostname: "localhost".to_string(),
+        ipv4: IpUsage::FixedAddr(Ipv4Addr::LOCALHOST),
+        ipv6: IpUsage::Disable,
+        tls_validation_config: TlsValidationConfig::SelfSigned {
+            sha256: cert_sha256,
+        },
+        https_port: derp_addr.port(),
+        stun_port: Some(stun_addr.port()),
+        stun_only: false,
+        supports_port_80: false,
+        allow_loopback_host: true,
+    }];
+
+    // 1. Unauthorized client handshake fails -> increments handshakes_total{result="unauthorized"}.
+    assert!(DefaultClient::connect(&server_info, &k_unauth).await.is_err());
+
+    // 2. Two authorized clients connect & relay one packet k1 -> k2.
+    let c1 = DefaultClient::connect(&server_info, &k1).await.unwrap();
+    let c2 = DefaultClient::connect(&server_info, &k2).await.unwrap();
+    c1.send_one(k2.public, b"hello-v098-metrics").await.unwrap();
+    let (from, pkt) = tokio::time::timeout(Duration::from_secs(3), c2.recv_one())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(from, k1.public);
+    assert_eq!(pkt.as_ref(), b"hello-v098-metrics");
+
+    // 3. Send a STUN binding request -> increments stun_requests_total.
+    let udp_cli = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let tx_id: StunTxId = [7u8; 12];
+    let req = encode_binding_request(tx_id);
+    udp_cli.send_to(&req, stun_addr).await.unwrap();
+    let mut sbuf = [0u8; 128];
+    let (slen, _) = tokio::time::timeout(Duration::from_secs(2), udp_cli.recv_from(&mut sbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(parse_binding_response(&sbuf[..slen], tx_id).is_some());
+
+    // 4. Scrape non-loopback TLS /metrics endpoint with Bearer token.
+    let mut client_cfg = ClientConfig::builder_with_provider(super::tls::ring_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyCertVerifier))
+        .with_no_client_auth();
+    client_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let connector = TlsConnector::from(Arc::new(client_cfg));
+    let tcp = TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), metrics_port))
+        .await
+        .unwrap();
+    let mut tls_stream = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    tls_stream
+        .write_all(
+            b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer derper-metrics-secret-token-987654\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut raw_resp = String::new();
+    tls_stream.read_to_string(&mut raw_resp).await.unwrap();
+    assert!(raw_resp.starts_with("HTTP/1.1 200 OK\r\n"), "got: {raw_resp}");
+    for expected in [
+        "keel_derper_build_info{version=\"",
+        "keel_derper_clients_active 2",
+        "keel_derper_authorized_keys 2",
+        "keel_derper_tls_cert_not_after_timestamp_seconds ",
+        "keel_derper_tls_cert_remaining_seconds ",
+        "keel_derper_handshakes_total{result=\"ok\"} 2",
+        "keel_derper_handshakes_total{result=\"unauthorized\"} 1",
+        "keel_derper_packets_relayed_total 1",
+        "keel_derper_packets_relayed_bytes_total 18",
+        "keel_derper_stun_requests_total 1",
+        "keel_derper_reloads_total{target=\"tls\",result=\"ok\"} 0",
+        "keel_derper_reloads_total{target=\"authorized_keys\",result=\"ok\"} 0",
+    ] {
+        assert!(
+            raw_resp.contains(expected),
+            "missing {expected} in:\n{raw_resp}"
+        );
+    }
+
+    drop((c1, c2));
+    shutdown_tx.send(true).unwrap();
+    accept_task.await.unwrap();
+    stun_task.await.unwrap();
+    metrics_task.await.unwrap();
+}

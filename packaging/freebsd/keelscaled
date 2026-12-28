@@ -35,11 +35,17 @@ keelscaled_flags=""
 : "${keelscaled_tun:=keel0}"
 : "${keelscaled_port:=41641}"
 : "${keelscaled_logfile:=/var/log/keelscaled.log}"
+# Optional isolated Prometheus /metrics listener (e.g. "127.0.0.1:9092" or "[::1]:9092"; non-loopback requires a mode 0600 keelscaled_metrics_token_file plus --allow-insecure-metrics-http in keelscaled_flags when bound to an encrypted overlay IP):
+: "${keelscaled_metrics_listen:=}"
+: "${keelscaled_metrics_token_file:=}"
 
 pidfile="/var/run/${name}.pid"
 procname="${keelscaled_bin}"
 command="/usr/sbin/daemon"
-command_args="-f -p \"${pidfile}\" -o \"${keelscaled_logfile}\" -- \"${keelscaled_bin}\" --state-dir \"${keelscaled_state_dir}\" --socket \"${keelscaled_socket}\" --tun \"${keelscaled_tun}\" --port \"${keelscaled_port}\" ${_keel_extra_flags}"
+_keel_metrics_boot=""
+[ -n "${keelscaled_metrics_listen}" ] && _keel_metrics_boot="--metrics-listen \"${keelscaled_metrics_listen}\""
+[ -n "${keelscaled_metrics_token_file}" ] && _keel_metrics_boot="${_keel_metrics_boot} --metrics-token-file \"${keelscaled_metrics_token_file}\""
+command_args="-f -p \"${pidfile}\" -o \"${keelscaled_logfile}\" -- \"${keelscaled_bin}\" --state-dir \"${keelscaled_state_dir}\" --socket \"${keelscaled_socket}\" --tun \"${keelscaled_tun}\" --port \"${keelscaled_port}\" ${_keel_metrics_boot} ${_keel_extra_flags}"
 
 start_precmd="keelscaled_prestart"
 stop_postcmd="keelscaled_poststop"
@@ -77,6 +83,14 @@ keelscaled_valid_port()
     [ "$1" -le 65535 ]
 }
 
+keelscaled_valid_listen()
+{
+    case "$1" in
+        ""|*[!A-Za-z0-9.:_\[\]%-]*) return 1 ;;
+    esac
+    return 0
+}
+
 keelscaled_valid_extra_flags()
 {
     case "$1" in
@@ -85,7 +99,7 @@ keelscaled_valid_extra_flags()
     set -f
     for _tok in $1; do
         case "${_tok}" in
-            --state-dir|--state-dir=*|--socket|--socket=*|--tun|--tun=*|--port|--port=*)
+            --|--state-dir|--state-dir=*|--socket|--socket=*|--tun|--tun=*|--port|--port=*|--metrics-listen|--metrics-listen=*|--metrics-token-file|--metrics-token-file=*|--metrics-token|--metrics-token=*|derper|cli|up|down|set|status|path|ip|whois|debug|netcheck|ping|migrate-state|cleanup-net|version|help|logout|cert)
                 set +f
                 return 1
                 ;;
@@ -112,6 +126,18 @@ keelscaled_prestart()
     rc_flags=""
     _bin_clean=$(keelscaled_clean_abs_path "${keelscaled_bin}") || err 1 "refusing unsafe keelscaled_bin '${keelscaled_bin}'"
     keelscaled_valid_port "${keelscaled_port}" || err 1 "refusing unsafe keelscaled_port '${keelscaled_port}'"
+    _metrics_flags=""
+    if [ -n "${keelscaled_metrics_listen}" ]; then
+        keelscaled_valid_listen "${keelscaled_metrics_listen}" || err 1 "refusing unsafe keelscaled_metrics_listen '${keelscaled_metrics_listen}'"
+        _metrics_flags="--metrics-listen \"${keelscaled_metrics_listen}\""
+    fi
+    if [ -n "${keelscaled_metrics_token_file}" ]; then
+        _mtok_clean=$(keelscaled_clean_abs_path "${keelscaled_metrics_token_file}") || err 1 "refusing unsafe keelscaled_metrics_token_file '${keelscaled_metrics_token_file}'"
+        if [ -L "${_mtok_clean}" ] || [ ! -f "${_mtok_clean}" ]; then
+            err 1 "refusing missing, symlinked, or non-regular keelscaled_metrics_token_file '${keelscaled_metrics_token_file}'"
+        fi
+        _metrics_flags="${_metrics_flags} --metrics-token-file \"${_mtok_clean}\""
+    fi
     keelscaled_valid_extra_flags "${_keel_extra_flags}" || err 1 "refusing unsafe shell metacharacters in keelscaled_flags"
     if ! keelscaled_valid_tun "${keelscaled_tun}"; then
         err 1 "refusing unsafe keelscaled_tun '${keelscaled_tun}' (must match keel* or tailscale*, <=15 [A-Za-z0-9._-])"
@@ -175,7 +201,7 @@ keelscaled_prestart()
         fi
     fi
 
-    command_args="-f -p \"${pidfile}\" -o \"${_log_clean}\" -- \"${_bin_clean}\" --state-dir \"${_state_clean}\" --socket \"${_sock_clean}\" --tun \"${keelscaled_tun}\" --port \"${keelscaled_port}\" ${_keel_extra_flags}"
+    command_args="-f -p \"${pidfile}\" -o \"${_log_clean}\" -- \"${_bin_clean}\" --state-dir \"${_state_clean}\" --socket \"${_sock_clean}\" --tun \"${keelscaled_tun}\" --port \"${keelscaled_port}\" ${_metrics_flags} ${_keel_extra_flags}"
 }
 
 keelscaled_poststop()

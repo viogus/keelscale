@@ -195,6 +195,7 @@ keel path [--probe] [--json] <peer-or-ip>
 keel ip [-4|--ipv4] [-6|--ipv6] [-1|--one] [--json] [peer]
 keel whois [--json] <ip[:port]>
 keel debug drops [--json] [--clear]
+keel debug metrics
 keel netcheck [--json] [--cached]
 keel ping <target> [-c|--count 4] [--timeout 3]
 keel migrate-state --from /etc/tailscale/tailscaled.state --to /etc/keelscale [--hostname <name>] [--force]
@@ -213,13 +214,15 @@ sudo keel-derper \
   --cert-path /etc/derper/certs/derp.example.com.crt \
   --key-path /etc/derper/certs/derp.example.com.key \
   --server-key-path /etc/derper/derper.key \
-  --authorized-keys-file /etc/derper/authorized_keys
+  --authorized-keys-file /etc/derper/authorized_keys \
+  --metrics-listen 127.0.0.1:9093
 # Reload TLS cert/key and authorized NodePublicKey allowlist via SIGHUP (plus 30s mtime/inode poll)
 sudo kill -HUP "$(pidof keel-derper)"
 ```
 
 - `--cert-path` and `--key-path` require regular PEM files (symlinks are rejected).
 - When running an authenticated relay, always configure `--authorized-keys-file` (`nodekey:<hex>` allowlist) and/or `--verify-socket` (local `keelscaled` Unix socket). Leaving both unset runs an open relay and logs a startup warning.
+- Both `keelscaled` (`keel debug metrics` over Unix IPC with zero listening ports by default, or optional `--metrics-listen 127.0.0.1:9092`) and `keel-derper` (`--metrics-listen 127.0.0.1:9093`) export lock-free zero-PII Prometheus `0.0.4` metrics. Non-loopback `--metrics-listen` addresses refuse startup without a `>= 16`-byte Bearer token (`--metrics-token-file <PATH>` mode `0600` or `KEEL_METRICS_TOKEN`; raw `--metrics-token` CLI flags are rejected), automatically terminate TLS on `keel-derper` via `ReloadableCertResolver` (unless `--allow-insecure-metrics-http` is passed), and require explicit `--allow-insecure-metrics-http` on `keelscaled` (intended only for encrypted overlay bindings).
 - Helper receivers under `scripts/control/` (`derp-recv-authorized-keys` and `derp-recv-cert`) provide stdin-validated atomic allowlist and TLS certificate/key installation with `SIGHUP` reloads for remote relays.
 - Reference Headscale control-plane and ACL examples are available under [packaging/headscale/config.yaml](packaging/headscale/config.yaml), [packaging/headscale/derp.yaml](packaging/headscale/derp.yaml), and [packaging/headscale/policies/acl.example.hujson](packaging/headscale/policies/acl.example.hujson).
 

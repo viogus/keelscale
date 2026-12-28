@@ -4,7 +4,10 @@ use std::{
     fs,
     io::Read as _,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, RwLock},
+    sync::{
+        Arc, LazyLock, Mutex, RwLock,
+        atomic::{AtomicI64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -280,7 +283,7 @@ fn read_regular_limited_checked(
             source,
         })?
     };
-    let mut out = Vec::with_capacity(stamp.len as usize);
+    let mut out = Zeroizing::new(Vec::with_capacity(stamp.len as usize));
     let n = file
         .take(max_bytes + 1)
         .read_to_end(&mut out)
@@ -294,14 +297,24 @@ fn read_regular_limited_checked(
             path.display()
         )));
     }
-    Ok(out)
+    Ok(std::mem::take(&mut *out))
 }
 
-/// Parse a PEM certificate chain and private key into a verified `ring` [`CertifiedKey`].
-pub(crate) fn certified_key_from_pem(
+pub(crate) fn read_secret_file_limited(
+    path: &Path,
+    max_bytes: u64,
+    label: &'static str,
+) -> Result<Zeroizing<Vec<u8>>, DerperError> {
+    let stamp = read_stamp(path, label)?;
+    read_private_key_limited(path, stamp, max_bytes, label).map(Zeroizing::new)
+}
+
+const NO_LEAF_EXPIRY_UNIX: i64 = i64::MIN;
+
+fn certified_key_and_expiry_from_pem(
     cert_chain_pem: &[u8],
     key_pem: &[u8],
-) -> Result<Arc<CertifiedKey>, DerperError> {
+) -> Result<(Arc<CertifiedKey>, Option<i64>), DerperError> {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_chain_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| DerperError::Tls(format!("parse PEM certificate chain: {e}")))?;
@@ -309,6 +322,13 @@ pub(crate) fn certified_key_from_pem(
         return Err(DerperError::Tls(
             "PEM certificate file contains no certificates".to_string(),
         ));
+    }
+    let leaf_not_after =
+        crate::metrics_http::parse_x509_leaf_not_after_unix(certs[0].as_ref());
+    if leaf_not_after.is_none() {
+        tracing::warn!(
+            "loaded TLS leaf certificate whose X.509 DER notAfter timestamp could not be extracted; TLS expiry gauges will be omitted"
+        );
     }
 
     let key_der: PrivateKeyDer<'static> = match PrivateKeyDer::from_pem_slice(key_pem) {
@@ -330,7 +350,7 @@ pub(crate) fn certified_key_from_pem(
         .keys_match()
         .map_err(|e| DerperError::Tls(format!("certificate does not match private key: {e}")))?;
 
-    Ok(Arc::new(certified))
+    Ok((Arc::new(certified), leaf_not_after))
 }
 
 /// Thread-safe, hot-reloadable TLS certificate resolver keeping the last valid certificate if a
@@ -340,6 +360,7 @@ pub(crate) struct ReloadableCertResolver {
     cert_path: PathBuf,
     key_path: PathBuf,
     current: RwLock<Arc<CertifiedKey>>,
+    leaf_not_after_unix: AtomicI64,
     last_stamp: Mutex<(FileStamp, FileStamp)>,
 }
 
@@ -358,14 +379,20 @@ impl ReloadableCertResolver {
             MAX_PEM_BYTES,
             "TLS private key",
         )?);
-        let ck = certified_key_from_pem(&cert_pem, &key_pem)?;
+        let (ck, leaf_not_after) = certified_key_and_expiry_from_pem(&cert_pem, &key_pem)?;
 
         Ok(Self {
             cert_path,
             key_path,
             current: RwLock::new(ck),
+            leaf_not_after_unix: AtomicI64::new(leaf_not_after.unwrap_or(NO_LEAF_EXPIRY_UNIX)),
             last_stamp: Mutex::new((cert_stamp, key_stamp)),
         })
+    }
+
+    pub(crate) fn leaf_not_after_unix(&self) -> Option<i64> {
+        let v = self.leaf_not_after_unix.load(Ordering::Acquire);
+        (v != NO_LEAF_EXPIRY_UNIX).then_some(v)
     }
 
     pub(crate) fn force_reload(&self) -> Result<(), DerperError> {
@@ -396,7 +423,7 @@ impl ReloadableCertResolver {
             MAX_PEM_BYTES,
             "TLS private key",
         )?);
-        let next = certified_key_from_pem(&cert_pem, &key_pem)?;
+        let (next, leaf_not_after) = certified_key_and_expiry_from_pem(&cert_pem, &key_pem)?;
 
         {
             let mut cur = self
@@ -404,6 +431,10 @@ impl ReloadableCertResolver {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *cur = next;
+            self.leaf_not_after_unix.store(
+                leaf_not_after.unwrap_or(NO_LEAF_EXPIRY_UNIX),
+                Ordering::Release,
+            );
         }
         {
             let mut stamp = self
@@ -518,6 +549,9 @@ pub(crate) async fn watch_reloads(
             Ok((cert_res, auth_res)) => {
                 match cert_res {
                     Ok(true) => {
+                        state
+                            .metrics
+                            .record_reload(super::metrics::DerpReloadTarget::Tls, true);
                         tracing::info!(
                             via_sighup = trigger_force,
                             "reloaded TLS certificate and key"
@@ -525,6 +559,9 @@ pub(crate) async fn watch_reloads(
                     }
                     Ok(false) => {}
                     Err(err) => {
+                        state
+                            .metrics
+                            .record_reload(super::metrics::DerpReloadTarget::Tls, false);
                         tracing::warn!(
                             error = %err,
                             via_sighup = trigger_force,
@@ -535,6 +572,10 @@ pub(crate) async fn watch_reloads(
                 if let Some(auth_res) = auth_res {
                     match auth_res {
                         Ok(Some(count)) => {
+                            state.metrics.record_reload(
+                                super::metrics::DerpReloadTarget::AuthorizedKeys,
+                                true,
+                            );
                             let evicted = state.evict_unauthorized();
                             tracing::info!(
                                 via_sighup = trigger_force,
@@ -545,6 +586,10 @@ pub(crate) async fn watch_reloads(
                         }
                         Ok(None) => {}
                         Err(err) => {
+                            state.metrics.record_reload(
+                                super::metrics::DerpReloadTarget::AuthorizedKeys,
+                                false,
+                            );
                             tracing::warn!(
                                 error = %err,
                                 via_sighup = trigger_force,
@@ -555,6 +600,14 @@ pub(crate) async fn watch_reloads(
                 }
             }
             Err(err) => {
+                state
+                    .metrics
+                    .record_reload(super::metrics::DerpReloadTarget::Tls, false);
+                if auth_keys.is_some() {
+                    state
+                        .metrics
+                        .record_reload(super::metrics::DerpReloadTarget::AuthorizedKeys, false);
+                }
                 tracing::warn!(error = %err, "TLS/allowlist reload task failed");
             }
         }
@@ -643,7 +696,8 @@ pub(crate) async fn recheck_verify_socket_with_shutdown(
             super::verify::VerifyOutcome::Admitted => {
                 consecutive_transient = 0;
             }
-            super::verify::VerifyOutcome::TransientError => {
+            super::verify::VerifyOutcome::RateLimited
+            | super::verify::VerifyOutcome::TransientError => {
                 consecutive_transient += 1;
                 if consecutive_transient >= MAX_CONSECUTIVE_TRANSIENT_ERRORS {
                     tracing::warn!(

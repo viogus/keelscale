@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+#[cfg(test)]
 use bytes::Bytes;
 use futures::{SinkExt as _, StreamExt as _};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
@@ -34,6 +35,7 @@ use zeroize::Zeroizing;
 use super::{
     DerperError, fallback_v4_addr,
     http::{HttpAction, PrefixedIo, handle_http_connection},
+    metrics::{DerpHandshakeResult, DerperMetrics},
     should_fallback_ipv6_to_v4,
     verify::PeerVerifier,
 };
@@ -319,432 +321,6 @@ fn bind_tcp_once(addr: SocketAddr) -> std::io::Result<(TcpListener, SocketAddr)>
     let local = std_listener.local_addr()?;
     let tokio_listener = TcpListener::from_std(std_listener)?;
     Ok((tokio_listener, local))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum InflightKey {
-    Sender(NodePublicKey),
-    OpenIp(IpAddr),
-    OpenS48([u8; 6]),
-}
-
-struct InflightTracker {
-    counts: Mutex<HashMap<InflightKey, u8>>,
-}
-
-impl InflightTracker {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            counts: Mutex::new(HashMap::new()),
-        })
-    }
-
-    fn try_acquire(self: &Arc<Self>, key: InflightKey, cap: u8) -> Option<InflightSlotGuard> {
-        let mut counts = self
-            .counts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cur = counts.get(&key).copied().unwrap_or(0);
-        if cur >= cap {
-            return None;
-        }
-        counts.insert(key, cur.saturating_add(1));
-        Some(InflightSlotGuard {
-            tracker: Arc::clone(self),
-            key,
-        })
-    }
-}
-
-struct InflightSlotGuard {
-    tracker: Arc<InflightTracker>,
-    key: InflightKey,
-}
-
-impl Drop for InflightSlotGuard {
-    fn drop(&mut self) {
-        let mut counts = self
-            .tracker
-            .counts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cnt) = counts.get_mut(&self.key) {
-            *cnt = cnt.saturating_sub(1);
-            if *cnt == 0 {
-                counts.remove(&self.key);
-            }
-        }
-    }
-}
-
-struct OutboundPacket {
-    src: NodePublicKey,
-    data: Bytes,
-    _slots: Vec<InflightSlotGuard>,
-}
-
-#[derive(Debug)]
-enum ControlFrame {
-    ServerPing([u8; 8]),
-    Pong([u8; 8]),
-    PeerGone {
-        key: NodePublicKey,
-        reason: PeerGoneReason,
-    },
-}
-
-#[derive(Clone)]
-struct TargetHandles {
-    send_tx: mpsc::Sender<OutboundPacket>,
-    data_inflight: Arc<InflightTracker>,
-    disco_tx: mpsc::Sender<OutboundPacket>,
-    disco_inflight: Arc<InflightTracker>,
-}
-
-impl TargetHandles {
-    fn enqueue(
-        &self,
-        src: NodePublicKey,
-        src_open_ip_bucket: Option<(IpAddr, Option<[u8; 6]>)>,
-        is_disco: bool,
-        data: &[u8],
-    ) {
-        let (tx, tracker, sender_cap, open_origin_cap) = if is_disco {
-            (
-                &self.disco_tx,
-                &self.disco_inflight,
-                MAX_DISCO_INFLIGHT_PER_SENDER,
-                MAX_OPEN_ORIGIN_DISCO_INFLIGHT,
-            )
-        } else {
-            (
-                &self.send_tx,
-                &self.data_inflight,
-                MAX_DATA_INFLIGHT_PER_SENDER,
-                MAX_OPEN_ORIGIN_DATA_INFLIGHT,
-            )
-        };
-        let mut slots = Vec::with_capacity(3);
-        let Some(sender_slot) = tracker.try_acquire(InflightKey::Sender(src), sender_cap) else {
-            return;
-        };
-        slots.push(sender_slot);
-        if let Some((ip_b, opt_s48)) = src_open_ip_bucket {
-            let Some(ip_slot) = tracker.try_acquire(InflightKey::OpenIp(ip_b), open_origin_cap)
-            else {
-                return;
-            };
-            slots.push(ip_slot);
-            if let Some(s48) = opt_s48 {
-                let Some(s48_slot) =
-                    tracker.try_acquire(InflightKey::OpenS48(s48), open_origin_cap)
-                else {
-                    return;
-                };
-                slots.push(s48_slot);
-            }
-        }
-        drop(tx.try_send(OutboundPacket {
-            src,
-            data: Bytes::copy_from_slice(data),
-            _slots: slots,
-        }));
-    }
-}
-
-#[derive(Clone)]
-struct CachedRoute {
-    dst: NodePublicKey,
-    epoch: u64,
-    handles: TargetHandles,
-}
-
-#[derive(Default)]
-pub(super) struct RouteCache {
-    slots: [Option<CachedRoute>; ROUTE_CACHE_SLOTS],
-    cursor: usize,
-    hits: u64,
-}
-
-impl RouteCache {
-    #[inline]
-    fn lookup(&mut self, dst: &NodePublicKey, cur_epoch: u64) -> Option<TargetHandles> {
-        for slot in &mut self.slots {
-            if let Some(entry) = slot {
-                if entry.epoch != cur_epoch {
-                    *slot = None;
-                } else if entry.dst == *dst {
-                    self.hits = self.hits.wrapping_add(1);
-                    return Some(entry.handles.clone());
-                }
-            }
-        }
-        None
-    }
-
-    #[inline]
-    fn insert(&mut self, dst: NodePublicKey, epoch: u64, handles: TargetHandles) {
-        for slot in &mut self.slots {
-            if let Some(entry) = slot
-                && entry.dst == dst
-            {
-                entry.epoch = epoch;
-                entry.handles = handles;
-                return;
-            }
-        }
-        for slot in &mut self.slots {
-            if slot.is_none() {
-                *slot = Some(CachedRoute {
-                    dst,
-                    epoch,
-                    handles,
-                });
-                return;
-            }
-        }
-        let idx = self.cursor % ROUTE_CACHE_SLOTS;
-        self.cursor = self.cursor.wrapping_add(1);
-        self.slots[idx] = Some(CachedRoute {
-            dst,
-            epoch,
-            handles,
-        });
-    }
-
-    #[cfg(test)]
-    pub(super) fn hits(&self) -> u64 {
-        self.hits
-    }
-}
-
-#[derive(Default)]
-struct RateShard {
-    disco_sender_rates: HashMap<NodePublicKey, (u64, std::time::Instant)>,
-    disco_ip_rates: HashMap<IpAddr, (u64, std::time::Instant)>,
-    disco_s48_rates: HashMap<[u8; 6], (u64, std::time::Instant)>,
-    data_sender_rates: HashMap<NodePublicKey, (u64, std::time::Instant)>,
-    data_ip_rates: HashMap<IpAddr, (u64, std::time::Instant)>,
-    data_s48_rates: HashMap<[u8; 6], (u64, std::time::Instant)>,
-}
-
-pub(super) struct ShardedRateTable {
-    shards: [Mutex<RateShard>; RATE_SHARDS],
-}
-
-impl Default for ShardedRateTable {
-    fn default() -> Self {
-        Self {
-            shards: core::array::from_fn(|_| Mutex::new(RateShard::default())),
-        }
-    }
-}
-
-impl ShardedRateTable {
-    #[inline]
-    fn shard_index(
-        src: &NodePublicKey,
-        src_open_ip_bucket: Option<(IpAddr, Option<[u8; 6]>)>,
-    ) -> usize {
-        // Co-locate open-mode `/48` + `IP` + sender into the same shard so the two-phase
-        // `s48 -> IP -> sender` check-before-debit stays atomic under one shard lock, while
-        // authenticated senders stripe evenly across all 64 shards by public key bytes.
-        let mut h: u64 = 0xcbf29ce484222325;
-        let feed = |h: &mut u64, bytes: &[u8]| {
-            for &b in bytes {
-                *h ^= u64::from(b);
-                *h = h.wrapping_mul(0x100000001b3);
-            }
-        };
-        match src_open_ip_bucket {
-            Some((_, Some(s48))) => feed(&mut h, &s48),
-            Some((IpAddr::V4(v4), None)) => feed(&mut h, &v4.octets()),
-            Some((IpAddr::V6(v6), None)) => feed(&mut h, &v6.octets()),
-            None => feed(&mut h, &src.to_bytes()),
-        }
-        (h as usize) & (RATE_SHARDS - 1)
-    }
-
-    fn check_and_debit(
-        &self,
-        src: NodePublicKey,
-        src_open_ip_bucket: Option<(IpAddr, Option<[u8; 6]>)>,
-        is_disco: bool,
-        data_len: usize,
-        now: std::time::Instant,
-    ) -> bool {
-        let idx = Self::shard_index(&src, src_open_ip_bucket);
-        let mut shard = self.shards[idx]
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if is_disco {
-            // Two-phase ordered check-before-debit (s48 -> IP -> sender) so a throttled
-            // upstream bucket never creates or mutates downstream maps (`post-35f8b10` Slice 1).
-            if let Some((ip_bucket, opt_s48)) = src_open_ip_bucket {
-                if let Some(s48) = opt_s48 {
-                    prune_rate_map(&mut shard.disco_s48_rates, &s48);
-                    let s48_st = shard
-                        .disco_s48_rates
-                        .entry(s48)
-                        .or_insert((DERP_DISCO_S48_BURST_MT, now));
-                    refill_disco_bucket_mt(
-                        s48_st,
-                        DERP_DISCO_S48_BURST_MT,
-                        DERP_DISCO_S48_REFILL_PER_SEC,
-                        now,
-                    );
-                    if s48_st.0 < 1_000 {
-                        return false;
-                    }
-                }
-                prune_rate_map(&mut shard.disco_ip_rates, &ip_bucket);
-                let ip_st = shard
-                    .disco_ip_rates
-                    .entry(ip_bucket)
-                    .or_insert((DERP_DISCO_TX_BURST_MT, now));
-                refill_disco_bucket_mt(
-                    ip_st,
-                    DERP_DISCO_TX_BURST_MT,
-                    DERP_DISCO_TX_REFILL_PER_SEC,
-                    now,
-                );
-                if ip_st.0 < 1_000 {
-                    return false;
-                }
-            }
-            prune_rate_map(&mut shard.disco_sender_rates, &src);
-            let src_st = shard
-                .disco_sender_rates
-                .entry(src)
-                .or_insert((DERP_DISCO_TX_BURST_MT, now));
-            refill_disco_bucket_mt(
-                src_st,
-                DERP_DISCO_TX_BURST_MT,
-                DERP_DISCO_TX_REFILL_PER_SEC,
-                now,
-            );
-            if src_st.0 < 1_000 {
-                return false;
-            }
-            src_st.0 -= 1_000;
-            if let Some((ip_b, opt_s48)) = src_open_ip_bucket {
-                if let Some(st) = shard.disco_ip_rates.get_mut(&ip_b) {
-                    st.0 -= 1_000;
-                }
-                if let Some(s48) = opt_s48
-                    && let Some(st) = shard.disco_s48_rates.get_mut(&s48)
-                {
-                    st.0 -= 1_000;
-                }
-            }
-            true
-        } else {
-            let billed = (data_len as u64)
-                .saturating_add(DERP_DATA_MIN_FRAME_BYTES)
-                .max(DERP_DATA_MIN_FRAME_BYTES);
-            if let Some((ip_bucket, opt_s48)) = src_open_ip_bucket {
-                if let Some(s48) = opt_s48 {
-                    prune_rate_map(&mut shard.data_s48_rates, &s48);
-                    let s48_st = shard
-                        .data_s48_rates
-                        .entry(s48)
-                        .or_insert((DERP_DATA_TX_BURST_BYTES.saturating_mul(2), now));
-                    refill_bucket(
-                        s48_st,
-                        DERP_DATA_TX_BURST_BYTES.saturating_mul(2),
-                        DERP_DATA_TX_BYTES_PER_SEC.saturating_mul(2),
-                        now,
-                    );
-                    if s48_st.0 < billed {
-                        return false;
-                    }
-                }
-                prune_rate_map(&mut shard.data_ip_rates, &ip_bucket);
-                let ip_st = shard
-                    .data_ip_rates
-                    .entry(ip_bucket)
-                    .or_insert((DERP_DATA_TX_BURST_BYTES, now));
-                refill_bucket(
-                    ip_st,
-                    DERP_DATA_TX_BURST_BYTES,
-                    DERP_DATA_TX_BYTES_PER_SEC,
-                    now,
-                );
-                if ip_st.0 < billed {
-                    return false;
-                }
-            }
-            prune_rate_map(&mut shard.data_sender_rates, &src);
-            let src_st = shard
-                .data_sender_rates
-                .entry(src)
-                .or_insert((DERP_DATA_TX_BURST_BYTES, now));
-            refill_bucket(
-                src_st,
-                DERP_DATA_TX_BURST_BYTES,
-                DERP_DATA_TX_BYTES_PER_SEC,
-                now,
-            );
-            if src_st.0 < billed {
-                return false;
-            }
-            src_st.0 -= billed;
-            if let Some((ip_b, opt_s48)) = src_open_ip_bucket {
-                if let Some(st) = shard.data_ip_rates.get_mut(&ip_b) {
-                    st.0 -= billed;
-                }
-                if let Some(s48) = opt_s48
-                    && let Some(st) = shard.data_s48_rates.get_mut(&s48)
-                {
-                    st.0 -= billed;
-                }
-            }
-            true
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_disco_sender_for_test(
-        &self,
-        src: NodePublicKey,
-        val: (u64, std::time::Instant),
-    ) {
-        let idx = Self::shard_index(&src, None);
-        self.shards[idx]
-            .lock()
-            .unwrap()
-            .disco_sender_rates
-            .insert(src, val);
-    }
-
-    #[cfg(test)]
-    pub(super) fn disco_sender_tokens_for_test(&self, src: &NodePublicKey) -> u64 {
-        let idx = Self::shard_index(src, None);
-        self.shards[idx].lock().unwrap().disco_sender_rates[src].0
-    }
-
-    #[cfg(test)]
-    pub(super) fn data_sender_tokens_for_test(&self, src: &NodePublicKey) -> u64 {
-        let idx = Self::shard_index(src, None);
-        self.shards[idx].lock().unwrap().data_sender_rates[src].0
-    }
-
-    #[cfg(test)]
-    pub(super) fn disco_ip_tokens_for_test(
-        &self,
-        ip: IpAddr,
-        s48: Option<[u8; 6]>,
-        src: &NodePublicKey,
-    ) -> u64 {
-        let idx = Self::shard_index(src, Some((ip, s48)));
-        self.shards[idx].lock().unwrap().disco_ip_rates[&ip].0
-    }
-
-    #[cfg(test)]
-    pub(super) fn disco_s48_tokens_for_test(&self, s48: [u8; 6], ip: IpAddr, src: &NodePublicKey) -> u64 {
-        let idx = Self::shard_index(src, Some((ip, Some(s48))));
-        self.shards[idx].lock().unwrap().disco_s48_rates[&s48].0
-    }
 }
 
 pub(super) struct ClientSetLock(RwLock<ClientSet>);
@@ -1114,7 +690,7 @@ impl ClientSet {
             src_entry.sent_to.insert(dst);
         }
         if let Some(handles) = chosen {
-            handles.enqueue(src, src_open_ip_bucket, is_disco, data);
+            let _ = handles.enqueue(src, src_open_ip_bucket, is_disco, data);
             return false;
         }
 
@@ -1343,6 +919,7 @@ enum PreauthRateKey {
 pub(crate) struct DerpServerState {
     keypair: DerpServerKeyPair,
     pub(crate) verifier: Arc<PeerVerifier>,
+    pub(crate) metrics: Arc<DerperMetrics>,
     handshake_hard_sem: Arc<Semaphore>,
     hs_pool: Mutex<DerpHsPoolInner>,
     preauth_rates: Mutex<HashMap<PreauthRateKey, (u64, std::time::Instant)>>,
@@ -1365,6 +942,7 @@ impl DerpServerState {
         Self {
             keypair,
             verifier,
+            metrics: Arc::new(DerperMetrics::new()),
             handshake_hard_sem: Arc::new(Semaphore::new(MAX_TLS_HANDSHAKES_HARD)),
             hs_pool: Mutex::new(DerpHsPoolInner {
                 next_id: 1,
@@ -1383,6 +961,15 @@ impl DerpServerState {
         }
     }
 
+    pub(crate) fn active_client_connections(&self) -> usize {
+        self.clients
+            .read()
+            .by_key
+            .values()
+            .map(|entry| entry.conns.len())
+            .sum()
+    }
+
     pub(super) fn set_client_preferred(&self, key: NodePublicKey, conn_id: u64, is_preferred: bool) {
         self.clients.write().set_preferred(key, conn_id, is_preferred);
     }
@@ -1397,6 +984,7 @@ impl DerpServerState {
         data: &[u8],
     ) -> bool {
         if data.is_empty() {
+            self.metrics.record_packet_dropped();
             return false;
         }
         let is_disco = data.len() <= MAX_PRIORITY_DISCO_BYTES && is_disco_message(data);
@@ -1407,12 +995,17 @@ impl DerpServerState {
             data.len(),
             std::time::Instant::now(),
         ) {
+            self.metrics.record_packet_dropped();
             return true;
         }
 
         let cur_epoch = self.routing_epoch.load(Ordering::Acquire);
         if let Some(handles) = cache.lookup(&dst, cur_epoch) {
-            handles.enqueue(src, src_open_ip_bucket, is_disco, data);
+            if handles.enqueue(src, src_open_ip_bucket, is_disco, data) {
+                self.metrics.record_packet_relayed(data.len());
+            } else {
+                self.metrics.record_packet_dropped();
+            }
             return false;
         }
 
@@ -1465,10 +1058,15 @@ impl DerpServerState {
         };
 
         if let Some(handles) = resolved {
-            handles.enqueue(src, src_open_ip_bucket, is_disco, data);
+            if handles.enqueue(src, src_open_ip_bucket, is_disco, data) {
+                self.metrics.record_packet_relayed(data.len());
+            } else {
+                self.metrics.record_packet_dropped();
+            }
             return false;
         }
 
+        self.metrics.record_packet_dropped();
         drop(src_ctrl_tx.try_send(ControlFrame::PeerGone {
             key: dst,
             reason: PeerGoneReason::NotHere,
@@ -1851,17 +1449,26 @@ pub(crate) async fn run_accept_loop(
         };
 
         let Some(ip_permit) = state.try_acquire_ip_handshake(peer_addr.ip()) else {
+            state
+                .metrics
+                .record_handshake(DerpHandshakeResult::RateLimited);
             state.note_ip_handshake_drop(peer_addr);
             drop(tcp);
             continue;
         };
         if state.is_v6_slash48_handshake_hard_full(peer_addr.ip()) {
+            state
+                .metrics
+                .record_handshake(DerpHandshakeResult::RateLimited);
             tracing::debug!(%peer_addr, "DERP per-/48 hard handshake cap reached, dropping connection");
             drop(ip_permit);
             drop(tcp);
             continue;
         }
         if !state.allow_preauth_accept(peer_addr.ip(), std::time::Instant::now()) {
+            state
+                .metrics
+                .record_handshake(DerpHandshakeResult::RateLimited);
             tracing::debug!(%peer_addr, "DERP pre-auth rate limit reached, dropping connection");
             drop(ip_permit);
             drop(tcp);
@@ -1875,6 +1482,9 @@ pub(crate) async fn run_accept_loop(
                 if !per_prefix_full {
                     state.refund_preauth_accept(peer_addr.ip());
                 }
+                state
+                    .metrics
+                    .record_handshake(DerpHandshakeResult::RateLimited);
                 tracing::debug!(%peer_addr, per_prefix_full, "DERP handshake pool rejected connection");
                 drop(ip_permit);
                 drop(tcp);
@@ -1927,6 +1537,9 @@ async fn handle_tcp_conn(
     let handshake_deadline = now + HANDSHAKE_TIMEOUT;
     let upgraded = tokio::select! {
         _ = hs_cancel_rx.cancelled() => {
+            state
+                .metrics
+                .record_handshake(DerpHandshakeResult::RateLimited);
             tracing::debug!(%peer_addr, "evicted stalled DERP pre-auth connection under handshake pool pressure");
             drop((hs_permit, ip_permit));
             return;
@@ -1947,11 +1560,13 @@ async fn handle_tcp_conn(
                 return;
             }
             Ok(Err(err)) => {
+                state.metrics.record_handshake(DerpHandshakeResult::Error);
                 tracing::debug!(%peer_addr, error = %err, "DERP TLS/HTTP connection closed");
                 drop((hs_permit, ip_permit));
                 return;
             }
             Err(_) => {
+                state.metrics.record_handshake(DerpHandshakeResult::Error);
                 tracing::debug!(%peer_addr, "DERP TLS/HTTP handshake timed out");
                 drop((hs_permit, ip_permit));
                 return;
@@ -1971,6 +1586,9 @@ async fn handle_tcp_conn(
     let verify_gen = state.verifier.current_generation();
     let (client_key, can_ack_pings) = tokio::select! {
         _ = hs_cancel_rx.cancelled() => {
+            state
+                .metrics
+                .record_handshake(DerpHandshakeResult::RateLimited);
             tracing::debug!(%peer_addr, "evicted stalled DERP ClientInfo handshake under pool pressure");
             drop((hs_permit, ip_permit));
             return;
@@ -1980,12 +1598,14 @@ async fn handle_tcp_conn(
             perform_derp_handshake(&mut fr, &mut fw, &state, peer_addr.ip()),
         ) => match res {
             Ok(Ok(pair)) => pair,
-            Ok(Err(err)) => {
+            Ok(Err((kind, err))) => {
+                state.metrics.record_handshake(kind);
                 tracing::debug!(%peer_addr, error = %err, "DERP handshake rejected");
                 drop((hs_permit, ip_permit));
                 return;
             }
             Err(_) => {
+                state.metrics.record_handshake(DerpHandshakeResult::Error);
                 tracing::debug!(%peer_addr, "DERP handshake timed out");
                 drop((hs_permit, ip_permit));
                 return;
@@ -2007,6 +1627,9 @@ async fn handle_tcp_conn(
     if let Some((ip_b, s48)) = open_ip_bucket {
         let set = state.clients.read();
         if !set.open_cap_allows(ip_b, s48) {
+            state
+                .metrics
+                .record_handshake(DerpHandshakeResult::RateLimited);
             tracing::warn!(%peer_addr, %client_key, "open DERP per-IP/prefix session cap reached, rejecting client");
             return;
         }
@@ -2017,6 +1640,9 @@ async fn handle_tcp_conn(
         if let Some((ip_b, s48)) = open_ip_bucket
             && !set.open_cap_allows(ip_b, s48)
         {
+            state
+                .metrics
+                .record_handshake(DerpHandshakeResult::RateLimited);
             tracing::warn!(%peer_addr, %client_key, "open DERP per-IP/prefix session cap reached, rejecting client");
             return;
         }
@@ -2074,12 +1700,18 @@ async fn handle_tcp_conn(
                     _ => match Arc::clone(&state.client_sem).try_acquire_owned() {
                         Ok(p) => p,
                         Err(_) => {
+                            state
+                                .metrics
+                                .record_handshake(DerpHandshakeResult::RateLimited);
                             tracing::warn!(%peer_addr, %client_key, "DERP max active clients reached, rejecting authenticated client");
                             return;
                         }
                     },
                 }
             } else {
+                state
+                    .metrics
+                    .record_handshake(DerpHandshakeResult::RateLimited);
                 tracing::warn!(%peer_addr, %client_key, "DERP max active clients reached, rejecting authenticated client");
                 return;
             };
@@ -2154,22 +1786,42 @@ async fn run_derp_session(
             break;
         }
         verified_gen = state.verifier.current_generation();
-        if state.verifier.verify_peer(client_key, true).await
-            != super::verify::VerifyOutcome::Admitted
-        {
-            tracing::debug!(%peer_addr, %client_key, "DERP client revoked on SIGHUP before session registration");
-            return;
+        match state.verifier.verify_peer(client_key, true).await {
+            super::verify::VerifyOutcome::Admitted => {}
+            super::verify::VerifyOutcome::Denied => {
+                state
+                    .metrics
+                    .record_handshake(DerpHandshakeResult::Unauthorized);
+                tracing::debug!(%peer_addr, %client_key, "DERP client revoked on SIGHUP before session registration");
+                return;
+            }
+            super::verify::VerifyOutcome::RateLimited => {
+                state
+                    .metrics
+                    .record_handshake(DerpHandshakeResult::RateLimited);
+                tracing::debug!(%peer_addr, %client_key, "DERP client rate-limited on SIGHUP re-verify before session registration");
+                return;
+            }
+            super::verify::VerifyOutcome::TransientError => {
+                state.metrics.record_handshake(DerpHandshakeResult::Error);
+                tracing::debug!(%peer_addr, %client_key, "DERP verify-socket transient error on SIGHUP before session registration");
+                return;
+            }
         }
     }
 
     {
         let mut set = state.clients.write();
         if !state.verifier.check_static(&client_key) {
+            state
+                .metrics
+                .record_handshake(DerpHandshakeResult::Unauthorized);
             tracing::debug!(%peer_addr, %client_key, "DERP client revoked before session registration");
             return;
         }
         if state.verifier.has_verify_socket() && state.verifier.current_generation() != verified_gen
         {
+            state.metrics.record_handshake(DerpHandshakeResult::Error);
             tracing::debug!(%peer_addr, %client_key, "concurrent SIGHUP during DERP session registration; failing closed");
             return;
         }
@@ -2190,6 +1842,7 @@ async fn run_derp_session(
         );
         pending_open_guard.disarm();
         pending_guard.disarm_locked(&mut set);
+        state.metrics.record_handshake(DerpHandshakeResult::Ok);
     }
 
     tracing::debug!(%peer_addr, %client_key, conn_id, "DERP client connected");
@@ -2420,6 +2073,7 @@ async fn run_derp_session(
         match f.header.typ {
             FrameType::SendPacket => {
                 if owned.raw_body.len() <= 32 {
+                    state.metrics.record_packet_dropped();
                     if !refill_and_take_disco_tx_rate(&mut ctrl_bucket, 64_000, 16, now_ctrl) {
                         tracing::debug!(%client_key, conn_id, "closing DERP session: control-frame flood");
                         break;
@@ -2459,7 +2113,9 @@ async fn run_derp_session(
                             conn_data_rate.0 -= billed;
                         }
                     }
-                    if !throttled {
+                    if throttled {
+                        state.metrics.record_packet_dropped();
+                    } else {
                         throttled = state.route_packet_cached(
                             client_key,
                             open_ip_bucket,

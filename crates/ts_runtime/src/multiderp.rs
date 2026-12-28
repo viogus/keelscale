@@ -1162,26 +1162,32 @@ async fn run_derp_once(
 
     if let Some(pending) = pending {
         tracing::trace!("sending queued packet");
-        tokio::time::timeout(DERP_WRITE_TIMEOUT, transport.send([pending]))
+        let send_res = tokio::time::timeout(DERP_WRITE_TIMEOUT, transport.send([pending]))
             .await
             .map_err(|_| {
                 ts_derp::Error::IoFailure(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "DERP write timeout",
                 ))
-            })??;
+            });
+        let (sent_pkts, sent_bytes) = client.take_sent_counts();
+        ts_magicsock::record_derp_send(sent_pkts, sent_bytes);
+        send_res??;
     }
 
     if let Some((node_key, frame)) = pending_disco {
         tracing::trace!("relaying queued disco frame");
-        tokio::time::timeout(DERP_WRITE_TIMEOUT, client.send_one(node_key, &frame))
+        let send_res = tokio::time::timeout(DERP_WRITE_TIMEOUT, client.send_one(node_key, &frame))
             .await
             .map_err(|_| {
                 ts_derp::Error::IoFailure(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "DERP disco write timeout",
                 ))
-            })??;
+            });
+        let (sent_pkts, sent_bytes) = client.take_sent_counts();
+        ts_magicsock::record_derp_send(sent_pkts, sent_bytes);
+        send_res??;
     }
 
     let mut last_activity = Instant::now();
@@ -1248,7 +1254,12 @@ async fn run_derp_once(
                             peer_id,
                         );
 
-                    let RelayedDemux { data, replies } = match derp_node_src {
+                    let RelayedDemux {
+                        data,
+                        replies,
+                        rx_pkts,
+                        rx_bytes,
+                    } = match derp_node_src {
                         Some(node_key) => {
                             if record_observed_route_checked(observed_routes, peer_db, peer_id, id) {
                                 tracing::trace!(parent: &span, %peer_id, region_id = %id, "learned observed derp route for peer");
@@ -1259,21 +1270,28 @@ async fn run_derp_once(
                         None => RelayedDemux {
                             data: Vec::new(),
                             replies: Vec::new(),
+                            rx_pkts: 0,
+                            rx_bytes: 0,
                         },
                     };
+                    ts_magicsock::record_derp_recv(rx_pkts, rx_bytes);
 
                     // Replies (pongs to relayed pings) go back on this region's connection,
                     // the one the ping arrived on — upstream answers on the same DERP address.
                     for (to, frame) in replies {
                         tracing::trace!(parent: &span, %peer_id, "relaying disco reply over derp");
-                        tokio::time::timeout(DERP_WRITE_TIMEOUT, client.send_one(to, &frame))
-                            .await
-                            .map_err(|_| {
-                                ts_derp::Error::IoFailure(std::io::Error::new(
-                                    std::io::ErrorKind::TimedOut,
-                                    "DERP disco reply write timeout",
-                                ))
-                            })??;
+                        let send_res =
+                            tokio::time::timeout(DERP_WRITE_TIMEOUT, client.send_one(to, &frame))
+                                .await
+                                .map_err(|_| {
+                                    ts_derp::Error::IoFailure(std::io::Error::new(
+                                        std::io::ErrorKind::TimedOut,
+                                        "DERP disco reply write timeout",
+                                    ))
+                                });
+                        let (sent_pkts, sent_bytes) = client.take_sent_counts();
+                        ts_magicsock::record_derp_send(sent_pkts, sent_bytes);
+                        send_res??;
                     }
 
                     if data.is_empty() {
@@ -1327,12 +1345,18 @@ async fn run_derp_once(
                 };
 
                 tracing::trace!(parent: &span, "relaying disco frame over derp");
-                tokio::time::timeout(DERP_WRITE_TIMEOUT, client.send_one(node_key, &frame))
-                    .await
-                    .map_err(|_| ts_derp::Error::IoFailure(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "DERP disco write timeout",
-                    )))??;
+                let send_res =
+                    tokio::time::timeout(DERP_WRITE_TIMEOUT, client.send_one(node_key, &frame))
+                        .await
+                        .map_err(|_| {
+                            ts_derp::Error::IoFailure(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "DERP disco write timeout",
+                            ))
+                        });
+                let (sent_pkts, sent_bytes) = client.take_sent_counts();
+                ts_magicsock::record_derp_send(sent_pkts, sent_bytes);
+                send_res??;
             },
 
             from_net = from_dataplane.recv() => {
@@ -1371,12 +1395,18 @@ async fn run_derp_once(
                     "packets to derp server"
                 );
 
-                tokio::time::timeout(DERP_WRITE_TIMEOUT, transport.send(outbound_batches))
-                    .await
-                    .map_err(|_| ts_derp::Error::IoFailure(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "DERP data write timeout",
-                    )))??;
+                let send_res =
+                    tokio::time::timeout(DERP_WRITE_TIMEOUT, transport.send(outbound_batches))
+                        .await
+                        .map_err(|_| {
+                            ts_derp::Error::IoFailure(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "DERP data write timeout",
+                            ))
+                        });
+                let (sent_pkts, sent_bytes) = client.take_sent_counts();
+                ts_magicsock::record_derp_send(sent_pkts, sent_bytes);
+                send_res??;
             },
 
             _ = option_timeout(inactivity_timeout) => {
@@ -1457,6 +1487,10 @@ struct RelayedDemux {
     data: Vec<ts_packet::PacketMut>,
     /// Sealed disco frames to send back over the same DERP connection, with their destination.
     replies: Vec<(NodePublicKey, Vec<u8>)>,
+    /// Total inbound frames received in this batch (data + relayed disco).
+    rx_pkts: u64,
+    /// Total inbound payload bytes received in this batch.
+    rx_bytes: u64,
 }
 
 /// Demux a batch of frames received from a DERP server (all from `src`), routing relayed disco
@@ -1494,8 +1528,12 @@ async fn demux_relayed_disco(
     let mut demux = RelayedDemux {
         data: Vec::new(),
         replies: Vec::new(),
+        rx_pkts: 0,
+        rx_bytes: 0,
     };
     for mut pkt in pkts {
+        demux.rx_pkts += 1;
+        demux.rx_bytes = demux.rx_bytes.saturating_add(pkt.len() as u64);
         if ts_magicsock::looks_like_disco(pkt.as_ref())
             && let Some(sock) = sock
         {

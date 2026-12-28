@@ -120,6 +120,13 @@ pub use ts_runtime::{
 #[doc(inline)]
 pub use url::Url;
 
+/// Ensure all registered `magicsock_*` and `tstun_*` datapath counters exist in the process-global
+/// `ts_metrics` registry (initialized to `0`) and render them in Prometheus text exposition format.
+pub fn write_prometheus_metrics() -> String {
+    ts_runtime::ensure_metrics_registered();
+    ts_metrics::write_prometheus()
+}
+
 pub mod config;
 mod dial;
 mod error;
@@ -153,6 +160,17 @@ impl DeviceQueryHandle {
 
     pub fn tun_dns_handled(&self) -> Option<bool> {
         self.runtime.tun_dns_handled()
+    }
+
+    /// Number of active kernel TUN queues (`0` in userspace mode or before TUN bring-up).
+    pub fn tun_queues(&self) -> usize {
+        self.runtime.tun_queues()
+    }
+
+    /// Snapshot `(peers_total, peers_online)` across non-expired tailnet peers without any actor
+    /// round-trip.
+    pub fn peer_counts(&self) -> (usize, usize) {
+        self.runtime.peer_counts()
     }
 
     pub async fn self_node(&self) -> Result<NodeInfo, Error> {
@@ -1105,7 +1123,7 @@ impl Device {
     /// exposes no metrics method of its own, so this is the fork's clean public surface.) The
     /// registry is process-global, so the output covers every `Device` in the process.
     pub fn metrics(&self) -> String {
-        ts_metrics::write_prometheus()
+        write_prometheus_metrics()
     }
 
     /// Map a tailnet source `addr` to the node that owns its IP (like `tsnet`'s `WhoIs`).

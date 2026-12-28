@@ -3,7 +3,8 @@
 name="keelscaled"
 description="Keelscale pure-Rust Tailscale-compatible daemon"
 command="/usr/local/bin/keelscaled"
-command_args="--state-dir /var/lib/keelscale --socket /var/run/keelscale/keelscaled.sock --tun keel0 --port 41641"
+# Optional Prometheus /metrics listener: set `keelscaled_metrics_args="--metrics-listen 127.0.0.1:9092"` in /etc/conf.d/keelscaled.
+command_args="--state-dir /var/lib/keelscale --socket /var/run/keelscale/keelscaled.sock --tun keel0 --port 41641 ${keelscaled_metrics_args:-}"
 command_background="yes"
 pidfile="/run/keelscaled.pid"
 output_log="/var/log/keelscaled.log"
@@ -99,7 +100,7 @@ keelscaled_daemon_running() {
                 if (expect_val) { expect_val=0; next }
                 if (!endopts && $0 == "--") { endopts=1; next }
                 if (!endopts && ($0 == "--help" || $0 == "-h" || $0 == "--version" || $0 == "-V")) { skip=1; exit }
-                if (!endopts && ($0 == "--state-dir" || $0 == "--socket" || $0 == "--tun" || $0 == "--mtu" || $0 == "--port" || $0 == "--preferred-derp" || $0 == "--log-level")) { expect_val=1; next }
+                if (!endopts && ($0 == "--state-dir" || $0 == "--socket" || $0 == "--tun" || $0 == "--mtu" || $0 == "--port" || $0 == "--preferred-derp" || $0 == "--metrics-listen" || $0 == "--metrics-token-file" || $0 == "--log-level")) { expect_val=1; next }
                 if (!endopts && $0 ~ /^--/) { next }
                 if ($0 ~ /^(derper|cli|up|down|set|status|path|ip|whois|debug|netcheck|ping|migrate-state|cleanup-net|version|help)$/) { skip=1; exit }
                 exit

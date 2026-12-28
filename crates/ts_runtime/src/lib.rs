@@ -81,6 +81,13 @@ pub use ts_control::{PortMapFacets, StunFacts};
 pub use ts_dataplane::{AclDropRecord, CaptureHook, CapturePath};
 pub use ts_magicsock::{ActiveUdpLeg, PathPolicy};
 
+/// Ensure all `magicsock_*` and `tstun_*` counters are registered in `ts_metrics` (initialized to `0`).
+#[inline]
+pub fn ensure_metrics_registered() {
+    ts_magicsock::ensure_metrics_registered();
+    ts_dataplane::ensure_metrics_registered();
+}
+
 use crate::peer_tracker::PeerTracker;
 
 /// Standby exit-node kill-switch parameters preserved across `TunActor` shutdown (`[H-15]`).
@@ -178,6 +185,10 @@ pub struct Runtime {
     /// Live TUN host-DNS ownership state (`None` until first `TunActor` apply; `Some(true)` when
     /// owned by an OS split-DNS backend or disabled; `Some(false)` when deferred to `/etc/resolv.conf`).
     tun_dns_handled_rx: watch::Receiver<Option<bool>>,
+    /// Live active kernel TUN queue count (`0` in userspace mode or before TUN bring-up).
+    tun_queues_rx: watch::Receiver<usize>,
+    /// Live peer set snapshot receiver (`PeerTracker::WatchNetmap`) for lock-free peer gauges.
+    peer_watch_rx: watch::Receiver<Vec<StatusNode>>,
     #[cfg(feature = "tun")]
     tun_preserve_standby: tun_actor::StandbyExitPreserveCell,
     /// Live persisted key state (`node_key` + `old_node_key` + `old_node_private_key`), updated
@@ -468,6 +479,7 @@ impl Runtime {
         let peer_tracker = PeerTracker::spawn(env.clone());
         security.watch(&peer_tracker);
         security.ready(&peer_tracker).await?;
+        let peer_watch_rx = peer_tracker.ask(peer_tracker::WatchNetmap).await?;
 
         // Select the application data path from the transport mode. The forwarder/egress path
         // above is UNCHANGED in both modes — TUN mode only swaps the application data path, never
@@ -491,6 +503,8 @@ impl Runtime {
         #[cfg_attr(not(feature = "tun"), allow(unused_variables))]
         let (tun_dns_handled_tx, tun_dns_handled_rx) =
             watch::channel::<Option<bool>>((!is_tun_mode).then_some(false));
+        #[cfg_attr(not(feature = "tun"), allow(unused_variables))]
+        let (tun_queues_tx, tun_queues_rx) = watch::channel::<usize>(0);
         #[cfg(feature = "network-monitor")]
         let netmon_ignore_if = if env.network_monitor {
             match &config.transport_mode {
@@ -553,6 +567,7 @@ impl Runtime {
                     tun_error_tx.clone(),
                     tun_dns_warning_tx.clone(),
                     tun_dns_handled_tx.clone(),
+                    tun_queues_tx.clone(),
                     live_filter_rx,
                     tun_preserve_standby.clone(),
                 ));
@@ -692,6 +707,8 @@ impl Runtime {
             tun_error_rx,
             tun_dns_warning_rx,
             tun_dns_handled_rx,
+            tun_queues_rx,
+            peer_watch_rx,
             #[cfg(feature = "tun")]
             tun_preserve_standby,
             persist_keys_rx,
@@ -900,12 +917,37 @@ pub struct RuntimeQueryHandle {
     tun_error_rx: watch::Receiver<Option<String>>,
     tun_dns_warning_rx: watch::Receiver<Option<String>>,
     tun_dns_handled_rx: watch::Receiver<Option<bool>>,
+    tun_queues_rx: watch::Receiver<usize>,
+    peer_watch_rx: watch::Receiver<Vec<StatusNode>>,
 }
 
 impl RuntimeQueryHandle {
     pub fn tun_dns_handled(&self) -> Option<bool> {
         *self.tun_dns_handled_rx.borrow()
     }
+
+    /// Number of active kernel TUN queues (`0` in userspace mode or before TUN bring-up).
+    pub fn tun_queues(&self) -> usize {
+        *self.tun_queues_rx.borrow()
+    }
+
+    /// Snapshot `(peers_total, peers_online)` across non-expired tailnet peers without any actor
+    /// round-trip or PII materialization.
+    pub fn peer_counts(&self) -> (usize, usize) {
+        let peers = self.peer_watch_rx.borrow();
+        let mut total = 0usize;
+        let mut online = 0usize;
+        for p in peers.iter() {
+            if !p.expired {
+                total += 1;
+                if p.online == Some(true) {
+                    online += 1;
+                }
+            }
+        }
+        (total, online)
+    }
+
     pub fn device_state(&self) -> DeviceState {
         self.state_rx.borrow().clone()
     }
@@ -1196,6 +1238,8 @@ impl Runtime {
             tun_error_rx: self.tun_error_rx.clone(),
             tun_dns_warning_rx: self.tun_dns_warning_rx.clone(),
             tun_dns_handled_rx: self.tun_dns_handled_rx.clone(),
+            tun_queues_rx: self.tun_queues_rx.clone(),
+            peer_watch_rx: self.peer_watch_rx.clone(),
         }
     }
 

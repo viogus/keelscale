@@ -11,6 +11,7 @@ use std::{
 use tokio::sync::watch;
 
 pub(crate) mod http;
+pub(crate) mod metrics;
 pub(crate) mod server;
 mod stun;
 pub(crate) mod tls;
@@ -42,6 +43,12 @@ pub struct DerperConfig {
     pub verify_socket: Option<PathBuf>,
     /// Optional regular-file allowlist of authorized client `NodePublicKey` lines (`nodekey:<hex>`).
     pub authorized_keys_path: Option<PathBuf>,
+    /// Optional isolated TCP listen address for Prometheus `/metrics` (`None` disables).
+    pub metrics_listen: Option<SocketAddr>,
+    /// Optional mode-`0600` regular file holding the `/metrics` Bearer token.
+    pub metrics_token_file: Option<PathBuf>,
+    /// Allow unencrypted HTTP `/metrics` on a non-loopback `--metrics-listen` address.
+    pub allow_insecure_metrics_http: bool,
 }
 
 /// Errors returned by the DERP/STUN server runtime.
@@ -96,6 +103,14 @@ pub async fn run_derper(mut cfg: DerperConfig) -> Result<(), String> {
         .transpose()
         .map_err(|e| format!("validate --verify-socket: {e}"))?;
 
+    crate::metrics_http::prevalidate_metrics_config(
+        cfg.metrics_listen,
+        cfg.metrics_token_file.as_ref(),
+        cfg.allow_insecure_metrics_http,
+        Some(cfg.listen),
+        true,
+    )?;
+
     #[cfg(unix)]
     let sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
         Ok(sig) => Some(sig),
@@ -130,6 +145,17 @@ pub async fn run_derper(mut cfg: DerperConfig) -> Result<(), String> {
     let (listener, bound_listen) = server::bind_tcp_listener(cfg.listen, cfg.listen_v4_fallback)
         .map_err(|e| format!("bind DERP TCP listener on {}: {e}", cfg.listen))?;
 
+    let prepared_metrics = crate::metrics_http::validate_and_prepare_metrics_listener(
+        &crate::metrics_http::MetricsServerConfig {
+            listen: cfg.metrics_listen,
+            token_file: cfg.metrics_token_file.clone(),
+            allow_insecure_http: cfg.allow_insecure_metrics_http,
+            conflict_listen: Some(bound_listen),
+            tls_acceptor: Some(tls_acceptor.clone()),
+            realm: "keel-derper-metrics",
+        },
+    )?;
+
     let stun_bound = match cfg.stun_listen {
         Some(stun_addr) => {
             let (sock, actual) = stun::bind_udp_socket(stun_addr, cfg.stun_v4_fallback)
@@ -149,7 +175,7 @@ pub async fn run_derper(mut cfg: DerperConfig) -> Result<(), String> {
 
     let reload_task = tokio::spawn(tls::watch_reloads(
         Arc::clone(&cert_resolver),
-        auth_keys,
+        auth_keys.clone(),
         Arc::clone(&state),
         #[cfg(unix)]
         sighup,
@@ -158,7 +184,36 @@ pub async fn run_derper(mut cfg: DerperConfig) -> Result<(), String> {
 
     let stun_task = stun_bound.map(|(sock, actual_stun)| {
         tracing::info!(addr = %actual_stun, "STUN UDP listener ready");
-        tokio::spawn(stun::run_stun_loop(sock, shutdown_rx.clone()))
+        tokio::spawn(stun::run_stun_loop_with_metrics(
+            sock,
+            Some(Arc::clone(&state.metrics)),
+            shutdown_rx.clone(),
+        ))
+    });
+
+    let metrics_task = prepared_metrics.map(|prepared| {
+        let bound_metrics = prepared.bound_addr;
+        let tls_on = prepared.tls_acceptor.is_some();
+        tracing::info!(
+            metrics_listen = %bound_metrics,
+            tls = tls_on,
+            "keel-derper Prometheus /metrics listener ready"
+        );
+        let st_m = Arc::clone(&state);
+        let cr_m = Arc::clone(&cert_resolver);
+        let ak_m = auth_keys.clone();
+        tokio::spawn(crate::metrics_http::serve_metrics_listener(
+            prepared,
+            Arc::new(move || {
+                metrics::render_derper_prometheus_metrics(
+                    &st_m,
+                    ak_m.as_deref(),
+                    &cr_m,
+                    crate::metrics_http::now_unix_secs(),
+                )
+            }),
+            shutdown_rx.clone(),
+        ))
     });
 
     if cfg.verify_socket.is_none() && cfg.authorized_keys_path.is_none() {
@@ -195,6 +250,9 @@ pub async fn run_derper(mut cfg: DerperConfig) -> Result<(), String> {
 
     drop(accept_task.await);
     if let Some(task) = stun_task {
+        drop(task.await);
+    }
+    if let Some(task) = metrics_task {
         drop(task.await);
     }
     drop(reload_task.await);

@@ -8,6 +8,7 @@ mod daemon_exit_guard;
 mod daemon_socket;
 mod derper;
 mod ipc;
+mod metrics_http;
 mod resolv;
 mod state;
 
@@ -43,12 +44,16 @@ Options:
       --userspace-networking             Use unprivileged userspace netstack instead of a kernel TUN
       --port <PORT>                      Fixed WireGuard/magicsock UDP listen port
       --preferred-derp <PREFERRED_DERP>  Optional preferred DERP region override (e.g. 901)
+      --metrics-listen <ADDR|off>        Optional isolated Prometheus `/metrics` HTTP listener (e.g. 127.0.0.1:9092)
+      --metrics-token-file <PATH|none>   Mode-0600 regular file containing >=16-byte `/metrics` Bearer token
+      --allow-insecure-metrics-http      Allow non-loopback HTTP `/metrics` (requires Bearer token; bind to overlay IP)
       --log-level <LOG_LEVEL>            Tracing log level filter [default: info]
   -h, --help                             Print help
   -V, --version                          Print version
 
 Environment:
   KEEL_AUTHKEY / TS_AUTHKEY  Auth key read by `keel up` (or `keelscaled` bootstrap; never pass secrets in CLI args)
+  KEEL_METRICS_TOKEN         Optional `/metrics` Bearer token fallback when `--metrics-token-file` is unset
   KEEL_EXTRA_CA_PEM          Optional PEM CA bundle path trusted across control, DERP, and DoH TLS
 ";
 
@@ -68,6 +73,12 @@ struct DaemonCliArgs {
     port: u16,
     /// Optional preferred DERP region override (e.g. 901).
     preferred_derp: Option<u16>,
+    /// Optional isolated Prometheus `/metrics` TCP listen address.
+    metrics_listen: Option<SocketAddr>,
+    /// Optional mode-`0600` file holding the `/metrics` Bearer token.
+    metrics_token_file: Option<PathBuf>,
+    /// Allow non-loopback HTTP `/metrics` (still requires a Bearer token).
+    allow_insecure_metrics_http: bool,
     /// Tracing log level filter (e.g. info, debug, info,keelscaled=debug).
     log_level: String,
 }
@@ -110,6 +121,9 @@ impl DaemonCliArgs {
             userspace_networking: false,
             port: DEFAULT_WG_PORT,
             preferred_derp: None,
+            metrics_listen: None,
+            metrics_token_file: None,
+            allow_insecure_metrics_http: false,
             log_level: "info".to_string(),
         };
 
@@ -184,6 +198,38 @@ impl DaemonCliArgs {
                     })?;
                     parsed.preferred_derp = Some(region);
                 }
+                "--metrics-listen" => {
+                    let raw = cli::take_value(&args, &mut idx, "--metrics-listen", inline)?;
+                    if raw.eq_ignore_ascii_case("off")
+                        || raw.eq_ignore_ascii_case("none")
+                        || raw.eq_ignore_ascii_case("disabled")
+                    {
+                        parsed.metrics_listen = None;
+                    } else {
+                        parsed.metrics_listen = Some(raw.parse::<SocketAddr>().map_err(|e| {
+                            cli::CliParseError::invalid(format!(
+                                "error: invalid value '{raw}' for '--metrics-listen <ADDR|off>': {e}\n"
+                            ))
+                        })?);
+                    }
+                }
+                "--metrics-token-file" => {
+                    let raw = cli::take_value(&args, &mut idx, "--metrics-token-file", inline)?;
+                    if raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("off") {
+                        parsed.metrics_token_file = None;
+                    } else {
+                        parsed.metrics_token_file = Some(PathBuf::from(raw));
+                    }
+                }
+                "--metrics-token" => {
+                    return Err(cli::CliParseError::invalid(
+                        "error: '--metrics-token' is refused to prevent secret exposure in process argv; use '--metrics-token-file <PATH>' (mode 0600) or 'KEEL_METRICS_TOKEN'\n",
+                    ));
+                }
+                "--allow-insecure-metrics-http" => {
+                    parsed.allow_insecure_metrics_http =
+                        cli::parse_bool_flag("--allow-insecure-metrics-http", inline)?;
+                }
                 "--log-level" => {
                     parsed.log_level = cli::take_value(&args, &mut idx, "--log-level", inline)?;
                 }
@@ -227,6 +273,9 @@ Options:
       --server-key-path <PATH>       Persistent DERP server X25519 key path [default: /var/lib/keelscale/derper.key]
       --verify-socket <PATH>         Optional local keelscaled Unix socket for client admission
       --authorized-keys-file <PATH>  Optional file of allowed `nodekey:<hex>` lines (SIGHUP/30s reload)
+      --metrics-listen <ADDR|off>    Optional isolated Prometheus `/metrics` listener (TLS automatic on non-loopback)
+      --metrics-token-file <PATH>    Mode-0600 regular file containing >=16-byte `/metrics` Bearer token
+      --allow-insecure-metrics-http  Allow unencrypted HTTP `/metrics` on non-loopback (still requires Bearer token)
       --log-level <LOG_LEVEL>        Tracing log level filter [default: info]
   -h, --help                         Print help
   -V, --version                      Print version
@@ -254,6 +303,9 @@ impl DerperCliArgs {
         let mut server_key_path = PathBuf::from(DEFAULT_DERPER_SERVER_KEY_PATH);
         let mut verify_socket: Option<PathBuf> = None;
         let mut authorized_keys_path: Option<PathBuf> = None;
+        let mut metrics_listen: Option<SocketAddr> = None;
+        let mut metrics_token_file: Option<PathBuf> = None;
+        let mut allow_insecure_metrics_http = false;
         let mut log_level = "info".to_string();
 
         let mut idx = 1usize;
@@ -337,6 +389,38 @@ impl DerperCliArgs {
                         authorized_keys_path = Some(PathBuf::from(raw));
                     }
                 }
+                "--metrics-listen" => {
+                    let raw = cli::take_value(&args, &mut idx, "--metrics-listen", inline)?;
+                    if raw.eq_ignore_ascii_case("off")
+                        || raw.eq_ignore_ascii_case("none")
+                        || raw.eq_ignore_ascii_case("disabled")
+                    {
+                        metrics_listen = None;
+                    } else {
+                        metrics_listen = Some(raw.parse::<SocketAddr>().map_err(|e| {
+                            cli::CliParseError::invalid(format!(
+                                "error: invalid value '{raw}' for '--metrics-listen <ADDR|off>': {e}\n"
+                            ))
+                        })?);
+                    }
+                }
+                "--metrics-token-file" => {
+                    let raw = cli::take_value(&args, &mut idx, "--metrics-token-file", inline)?;
+                    if raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("off") {
+                        metrics_token_file = None;
+                    } else {
+                        metrics_token_file = Some(PathBuf::from(raw));
+                    }
+                }
+                "--metrics-token" => {
+                    return Err(cli::CliParseError::invalid(
+                        "error: '--metrics-token' is refused to prevent secret exposure in process argv; use '--metrics-token-file <PATH>' (mode 0600) or 'KEEL_METRICS_TOKEN'\n",
+                    ));
+                }
+                "--allow-insecure-metrics-http" => {
+                    allow_insecure_metrics_http =
+                        cli::parse_bool_flag("--allow-insecure-metrics-http", inline)?;
+                }
                 "--log-level" => {
                     log_level = cli::take_value(&args, &mut idx, "--log-level", inline)?;
                 }
@@ -371,6 +455,9 @@ impl DerperCliArgs {
                 server_key_path,
                 verify_socket,
                 authorized_keys_path,
+                metrics_listen,
+                metrics_token_file,
+                allow_insecure_metrics_http,
             },
             log_level,
         })
@@ -707,6 +794,9 @@ fn main() {
                 tun_mtu: args.mtu.unwrap_or(DEFAULT_TUN_MTU),
                 wg_port: args.port,
                 preferred_derp: args.preferred_derp,
+                metrics_listen: args.metrics_listen,
+                metrics_token_file: args.metrics_token_file,
+                allow_insecure_metrics_http: args.allow_insecure_metrics_http,
             };
 
             let rt = build_daemon_runtime();
@@ -1216,5 +1306,83 @@ mod tests {
             detect_dispatch_mode(&["/usr/local/bin/keelscaled".to_string()]),
             DispatchMode::Daemon
         );
+    }
+
+    #[test]
+    fn v098_daemon_and_derper_cli_parse_metrics_flags_and_reject_raw_metrics_token() {
+        let d = DaemonCliArgs::try_parse_from([
+            "keelscaled",
+            "--metrics-listen",
+            "127.0.0.1:9092",
+            "--metrics-token-file",
+            "/etc/keelscale/metrics.token",
+            "--allow-insecure-metrics-http",
+        ])
+        .unwrap();
+        assert_eq!(
+            d.metrics_listen,
+            Some("127.0.0.1:9092".parse::<SocketAddr>().unwrap())
+        );
+        assert_eq!(
+            d.metrics_token_file,
+            Some(PathBuf::from("/etc/keelscale/metrics.token"))
+        );
+        assert!(d.allow_insecure_metrics_http);
+
+        let d_off = DaemonCliArgs::try_parse_from([
+            "keelscaled",
+            "--metrics-listen=127.0.0.1:9092",
+            "--metrics-listen=off",
+            "--metrics-token-file=none",
+            "--allow-insecure-metrics-http=false",
+        ])
+        .unwrap();
+        assert_eq!(d_off.metrics_listen, None);
+        assert_eq!(d_off.metrics_token_file, None);
+        assert!(!d_off.allow_insecure_metrics_http);
+
+        for raw_tok_argv in [
+            vec!["keelscaled", "--metrics-token", "supersecretvalue1234"],
+            vec!["keelscaled", "--metrics-token=supersecretvalue1234"],
+        ] {
+            let err = DaemonCliArgs::try_parse_from(raw_tok_argv).unwrap_err();
+            assert_eq!(err.kind(), cli::CliErrorKind::InvalidArgs);
+            assert!(err.to_string().contains("--metrics-token-file"));
+        }
+
+        let derp = DerperCliArgs::try_parse_from([
+            "keel-derper",
+            "--cert-path",
+            "/etc/derper/cert.pem",
+            "--key-path",
+            "/etc/derper/key.pem",
+            "--metrics-listen",
+            "[::1]:9093",
+            "--metrics-token-file",
+            "/etc/derper/metrics.token",
+            "--allow-insecure-metrics-http=true",
+        ])
+        .unwrap();
+        assert_eq!(
+            derp.config.metrics_listen,
+            Some("[::1]:9093".parse::<SocketAddr>().unwrap())
+        );
+        assert_eq!(
+            derp.config.metrics_token_file,
+            Some(PathBuf::from("/etc/derper/metrics.token"))
+        );
+        assert!(derp.config.allow_insecure_metrics_http);
+
+        let derp_raw_err = DerperCliArgs::try_parse_from([
+            "keel-derper",
+            "--cert-path",
+            "/etc/derper/cert.pem",
+            "--key-path",
+            "/etc/derper/key.pem",
+            "--metrics-token=supersecretvalue1234",
+        ])
+        .unwrap_err();
+        assert_eq!(derp_raw_err.kind(), cli::CliErrorKind::InvalidArgs);
+        assert!(derp_raw_err.to_string().contains("--metrics-token-file"));
     }
 }

@@ -179,6 +179,10 @@ pub struct Client<Io> {
     /// Deferred decode/EOF error encountered after `>= 1` valid data packets in [`Self::recv_batch`],
     /// surfaced on the immediately following receive call so valid prefix packets are never lost.
     pending_recv_err: std::sync::Mutex<Option<Error>>,
+    /// Count of `SendPacket` frames that passed `rate_limiter` and were flushed onto `write_conn`.
+    tx_packets: AtomicU64,
+    /// Sum of `SendPacket` payload bytes that passed `rate_limiter` and were flushed onto `write_conn`.
+    tx_bytes: AtomicU64,
 }
 
 /// Establish and upgrade a http connection to the derp region.
@@ -289,6 +293,8 @@ where
             pong_rx: std::sync::Mutex::new(Some(pong_rx)),
             last_health_warn: std::sync::Mutex::new(None),
             pending_recv_err: std::sync::Mutex::new(None),
+            tx_packets: AtomicU64::new(0),
+            tx_bytes: AtomicU64::new(0),
         }
     }
 
@@ -386,6 +392,15 @@ where
         self.rx_notify.notified()
     }
 
+    /// Atomically drain the `(packets, payload_bytes)` counts of `SendPacket` frames actually
+    /// admitted by `rate_limiter` and flushed to the underlying DERP stream since the last drain.
+    pub fn take_sent_counts(&self) -> (u64, u64) {
+        (
+            self.tx_packets.swap(0, Ordering::Relaxed),
+            self.tx_bytes.swap(0, Ordering::Relaxed),
+        )
+    }
+
     /// Send an active DERP Ping frame (bypasses data rate limiter).
     pub async fn send_ping(&self, payload: [u8; 8]) -> Result<(), Error> {
         self.send_frame(&Ping { payload }).await
@@ -420,7 +435,10 @@ where
             }
         }
         self.send_frame_with_extra(&frame::SendPacket { dest: node_key }, msg)
-            .await
+            .await?;
+        self.tx_packets.fetch_add(1, Ordering::Relaxed);
+        self.tx_bytes.fetch_add(msg.len() as u64, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Send a batch of data packets grouped by destination `NodePublicKey`, coalescing up to
@@ -435,6 +453,7 @@ where
         let mut wr_guard = None;
         let mut queued_frames = 0usize;
         let mut queued_bytes = 0usize;
+        let mut queued_payload_bytes = 0u64;
         let mut cached_now: Option<Instant> = None;
 
         for (node_key, pkts) in batches {
@@ -469,6 +488,10 @@ where
                     Err(err) => {
                         if queued_frames > 0 {
                             futures::SinkExt::<(RawFrame<'_>, &[u8])>::flush(&mut **wr).await?;
+                            self.tx_packets
+                                .fetch_add(queued_frames as u64, Ordering::Relaxed);
+                            self.tx_bytes
+                                .fetch_add(queued_payload_bytes, Ordering::Relaxed);
                         }
                         return Err(err.into());
                     }
@@ -476,12 +499,18 @@ where
                 futures::SinkExt::<(RawFrame<'_>, &[u8])>::feed(&mut **wr, (raw, msg)).await?;
                 queued_frames += 1;
                 queued_bytes = queued_bytes.saturating_add(wire_len);
+                queued_payload_bytes = queued_payload_bytes.saturating_add(msg.len() as u64);
                 if queued_frames >= MAX_WRITE_COALESCE_FRAMES
                     || queued_bytes >= MAX_WRITE_COALESCE_BYTES
                 {
                     futures::SinkExt::<(RawFrame<'_>, &[u8])>::flush(&mut **wr).await?;
+                    self.tx_packets
+                        .fetch_add(queued_frames as u64, Ordering::Relaxed);
+                    self.tx_bytes
+                        .fetch_add(queued_payload_bytes, Ordering::Relaxed);
                     queued_frames = 0;
                     queued_bytes = 0;
+                    queued_payload_bytes = 0;
                     cached_now = None;
                 }
             }
@@ -491,6 +520,10 @@ where
             && let Some(wr) = wr_guard.as_mut()
         {
             futures::SinkExt::<(RawFrame<'_>, &[u8])>::flush(&mut **wr).await?;
+            self.tx_packets
+                .fetch_add(queued_frames as u64, Ordering::Relaxed);
+            self.tx_bytes
+                .fetch_add(queued_payload_bytes, Ordering::Relaxed);
         }
 
         Ok(())

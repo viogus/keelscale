@@ -141,9 +141,20 @@ pub(super) async fn shutdown_device_without_dns_reconcile(
 ) -> bool {
     let old = {
         let mut guard = ctx.device.write().await;
-        guard.take()
+        let taken = guard.take();
+        taken.map(|r| {
+            let old_qh = r.device.query_handle();
+            let snap = old_qh.acl_drops();
+            let mut m = ctx
+                .metrics_state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            m.live_handle = None;
+            m.prior_acl_drops = m.prior_acl_drops.saturating_add(snap);
+            (r, old_qh, snap)
+        })
     };
-    if let Some(running) = old {
+    if let Some((running, old_qh, pre_drain_snap)) = old {
         stop_key_persist_watcher(
             &running.key_persist_cancel_tx,
             &running.persist_ack,
@@ -166,6 +177,14 @@ pub(super) async fn shutdown_device_without_dns_reconcile(
             Some(&running.control_url),
         )
         .await;
+        let drain_delta = old_qh.acl_drops().saturating_sub(pre_drain_snap);
+        if drain_delta > 0 {
+            let mut m = ctx
+                .metrics_state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            m.prior_acl_drops = m.prior_acl_drops.saturating_add(drain_delta);
+        }
         if !clean {
             tracing::warn!("engine shutdown timed out after 5s");
         }

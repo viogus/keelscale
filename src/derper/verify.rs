@@ -46,6 +46,7 @@ struct IpVerifyBucket {
 pub(crate) enum VerifyOutcome {
     Admitted,
     Denied,
+    RateLimited,
     TransientError,
 }
 
@@ -281,6 +282,13 @@ pub(crate) struct PeerVerifier {
     ip_slash48_verify_buckets: Mutex<HashMap<[u8; 6], IpVerifyBucket>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrecheckOutcome {
+    Admitted { charged_miss: bool },
+    Denied,
+    RateLimited,
+}
+
 impl PeerVerifier {
     pub(crate) fn current_generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
@@ -461,21 +469,21 @@ impl PeerVerifier {
     /// Cheap cache/rate check run BEFORE X25519 `SalsaBox::new` on DERP handshakes (`[H-04]`) so
     /// known-denied keys and IPv6 `/48` uncached-key floods never burn DH CPU.
     ///
-    /// Returns:
-    /// - `None` when rejected (static allowlist, negative cache, or rate limit exhausted);
-    /// - `Some(false)` when allowed without charging `source_bucket` (`socket_path` unset or
-    ///   positive-cache hit);
-    /// - `Some(true)` when a cache miss charged one token from `source_bucket`.
-    pub(crate) fn precheck_before_crypto(
+    /// Distinguishes static/negative-cache denial (`PrecheckOutcome::Denied`) from per-IP / `/48`
+    /// verify-miss rate limiting (`PrecheckOutcome::RateLimited`) and admission
+    /// (`PrecheckOutcome::Admitted { charged_miss }`).
+    pub(crate) fn precheck_before_crypto_outcome(
         &self,
         key: &NodePublicKey,
         bucket_ip: std::net::IpAddr,
-    ) -> Option<bool> {
+    ) -> PrecheckOutcome {
         if !self.check_static(key) {
-            return None;
+            return PrecheckOutcome::Denied;
         }
         if self.socket_path.is_none() {
-            return Some(false);
+            return PrecheckOutcome::Admitted {
+                charged_miss: false,
+            };
         }
         let gen_before = self.generation.load(Ordering::Acquire);
         let now = Instant::now();
@@ -488,7 +496,9 @@ impl PeerVerifier {
                 && cached_gen == gen_before
                 && now.saturating_duration_since(cached_at) < self.positive_ttl
             {
-                return Some(false);
+                return PrecheckOutcome::Admitted {
+                    charged_miss: false,
+                };
             }
         }
         {
@@ -500,10 +510,14 @@ impl PeerVerifier {
                 && cached_gen == gen_before
                 && now.saturating_duration_since(cached_at) < DEFAULT_NEGATIVE_CACHE_TTL
             {
-                return None;
+                return PrecheckOutcome::Denied;
             }
         }
-        self.allow_ip_verify_miss(bucket_ip, now).then_some(true)
+        if self.allow_ip_verify_miss(bucket_ip, now) {
+            PrecheckOutcome::Admitted { charged_miss: true }
+        } else {
+            PrecheckOutcome::RateLimited
+        }
     }
 
     /// Synchronous allowlist check used before `SalsaBox` allocation and on post-reload eviction.
@@ -582,7 +596,7 @@ impl PeerVerifier {
                 %bucket_ip,
                 "throttling uncached verify-socket IPC lookup for source IP bucket"
             );
-            return VerifyOutcome::TransientError;
+            return VerifyOutcome::RateLimited;
         }
 
         let sem = if use_recheck_pool {
@@ -670,7 +684,9 @@ impl PeerVerifier {
                     neg.insert(key, (now, gen_before));
                 }
             }
-            VerifyOutcome::Admitted | VerifyOutcome::TransientError => {}
+            VerifyOutcome::Admitted
+            | VerifyOutcome::RateLimited
+            | VerifyOutcome::TransientError => {}
         }
 
         outcome

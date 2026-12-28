@@ -80,7 +80,7 @@ keelscaled_daemon_running() {
         if (expect_val) { expect_val=0; next }
         if (!endopts && $0 == "--") { endopts=1; next }
         if (!endopts && ($0 == "--help" || $0 == "-h" || $0 == "--version" || $0 == "-V")) { skip=1; exit }
-        if (!endopts && ($0 == "--state-dir" || $0 == "--socket" || $0 == "--tun" || $0 == "--mtu" || $0 == "--port" || $0 == "--preferred-derp" || $0 == "--log-level")) { expect_val=1; next }
+        if (!endopts && ($0 == "--state-dir" || $0 == "--socket" || $0 == "--tun" || $0 == "--mtu" || $0 == "--port" || $0 == "--preferred-derp" || $0 == "--metrics-listen" || $0 == "--metrics-token-file" || $0 == "--log-level")) { expect_val=1; next }
         if (!endopts && $0 ~ /^--/) { next }
         if ($0 ~ /^(derper|cli|up|down|set|status|path|ip|whois|debug|netcheck|ping|migrate-state|cleanup-net|version|help)$/) { skip=1; exit }
         exit

@@ -42,6 +42,7 @@ pub enum IpcRequest {
     WhoIs { target: String },
     PathDiag { target: String, probe: bool },
     AclDrops { clear: bool },
+    Metrics,
     Down,
 }
 
@@ -237,6 +238,9 @@ pub enum ResponsePayload {
     WhoIs(WhoIsPayload),
     PathDiag(Box<PathDiagPayload>),
     AclDrops(AclDropsPayload),
+    Metrics {
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
