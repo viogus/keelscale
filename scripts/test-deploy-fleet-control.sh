@@ -1360,11 +1360,39 @@ EOF_SF
 chmod 0600 "$TMP/smoke-fleet.env"
 cat > "$TMP/localbin/curl" <<'SH_CURL'
 #!/bin/sh
-printf '200'
+last=""
+for a in "$@"; do last="$a"; done
+case "$last" in
+  */metrics) printf '%s' "${FAKE_PUB_METRICS_CODE:-404}" ;;
+  *)         printf '200' ;;
+esac
 SH_CURL
 cat > "$TMP/nodebin/curl" <<'SH_NCURL'
 #!/bin/sh
-printf '200'
+last=""
+want_code=0
+for a in "$@"; do
+  case "$a" in *http_code*) want_code=1 ;; esac
+  last="$a"
+done
+case "$last" in
+  *127.0.0.1:9091/metrics*)
+    if [ -n "${FAKE_METRICS_FILE:-}" ] && [ -f "$FAKE_METRICS_FILE" ]; then
+      if [ "$want_code" = "1" ]; then
+        cat "$FAKE_METRICS_FILE"
+        printf '\n200'
+      else
+        cat "$FAKE_METRICS_FILE"
+      fi
+      exit 0
+    fi
+    [ "$want_code" = "1" ] && printf '000'
+    exit 7
+    ;;
+  *)
+    printf '200'
+    ;;
+esac
 SH_NCURL
 chmod 0755 "$TMP/localbin/curl" "$TMP/nodebin/curl"
 
@@ -1452,5 +1480,367 @@ case "$R7C_OUT" in
 esac
 rm -f "$TMP/fail_systemctl_activestate"
 ok "probe_control_one status failure, systemctl ActiveState error, and /proc/1/ns/pid probe error all fail closed"
+
+# 20. `tailnet-smoke.sh` HA leader `/metrics` gate & de-Headscaled check names:
+if grep -Fq '"hs offsite backup"' "$ROOT/scripts/tailnet-smoke.sh" || grep -Fq '"hs cert remaining"' "$ROOT/scripts/tailnet-smoke.sh"; then
+  fail "tailnet-smoke.sh still contains legacy 'hs offsite backup' or 'hs cert remaining' check names"
+fi
+reset_cluster_state
+make_fake_kc_bin "$TMP/repo/target/x86_64-unknown-linux-musl/release/keel-control" "0.9.8"
+run_deploy --stage control >/dev/null || fail "baseline 0.9.8 upgrade before Test 20 failed"
+cat > "$TMP/localbin/curl" <<'SH_CURL20'
+#!/bin/sh
+if [ "${1:-}" != "-q" ]; then
+  echo "local curl invoked without -q first arg: $*" >&2
+  exit 99
+fi
+last=""
+for a in "$@"; do last="$a"; done
+case "$last" in
+  */metrics)
+    if [ -f "${TEST_TMP}/pub_metrics_fail_conn" ]; then
+      printf '000'
+      exit 7
+    elif [ -f "${TEST_TMP}/pub_metrics_code" ]; then
+      cat "${TEST_TMP}/pub_metrics_code"
+    else
+      printf '404'
+    fi
+    ;;
+  *) printf '200' ;;
+esac
+SH_CURL20
+cat > "$TMP/nodebin/curl" <<'SH_NCURL20'
+#!/bin/sh
+if [ "${1:-}" != "-q" ]; then
+  echo "remote curl invoked without -q first arg: $*" >&2
+  exit 99
+fi
+use_stdin_cfg=0
+last=""
+prev=""
+cacert_seen=""
+resolve_seen=""
+for a in "$@"; do
+  if [ "$prev" = "-K" ] && [ "$a" = "-" ]; then use_stdin_cfg=1; fi
+  if [ "$prev" = "--cacert" ]; then cacert_seen="$a"; fi
+  if [ "$prev" = "--resolve" ]; then resolve_seen="$a"; fi
+  prev="$a"
+  last="$a"
+done
+case "$last" in
+  */metrics)
+    printf '%s\n' "$last|$resolve_seen|$cacert_seen" > "${TEST_TMP}/last_metrics_curl"
+    if [ "$use_stdin_cfg" = "1" ]; then
+      cat > "${TEST_TMP}/last_metrics_curl_stdin"
+    else
+      rm -f "${TEST_TMP}/last_metrics_curl_stdin"
+    fi
+    if [ -f "${TEST_TMP}/leader_metrics_curl_rc" ]; then
+      rc=$(cat "${TEST_TMP}/leader_metrics_curl_rc")
+      exit "$rc"
+    fi
+    if [ -f "${TEST_TMP}/leader_metrics_body" ]; then
+      cat "${TEST_TMP}/leader_metrics_body"
+      exit 0
+    fi
+    exit 7
+    ;;
+  *)
+    printf '200'
+    ;;
+esac
+SH_NCURL20
+chmod 0755 "$TMP/localbin/curl" "$TMP/nodebin/curl"
+
+# (a) Unbound-variable regression guard on SMOKE_CONTROL_METRICS_CA_CERT under `set -u`:
+CA_ERR_OUT=""
+CA_ERR_RC=0
+CA_ERR_OUT=$(SMOKE_CONTROL_METRICS_CA_CERT="/etc/keelscale/../bad.pem" run_smoke_ctrl 2>&1) || CA_ERR_RC=$?
+[ "$CA_ERR_RC" -eq 2 ] || fail "unsafe SMOKE_CONTROL_METRICS_CA_CERT must exit 2 (got $CA_ERR_RC): $CA_ERR_OUT"
+case "$CA_ERR_OUT" in
+  *"Unsafe SMOKE_CONTROL_METRICS_CA_CERT '/etc/keelscale/../bad.pem'"*) ;;
+  *) fail "expected clean Unsafe SMOKE_CONTROL_METRICS_CA_CERT diagnostic, got: $CA_ERR_OUT" ;;
+esac
+
+# (b) Unconfigured metrics listener + public :443/metrics==404 -> SKIPs cleanly ONLY on ECONNREFUSED (curl=7):
+rm -f "$TMP/leader_metrics_body" "$TMP/leader_metrics_curl_rc" "$TMP/pub_metrics_code" "$TMP/pub_metrics_fail_conn"
+SM20_SKIP=$(run_smoke_ctrl) || fail "unconfigured metrics listener should SKIP cleanly when public :443/metrics is 404: $SM20_SKIP"
+case "$SM20_SKIP" in
+  *"keel-control /metrics (hs-standby-intl)"*"SKIP"*) ;;
+  *) fail "expected SKIP for unconfigured keel-control /metrics, got: $SM20_SKIP" ;;
+esac
+if SMOKE_REQUIRE_CONTROL_METRICS=1 run_smoke_ctrl >/dev/null 2>&1; then
+  fail "SMOKE_REQUIRE_CONTROL_METRICS=1 must fail when /metrics is unreachable"
+fi
+# Active listener returning HTTP 401/500 (curl=22) or timing out (curl=28) MUST FAIL even when DECLARED=0!
+for bad_rc in 22 28; do
+  printf '%s' "$bad_rc" > "$TMP/leader_metrics_curl_rc"
+  if run_smoke_ctrl >/dev/null 2>&1; then
+    fail "curl exit $bad_rc on :9091/metrics must FAIL even when DECLARED=0"
+  fi
+done
+rm -f "$TMP/leader_metrics_curl_rc"
+
+# Public :443/metrics returning 200, 401, or connection failure (000 without doubled 000\n000) MUST fail!
+for pub_bad in 200 401; do
+  printf '%s' "$pub_bad" > "$TMP/pub_metrics_code"
+  if run_smoke_ctrl >/dev/null 2>&1; then
+    fail "public :443/metrics returning $pub_bad must fail tailnet-smoke.sh"
+  fi
+done
+rm -f "$TMP/pub_metrics_code"
+: > "$TMP/pub_metrics_fail_conn"
+PUB_CONN_OUT=$(run_smoke_ctrl 2>&1 || true)
+case "$PUB_CONN_OUT" in
+  *"public_443_status=000 (expected 404)"*) ;;
+  *) fail "expected single-line public_443_status=000 failure, got: $PUB_CONN_OUT" ;;
+esac
+rm -f "$TMP/pub_metrics_fail_conn"
+
+# (c) Valid systemd multiline `ExecStart=` with `\` continuation AND interspersed `#` comments
+#     (mirroring `scripts/init/keel-control.service:16-23`), plus non-ExecStart Description trap:
+LDR_R="$TMP/nodes/hs-standby-intl/root"
+cat > "$LDR_R/etc/systemd/system/keel-control.service" <<'EOF_UNIT20'
+[Unit]
+Description=Trap --metrics-listen 198.51.100.99:9999 --metrics-token-file /etc/keelscale/nonexistent
+[Service]
+ExecStart=/usr/local/bin/keel-control serve \
+  --manifest /etc/keelscale/tailnet.hujson \
+  --listen [::]:443 \
+  --cert-path /etc/keelscale/certs/live.crt \
+  --key-path /etc/keelscale/certs/live.key \
+# Comment inside continuation mentioning --metrics-token-file /etc/keelscale/metrics.token):
+  --metrics-listen 127.0.0.1:9091
+EOF_UNIT20
+if run_smoke_ctrl >/dev/null 2>&1; then
+  fail "configured --metrics-listen that refuses connection must FAIL (not SKIP)"
+fi
+
+# Systemd drop-in resetting ExecStart= and passing `--metrics-listen=none` must clear DECLARED -> SKIP!
+mkdir -p "$LDR_R/etc/systemd/system/keel-control.service.d"
+chmod 0755 "$LDR_R/etc/systemd/system/keel-control.service.d"
+cat > "$LDR_R/etc/systemd/system/keel-control.service.d/10-override.conf" <<'EOF_DROP20'
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/keel-control serve --manifest /etc/keelscale/tailnet.hujson --listen [::]:443 --metrics-listen=none
+EOF_DROP20
+chmod 0644 "$LDR_R/etc/systemd/system/keel-control.service.d/10-override.conf"
+SM20_DROP_SKIP=$(run_smoke_ctrl) || fail "--metrics-listen=none in systemd drop-in should SKIP when port closed: $SM20_DROP_SKIP"
+case "$SM20_DROP_SKIP" in
+  *"keel-control /metrics (hs-standby-intl)"*"SKIP"*) ;;
+  *) fail "expected SKIP for --metrics-listen=none override, got: $SM20_DROP_SKIP" ;;
+esac
+rm -rf "$LDR_R/etc/systemd/system/keel-control.service.d"
+
+# (d) Healthy Prometheus 0.0.4 body (including scientific notation & sample timestamp) -> PASS!
+write_healthy_metrics() {
+  cat > "$TMP/leader_metrics_body" <<'EOF_MB'
+# HELP keel_control_build_info Static build metadata.
+# TYPE keel_control_build_info gauge
+keel_control_build_info{version="0.9.8"} 1 1766880000000
+keel_control_state_persistence_healthy 1
+keel_control_authorized_keys_sync_healthy 1
+keel_control_tls_enabled 1
+keel_control_tls_cert_remaining_seconds 3.3e+06
+keel_control_nodes_online 18
+keel_control_map_streams_active 18
+keel_control_ha_unhealthy_routers 0
+EOF_MB
+}
+write_healthy_metrics
+SM20_PASS=$(run_smoke_ctrl) || fail "healthy keel-control /metrics failed tailnet-smoke.sh: $SM20_PASS"
+case "$SM20_PASS" in
+  *"keel-control /metrics (hs-standby-intl)"*"PASS"*"ver=0.9.8"*"pub443=404"*) ;;
+  *) fail "expected PASS with ver=0.9.8 and pub443=404, got: $SM20_PASS" ;;
+esac
+
+# (e) Each degraded metric gauge & malformed exposition case MUST fail closed!
+for bad_override in \
+  "s/keel_control_state_persistence_healthy 1/keel_control_state_persistence_healthy 0/" \
+  "s/keel_control_authorized_keys_sync_healthy 1/keel_control_authorized_keys_sync_healthy 0/" \
+  "s/keel_control_ha_unhealthy_routers 0/keel_control_ha_unhealthy_routers 1/" \
+  "s/keel_control_tls_enabled 1/keel_control_tls_enabled 0/" \
+  "s/keel_control_tls_enabled 1/keel_control_tls_enabled 1.5/" \
+  "s/keel_control_tls_cert_remaining_seconds 3.3e+06/keel_control_tls_cert_remaining_seconds 3600/" \
+  "s/keel_control_tls_cert_remaining_seconds 3.3e+06/keel_control_tls_cert_remaining_seconds NaN/" \
+  "s/keel_control_tls_cert_remaining_seconds 3.3e+06/keel_control_tls_cert_remaining_seconds +Inf/"; do
+  write_healthy_metrics
+  sed "$bad_override" "$TMP/leader_metrics_body" > "$TMP/leader_metrics_body.bad"
+  mv -f "$TMP/leader_metrics_body.bad" "$TMP/leader_metrics_body"
+  if run_smoke_ctrl >/dev/null 2>&1; then
+    fail "degraded metric ($bad_override) must fail tailnet-smoke.sh"
+  fi
+done
+# Duplicate gauge line, corrupt HTML/text line, and ANSI escape in version MUST fail closed!
+write_healthy_metrics
+printf 'keel_control_nodes_online 18\n' >> "$TMP/leader_metrics_body"
+if run_smoke_ctrl >/dev/null 2>&1; then fail "duplicate unlabeled gauge must fail closed"; fi
+write_healthy_metrics
+printf '<html>bad proxy</html>\n' >> "$TMP/leader_metrics_body"
+if run_smoke_ctrl >/dev/null 2>&1; then fail "corrupt non-Prometheus line must fail closed"; fi
+write_healthy_metrics
+python3 -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("0.9.8", "0.9.8\x1b[31m"))' "$TMP/leader_metrics_body"
+if run_smoke_ctrl >/dev/null 2>&1; then fail "ANSI escape sequence in build_info version must fail closed"; fi
+
+# (f) FreeBSD `/usr/local/etc/rc.conf.d/keel_control`, IPv6 `[0:0:0:0:0:0:0:1]:9091` & `[::]:9091`,
+#     `ha.env` `KEEL_HA_CA_CERT` with inline comments, Bearer token file + `walk_namei` checks:
+rm -f "$LDR_R/etc/systemd/system/keel-control.service"
+mkdir -p "$LDR_R/usr/local/etc/rc.conf.d" "$LDR_R/etc/keelscale/certs"
+chmod 0755 "$LDR_R/usr/local" "$LDR_R/usr/local/etc" "$LDR_R/usr/local/etc/rc.conf.d" "$LDR_R/etc/keelscale/certs"
+printf 'FAKE_CA\n' > "$LDR_R/etc/keelscale/certs/ca.pem"
+chmod 0644 "$LDR_R/etc/keelscale/certs/ca.pem"
+printf 'KEEL_HA_CA_CERT="/etc/keelscale/certs/old.pem" # overridden\nKEEL_HA_CA_CERT="/etc/keelscale/certs/ca.pem" # active internal CA\n' >> "$LDR_R/etc/keelscale/ha.env"
+printf '  secret-metrics-bearer-token-0123456789  \n' > "$LDR_R/etc/keelscale/metrics.token"
+chmod 0600 "$LDR_R/etc/keelscale/metrics.token"
+
+# Non-canonical IPv6 loopback `[0:0:0:0:0:0:0:1]:9091` must scrape plain `http://[::1]:9091/metrics`!
+cat > "$LDR_R/usr/local/etc/rc.conf.d/keel_control" <<'EOF_FBSD1'
+keel_control_metrics_listen="[0:0:0:0:0:0:0:1]:9091" # non-canonical IPv6 loopback
+EOF_FBSD1
+chmod 0644 "$LDR_R/usr/local/etc/rc.conf.d/keel_control"
+write_healthy_metrics
+run_smoke_ctrl >/dev/null || fail "FreeBSD /usr/local/etc/rc.conf.d/keel_control IPv6 loopback scrape failed"
+case "$(cat "$TMP/last_metrics_curl")" in
+  "http://[::1]:9091/metrics||"*"/etc/keelscale/certs/ca.pem") ;;
+  *) fail "expected http://[::1]:9091/metrics with resolved ha.env CA, got: $(cat "$TMP/last_metrics_curl")" ;;
+esac
+
+# Unspecified IPv6 `[::]:9091` with Bearer token file must scrape `https://hs.example.test:9091/metrics` via `--resolve ...:[::1]` and stdin `-K -`!
+cat > "$LDR_R/usr/local/etc/rc.conf.d/keel_control" <<'EOF_FBSD2'
+keel_control_metrics_listen="[::]:9091"
+keel_control_metrics_token_file="/etc/keelscale/metrics.token" # mode 0600
+EOF_FBSD2
+run_smoke_ctrl >/dev/null || fail "IPv6 [::]:9091 TLS + Bearer token scrape failed"
+case "$(cat "$TMP/last_metrics_curl")" in
+  "https://hs.example.test:9091/metrics|hs.example.test:9091:[::1]|"*"/etc/keelscale/certs/ca.pem") ;;
+  *) fail "expected https://hs.example.test:9091/metrics with --resolve [::1], got: $(cat "$TMP/last_metrics_curl")" ;;
+esac
+case "$(cat "$TMP/last_metrics_curl_stdin")" in
+  'header = "Authorization: Bearer secret-metrics-bearer-token-0123456789"') ;;
+  *) fail "unexpected curl -K stdin header: $(cat "$TMP/last_metrics_curl_stdin")" ;;
+esac
+
+# World-writable CA cert (0666), permissive token file (0644), >4096B token file, interior-space token,
+# NUL-byte token, and un-sticky 0777 ancestor directory on token path MUST all fail closed!
+chmod 0666 "$LDR_R/etc/keelscale/certs/ca.pem"
+if run_smoke_ctrl >/dev/null 2>&1; then fail "world-writable 0666 CA cert must fail closed"; fi
+chmod 0644 "$LDR_R/etc/keelscale/certs/ca.pem"
+
+# Empty commented `KEEL_HA_CA_CERT= # reset` in ha.env must clear CA_F cleanly!
+printf 'KEEL_HA_CA_CERT= # reset to system roots\n' >> "$LDR_R/etc/keelscale/ha.env"
+run_smoke_ctrl >/dev/null || fail "KEEL_HA_CA_CERT= # reset in ha.env should succeed cleanly"
+
+chmod 0644 "$LDR_R/etc/keelscale/metrics.token"
+if run_smoke_ctrl >/dev/null 2>&1; then fail "mode 0644 token file must fail closed"; fi
+chmod 0600 "$LDR_R/etc/keelscale/metrics.token"
+
+printf 'two words inside token file 0123456789\n' > "$LDR_R/etc/keelscale/metrics.token"
+if run_smoke_ctrl >/dev/null 2>&1; then fail "token file with interior whitespace must fail closed"; fi
+
+python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(b"validprefix0123456789\x00suffix")' "$LDR_R/etc/keelscale/metrics.token"
+if run_smoke_ctrl >/dev/null 2>&1; then fail "token file with NUL byte must fail closed"; fi
+
+python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(b"a" * 4097)' "$LDR_R/etc/keelscale/metrics.token"
+if run_smoke_ctrl >/dev/null 2>&1; then fail "oversized (>4096B) token file must fail closed"; fi
+
+printf 'secret-metrics-bearer-token-0123456789\n' > "$LDR_R/etc/keelscale/metrics.token"
+mkdir -p "$LDR_R/etc/keelscale/bad_0777/sub"
+chmod 0777 "$LDR_R/etc/keelscale/bad_0777"
+chmod 0700 "$LDR_R/etc/keelscale/bad_0777/sub"
+printf 'secret-metrics-bearer-token-0123456789\n' > "$LDR_R/etc/keelscale/bad_0777/sub/metrics.token"
+chmod 0600 "$LDR_R/etc/keelscale/bad_0777/sub/metrics.token"
+if SMOKE_CONTROL_METRICS_TOKEN_FILE="/etc/keelscale/bad_0777/sub/metrics.token" run_smoke_ctrl >/dev/null 2>&1; then
+  fail "token file underneath un-sticky 0777 walk_namei ancestor must fail closed"
+fi
+chmod 0700 "$LDR_R/etc/keelscale/bad_0777"
+
+# Hostname in `--metrics-listen` (non-IP literal) MUST fail closed!
+printf 'keel_control_metrics_listen="evil.example.test:80"\n' > "$LDR_R/usr/local/etc/rc.conf.d/keel_control"
+if run_smoke_ctrl >/dev/null 2>&1; then
+  fail "hostname in --metrics-listen must fail closed"
+fi
+
+# (g) Round-2 edge cases:
+#  1) `SMOKE_CONTROL_METRICS_URL=http://127.evil.example:9091/metrics` + Bearer token MUST refuse cleartext transmission!
+printf 'keel_control_metrics_listen="127.0.0.1:9091"\n' > "$LDR_R/usr/local/etc/rc.conf.d/keel_control"
+if SMOKE_CONTROL_METRICS_URL="http://127.evil.example:9091/metrics" SMOKE_CONTROL_METRICS_TOKEN_FILE="/etc/keelscale/metrics.token" run_smoke_ctrl >/dev/null 2>&1; then
+  fail "http://127.evil.example:9091/metrics with Bearer token must fail closed (refusing_cleartext_bearer_token)"
+fi
+if SMOKE_CONTROL_METRICS_URL="http://127.0.0.1.evil.example/metrics" SMOKE_CONTROL_METRICS_TOKEN_FILE="/etc/keelscale/metrics.token" run_smoke_ctrl >/dev/null 2>&1; then
+  fail "http://127.0.0.1.evil.example/metrics with Bearer token must fail closed"
+fi
+# Valid loopback `http://127.0.0.1:9091/metrics` with Bearer token MUST succeed!
+SMOKE_CONTROL_METRICS_URL="http://127.0.0.1:9091/metrics" SMOKE_CONTROL_METRICS_TOKEN_FILE="/etc/keelscale/metrics.token" run_smoke_ctrl >/dev/null \
+  || fail "http://127.0.0.1:9091/metrics with Bearer token should succeed"
+
+#  2) System-wide `/etc/rc.conf` with multiline quoted variables (`static_routes`), trailing `\\"`,
+#     and `#` right after `=` (`FOO=#bar`) MUST NOT trigger `bad_config_syntax`!
+cat > "$LDR_R/etc/rc.conf" <<'EOF_RCCONF'
+static_routes="
+  net1
+  net2
+"
+win_path="C:\\keel\\"
+hash_literal=#not_a_comment
+keel_control_flags="
+  --metrics-listen 127.0.0.1:9091
+"
+EOF_RCCONF
+chmod 0644 "$LDR_R/etc/rc.conf"
+rm -f "$LDR_R/usr/local/etc/rc.conf.d/keel_control"
+run_smoke_ctrl >/dev/null || fail "multiline /etc/rc.conf with escaped trailing backslash failed"
+rm -f "$LDR_R/etc/rc.conf"
+
+#  3) Non-RFC-5952 expanded IPv6 unicast `[2001:0db8:0:0:0:0:0:1]:9091` vs `ifconfig` `2001:db8::1/64` & `addr:100.64.0.1`:
+cat > "$TMP/nodebin/ifconfig" <<'SH_IFCFG'
+#!/bin/sh
+printf 'eth0: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>\n'
+printf '  inet addr:100.64.0.1 Mask:255.255.255.0\n'
+printf '  inet6 2001:db8::1/64 scope global\n'
+printf '  inet6 fe80::1%%eth0/64 scope link\n'
+SH_IFCFG
+cat > "$TMP/nodebin/ip" <<'SH_NOIP'
+#!/bin/sh
+exit 0
+SH_NOIP
+chmod 0755 "$TMP/nodebin/ifconfig" "$TMP/nodebin/ip"
+mkdir -p "$LDR_R/usr/local/etc/rc.conf.d"
+cat > "$LDR_R/usr/local/etc/rc.conf.d/keel_control" <<'EOF_V6UNI'
+keel_control_metrics_listen="[2001:0db8:0:0:0:0:0:1]:9091"
+keel_control_metrics_token_file="/etc/keelscale/metrics.token"
+EOF_V6UNI
+chmod 0644 "$LDR_R/usr/local/etc/rc.conf.d/keel_control"
+KEEL_SMOKE_CHECK_LOCAL_IP=1 run_smoke_ctrl >/dev/null || fail "non-RFC-5952 expanded IPv6 unicast matching ifconfig 2001:db8::1/64 failed"
+cat > "$LDR_R/usr/local/etc/rc.conf.d/keel_control" <<'EOF_V4UNI'
+keel_control_metrics_listen="100.64.0.1:9091"
+keel_control_metrics_token_file="/etc/keelscale/metrics.token"
+EOF_V4UNI
+KEEL_SMOKE_CHECK_LOCAL_IP=1 run_smoke_ctrl >/dev/null || fail "IPv4 unicast matching BusyBox ifconfig addr:100.64.0.1 failed"
+cat > "$LDR_R/usr/local/etc/rc.conf.d/keel_control" <<'EOF_V6BAD'
+keel_control_metrics_listen="[2001:db8::dead]:9091"
+keel_control_metrics_token_file="/etc/keelscale/metrics.token"
+EOF_V6BAD
+if KEEL_SMOKE_CHECK_LOCAL_IP=1 run_smoke_ctrl >/dev/null 2>&1; then
+  fail "non-local unicast IPv6 [2001:db8::dead]:9091 must fail closed with nonlocal_metrics_listen_ip"
+fi
+rm -f "$TMP/nodebin/ifconfig" "$TMP/nodebin/ip" "$LDR_R/usr/local/etc/rc.conf.d/keel_control"
+
+#  4) `/proc` live-argv fallback: containerized foreign `ns/pid` process MUST be ignored, while host-`ns/pid`
+#     `keel-control --manifest ... --metrics-listen 127.0.0.1:9095` (omitted `serve` word!) MUST be detected!
+cur_ldr_pid=$(tr -d ' \t\r\n' < "$LDR_R/run/keel-control.pid")
+mkdir -p "$LDR_R/proc/100/ns" "$LDR_R/proc/$cur_ldr_pid"
+ln -s "pid:[9999999999]" "$LDR_R/proc/100/ns/pid"
+printf '/usr/local/bin/keel-control\000serve\000--allow-insecure-http\000--metrics-listen\000198.51.100.99:9999\000' > "$LDR_R/proc/100/cmdline"
+printf '/usr/local/bin/keel-control\000--manifest\000%s/etc/keelscale/tailnet.hujson\000--metrics-listen\000127.0.0.1:9095\000' "$LDR_R" > "$LDR_R/proc/$cur_ldr_pid/cmdline"
+KEEL_SMOKE_TEST_PROC=1 run_smoke_ctrl >/dev/null || fail "host-ns /proc/$cur_ldr_pid/cmdline without 'serve' keyword failed"
+case "$(cat "$TMP/last_metrics_curl")" in
+  "http://127.0.0.1:9095/metrics||") ;;
+  *) fail "expected http://127.0.0.1:9095/metrics from host-ns /proc/$cur_ldr_pid/cmdline (ignoring container pid 100), got: $(cat "$TMP/last_metrics_curl")" ;;
+esac
+rm -rf "$LDR_R/proc/100"
+
+rm -f "$TMP/leader_metrics_body" "$TMP/last_metrics_curl" "$TMP/last_metrics_curl_stdin" "$TMP/localbin/curl" "$TMP/nodebin/curl"
+ok "tailnet-smoke.sh enforces leader /metrics health gauges, public :443/metrics=404 isolation, walk_namei CA/token guards, and fail-closed configured-listener check"
 
 printf 'ALL control deploy tests passed\n'
