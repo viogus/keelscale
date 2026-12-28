@@ -778,6 +778,12 @@ mod platform {
                 }
             }
         }
+        if devs.len() > 1 {
+            crate::tun::linux_affinity::configure_linux_tun_queue_affinity(
+                &assigned_name,
+                devs.len(),
+            );
+        }
         Ok(devs)
     }
 

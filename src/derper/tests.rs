@@ -1882,7 +1882,13 @@ async fn v098_derper_metrics_listener_enforces_tls_bearer_and_counts_live_events
         .unwrap();
     assert!(parse_binding_response(&sbuf[..slen], tx_id).is_some());
 
-    // 4. Scrape non-loopback TLS /metrics endpoint with Bearer token.
+    // 4. Perform all three netcheck/smoke TLS probe close patterns against DERP :8443:
+    //    (a) zero-byte TLS probe with explicit `close_notify` (`shutdown().await`),
+    //    (b) zero-byte TLS probe dropped without `close_notify` (`UnexpectedEof` in rustls 0.23),
+    //    (c) keep-alive `GET /derp/latency-check` (no `Connection: close`) read to `200 OK` and
+    //        then dropped without `close_notify` (mirroring `ts_netcheck::https` `Http1` drop),
+    //    verifying none of them increments `handshakes_total{result="error"}`, then scrape TLS
+    //    `/metrics` with Bearer token.
     let mut client_cfg = ClientConfig::builder_with_provider(super::tls::ring_crypto_provider())
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -1891,6 +1897,42 @@ async fn v098_derper_metrics_listener_enforces_tls_bearer_and_counts_live_events
         .with_no_client_auth();
     client_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     let connector = TlsConnector::from(Arc::new(client_cfg));
+    {
+        let probe_tcp = TcpStream::connect(derp_addr).await.unwrap();
+        let mut probe_tls = connector
+            .connect(ServerName::try_from("localhost").unwrap(), probe_tcp)
+            .await
+            .unwrap();
+        probe_tls.shutdown().await.unwrap();
+    }
+    {
+        let probe_tcp = TcpStream::connect(derp_addr).await.unwrap();
+        let probe_tls = connector
+            .connect(ServerName::try_from("localhost").unwrap(), probe_tcp)
+            .await
+            .unwrap();
+        drop(probe_tls);
+    }
+    {
+        let probe_tcp = TcpStream::connect(derp_addr).await.unwrap();
+        let mut probe_tls = connector
+            .connect(ServerName::try_from("localhost").unwrap(), probe_tcp)
+            .await
+            .unwrap();
+        probe_tls
+            .write_all(b"GET /derp/latency-check HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut lbuf = [0u8; 256];
+        let ln = probe_tls.read(&mut lbuf).await.unwrap();
+        assert!(
+            std::str::from_utf8(&lbuf[..ln])
+                .unwrap()
+                .starts_with("HTTP/1.1 200 OK\r\n")
+        );
+        drop(probe_tls);
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
     let tcp = TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), metrics_port))
         .await
         .unwrap();
@@ -1915,6 +1957,7 @@ async fn v098_derper_metrics_listener_enforces_tls_bearer_and_counts_live_events
         "keel_derper_tls_cert_remaining_seconds ",
         "keel_derper_handshakes_total{result=\"ok\"} 2",
         "keel_derper_handshakes_total{result=\"unauthorized\"} 1",
+        "keel_derper_handshakes_total{result=\"error\"} 0",
         "keel_derper_packets_relayed_total 1",
         "keel_derper_packets_relayed_bytes_total 18",
         "keel_derper_stun_requests_total 1",

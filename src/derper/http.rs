@@ -134,6 +134,8 @@ async fn write_response<W: AsyncWrite + Unpin>(
 pub(crate) async fn handle_http_connection(
     mut stream: TlsStream<tokio::net::TcpStream>,
 ) -> Result<HttpAction, DerperError> {
+    const KEEPALIVE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 2048];
     let mut requests_served = 0usize;
@@ -158,18 +160,48 @@ pub(crate) async fn handle_http_connection(
                         return Ok(HttpAction::Served);
                     }
                     let max_read = (MAX_HTTP_HEADER_BYTES - buf.len()).min(tmp.len());
-                    let n = stream.read(&mut tmp[..max_read]).await.map_err(|source| {
-                        DerperError::Io {
-                            context: "read HTTP request",
-                            source,
+                    let read_res = if requests_served > 0 && buf.is_empty() {
+                        match tokio::time::timeout(
+                            KEEPALIVE_IDLE_TIMEOUT,
+                            stream.read(&mut tmp[..max_read]),
+                        )
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(_) => {
+                                drop(stream.shutdown().await);
+                                return Ok(HttpAction::Served);
+                            }
                         }
-                    })?;
-                    if n == 0 {
-                        if buf.is_empty() && requests_served > 0 {
+                    } else {
+                        stream.read(&mut tmp[..max_read]).await
+                    };
+                    let n = match read_res {
+                        Ok(0) if buf.is_empty() => return Ok(HttpAction::Served),
+                        Ok(0) => {
+                            return Err(DerperError::Http(
+                                "EOF before complete HTTP headers".into(),
+                            ));
+                        }
+                        Ok(n) => n,
+                        Err(source)
+                            if buf.is_empty()
+                                && matches!(
+                                    source.kind(),
+                                    std::io::ErrorKind::UnexpectedEof
+                                        | std::io::ErrorKind::ConnectionReset
+                                        | std::io::ErrorKind::BrokenPipe
+                                ) =>
+                        {
                             return Ok(HttpAction::Served);
                         }
-                        return Err(DerperError::Http("EOF before complete HTTP headers".into()));
-                    }
+                        Err(source) => {
+                            return Err(DerperError::Io {
+                                context: "read HTTP request",
+                                source,
+                            });
+                        }
+                    };
                     buf.extend_from_slice(&tmp[..n]);
                 }
                 Err(httparse::Error::TooManyHeaders) => {

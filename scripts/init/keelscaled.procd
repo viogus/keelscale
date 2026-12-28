@@ -7,12 +7,194 @@ USE_PROCD=1
 START=80
 STOP=20
 
+# Convert a Linux `/sys/devices/system/cpu/online` range list (e.g. "0-3", "0-1", "0-63") into a
+# comma-grouped 32-bit lowercase hex cpumask string ("f", "3", "ffffffff,ffffffff") using 4-bit
+# nibble accumulation so 32-bit BusyBox awk never overflows signed 32-bit integers. Outputs nothing
+# and returns non-zero when fewer than 2 CPUs are online or input is malformed.
+keelscaled_compute_online_cpumask() {
+  _cpu_file="${1:-/sys/devices/system/cpu/online}"
+  [ -f "$_cpu_file" ] && [ ! -L "$_cpu_file" ] && [ -r "$_cpu_file" ] || return 1
+  LC_ALL=C awk '
+    NR == 1 {
+      gsub(/[[:space:]]+/, "", $0)
+      if ($0 == "" || $0 ~ /[^0-9,-]/ || $0 ~ /^,|,$|,,/) { bad = 1; exit 1 }
+      n = split($0, parts, ",")
+      max_cpu = -1
+      ncpus = 0
+      for (i = 1; i <= n; i++) {
+        seg = parts[i]
+        if (length(seg) > 9) { bad = 1; exit 1 }
+        if (seg ~ /^[0-9]+$/) {
+          lo = seg + 0
+          hi = lo
+        } else if (seg ~ /^[0-9]+-[0-9]+$/) {
+          dash = index(seg, "-")
+          lo_s = substr(seg, 1, dash - 1)
+          hi_s = substr(seg, dash + 1)
+          if (length(lo_s) > 4 || length(hi_s) > 4) { bad = 1; exit 1 }
+          lo = lo_s + 0
+          hi = hi_s + 0
+        } else {
+          bad = 1
+          exit 1
+        }
+        if (lo < 0 || hi < lo || hi > 4095) { bad = 1; exit 1 }
+        for (c = lo; c <= hi; c++) {
+          if (!(c in seen)) {
+            seen[c] = 1
+            ncpus++
+            nidx = int(c / 4)
+            bit = c % 4
+            w = (bit == 0 ? 1 : (bit == 1 ? 2 : (bit == 2 ? 4 : 8)))
+            nib[nidx] += w
+            if (c > max_cpu) max_cpu = c
+          }
+        }
+      }
+      parsed = 1
+      next
+    }
+    {
+      if ($0 !~ /^[[:space:]]*$/) { bad = 1; exit 1 }
+    }
+    END {
+      if (bad || !parsed || ncpus < 2 || max_cpu < 1) exit 1
+      hex = "0123456789abcdef"
+      max_word = int(max_cpu / 32)
+      out = ""
+      for (wd = max_word; wd >= 0; wd--) {
+        wstr = ""
+        for (k = 7; k >= 0; k--) {
+          v = nib[wd * 8 + k] + 0
+          wstr = wstr substr(hex, v + 1, 1)
+        }
+        if (wd == max_word) {
+          sub(/^0+/, "", wstr)
+          if (wstr == "") wstr = "0"
+          out = wstr
+        } else {
+          out = out "," wstr
+        }
+      }
+      print out
+    }
+  ' < "$_cpu_file" 2>/dev/null
+}
+
+keelscaled_iface_is_up() {
+  _f_path="$1/flags"
+  [ -f "$_f_path" ] && [ ! -L "$_f_path" ] && [ -r "$_f_path" ] || return 1
+  IFS= read -r _raw_flags < "$_f_path" 2>/dev/null || return 1
+  _raw_flags=$(printf '%s' "$_raw_flags" | tr -d '[:space:]')
+  case "$_raw_flags" in
+    0x*[13579bdfBDF]) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Resolve a `/sys/class/net/<if>` entry to its physical directory and confine it to `/sys/devices/*`
+# on real sysfs (or inside `$_real_net_root/*` in isolated offline test roots).
+keelscaled_resolve_confined_netdev() {
+  _cfg_root="$1"
+  _real_root="$2"
+  _cand="$3"
+  [ -d "$_cand" ] || return 1
+  _real_cand=$(CDPATH='' cd -P -- "$_cand" 2>/dev/null && pwd -P) || return 1
+  [ -n "$_real_cand" ] || return 1
+  if [ "$_cfg_root" = "/sys/class/net" ]; then
+    case "$_real_cand" in
+      /sys/devices/*) ;;
+      *) return 1 ;;
+    esac
+  else
+    case "$_real_cand" in
+      "$_real_root"/*) ;;
+      *) return 1 ;;
+    esac
+  fi
+  printf '%s\n' "$_real_cand"
+}
+
+# Align multi-core OpenWrt `pppoe-*` virtual WAN `queues/rx-0/rps_cpus` to the all-online CPU mask
+# when `nproc >= 2`, `KEEL_OPENWRT_WAN_RPS != 0`, an active underlying physical NIC already uses
+# hardware multi-queue (`rx-1`) or non-zero software RPS, and `pppoe-*` still has `rps_cpus == 0`
+# (preserving any non-zero user/hotplug override).
+keelscaled_align_openwrt_wan_rps() {
+  case "${KEEL_OPENWRT_WAN_RPS:-1}" in
+    0|false|FALSE|off|OFF|no|NO) return 0 ;;
+  esac
+  _net_root="${1:-/sys/class/net}"
+  _cpu_online="${2:-/sys/devices/system/cpu/online}"
+  [ -d "$_net_root" ] || return 0
+  _real_net_root=$(CDPATH='' cd -P -- "$_net_root" 2>/dev/null && pwd -P) || return 0
+  [ -n "$_real_net_root" ] || return 0
+  _mask=$(keelscaled_compute_online_cpumask "$_cpu_online") || return 0
+  [ -n "$_mask" ] || return 0
+
+  _phys_ready=0
+  for _dev in "$_net_root"/*; do
+    [ -d "$_dev" ] || continue
+    _ifn="${_dev##*/}"
+    case "$_ifn" in
+      ""|-*|.*|*..*|*[!A-Za-z0-9._-]*) continue ;;
+      lo|pppoe-*|ppp*|tailscale*|keel*|br-*|virbr*|lxcbr*|cni*|flannel*|cali*|docker*|veth*|tun*|tap*|wg*|sit*|ip6tnl*|ip6gre*|gre*|gretap*|erspan*|geneve*|vxlan*|nlmon*|ip_vti*|ip6_vti*|xfrm*|dummy*|ifb*|teql*)
+        continue
+        ;;
+    esac
+    [ "${#_ifn}" -le 15 ] || continue
+    _real_dev=$(keelscaled_resolve_confined_netdev "$_net_root" "$_real_net_root" "$_dev") || continue
+    keelscaled_iface_is_up "$_real_dev" || continue
+    [ -d "$_real_dev/queues" ] && [ ! -L "$_real_dev/queues" ] || continue
+    if [ -d "$_real_dev/queues/rx-1" ] && [ ! -L "$_real_dev/queues/rx-1" ]; then
+      _phys_ready=1
+      break
+    fi
+    if [ -d "$_real_dev/queues/rx-0" ] && [ ! -L "$_real_dev/queues/rx-0" ] \
+        && [ -f "$_real_dev/queues/rx-0/rps_cpus" ] && [ ! -L "$_real_dev/queues/rx-0/rps_cpus" ] \
+        && [ -r "$_real_dev/queues/rx-0/rps_cpus" ] \
+        && grep -Eq '[1-9a-fA-F]' < "$_real_dev/queues/rx-0/rps_cpus" 2>/dev/null; then
+      _phys_ready=1
+      break
+    fi
+  done
+  [ "$_phys_ready" = "1" ] || return 0
+
+  for _ppp in "$_net_root"/pppoe-*; do
+    [ -d "$_ppp" ] || continue
+    _pif="${_ppp##*/}"
+    case "$_pif" in
+      ""|-*|.*|*..*|*[!A-Za-z0-9._-]*) continue ;;
+    esac
+    [ "${#_pif}" -le 15 ] || continue
+    _real_ppp=$(keelscaled_resolve_confined_netdev "$_net_root" "$_real_net_root" "$_ppp") || continue
+    keelscaled_iface_is_up "$_real_ppp" || continue
+    [ -d "$_real_ppp/queues" ] && [ ! -L "$_real_ppp/queues" ] || continue
+    [ -d "$_real_ppp/queues/rx-0" ] && [ ! -L "$_real_ppp/queues/rx-0" ] || continue
+    _rps_file="$_real_ppp/queues/rx-0/rps_cpus"
+    [ -f "$_rps_file" ] && [ ! -L "$_rps_file" ] && [ -r "$_rps_file" ] || continue
+    if grep -Eq '[1-9a-fA-F]' < "$_rps_file" 2>/dev/null; then
+      continue
+    fi
+    printf '%s\n' "$_mask" > "$_rps_file" 2>/dev/null || true
+  done
+  return 0
+}
+
+reload_service() {
+  keelscaled_align_openwrt_wan_rps || true
+}
+
+service_triggers() {
+  procd_add_raw_trigger "interface.*.up" 2000 /etc/init.d/keelscaled reload
+}
+
 start_service() {
   for d in /etc/keelscale /var/run/keelscale; do
     [ -L "$d" ] && { echo "Refusing symlinked directory $d" >&2; return 1; }
     mkdir -p -m 0700 "$d" || return 1
     [ -d "$d" ] && [ ! -L "$d" ] && chmod 0700 "$d" || return 1
   done
+  keelscaled_align_openwrt_wan_rps || true
   procd_open_instance
   procd_set_param command /usr/local/bin/keelscaled \
     --state-dir /etc/keelscale \

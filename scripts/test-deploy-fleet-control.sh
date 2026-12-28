@@ -1570,7 +1570,7 @@ case "$SM20_SKIP" in
   *"keel-control /metrics (hs-standby-intl)"*"SKIP"*) ;;
   *) fail "expected SKIP for unconfigured keel-control /metrics, got: $SM20_SKIP" ;;
 esac
-if SMOKE_REQUIRE_CONTROL_METRICS=1 run_smoke_ctrl >/dev/null 2>&1; then
+if (SMOKE_REQUIRE_CONTROL_METRICS=1 run_smoke_ctrl) >/dev/null 2>&1; then
   fail "SMOKE_REQUIRE_CONTROL_METRICS=1 must fail when /metrics is unreachable"
 fi
 # Active listener returning HTTP 401/500 (curl=22) or timing out (curl=28) MUST FAIL even when DECLARED=0!
@@ -1750,7 +1750,7 @@ chmod 0777 "$LDR_R/etc/keelscale/bad_0777"
 chmod 0700 "$LDR_R/etc/keelscale/bad_0777/sub"
 printf 'secret-metrics-bearer-token-0123456789\n' > "$LDR_R/etc/keelscale/bad_0777/sub/metrics.token"
 chmod 0600 "$LDR_R/etc/keelscale/bad_0777/sub/metrics.token"
-if SMOKE_CONTROL_METRICS_TOKEN_FILE="/etc/keelscale/bad_0777/sub/metrics.token" run_smoke_ctrl >/dev/null 2>&1; then
+if (SMOKE_CONTROL_METRICS_TOKEN_FILE="/etc/keelscale/bad_0777/sub/metrics.token" run_smoke_ctrl) >/dev/null 2>&1; then
   fail "token file underneath un-sticky 0777 walk_namei ancestor must fail closed"
 fi
 chmod 0700 "$LDR_R/etc/keelscale/bad_0777"
@@ -1764,14 +1764,14 @@ fi
 # (g) Round-2 edge cases:
 #  1) `SMOKE_CONTROL_METRICS_URL=http://127.evil.example:9091/metrics` + Bearer token MUST refuse cleartext transmission!
 printf 'keel_control_metrics_listen="127.0.0.1:9091"\n' > "$LDR_R/usr/local/etc/rc.conf.d/keel_control"
-if SMOKE_CONTROL_METRICS_URL="http://127.evil.example:9091/metrics" SMOKE_CONTROL_METRICS_TOKEN_FILE="/etc/keelscale/metrics.token" run_smoke_ctrl >/dev/null 2>&1; then
+if (SMOKE_CONTROL_METRICS_URL="http://127.evil.example:9091/metrics" SMOKE_CONTROL_METRICS_TOKEN_FILE="/etc/keelscale/metrics.token" run_smoke_ctrl) >/dev/null 2>&1; then
   fail "http://127.evil.example:9091/metrics with Bearer token must fail closed (refusing_cleartext_bearer_token)"
 fi
-if SMOKE_CONTROL_METRICS_URL="http://127.0.0.1.evil.example/metrics" SMOKE_CONTROL_METRICS_TOKEN_FILE="/etc/keelscale/metrics.token" run_smoke_ctrl >/dev/null 2>&1; then
+if (SMOKE_CONTROL_METRICS_URL="http://127.0.0.1.evil.example/metrics" SMOKE_CONTROL_METRICS_TOKEN_FILE="/etc/keelscale/metrics.token" run_smoke_ctrl) >/dev/null 2>&1; then
   fail "http://127.0.0.1.evil.example/metrics with Bearer token must fail closed"
 fi
 # Valid loopback `http://127.0.0.1:9091/metrics` with Bearer token MUST succeed!
-SMOKE_CONTROL_METRICS_URL="http://127.0.0.1:9091/metrics" SMOKE_CONTROL_METRICS_TOKEN_FILE="/etc/keelscale/metrics.token" run_smoke_ctrl >/dev/null \
+(SMOKE_CONTROL_METRICS_URL="http://127.0.0.1:9091/metrics" SMOKE_CONTROL_METRICS_TOKEN_FILE="/etc/keelscale/metrics.token" run_smoke_ctrl) >/dev/null \
   || fail "http://127.0.0.1:9091/metrics with Bearer token should succeed"
 
 #  2) System-wide `/etc/rc.conf` with multiline quoted variables (`static_routes`), trailing `\\"`,
@@ -1811,17 +1811,17 @@ keel_control_metrics_listen="[2001:0db8:0:0:0:0:0:1]:9091"
 keel_control_metrics_token_file="/etc/keelscale/metrics.token"
 EOF_V6UNI
 chmod 0644 "$LDR_R/usr/local/etc/rc.conf.d/keel_control"
-KEEL_SMOKE_CHECK_LOCAL_IP=1 run_smoke_ctrl >/dev/null || fail "non-RFC-5952 expanded IPv6 unicast matching ifconfig 2001:db8::1/64 failed"
+(KEEL_SMOKE_CHECK_LOCAL_IP=1 run_smoke_ctrl) >/dev/null || fail "non-RFC-5952 expanded IPv6 unicast matching ifconfig 2001:db8::1/64 failed"
 cat > "$LDR_R/usr/local/etc/rc.conf.d/keel_control" <<'EOF_V4UNI'
 keel_control_metrics_listen="100.64.0.1:9091"
 keel_control_metrics_token_file="/etc/keelscale/metrics.token"
 EOF_V4UNI
-KEEL_SMOKE_CHECK_LOCAL_IP=1 run_smoke_ctrl >/dev/null || fail "IPv4 unicast matching BusyBox ifconfig addr:100.64.0.1 failed"
+(KEEL_SMOKE_CHECK_LOCAL_IP=1 run_smoke_ctrl) >/dev/null || fail "IPv4 unicast matching BusyBox ifconfig addr:100.64.0.1 failed"
 cat > "$LDR_R/usr/local/etc/rc.conf.d/keel_control" <<'EOF_V6BAD'
 keel_control_metrics_listen="[2001:db8::dead]:9091"
 keel_control_metrics_token_file="/etc/keelscale/metrics.token"
 EOF_V6BAD
-if KEEL_SMOKE_CHECK_LOCAL_IP=1 run_smoke_ctrl >/dev/null 2>&1; then
+if (KEEL_SMOKE_CHECK_LOCAL_IP=1 run_smoke_ctrl) >/dev/null 2>&1; then
   fail "non-local unicast IPv6 [2001:db8::dead]:9091 must fail closed with nonlocal_metrics_listen_ip"
 fi
 rm -f "$TMP/nodebin/ifconfig" "$TMP/nodebin/ip" "$LDR_R/usr/local/etc/rc.conf.d/keel_control"
@@ -1833,7 +1833,7 @@ mkdir -p "$LDR_R/proc/100/ns" "$LDR_R/proc/$cur_ldr_pid"
 ln -s "pid:[9999999999]" "$LDR_R/proc/100/ns/pid"
 printf '/usr/local/bin/keel-control\000serve\000--allow-insecure-http\000--metrics-listen\000198.51.100.99:9999\000' > "$LDR_R/proc/100/cmdline"
 printf '/usr/local/bin/keel-control\000--manifest\000%s/etc/keelscale/tailnet.hujson\000--metrics-listen\000127.0.0.1:9095\000' "$LDR_R" > "$LDR_R/proc/$cur_ldr_pid/cmdline"
-KEEL_SMOKE_TEST_PROC=1 run_smoke_ctrl >/dev/null || fail "host-ns /proc/$cur_ldr_pid/cmdline without 'serve' keyword failed"
+(KEEL_SMOKE_TEST_PROC=1 run_smoke_ctrl) >/dev/null || fail "host-ns /proc/$cur_ldr_pid/cmdline without 'serve' keyword failed"
 case "$(cat "$TMP/last_metrics_curl")" in
   "http://127.0.0.1:9095/metrics||") ;;
   *) fail "expected http://127.0.0.1:9095/metrics from host-ns /proc/$cur_ldr_pid/cmdline (ignoring container pid 100), got: $(cat "$TMP/last_metrics_curl")" ;;

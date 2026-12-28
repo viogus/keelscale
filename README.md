@@ -149,21 +149,23 @@ keelscaled \
 - Private DERP priority: Custom DERP regions with `region_id >= 900` are prioritized as Tier-1 relays when reachable.
 - **Multi-Core Data-Plane Tuning Environment Variables (Optional)**:
   - `KEEL_TUN_QUEUES` (`1..=8`, Linux TUN mode): Target `IFF_MULTI_QUEUE` kernel TUN queue count. Defaults to `clamp(available_parallelism, 1, 4)` on Linux (automatically falling back to `1` on non-Linux or if the kernel/sandbox refuses `IFF_MULTI_QUEUE`).
+  - `KEEL_TUN_QUEUE_AFFINITY` (`xps` / `auto` / `1` default, `xps+rps`, or `0` / `off`, Linux multi-queue TUN): Stripes `/sys/class/net/<tun>/queues/tx-<q>/xps_cpus` across effective online CPUs (intersecting `/sys/devices/system/cpu/online` with `/proc/self/status` `Cpus_allowed_list` inside pinned cgroups/cpusets, preserving non-zero operator masks, and degrading silently on read-only container `sysfs`), keeping `rx-<q>/rps_cpus` at `0` by default so inline-decrypted packets stay L1-cache-local on the decrypting queue worker's CPU (`+6.0%` 4-stream median throughput and `-10.1%` UDP `p99` RTT without the `-39.6%` 1-stream cross-core RPS IPI penalty).
+  - `KEEL_OPENWRT_WAN_RPS` (`1` default or `0` / `off`, OpenWrt `procd` init): On multi-core OpenWrt routers (`>= 2` online CPUs) whose active physical WAN NIC already uses hardware multi-queue (`rx-1`) or software RPS, [scripts/init/keelscaled.procd](scripts/init/keelscaled.procd) automatically aligns active `pppoe-*` `queues/rx-0/rps_cpus` from `0` to the all-online CPU mask (preserving any non-zero custom mask) so PPPoE-decapsulated inbound WireGuard UDP traffic fans out across all cores.
   - `KEEL_UDP_QUEUES` (`1..=8`, Linux underlay): Target `SO_REUSEPORT` UDP underlay socket count sharing the single bound port under a netns + `euid`-scoped abstract `AF_UNIX` lock (`\0keelscale-udp-port:{euid}:{port}`). Defaults to matching `KEEL_TUN_QUEUES` in TUN builds (`1..=4`) and `1` in pure-userspace netstack builds (`--no-default-features`). Set `KEEL_UDP_QUEUES=1` to force a single non-`SO_REUSEPORT` socket when running untrusted third-party processes under the same non-root UID.
   - `KEEL_NETSTACK_SHARDS` (`1..=8`): Flow-hashed userspace `smoltcp + ts_forwarder` shard count for SNAT subnet-router and exit-node forwarding. Defaults to `clamp(available_parallelism, 1, 4)`; shards instantiate lazily on first routed packet (`0` shards allocated on pure peer-to-peer nodes).
   - `KEEL_DISABLE_TUN_OFFLOAD=1`: Disables Linux `IFF_VNET_HDR` TUN GSO/GRO offload (for debugging or non-standard virtualized TUN drivers).
   - `KEEL_DISABLE_MULTIQUEUE_INLINE_RX=1` (or `true`): Disables parallel multi-queue inbound WireGuard decryption directly from `SO_REUSEPORT` UDP receive workers into inner-flow-hashed `down_queue_worker` TUN lanes whenever the active TUN device opens `> 1` queues (falling back to the staged `UnderlayToDataplane -> DataPlane -> down_dispatcher` channel pipeline).
   - `KEEL_INLINE_SINGLE_QUEUE=1` (or `true`): Opts single-queue TUN (`1` active TUN queue) into inline zero-channel-hop TX/RX execution (off by default on single-queue TUN so 3-stage multi-core coalescing stays active; single-queue TX inline stays disabled whenever `> 1` TUN queues are active).
 
-**Reference Data-Plane & Smart-Routing Benchmarks (`v0.9.7` static `aarch64-unknown-linux-musl` `--release` on Linux 6.8)**:
+**Reference Data-Plane, Smart-Routing & Observability Benchmarks (`v0.9.8` static `aarch64-unknown-linux-musl` `--release` on Linux 6.8)**:
 
 | Workload | Median Throughput / Metric | Resource / Latency Notes |
 |---|---|---|
-| Direct Kernel TUN (`keel0`, 4 queues) Full-Duplex `4 TX + 4 RX` | **`5,453 Mbps`** (`5,804–6,120 Mbps` peak) | `12.90–13.23 MiB` post-load `VmRSS`, `154.9 us` TCP 64B `p50` (`168.5 us` `p99`), `0` hot-path allocs |
-| Direct Kernel TUN (`keel0`) Unidirectional `1` / `8` Streams | **`3,829 Mbps`** (`1s`) / **`5,177 Mbps`** (`8s`) | `153.8 us` UDP 64B `p50` RTT, `100%` `24 x 512B` UDP burst delivery |
-| SNAT Subnet-Router Gateway (`4` shards + `4` queues) Full-Duplex `4+4` | **`4,241–4,254 Mbps`** (`3,851 Mbps` 4s unidir) | `195.7 us` SNAT TCP 64B `p99` RTT, `27.90 MiB` active 4-shard gateway `VmRSS` |
+| Direct Kernel TUN (`keel0`, 4 queues + striped XPS) Full-Duplex `4 TX + 4 RX` | **`5,448–5,453 Mbps`** (`5,870–6,120 Mbps` peak) | `9.85 MiB` post-load node `VmRSS`, `146.0 us` TCP 64B `p50` (`159.9 us` `p95`), `0` hot-path allocs |
+| Direct Kernel TUN (`keel0`) Unidirectional `1` / `4` Streams | **`3,831 Mbps`** (`1s`) / **`4,427 Mbps`** (`4s`, `+6.0%`) | `145.4 us` UDP 64B `p50` (`161.7 us` `p99`, `-10.1%`), `100%` `24 x 512B` UDP burst delivery |
+| SNAT Subnet-Router Gateway (`4` shards + `4` queues + XPS) Full-Duplex `4+4` | **`4,251 Mbps`** (`4,301 Mbps` peak, `+2.1%`) | `22.46 MiB` active 4-shard gateway `VmRSS` (`-1.3%`), `195.7 us` SNAT TCP 64B `p99` RTT |
 | Built-in 2-Hop Geneve `PeerRelay` (`UDP_SEGMENT` + `UDP_GRO`) | **`3,664 Mbps`** full-stack (`4,458 Mbps` peak) | **`12.3 ms`** 1-RTT idle warm-VNI resume, automatic `>3.6 Gbps` direct MTU-blackhole failover |
-| `keel-control` Isolated Prometheus `/metrics` Scrape (`7.1 KiB`) | **`66.2 us` `p50`** (`100.5 us` `p99`) | `3.39 MiB` control-plane `VmRSS` (`+100 kB`), lock-free pool atomics |
+| Lock-Free Prometheus `/metrics` (`keelscaled` / `keel-control` / `keel-derper`) | **`66.8 us` `p50`** (`118.3 us` `p99`, `3.9 KiB`) | `keel debug metrics` IPC CLI `4.62 ms/call` (`0` extra ports by default), zero PII |
 
 ### `keel` (Control CLI)
 

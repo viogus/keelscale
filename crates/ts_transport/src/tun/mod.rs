@@ -1,6 +1,8 @@
 mod async_tokio;
 mod config;
 #[cfg(any(target_os = "linux", test))]
+mod linux_affinity;
+#[cfg(any(target_os = "linux", test))]
 mod offload;
 mod sys;
 
