@@ -4,7 +4,7 @@ All notable changes to Keelscale are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.8] - 2026-12-28
 
 ### Added
 - **Node (`keelscaled`) & DERP relay (`keel-derper`) lock-free Prometheus `0.0.4` observability (`src/metrics_http.rs`, `src/derper/metrics.rs`, `src/cli.rs`, `src/daemon/`, `crates/ts_magicsock`, `crates/ts_derp`, `crates/ts_runtime`)**: Added `keel debug metrics` over `SO_PEERCRED`-verified local Unix IPC (`0` extra listening ports by default, `4.62 ms/call` full CLI round-trip with `clean_term_multiline` sanitization) plus opt-in `#![forbid(unsafe_code)]` isolated `--metrics-listen <IP:PORT>` (`66.8 us` `p50` / `118.3 us` `p99` scrape latency for `3.9 KiB` payload) for both `keelscaled` and `keel-derper`, exporting zero-PII runtime gauges (`keelscaled_{build_info,uptime_seconds,up,acl_drops_total,tun_queues,peers_total,peers_online}`), smart-path & DERP client counters (`magicsock_mtu_blackhole_{detected,cleared}`, `magicsock_peer_relay_warm_wake_sent`, wire-flushed `magicsock_derp_{send,recv}_{packets,bytes}`), and `keel_derper_*` active-client, allowlist, pure-Rust X.509 leaf `notAfter`/remaining-seconds, handshake (`ok|unauthorized|rate_limited|error`), relay/drop, STUN, and reload metrics.
