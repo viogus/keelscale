@@ -68,10 +68,14 @@ cat > "$TMP/localbin/curl" <<'SH_CURL'
 #!/bin/sh
 set -eu
 max_redirs=""
+noproxy=""
+proto=""
 prev=""
 last=""
 for a in "$@"; do
   if [ "$prev" = "--max-redirs" ]; then max_redirs="$a"; fi
+  if [ "$prev" = "--noproxy" ]; then noproxy="$a"; fi
+  if [ "$prev" = "--proto" ]; then proto="$a"; fi
   prev="$a"
   last="$a"
 done
@@ -81,9 +85,9 @@ case "$last" in
       echo "local derp /metrics curl invoked without -q first arg: $*" >&2
       exit 99
     fi
-    printf '%s|%s\n' "$last" "$max_redirs" >> "$TEST_TMP/state/pub_derp_metrics_calls.log"
-    if [ "$max_redirs" != "0" ]; then
-      echo "local derp /metrics curl missing --max-redirs 0: $*" >&2
+    printf '%s|%s|%s|%s\n' "$last" "$max_redirs" "$noproxy" "$proto" >> "$TEST_TMP/state/pub_derp_metrics_calls.log"
+    if [ "$max_redirs" != "0" ] || [ "$noproxy" != "*" ] || [ "$proto" != "=https" ]; then
+      echo "local derp /metrics curl missing --max-redirs 0 / --noproxy '*' / --proto =https: $*" >&2
       exit 98
     fi
     if [ -f "$TEST_TMP/state/pub_derp_metrics_fail" ]; then
@@ -293,6 +297,9 @@ cat > "$TMP/nodebin/curl" <<'SH_NCURL'
 set -eu
 use_stdin_cfg=0
 max_redirs=""
+noproxy=""
+proto=""
+write_out=""
 cacert_seen=""
 resolve_seen=""
 prev=""
@@ -300,6 +307,9 @@ last=""
 for a in "$@"; do
   if [ "$prev" = "-K" ] && [ "$a" = "-" ]; then use_stdin_cfg=1; fi
   if [ "$prev" = "--max-redirs" ]; then max_redirs="$a"; fi
+  if [ "$prev" = "--noproxy" ]; then noproxy="$a"; fi
+  if [ "$prev" = "--proto" ]; then proto="$a"; fi
+  if [ "$prev" = "-w" ]; then write_out="$a"; fi
   if [ "$prev" = "--cacert" ]; then cacert_seen="$a"; fi
   if [ "$prev" = "--resolve" ]; then resolve_seen="$a"; fi
   prev="$a"
@@ -311,9 +321,9 @@ case "$last" in
       echo "remote probe derp /metrics curl invoked without -q first arg: $*" >&2
       exit 99
     fi
-    printf '%s|%s|%s\n' "$MOCK_NODE" "$last" "$max_redirs" >> "$TEST_TMP/state/pub_derp_metrics_calls.log"
-    if [ "$max_redirs" != "0" ]; then
-      echo "remote probe derp /metrics curl missing --max-redirs 0: $*" >&2
+    printf '%s|%s|%s|%s|%s\n' "$MOCK_NODE" "$last" "$max_redirs" "$noproxy" "$proto" >> "$TEST_TMP/state/pub_derp_metrics_calls.log"
+    if [ "$max_redirs" != "0" ] || [ "$noproxy" != "*" ] || [ "$proto" != "=https" ]; then
+      echo "remote probe derp /metrics curl missing --max-redirs 0 / --noproxy '*' / --proto =https: $*" >&2
       exit 98
     fi
     if [ -f "$TEST_TMP/state/pub_derp_probe_code" ]; then
@@ -333,8 +343,10 @@ case "$last" in
         exit 7
         ;;
     esac
-    if [ "$max_redirs" != "0" ]; then
-      echo "remote local /metrics curl missing --max-redirs 0: $*" >&2
+    want_proto="=https"
+    case "$last" in http://*) want_proto="=http" ;; esac
+    if [ "$max_redirs" != "0" ] || [ "$noproxy" != "*" ] || [ "$proto" != "$want_proto" ]; then
+      echo "remote local /metrics curl missing --max-redirs 0 / --noproxy '*' / --proto $want_proto: $*" >&2
       exit 98
     fi
     printf '%s\n' "$*" > "$TEST_TMP/state/${MOCK_NODE}.curl_argv"
@@ -350,6 +362,13 @@ case "$last" in
     fi
     if [ -f "$R/state/metrics_body" ]; then
       cat "$R/state/metrics_body"
+      if [ "$write_out" = '\n%{http_code}' ]; then
+        if [ -f "$R/state/metrics_http_code" ]; then
+          printf '\n%s' "$(cat "$R/state/metrics_http_code")"
+        else
+          printf '\n200'
+        fi
+      fi
       exit 0
     fi
     exit 7
@@ -909,7 +928,7 @@ for _dr_root in "$D1R" "$D2R"; do
   chmod 0644 "$_dr_root/etc/derper/certs/ca.pem"
 done
 
-T5_OUT=$(KEEL_SMOKE_CHECK_LOCAL_IP=1 SMOKE_DERP_METRICS_CA_CERT=/etc/derper/certs/ca.pem run_smoke 2>&1) \
+T5_OUT=$(http_proxy=http://198.51.100.250:8080 https_proxy=http://198.51.100.250:8080 ALL_PROXY=http://198.51.100.250:8080 KEEL_SMOKE_CHECK_LOCAL_IP=1 SMOKE_DERP_METRICS_CA_CERT=/etc/derper/certs/ca.pem run_smoke 2>&1) \
   || fail "non-loopback TLS DERP /metrics with 0600 token file failed: $T5_OUT"
 case "$(cat "$TMP/state/derp-1.curl_meta")" in
   "https://derp1.example.test:9093/metrics|derp1.example.test:9093:100.64.0.50|"*"/etc/derper/certs/ca.pem") ;;
@@ -986,5 +1005,75 @@ assert_smoke_fails_with "world-writable 0666 CA cert" "derp-1(metrics_untrusted_
 chmod 0644 "$D1R/etc/derper/certs/ca.pem"
 
 ok "non-loopback TLS DERP --metrics-listen Bearer -K - stdin & walk_namei guards pass"
+
+# ── Test 6: Round-1 hardening regressions ──
+# (a) P2P peer / brd addresses in `ip -o addr show` must NOT be accepted as local IPs!
+reset_all
+D1R="$TMP/nodes/derp-1/root"
+setup_derp_node derp-1 systemd derper-1 0.9.9 "--metrics-listen 198.51.100.99:9093 --metrics-token-file /etc/derper/metrics.token"
+printf '3: ppp0    inet 10.0.0.1 peer 198.51.100.99/32 brd 198.51.100.255 scope global ppp0\n' > "$D1R/state/if_addrs.txt"
+printf 'derp-secret-bearer-token-0123456789\n' > "$D1R/etc/derper/metrics.token"
+chmod 0600 "$D1R/etc/derper/metrics.token"
+write_derp_metrics "$D1R/state/metrics_body" 0.9.9 2 "3.3e+06" 0 0
+assert_smoke_fails_with "P2P peer IP rejected" "derp-1(metrics_nonlocal_ip)" \
+  env KEEL_SMOKE_CHECK_LOCAL_IP=1 \
+  TEST_TMP="$TMP" KEEL_FLEET_ENV="$TMP/fleet.env" KEEL_DEPLOY_CONTROL_TEST_ROOTS=1 \
+  KEEL_SMOKE_FAKE_DNS_A="198.51.100.10" PATH="$TMP/localbin:$PATH" "$SH_BIN" "$SMOKE_SRC"
+
+setup_derp_node derp-1 systemd derper-1 0.9.9 "--metrics-listen 198.51.100.255:9093 --metrics-token-file /etc/derper/metrics.token"
+printf '3: ppp0    inet 10.0.0.1 peer 198.51.100.99/32 brd 198.51.100.255 scope global ppp0\n' > "$D1R/state/if_addrs.txt"
+printf 'derp-secret-bearer-token-0123456789\n' > "$D1R/etc/derper/metrics.token"
+chmod 0600 "$D1R/etc/derper/metrics.token"
+write_derp_metrics "$D1R/state/metrics_body" 0.9.9 2 "3.3e+06" 0 0
+assert_smoke_fails_with "broadcast IP rejected" "derp-1(metrics_nonlocal_ip)" \
+  env KEEL_SMOKE_CHECK_LOCAL_IP=1 \
+  TEST_TMP="$TMP" KEEL_FLEET_ENV="$TMP/fleet.env" KEEL_DEPLOY_CONTROL_TEST_ROOTS=1 \
+  KEEL_SMOKE_FAKE_DNS_A="198.51.100.10" PATH="$TMP/localbin:$PATH" "$SH_BIN" "$SMOKE_SRC"
+
+# (b) IEEE-754 overflow (`1e309`) on cert remaining, leading-zero uint (`08`), and HTTP 302 on local /metrics must FAIL closed!
+reset_all
+write_derp_metrics "$TMP/nodes/derp-1/root/state/metrics_body" 0.9.9 2 "1e309" 0 0
+assert_smoke_fails_with "1e309 cert_remaining overflow" "derp-1(metrics_corrupt)" run_smoke
+
+reset_all
+sed 's/keelscaled_tun_queues 4/keelscaled_tun_queues 08/' "$TMP/nodes/node-a/root/state/metrics" > "$TMP/m.tmp"
+mv -f "$TMP/m.tmp" "$TMP/nodes/node-a/root/state/metrics"
+assert_smoke_fails_with "leading-zero uint 08" "node-a(metrics_corrupt)" run_smoke
+
+reset_all
+printf '302' > "$TMP/nodes/derp-1/root/state/metrics_http_code"
+assert_smoke_fails_with "local DERP HTTP 302 rejected" "derp-1(metrics_unexpected_http_302)" run_smoke
+
+# (c) `--metrics-token-file=none` / `=off` and `keel_derper_metrics_args` reassignment clear earlier token path cleanly!
+reset_all
+setup_derp_node derp-1 systemd derper-1 0.9.9 "--metrics-listen 127.0.0.1:9093 --metrics-token-file /etc/derper/missing.token --metrics-token-file=none"
+write_derp_metrics "$TMP/nodes/derp-1/root/state/metrics_body" 0.9.9 2 "3.3e+06" 0 0
+setup_derp_node derp-2 openrc derper-2 0.9.9 ""
+cat > "$TMP/nodes/derp-2/root/etc/conf.d/derper-2" <<'EOF_REASS'
+keel_derper_metrics_args="--metrics-listen 127.0.0.1:9093 --metrics-token-file /etc/derper/missing.token"
+keel_derper_metrics_args="--metrics-listen 127.0.0.1:9094"
+EOF_REASS
+chmod 0644 "$TMP/nodes/derp-2/root/etc/conf.d/derper-2"
+write_derp_metrics "$TMP/nodes/derp-2/root/state/metrics_body" 0.9.9 2 "3.3e+06" 0 0
+run_smoke >/dev/null || fail "--metrics-token-file=none and keel_derper_metrics_args reassignment should clear prior token file"
+
+reset_all
+setup_derp_node derp-1 systemd derper-1 0.9.9 "--metrics-listen 127.0.0.1:9093 --metrics-token-file /etc/derper/missing.token --metrics-token-file=off"
+write_derp_metrics "$TMP/nodes/derp-1/root/state/metrics_body" 0.9.9 2 "3.3e+06" 0 0
+run_smoke >/dev/null || fail "--metrics-token-file=off should clear prior token file"
+
+# (d) Zero awk {m,n} interval quantifiers or [[:space:]] in node-check.sh / derp-check.sh awk blocks (mawk/nawk portability)!
+python3 - "$SMOKE_SRC" <<'PY_PORT'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+m_node = re.search(r'smoke_ctrl_root_snippet > "\$TMPD/node-check\.sh"(.*?)^EOF$', text, re.S | re.M)
+m_derp = re.search(r'smoke_ctrl_root_snippet > "\$TMPD/derp-check\.sh"(.*?)^EOF$', text, re.S | re.M)
+assert m_node and m_derp, "failed to locate node-check.sh / derp-check.sh blocks"
+for label, block in [("node-check", m_node.group(1)), ("derp-check", m_derp.group(1))]:
+    bad_iv = re.findall(r'\{[0-9]+,[0-9]*\}', block)
+    assert not bad_iv, f"{label} contains non-portable interval quantifier(s): {bad_iv}"
+    assert "[[:space:]]" not in block, f"{label} contains [[:space:]] (use [ \\t] for mawk/nawk portability)"
+PY_PORT
+ok "Round-1 hardening regressions pass (peer/brd SSRF, 1e309, 08, HTTP 302, token-file=none/off, reassignment, mawk/nawk)"
 
 printf 'ALL tailnet-smoke metrics tests passed\n'

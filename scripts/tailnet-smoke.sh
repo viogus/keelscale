@@ -2547,14 +2547,24 @@ ${_ep_line}"
   if [ -n "$_ep_probe" ]; then
     _derp_code=$(ssh_n "$_ep_probe" "curl -sS -m 8 -o /dev/null -w '%{http_code}' https://${_ep_host}:${DERP_PORT}/" 3<&- 2>/dev/null || echo 000)
     [ "$_derp_code" = "200" ] && ok "${_ep_name} ${DERP_PORT} (${_ep_id})" "$_derp_code" || bad "${_ep_name} ${DERP_PORT} (${_ep_id})" "${_derp_code:-fail}"
-    _derp_mcode=$(ssh_n "$_ep_probe" "curl -q -gsS --max-redirs 0 -m 8 -o /dev/null -w '%{http_code}' 'https://${_ep_host}:${DERP_PORT}/metrics'" 3<&- 2>/dev/null || true)
+    _derp_mrc=0
+    _derp_mcode=$(ssh_n "$_ep_probe" "curl -q -gsS --noproxy '*' --proto =https --max-redirs 0 -m 8 -o /dev/null -w '%{http_code}' 'https://${_ep_host}:${DERP_PORT}/metrics'" 3<&- 2>/dev/null) || _derp_mrc=$?
     [ -n "$_derp_mcode" ] || _derp_mcode="000"
-    [ "$_derp_mcode" = "404" ] && ok "${_ep_name} ${DERP_PORT}/metrics" "$_derp_mcode" || bad "${_ep_name} ${DERP_PORT}/metrics" "public_status=${_derp_mcode} (expected 404)"
+    if [ "$_derp_mrc" -eq 0 ] && [ "$_derp_mcode" = "404" ]; then
+      ok "${_ep_name} ${DERP_PORT}/metrics" "$_derp_mcode"
+    else
+      bad "${_ep_name} ${DERP_PORT}/metrics" "public_status=${_derp_mcode} (rc=${_derp_mrc}, expected 404)"
+    fi
   else
     check_code "${_ep_name} ${DERP_PORT} (${_ep_id})" "https://${_ep_host}:${DERP_PORT}/" 200 3<&-
-    _derp_mcode=$(curl -q -gsS --max-redirs 0 -o /dev/null -w '%{http_code}' --max-time 10 "https://${_ep_host}:${DERP_PORT}/metrics" 3<&- 2>/dev/null || true)
+    _derp_mrc=0
+    _derp_mcode=$(curl -q -gsS --noproxy '*' --proto =https --max-redirs 0 -o /dev/null -w '%{http_code}' --max-time 10 "https://${_ep_host}:${DERP_PORT}/metrics" 3<&- 2>/dev/null) || _derp_mrc=$?
     [ -n "$_derp_mcode" ] || _derp_mcode="000"
-    [ "$_derp_mcode" = "404" ] && ok "${_ep_name} ${DERP_PORT}/metrics" "$_derp_mcode" || bad "${_ep_name} ${DERP_PORT}/metrics" "public_status=${_derp_mcode} (expected 404)"
+    if [ "$_derp_mrc" -eq 0 ] && [ "$_derp_mcode" = "404" ]; then
+      ok "${_ep_name} ${DERP_PORT}/metrics" "$_derp_mcode"
+    else
+      bad "${_ep_name} ${DERP_PORT}/metrics" "public_status=${_derp_mcode} (rc=${_derp_mrc}, expected 404)"
+    fi
   fi
 done 3<<EOF
 $DERP_ENDPOINTS
@@ -3095,7 +3105,7 @@ if [ "$QUICK" = "0" ]; then
           if (!saw_want) return "\001MISSING"
           return ret
         }
-        function is_uint(s) { return (s ~ /^[0-9]+$/) }
+        function is_uint(s) { return (length(s) >= 1 && length(s) <= 18 && s ~ /^(0|[1-9][0-9]*)$/) }
         function is_fin_num(s) { return (s ~ /^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$/) }
         {
           line = $0
@@ -3135,7 +3145,7 @@ if [ "$QUICK" = "0" ]; then
           if (name == "keelscaled_build_info") {
             if (saw_bi || !has_lbl || vr + 0 != 1) fail_m("metrics_ver_mismatch")
             bv = parse_labels(lstr, "version")
-            if (bv == "\001BAD" || bv == "\001MISSING" || bv !~ /^[A-Za-z0-9._+-]{1,64}$/) fail_m("metrics_ver_mismatch")
+            if (bv == "\001BAD" || bv == "\001MISSING" || length(bv) < 1 || length(bv) > 64 || bv !~ /^[A-Za-z0-9._+-]+$/) fail_m("metrics_ver_mismatch")
             saw_bi = 1; bi_ver = bv
             next
           }
@@ -3286,13 +3296,18 @@ EOF
         m_warm="${15:--}"
         case "$m_state" in
           ok)
-            case "$m_tun_q$m_acl$m_bh_det$m_bh_clr$m_warm" in
-              ""|*[!0-9]*)
-                bad_nodes="${bad_nodes:+$bad_nodes, }${n}(bad_metrics)"
-                set -f
-                continue
-                ;;
-            esac
+            _m_bad=0
+            for _m_v in "$m_tun_q" "$m_acl" "$m_bh_det" "$m_bh_clr" "$m_warm"; do
+              case "$_m_v" in
+                ""|*[!0-9]*|0[0-9]*) _m_bad=1 ;;
+              esac
+              [ "${#_m_v}" -le 18 ] || _m_bad=1
+            done
+            if [ "$_m_bad" -ne 0 ]; then
+              bad_nodes="${bad_nodes:+$bad_nodes, }${n}(bad_metrics)"
+              set -f
+              continue
+            fi
             ;;
           skip) ;;
           *)
@@ -3745,12 +3760,14 @@ EOF
           if [ -n "$_drop_specs" ]; then
             _sorted_drops=$(printf '%s\n' "$_drop_specs" | LC_ALL=C sort)
             _oifs="$IFS"
+            set -f
             IFS=$(printf '\n.'); IFS="${IFS%.}"
             for _dsp in $_sorted_drops; do
               IFS="$_oifs"
               set -- "$@" "unit:${_dsp#*:}"
             done
             IFS="$_oifs"
+            set +f
           fi
         fi
       fi
@@ -3793,8 +3810,14 @@ EOF
             if (lv == "" || lv == "none" || lv == "off" || lv == "disabled") listen = ""
             else listen = v
           }
+          function set_tok(v,   lv) {
+            v = unquote(v)
+            lv = tolower(v)
+            if (lv == "" || lv == "none" || lv == "off") tok = ""
+            else tok = v
+          }
           function scan_cli_tokens(str,   n, i, a, t, bv) {
-            n = split(str, a, /[[:space:]]+/)
+            n = split(str, a, /[ \t]+/)
             for (i = 1; i <= n; i++) {
               if (a[i] == "") continue
               t = unquote(a[i])
@@ -3803,9 +3826,9 @@ EOF
               } else if (index(t, "--metrics-listen=") == 1) {
                 set_listen(substr(t, 18))
               } else if (t == "--metrics-token-file") {
-                if (i < n) tok = unquote(a[++i]); else bad_syntax = 1
+                if (i < n) set_tok(a[++i]); else bad_syntax = 1
               } else if (index(t, "--metrics-token-file=") == 1) {
-                tok = unquote(substr(t, 22))
+                set_tok(substr(t, 22))
               } else if (t == "--allow-insecure-metrics-http") {
                 insec = 1
               } else if (index(t, "--allow-insecure-metrics-http=") == 1) {
@@ -3825,9 +3848,9 @@ EOF
                 return
               }
             }
-            if (in_service && ts ~ /^ExecStart[[:space:]]*=/) {
+            if (in_service && ts ~ /^ExecStart[ \t]*=/) {
               rhs = ts
-              sub(/^ExecStart[[:space:]]*=[[:space:]]*/, "", rhs)
+              sub(/^ExecStart[ \t]*=[ \t]*/, "", rhs)
               if (rhs == "") {
                 listen = ""; tok = ""; insec = 0
               } else {
@@ -3836,22 +3859,22 @@ EOF
             }
           }
           function is_derp_shell_var(s) {
-            return (s ~ /^[[:space:]]*(export[[:space:]]+)?((keel_derper|derper)_(metrics_listen|metrics_token_file|metrics_args|extra_args|flags|args)|command_args)=/)
+            return (s ~ /^[ \t]*(export[ \t]+)?((keel_derper|derper)_(metrics_listen|metrics_token_file|metrics_args|extra_args|flags|args)|command_args)=/)
           }
           function process_shell_stmt(full,   rhs, uv) {
-            if (full ~ /^[[:space:]]*(export[[:space:]]+)?(keel_derper|derper)_metrics_listen=/) {
-              rhs = full; sub(/^[[:space:]]*(export[[:space:]]+)?(keel_derper|derper)_metrics_listen=/, "", rhs)
+            if (full ~ /^[ \t]*(export[ \t]+)?(keel_derper|derper)_metrics_listen=/) {
+              rhs = full; sub(/^[ \t]*(export[ \t]+)?(keel_derper|derper)_metrics_listen=/, "", rhs)
               set_listen(rhs)
-            } else if (full ~ /^[[:space:]]*(export[[:space:]]+)?(keel_derper|derper)_metrics_token_file=/) {
-              rhs = full; sub(/^[[:space:]]*(export[[:space:]]+)?(keel_derper|derper)_metrics_token_file=/, "", rhs)
-              tok = unquote(rhs)
-            } else if (full ~ /^[[:space:]]*(export[[:space:]]+)?(keel_derper|derper)_metrics_args=/) {
-              rhs = full; sub(/^[[:space:]]*(export[[:space:]]+)?(keel_derper|derper)_metrics_args=/, "", rhs)
+            } else if (full ~ /^[ \t]*(export[ \t]+)?(keel_derper|derper)_metrics_token_file=/) {
+              rhs = full; sub(/^[ \t]*(export[ \t]+)?(keel_derper|derper)_metrics_token_file=/, "", rhs)
+              set_tok(rhs)
+            } else if (full ~ /^[ \t]*(export[ \t]+)?(keel_derper|derper)_metrics_args=/) {
+              rhs = full; sub(/^[ \t]*(export[ \t]+)?(keel_derper|derper)_metrics_args=/, "", rhs)
               uv = unquote(rhs)
-              if (uv == "") { listen = ""; tok = ""; insec = 0 }
-              else scan_cli_tokens(uv)
-            } else if (full ~ /^[[:space:]]*(export[[:space:]]+)?((keel_derper|derper)_(extra_args|flags|args)|command_args)=/) {
-              rhs = full; sub(/^[[:space:]]*(export[[:space:]]+)?((keel_derper|derper)_(extra_args|flags|args)|command_args)=/, "", rhs)
+              listen = ""; tok = ""; insec = 0
+              if (uv != "") scan_cli_tokens(uv)
+            } else if (full ~ /^[ \t]*(export[ \t]+)?((keel_derper|derper)_(extra_args|flags|args)|command_args)=/) {
+              rhs = full; sub(/^[ \t]*(export[ \t]+)?((keel_derper|derper)_(extra_args|flags|args)|command_args)=/, "", rhs)
               scan_cli_tokens(unquote(rhs))
             }
           }
@@ -3958,7 +3981,8 @@ EOF
 
       # Overlay live /proc/$DPID/cmdline flags (exact NUL-delimited argv).
       _live_parsed=$(LC_ALL=C tr '\000' '\n' < "$R/proc/$DPID/cmdline" 2>/dev/null | LC_ALL=C awk -v init_l="$CFG_LISTEN" -v init_t="$CFG_TOK" -v init_i="$CFG_INSEC" '
-        function set_l(v, lv) { lv = tolower(v); if (lv == "" || lv == "none" || lv == "off" || lv == "disabled") l = ""; else l = v }
+        function set_l(v,   lv) { lv = tolower(v); if (lv == "" || lv == "none" || lv == "off" || lv == "disabled") l = ""; else l = v }
+        function set_t(v,   lv) { lv = tolower(v); if (lv == "" || lv == "none" || lv == "off") t = ""; else t = v }
         BEGIN { l = init_l; t = init_t; ins = init_i + 0 }
         { a[++n] = $0 }
         END {
@@ -3966,8 +3990,8 @@ EOF
             v = a[i]
             if (v == "--metrics-listen" && i < n) set_l(a[++i])
             else if (index(v, "--metrics-listen=") == 1) set_l(substr(v, 18))
-            else if (v == "--metrics-token-file" && i < n) t = a[++i]
-            else if (index(v, "--metrics-token-file=") == 1) t = substr(v, 22)
+            else if (v == "--metrics-token-file" && i < n) set_t(a[++i])
+            else if (index(v, "--metrics-token-file=") == 1) set_t(substr(v, 22))
             else if (v == "--allow-insecure-metrics-http") ins = 1
             else if (index(v, "--allow-insecure-metrics-http=") == 1) {
               bv = tolower(substr(v, 31))
@@ -4073,14 +4097,27 @@ EOF
           {
             if (chk_loc + 0 == 1) {
               for (i = 1; i <= NF; i++) {
-                tok = $i
+                kw = $i
+                if (kw != "inet" && kw != "inet6") continue
+                if (i > 1) {
+                  prev_kw = tolower($(i - 1))
+                  if (prev_kw == "peer" || prev_kw == "-->" || prev_kw == "brd" || prev_kw == "broadcast" || prev_kw == "bcast:" || prev_kw == "netmask") continue
+                }
+                if (i >= NF) continue
+                tok = $(i + 1)
+                if (tolower(tok) == "addr:" && i + 2 <= NF) {
+                  tok = $(i + 2)
+                  i += 2
+                } else {
+                  i += 1
+                }
                 sub(/^[aA][dD][dD][rR]:/, "", tok)
                 sub(/\/.*$/, "", tok)
                 sub(/%.*$/, "", tok)
                 if (tok == "") continue
-                if (index(tok, ":") > 0) {
+                if (kw == "inet6") {
                   if (parse_ipv6(tok, lseg)) local_ips[norm_v6_key(lseg)] = 1
-                } else if (index(tok, ".") > 0) {
+                } else if (kw == "inet") {
                   if (parse_ipv4(tok, loct)) local_ips[norm_v4_key(loct)] = 1
                 }
               }
@@ -4226,7 +4263,11 @@ EOF
       if [ -n "$CA_F" ] && [ -n "$R" ]; then
         case "$CA_F" in "$R"/*) ;; /*) CA_F="${R}${CA_F}" ;; esac
       fi
-      set -- -q -gfsS --max-redirs 0 --max-time 8 --max-filesize 262144
+      case "$M_URL" in
+        http://*) _m_proto="=http" ;;
+        *)        _m_proto="=https" ;;
+      esac
+      set -- -q -gfsS --noproxy '*' --proto "$_m_proto" --max-redirs 0 --max-time 8 --max-filesize 262144 -w '\n%{http_code}'
       if [ -n "$RESOLVE_OPT" ]; then
         set -- "$@" --resolve "$RESOLVE_OPT"
       fi
@@ -4238,9 +4279,9 @@ EOF
       M_STATE="skip"; M_CLIENTS="-"; M_AK="-"; M_CERT_D="-"
       _c_rc=0
       if [ -n "$TOK_VAL" ]; then
-        _m_body=$(printf 'header = "Authorization: Bearer %s"\n' "$TOK_VAL" | curl "$@" -K - -- "$M_URL" 2>/dev/null) || _c_rc=$?
+        _m_raw=$(printf 'header = "Authorization: Bearer %s"\n' "$TOK_VAL" | curl "$@" -K - -- "$M_URL" 2>/dev/null) || _c_rc=$?
       else
-        _m_body=$(curl "$@" -- "$M_URL" 2>/dev/null) || _c_rc=$?
+        _m_raw=$(curl "$@" -- "$M_URL" 2>/dev/null) || _c_rc=$?
       fi
       if [ "$_c_rc" -ne 0 ]; then
         if [ "$_c_rc" -eq 7 ] && [ "$DECLARED" = "0" ] && [ "$REQ_METRICS" = "0" ]; then
@@ -4249,6 +4290,13 @@ EOF
           fail_derp "metrics_scrape_failed_curl_${_c_rc}"
         fi
       else
+        _m_http=$(printf '%s\n' "$_m_raw" | tail -n 1)
+        case "$_m_http" in
+          200) ;;
+          ""|*[!0-9]*) fail_derp "metrics_unexpected_http_bad" ;;
+          *) fail_derp "metrics_unexpected_http_${_m_http}" ;;
+        esac
+        _m_body=$(printf '%s\n' "$_m_raw" | sed '$d')
         [ -n "$_m_body" ] || fail_derp "metrics_empty_body"
         _dm_parsed=$(printf '%s\n' "$_m_body" | LC_ALL=C awk -v want_ver="$VER" -v req_auth="$REQ_AUTH" -v min_keys="$MIN_KEYS" -v min_cert_days="$MIN_CERT_DAYS" '
           function fail_m(msg) { print "ERR:" msg; failed = 1; exit 0 }
@@ -4292,7 +4340,7 @@ EOF
             }
             return 1
           }
-          function is_uint(s) { return (s ~ /^[0-9]+$/) }
+          function is_uint(s) { return (length(s) >= 1 && length(s) <= 18 && s ~ /^(0|[1-9][0-9]*)$/) }
           function is_fin_num(s) { return (s ~ /^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$/) }
           function clear_map(m,   k) { for (k in m) delete m[k] }
           {
@@ -4335,7 +4383,7 @@ EOF
               clear_map(lm)
               if (!parse_all_labels(lstr, lm) || !("version" in lm)) fail_m("metrics_ver_mismatch")
               bv = lm["version"]
-              if (bv !~ /^[A-Za-z0-9._+-]{1,64}$/) fail_m("metrics_ver_mismatch")
+              if (length(bv) < 1 || length(bv) > 64 || bv !~ /^[A-Za-z0-9._+-]+$/) fail_m("metrics_ver_mismatch")
               saw_bi = 1; bi_ver = bv
               next
             }
@@ -4356,7 +4404,9 @@ EOF
                 vals[name] = vr + 0
               } else if (name == "keel_derper_tls_cert_remaining_seconds") {
                 if (name in vals) fail_m("metrics_corrupt")
-                vals[name] = vr + 0
+                cert_num = vr + 0
+                if (cert_num != cert_num || cert_num - cert_num != 0 || cert_num > 365000 * 86400) fail_m("metrics_corrupt")
+                vals[name] = cert_num
               }
             }
           }
@@ -4584,6 +4634,8 @@ EOF
             v_tun_q="${11:--}"
             _v_det="${13:-0}"
             _v_clr="${14:-0}"
+            case "$_v_det" in ""|*[!0-9]*) _v_det=0 ;; esac
+            case "$_v_clr" in ""|*[!0-9]*) _v_clr=0 ;; esac
             _v_act=0
             if [ "$_v_det" -gt "$_v_clr" ]; then
               _v_act=$((_v_det - _v_clr))
