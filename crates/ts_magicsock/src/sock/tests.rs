@@ -12923,22 +12923,27 @@ async fn v099_flapping_degraded_pongs_coalesce_standby_notify_and_alloc_cooldown
     );
     assert_eq!(lock(&a.relay_alloc).pending_by_gen.len(), 2);
 
-    // Even if `last_degraded_standby_wake_at` is clear, `notify_standby_if_degraded` stays quiet
-    // while `is_relay_alloc_cooldown_full` is true.
+    // Even if `last_degraded_standby_wake_at` is clear, neither `Inbound::Pong` nor
+    // `notify_standby_if_degraded` may wake `standby` while `is_relay_alloc_cooldown_full` is true.
+    assert!(
+        tokio::time::timeout(Duration::ZERO, standby.notified())
+            .await
+            .is_err(),
+        "expected no stale standby notification before cooldown-full check"
+    );
     lock(&a.paths).get_mut(&peer).unwrap().invalidate_best();
-    send_and_pong(220).await;
-    let _ = tokio::time::timeout(Duration::ZERO, standby.notified()).await;
     let mut w_full = tokio::spawn({
         let s = standby.clone();
         async move { s.notified().await }
     });
     tokio::task::yield_now().await;
+    send_and_pong(220).await;
     a.notify_standby_if_degraded(&[peer], MagicSock::clock_now());
     assert!(
         tokio::time::timeout(Duration::from_millis(20), &mut w_full)
             .await
             .is_err(),
-        "notify_standby_if_degraded must suppress wakeup when alloc cooldown pair is full"
+        "degraded Pong and notify_standby_if_degraded must suppress wakeup when alloc cooldown pair is full"
     );
     w_full.abort();
 

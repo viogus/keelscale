@@ -1166,7 +1166,9 @@ mod tests {
         let sock = MagicSock::bind("127.0.0.1:0".parse().unwrap(), our_disco.clone(), me_key)
             .await
             .unwrap();
-        sock.set_path_policy(PathPolicy::RelayOnly);
+        // Use `PathPolicy::Auto` (not `RelayOnly`) so `wants_relay_standby` executes past the
+        // `always_wants_relay_standby()` early return into its tail cooldown path.
+        sock.set_path_policy(PathPolicy::Auto);
 
         let reg = ts_derp::RegionId(core::num::NonZeroU32::new(901).unwrap());
         let mut me_node = mk_peer(1, "100.64.0.1", our_disco.public_key(), false);

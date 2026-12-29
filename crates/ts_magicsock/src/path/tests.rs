@@ -3008,4 +3008,25 @@ fn v099_stale_latency_reset_and_fast_to_slow_roam_fall_back_to_5s_ping_timeout()
     batch.note_ping_sent(tx(3), ep, tb + Duration::from_secs(61));
     batch.prune_expired_pings(tb + Duration::from_secs(67));
     assert_eq!(batch.direct_candidates_diag(tb + Duration::from_secs(67))[0].sample_count, 2);
+
+    // Cold-start (`last_pong_at == None`) fresh loss followed by a 50 ms Pong (small or MTU)
+    // must preserve the fresh loss sample (`sample_count == 2`, `loss_pct == 50`).
+    for is_mtu in [false, true] {
+        let mut cold = PeerPaths::default();
+        cold.add_netmap_candidates([ep]);
+        let tc = Instant::now();
+        cold.note_active(tc);
+        cold.note_ping_sent(tx(1), ep, tc);
+        cold.prune_expired_pings(tc + Duration::from_secs(6));
+        let t_ok = tc + Duration::from_secs(7);
+        if is_mtu {
+            cold.note_mtu_probe_sent(tx(2), ep, t_ok);
+        } else {
+            cold.note_ping_sent(tx(2), ep, t_ok);
+        }
+        cold.note_pong(tx(2), ep, t_ok + Duration::from_millis(50));
+        let cq = cold.best_quality(t_ok + Duration::from_millis(50)).unwrap();
+        assert_eq!(cq.sample_count(), 2, "is_mtu={is_mtu}");
+        assert_eq!(cq.loss_pct(), 50, "is_mtu={is_mtu}");
+    }
 }

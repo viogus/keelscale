@@ -351,15 +351,13 @@ impl PeerPaths {
         {
             inflight.track_loss = false;
             if let Some(cand) = self.candidates.get_mut(&inflight.to) {
-                let quality_stale = cand
+                let quality_at_stale = cand
+                    .quality_at
+                    .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE);
+                let pong_stale = cand
                     .last_pong_at
-                    .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE)
-                    || cand
-                        .quality_at
-                        .is_none_or(|at| {
-                            now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE
-                        });
-                if quality_stale {
+                    .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE);
+                if quality_at_stale || (pong_stale && cand.quality.ewma_rtt().is_some()) {
                     cand.quality = ProbeQuality::default();
                 }
                 cand.quality_at = Some(now);

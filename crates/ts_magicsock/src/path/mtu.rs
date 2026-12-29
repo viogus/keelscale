@@ -124,18 +124,20 @@ impl Candidate {
         let mut count_direct_rx = true;
         let mut state_changed = false;
         let was_blackholed = self.mtu.blackhole;
-        let quality_stale = self
+        let quality_at_stale = self
             .quality_at
-            .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE)
-            || self
-                .last_pong_at
-                .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE);
+            .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE);
+        let pong_stale = self
+            .last_pong_at
+            .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE);
+        let reset_quality =
+            quality_at_stale || (pong_stale && self.quality.ewma_rtt().is_some());
         self.mtu.probe_failures = 0;
         if was_blackholed {
             self.latency = Some(latency);
             self.last_pong_at = Some(now);
             self.consecutive_small_probe_losses = 0;
-            if quality_stale || self.quality.sample_count() == 0 {
+            if reset_quality || self.quality.sample_count() == 0 {
                 self.quality = ProbeQuality::default();
                 self.quality.record_pong(latency);
             } else {
@@ -163,11 +165,11 @@ impl Candidate {
             if self.mtu.verified_streak >= 2 {
                 self.mtu.blackhole_episodes = 0;
             }
-            if self.latency.is_none() || quality_stale {
+            if self.latency.is_none() || quality_at_stale || pong_stale {
                 self.latency = Some(latency);
                 self.last_pong_at = Some(now);
                 self.consecutive_small_probe_losses = 0;
-                if quality_stale {
+                if reset_quality {
                     self.quality = ProbeQuality::default();
                 }
                 self.quality_at = Some(now);
