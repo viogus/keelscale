@@ -566,6 +566,60 @@ if [ -n "$CTRL_METRICS_CA_OVR" ]; then
   esac
 fi
 
+REQ_DERP_METRICS="${SMOKE_REQUIRE_DERP_METRICS:-0}"
+case "$REQ_DERP_METRICS" in
+  0|1) ;;
+  *)
+    echo "ERROR: Invalid SMOKE_REQUIRE_DERP_METRICS '$REQ_DERP_METRICS' (expected 0 or 1)" >&2
+    exit 2
+    ;;
+esac
+DERP_METRICS_PORT_OVR="${SMOKE_DERP_METRICS_PORT:-}"
+if [ -n "$DERP_METRICS_PORT_OVR" ]; then
+  case "$DERP_METRICS_PORT_OVR" in
+    0*|*[!0-9]*)
+      echo "ERROR: Invalid SMOKE_DERP_METRICS_PORT '$DERP_METRICS_PORT_OVR'" >&2
+      exit 2
+      ;;
+  esac
+  [ "${#DERP_METRICS_PORT_OVR}" -le 5 ] && [ "$DERP_METRICS_PORT_OVR" -ge 1 ] && [ "$DERP_METRICS_PORT_OVR" -le 65535 ] || {
+    echo "ERROR: Out-of-range SMOKE_DERP_METRICS_PORT '$DERP_METRICS_PORT_OVR'" >&2
+    exit 2
+  }
+fi
+DERP_METRICS_TOK_OVR="${SMOKE_DERP_METRICS_TOKEN_FILE:-}"
+if [ -n "$DERP_METRICS_TOK_OVR" ]; then
+  case "$DERP_METRICS_TOK_OVR" in
+    /*/*) ;;
+    *)
+      echo "ERROR: Invalid SMOKE_DERP_METRICS_TOKEN_FILE '$DERP_METRICS_TOK_OVR'" >&2
+      exit 2
+      ;;
+  esac
+  case "$DERP_METRICS_TOK_OVR" in
+    */../*|*/..|*/./*|*/.|*//*|*[!A-Za-z0-9._/-]*)
+      echo "ERROR: Unsafe SMOKE_DERP_METRICS_TOKEN_FILE '$DERP_METRICS_TOK_OVR'" >&2
+      exit 2
+      ;;
+  esac
+fi
+DERP_METRICS_CA_OVR="${SMOKE_DERP_METRICS_CA_CERT:-}"
+if [ -n "$DERP_METRICS_CA_OVR" ]; then
+  case "$DERP_METRICS_CA_OVR" in
+    /*/*) ;;
+    *)
+      echo "ERROR: Invalid SMOKE_DERP_METRICS_CA_CERT '$DERP_METRICS_CA_OVR'" >&2
+      exit 2
+      ;;
+  esac
+  case "$DERP_METRICS_CA_OVR" in
+    */../*|*/..|*/./*|*/.|*//*|*[!A-Za-z0-9._/-]*)
+      echo "ERROR: Unsafe SMOKE_DERP_METRICS_CA_CERT '$DERP_METRICS_CA_OVR'" >&2
+      exit 2
+      ;;
+  esac
+fi
+
 DERP_RELAY_HOSTS=""
 set -f
 for _dr_entry in ${FLEET_DERP_RELAYS:-}; do
@@ -2493,8 +2547,14 @@ ${_ep_line}"
   if [ -n "$_ep_probe" ]; then
     _derp_code=$(ssh_n "$_ep_probe" "curl -sS -m 8 -o /dev/null -w '%{http_code}' https://${_ep_host}:${DERP_PORT}/" 3<&- 2>/dev/null || echo 000)
     [ "$_derp_code" = "200" ] && ok "${_ep_name} ${DERP_PORT} (${_ep_id})" "$_derp_code" || bad "${_ep_name} ${DERP_PORT} (${_ep_id})" "${_derp_code:-fail}"
+    _derp_mcode=$(ssh_n "$_ep_probe" "curl -q -gsS --max-redirs 0 -m 8 -o /dev/null -w '%{http_code}' 'https://${_ep_host}:${DERP_PORT}/metrics'" 3<&- 2>/dev/null || true)
+    [ -n "$_derp_mcode" ] || _derp_mcode="000"
+    [ "$_derp_mcode" = "404" ] && ok "${_ep_name} ${DERP_PORT}/metrics" "$_derp_mcode" || bad "${_ep_name} ${DERP_PORT}/metrics" "public_status=${_derp_mcode} (expected 404)"
   else
     check_code "${_ep_name} ${DERP_PORT} (${_ep_id})" "https://${_ep_host}:${DERP_PORT}/" 200 3<&-
+    _derp_mcode=$(curl -q -gsS --max-redirs 0 -o /dev/null -w '%{http_code}' --max-time 10 "https://${_ep_host}:${DERP_PORT}/metrics" 3<&- 2>/dev/null || true)
+    [ -n "$_derp_mcode" ] || _derp_mcode="000"
+    [ "$_derp_mcode" = "404" ] && ok "${_ep_name} ${DERP_PORT}/metrics" "$_derp_mcode" || bad "${_ep_name} ${DERP_PORT}/metrics" "public_status=${_derp_mcode} (expected 404)"
   fi
 done 3<<EOF
 $DERP_ENDPOINTS
@@ -2773,21 +2833,25 @@ if [ "$QUICK" = "0" ]; then
     echo "Failed to create temporary directory" >&2
     exit 1
   fi
-  cat > "$TMPD/node-check.sh" <<'EOF'
-    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  smoke_ctrl_root_snippet > "$TMPD/node-check.sh"
+  cat >> "$TMPD/node-check.sh" <<'EOF'
+    if [ -z "$R" ]; then
+      PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      export PATH
+    fi
     fail_node() {
       echo "$1"
       exit 0
     }
     PID=""
-    INIT_MNT=$(readlink /proc/1/ns/mnt 2>/dev/null || true)
+    INIT_MNT=$(readlink "$R/proc/1/ns/mnt" 2>/dev/null || true)
     for p in $(pidof keelscaled 2>/dev/null || true); do
-      if [ -n "$INIT_MNT" ] && [ -L "/proc/$p/ns/mnt" ]; then
-        _pmnt=$(readlink "/proc/$p/ns/mnt" 2>/dev/null || true)
+      if [ -n "$INIT_MNT" ] && [ -L "$R/proc/$p/ns/mnt" ]; then
+        _pmnt=$(readlink "$R/proc/$p/ns/mnt" 2>/dev/null || true)
         [ -z "$_pmnt" ] || [ "$_pmnt" = "$INIT_MNT" ] || continue
       fi
-      awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); exit} END{exit rc}' "/proc/$p/status" 2>/dev/null || continue
-      cmdline=$(tr "\0" " " 2>/dev/null < "/proc/$p/cmdline" || true)
+      awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); exit} END{exit rc}' "$R/proc/$p/status" 2>/dev/null || continue
+      cmdline=$(tr "\0" " " 2>/dev/null < "$R/proc/$p/cmdline" || true)
       case "$cmdline" in
         (/usr/local/bin/keelscaled\ --*|/usr/local/bin/keelscaled\ |/usr/local/bin/keelscaled)
           PID="$p"
@@ -2796,11 +2860,11 @@ if [ "$QUICK" = "0" ]; then
       esac
     done
     [ -n "$PID" ] || fail_node "nopid"
-    STATUS_JSON=$(/usr/local/bin/keel status --json 2>/dev/null || true)
+    STATUS_JSON=$("$R/usr/local/bin/keel" status --json 2>/dev/null || true)
     printf "%s\n" "$STATUS_JSON" | grep -q '"backend_state": "Running"' || fail_node "not_running"
     TUN_IF=$(printf "%s\n" "$STATUS_JSON" | awk -F\" '/^[ \t]*"tun_name"[ \t]*:/ { print $4; exit }')
     if [ -z "$TUN_IF" ]; then
-      TUN_IF=$(tr "\0" "\n" 2>/dev/null < "/proc/$PID/cmdline" | awk '
+      TUN_IF=$(tr "\0" "\n" 2>/dev/null < "$R/proc/$PID/cmdline" | awk '
         want_tun { tun = $0; want_tun = 0; next }
         $0 == "--tun" { want_tun = 1; next }
         /^--tun=/ { tun = substr($0, 7); next }
@@ -2814,8 +2878,8 @@ if [ "$QUICK" = "0" ]; then
       (""|"."|".."|-*|*[!A-Za-z0-9._-]*) fail_node "bad_tun_if" ;;
     esac
     [ "${#TUN_IF}" -le 15 ] || fail_node "bad_tun_if"
-    [ -r "/sys/class/net/$TUN_IF/flags" ] || fail_node "no_tun_if:$TUN_IF"
-    TFLAGS=$(cat "/sys/class/net/$TUN_IF/flags" 2>/dev/null || echo 0)
+    [ -r "$R/sys/class/net/$TUN_IF/flags" ] || fail_node "no_tun_if:$TUN_IF"
+    TFLAGS=$(cat "$R/sys/class/net/$TUN_IF/flags" 2>/dev/null || echo 0)
     THEX="${TFLAGS#0x}"
     case "$THEX" in
       (""|"$TFLAGS"|*[!0-9a-fA-F]*) fail_node "bad_tun_flags:$TUN_IF" ;;
@@ -2856,26 +2920,26 @@ if [ "$QUICK" = "0" ]; then
       END { exit !ok }
     ' || fail_node "no_rule5265"
 
-    RSS=$(awk '/^VmRSS:/ {print $2}' "/proc/$PID/status" 2>/dev/null || echo 0)
+    RSS=$(awk '/^VmRSS:/ {print $2}' "$R/proc/$PID/status" 2>/dev/null || echo 0)
     [ -n "$RSS" ] || RSS=0
-    FDS=$(ls -1 "/proc/$PID/fd" 2>/dev/null | wc -l | tr -d " ")
+    FDS=$(ls -1 "$R/proc/$PID/fd" 2>/dev/null | wc -l | tr -d " ")
     [ -n "$FDS" ] || FDS=0
-    VER_LINE=$(/usr/local/bin/keel version 2>/dev/null | grep "^keelscaled " | head -n 1 || true)
+    VER_LINE=$("$R/usr/local/bin/keel" version 2>/dev/null | grep "^keelscaled " | head -n 1 || true)
     set -f
     set -- $VER_LINE
     set +f
     VER="${2:-unknown}"
     UPTIME=$(printf "%s" "$VER_LINE" | sed -n 's/.*uptime=\([^,)]*\).*/\1/p')
     [ -n "$UPTIME" ] || UPTIME="-"
-    INODES=$(ls -l "/proc/$PID/fd" 2>/dev/null | sed -n 's/.*socket:\[\([0-9]*\)\].*/\1/p' | tr "\n" " ")
+    INODES=$(ls -l "$R/proc/$PID/fd" 2>/dev/null | sed -n 's/.*socket:\[\([0-9]*\)\].*/\1/p' | tr "\n" " ")
     DROPS=$(awk -v list="$INODES" '
       BEGIN { n=split(list, a, " "); for (i=1; i<=n; i++) if (a[i] != "") seen[a[i]]=1 }
       FNR>1 && ($10 in seen) { s += $13 }
       END { print s+0 }
-    ' /proc/net/udp /proc/net/udp6 2>/dev/null || echo 0)
+    ' "$R/proc/net/udp" "$R/proc/net/udp6" 2>/dev/null || echo 0)
     [ -n "$DROPS" ] || DROPS=0
     APK_PKG="-"
-    if [ -f /etc/openwrt_release ] && command -v apk >/dev/null 2>&1; then
+    if [ -f "$R/etc/openwrt_release" ] && command -v apk >/dev/null 2>&1; then
       if apk info -e keelscale >/dev/null 2>&1; then
         set -f
         set -- $(apk list -I keelscale 2>/dev/null || true)
@@ -2886,8 +2950,8 @@ if [ "$QUICK" = "0" ]; then
       fi
     fi
     SSHD_AUTH="-"
-    if [ ! -f /etc/openwrt_release ]; then
-      SSHD_T=$(/usr/sbin/sshd -T 2>/dev/null || true)
+    if [ ! -f "$R/etc/openwrt_release" ]; then
+      SSHD_T=$("$R/usr/sbin/sshd" -T 2>/dev/null || true)
       if [ -z "$SSHD_T" ]; then
         SSHD_AUTH="no_sshd_t"
       else
@@ -2906,8 +2970,8 @@ if [ "$QUICK" = "0" ]; then
       fi
     fi
     SPLIT_DNS="-"
-    if [ -f /etc/openwrt_release ]; then
-      if [ ! -L /usr/bin/keel ] || [ ! -f /usr/bin/keel ] || [ ! -x /usr/bin/keel ] || ! PATH="/usr/sbin:/usr/bin:/sbin:/bin" command -v keel >/dev/null 2>&1; then
+    if [ -f "$R/etc/openwrt_release" ]; then
+      if [ ! -L "$R/usr/bin/keel" ] || [ ! -f "$R/usr/bin/keel" ] || [ ! -x "$R/usr/bin/keel" ] || ! { [ -n "$R" ] || PATH="/usr/sbin:/usr/bin:/sbin:/bin" command -v keel >/dev/null 2>&1; }; then
         SPLIT_DNS="no_usr_bin_keel"
       elif ! printf "%s\n" "$STATUS_JSON" | awk '/^[ \t]*"accept_dns":[ \t]*true/ { ok = 1; exit } END { exit !ok }'; then
         SPLIT_DNS="accept_dns_off"
@@ -2931,7 +2995,7 @@ if [ "$QUICK" = "0" ]; then
           SPLIT_DNS="bad_dns_meta"
         else
           CONF_OK=0
-          for cf in /tmp/dnsmasq*.d/"keelscale-${TUN_IF}.conf" /var/etc/dnsmasq*.d/"keelscale-${TUN_IF}.conf"; do
+          for cf in "$R"/tmp/dnsmasq*.d/"keelscale-${TUN_IF}.conf" "$R"/var/etc/dnsmasq*.d/"keelscale-${TUN_IF}.conf"; do
             [ -f "$cf" ] && [ ! -L "$cf" ] || continue
             if grep -Fq "server=/${MAGIC_SFX}/100.100.100.100" "$cf" && grep -Fq "rebind-domain-ok=/${MAGIC_SFX}/" "$cf"; then
               CONF_OK=1
@@ -2965,7 +3029,161 @@ if [ "$QUICK" = "0" ]; then
         fi
       fi
     fi
-    echo "OK $RSS $FDS $VER $UPTIME $DROPS $APK_PKG $SSHD_AUTH $SPLIT_DNS"
+
+    M_SKIP=$(printf '%s\n' "$VER" | LC_ALL=C awk '
+      {
+        if ($0 ~ /^[0-9]+\.[0-9]+\.[0-9]+/) {
+          split($0, a, /[^0-9]+/)
+          maj = a[1] + 0; min = a[2] + 0; pat = a[3] + 0
+          if (maj == 0 && (min < 9 || (min == 9 && pat < 8))) {
+            print "1"
+            exit
+          }
+        }
+        print "0"
+      }
+    ')
+    M_STATE="skip"; TUN_Q="-"; ACL_DROPS="-"; MTU_BH_DET="-"; MTU_BH_CLR="-"; WARM_WAKE="-"
+    if [ "$M_SKIP" != "1" ]; then
+      _m_rc=0
+      M_RAW=$("$R/usr/local/bin/keel" debug metrics 2>/dev/null) || _m_rc=$?
+      if [ "$_m_rc" -ne 0 ] || [ -z "$M_RAW" ]; then
+        fail_node "metrics_ipc_fail"
+      fi
+      M_PARSED=$(printf '%s\n' "$M_RAW" | LC_ALL=C awk -v want_ver="$VER" '
+        function fail_m(msg) { print "ERR:" msg; failed = 1; exit 0 }
+        function parse_labels(lstr, want_key,   rem, eq, key, val, ch, esc, out, rest, i, found, saw_want, ret) {
+          rem = lstr; saw_want = 0; ret = ""
+          gsub(/^[ \t]+|[ \t]+$/, "", rem)
+          while (rem != "") {
+            eq = index(rem, "=")
+            if (eq <= 1) return "\001BAD"
+            key = substr(rem, 1, eq - 1)
+            gsub(/^[ \t]+|[ \t]+$/, "", key)
+            if (key !~ /^[a-zA-Z_][a-zA-Z0-9_]*$/) return "\001BAD"
+            rem = substr(rem, eq + 1)
+            sub(/^[ \t]+/, "", rem)
+            if (substr(rem, 1, 1) != "\"") return "\001BAD"
+            rem = substr(rem, 2)
+            out = ""; esc = 0; val = ""; rest = ""; found = 0
+            for (i = 1; i <= length(rem); i++) {
+              ch = substr(rem, i, 1)
+              if (esc) {
+                if (ch == "\\" || ch == "\"") out = out ch
+                else if (ch == "n") out = out "\n"
+                else return "\001BAD"
+                esc = 0
+              } else if (ch == "\\") {
+                esc = 1
+              } else if (ch == "\"") {
+                val = out; rest = substr(rem, i + 1); found = 1; break
+              } else {
+                out = out ch
+              }
+            }
+            if (!found) return "\001BAD"
+            if (key == want_key) {
+              if (saw_want) return "\001BAD"
+              saw_want = 1; ret = val
+            }
+            sub(/^[ \t]+/, "", rest)
+            if (rest == "") { rem = ""; break }
+            if (substr(rest, 1, 1) != ",") return "\001BAD"
+            rem = substr(rest, 2)
+            gsub(/^[ \t]+/, "", rem)
+          }
+          if (!saw_want) return "\001MISSING"
+          return ret
+        }
+        function is_uint(s) { return (s ~ /^[0-9]+$/) }
+        function is_fin_num(s) { return (s ~ /^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$/) }
+        {
+          line = $0
+          if (line ~ /^[ \t]*$/ || line ~ /^[ \t]*#/) next
+          sub(/^[ \t]+/, "", line)
+          sub(/[ \t]+$/, "", line)
+          if (!match(line, /^[a-zA-Z_:][a-zA-Z0-9_:]*/)) fail_m("metrics_corrupt")
+          name = substr(line, RSTART, RLENGTH)
+          rest = substr(line, RLENGTH + 1)
+          has_lbl = 0; lstr = ""; after = rest
+          if (substr(rest, 1, 1) == "{") {
+            has_lbl = 1
+            in_q = 0; esc = 0; cpos = 0
+            for (i = 2; i <= length(rest); i++) {
+              ch = substr(rest, i, 1)
+              if (in_q) {
+                if (esc) esc = 0
+                else if (ch == "\\") esc = 1
+                else if (ch == "\"") in_q = 0
+              } else {
+                if (ch == "\"") in_q = 1
+                else if (ch == "}") { cpos = i; break }
+              }
+            }
+            if (cpos == 0) fail_m("metrics_corrupt")
+            lstr = substr(rest, 2, cpos - 2)
+            after = substr(rest, cpos + 1)
+          }
+          if (after !~ /^[ \t]+/) fail_m("metrics_corrupt")
+          sub(/^[ \t]+/, "", after)
+          nt = split(after, toks, /[ \t]+/)
+          if (nt < 1 || nt > 2) fail_m("metrics_corrupt")
+          if (nt == 2 && toks[2] !~ /^-?[0-9]+$/) fail_m("metrics_corrupt")
+          vr = toks[1]
+          if (!is_fin_num(vr)) fail_m("metrics_corrupt")
+
+          if (name == "keelscaled_build_info") {
+            if (saw_bi || !has_lbl || vr + 0 != 1) fail_m("metrics_ver_mismatch")
+            bv = parse_labels(lstr, "version")
+            if (bv == "\001BAD" || bv == "\001MISSING" || bv !~ /^[A-Za-z0-9._+-]{1,64}$/) fail_m("metrics_ver_mismatch")
+            saw_bi = 1; bi_ver = bv
+            next
+          }
+          if (!has_lbl) {
+            if (name == "keelscaled_up" || name == "keelscaled_tun_queues" || name == "keelscaled_acl_drops_total" || name == "magicsock_mtu_blackhole_detected" || name == "magicsock_mtu_blackhole_cleared" || name == "magicsock_peer_relay_warm_wake_sent") {
+              if (name in vals) fail_m("metrics_corrupt")
+              if (!is_uint(vr)) fail_m("metrics_corrupt")
+              vals[name] = vr
+            }
+          }
+        }
+        END {
+          if (failed) exit 0
+          if (!saw_bi || want_ver == "unknown" || bi_ver != want_ver) { print "ERR:metrics_ver_mismatch"; exit 0 }
+          if (!("keelscaled_up" in vals) || vals["keelscaled_up"] + 0 != 1) { print "ERR:metrics_up_zero"; exit 0 }
+          req[1] = "keelscaled_tun_queues"
+          req[2] = "keelscaled_acl_drops_total"
+          req[3] = "magicsock_mtu_blackhole_detected"
+          req[4] = "magicsock_mtu_blackhole_cleared"
+          req[5] = "magicsock_peer_relay_warm_wake_sent"
+          for (ri = 1; ri <= 5; ri++) {
+            rk = req[ri]
+            if (!(rk in vals)) { print "ERR:metrics_missing_" rk; exit 0 }
+          }
+          printf "OK %s %s %s %s %s\n", vals["keelscaled_tun_queues"], vals["keelscaled_acl_drops_total"], vals["magicsock_mtu_blackhole_detected"], vals["magicsock_mtu_blackhole_cleared"], vals["magicsock_peer_relay_warm_wake_sent"]
+        }
+      ')
+      case "$M_PARSED" in
+        OK\ *)
+          set -f
+          set -- $M_PARSED
+          set +f
+          M_STATE="ok"
+          TUN_Q="${2:-0}"
+          ACL_DROPS="${3:-0}"
+          MTU_BH_DET="${4:-0}"
+          MTU_BH_CLR="${5:-0}"
+          WARM_WAKE="${6:-0}"
+          ;;
+        ERR:*)
+          fail_node "${M_PARSED#ERR:}"
+          ;;
+        *)
+          fail_node "metrics_corrupt"
+          ;;
+      esac
+    fi
+    echo "OK $RSS $FDS $VER $UPTIME $DROPS $APK_PKG $SSHD_AUTH $SPLIT_DNS $M_STATE $TUN_Q $ACL_DROPS $MTU_BH_DET $MTU_BH_CLR $WARM_WAKE"
 EOF
   RAW_FLEET_NODES="${FLEET_SMOKE_NODES:-${FLEET_CANARY_NODES:-} ${FLEET_VPS_NODES:-} ${FLEET_ROUTER_NODES:-}}"
   ROUTER_NODES="${FLEET_ROUTER_NODES:-}"
@@ -3027,6 +3245,10 @@ EOF
   max_rss=0
   max_fd=0
   total_drops=0
+  metrics_checked=0
+  total_acl_drops=0
+  total_mtu_bh_active=0
+  total_mtu_bh_det=0
   first_ver=""
   ver_drift=""
   bad_nodes=""
@@ -3056,6 +3278,29 @@ EOF
         apk_pkg="${7:--}"
         sshd_auth="${8:-missing}"
         split_dns="${9:-missing}"
+        m_state="${10:-missing}"
+        m_tun_q="${11:--}"
+        m_acl="${12:--}"
+        m_bh_det="${13:--}"
+        m_bh_clr="${14:--}"
+        m_warm="${15:--}"
+        case "$m_state" in
+          ok)
+            case "$m_tun_q$m_acl$m_bh_det$m_bh_clr$m_warm" in
+              ""|*[!0-9]*)
+                bad_nodes="${bad_nodes:+$bad_nodes, }${n}(bad_metrics)"
+                set -f
+                continue
+                ;;
+            esac
+            ;;
+          skip) ;;
+          *)
+            bad_nodes="${bad_nodes:+$bad_nodes, }${n}(bad_metrics)"
+            set -f
+            continue
+            ;;
+        esac
         if ! in_word_list "$n" "$ROUTER_NODES"; then
           if [ "$sshd_auth" = "pubkey_only" ]; then
             sshd_ok=$((sshd_ok + 1))
@@ -3122,6 +3367,14 @@ EOF
           [ "$rss" -gt "$max_rss" ] && max_rss="$rss"
           [ "$fds" -gt "$max_fd" ] && max_fd="$fds"
           total_drops=$((total_drops + drops))
+          if [ "$m_state" = "ok" ]; then
+            metrics_checked=$((metrics_checked + 1))
+            total_acl_drops=$((total_acl_drops + m_acl))
+            total_mtu_bh_det=$((total_mtu_bh_det + m_bh_det))
+            if [ "$m_bh_det" -gt "$m_bh_clr" ]; then
+              total_mtu_bh_active=$((total_mtu_bh_active + m_bh_det - m_bh_clr))
+            fi
+          fi
         fi
         ;;
       *)
@@ -3147,10 +3400,15 @@ EOF
   done
   set +f
 
+  if [ "$metrics_checked" -gt 0 ]; then
+    fleet_metrics_summary="acl_drops=${total_acl_drops} mtu_bh=${total_mtu_bh_active}/${total_mtu_bh_det}"
+  else
+    fleet_metrics_summary="mtu_bh=skip"
+  fi
   if [ "$FLEET_EXPECTED" -eq 0 ]; then
     bad "fleet keelscaled (0)" "no nodes configured"
   elif [ "$ok_count" = "$FLEET_EXPECTED" ] && [ -z "$bad_nodes" ] && [ -z "$ver_drift" ]; then
-    ok "fleet keelscaled (${FLEET_EXPECTED})" "${FLEET_EXPECTED}/${FLEET_EXPECTED} ver=${first_ver:-?} max_rss=${max_rss}kB max_fd=${max_fd} udp_drops=${total_drops}"
+    ok "fleet keelscaled (${FLEET_EXPECTED})" "${FLEET_EXPECTED}/${FLEET_EXPECTED} ver=${first_ver:-?} max_rss=${max_rss}kB max_fd=${max_fd} udp_drops=${total_drops} ${fleet_metrics_summary}"
   elif [ "$ok_count" = "$FLEET_EXPECTED" ] && [ -z "$bad_nodes" ]; then
     bad "fleet keelscaled (${FLEET_EXPECTED})" "${FLEET_EXPECTED}/${FLEET_EXPECTED} version_drift (${first_ver} vs ${ver_drift}) max_rss=${max_rss}kB max_fd=${max_fd}"
   else
@@ -3173,8 +3431,10 @@ EOF
   if ! in_word_list "$HS_PRIMARY_HOST" "$FLEET_NODES" && ! in_word_list "$HS_PRIMARY_HOST" "$EXCLUDE_NODES"; then
     sshd_expected=$((sshd_expected + 1))
     hs_sshd_pfx=$(control_root_prefix "$HS_PRIMARY_HOST")
+    hs_sshd_rsnip=$(smoke_ctrl_root_snippet)
     hs_sshd_auth=$(ssh_n "$HS_PRIMARY_HOST" "${hs_sshd_pfx}sh -eu -c '
-      t=\$(/usr/sbin/sshd -T 2>/dev/null || true)
+      $hs_sshd_rsnip
+      t=\$(\"\$R/usr/sbin/sshd\" -T 2>/dev/null || true)
       [ -n \"\$t\" ] || { echo no_sshd_t; exit 0; }
       printf \"%s\n\" \"\$t\" | awk \"
         /^pubkeyauthentication / { pub = \\\$2 }
@@ -3205,23 +3465,130 @@ EOF
 
   DERP_RELAYS_CFG="${FLEET_DERP_RELAYS:-}"
   if [ -n "$DERP_RELAYS_CFG" ]; then
-    cat > "$TMPD/derp-check.sh" <<'EOF'
-      PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    smoke_ctrl_root_snippet > "$TMPD/derp-check.sh"
+    cat >> "$TMPD/derp-check.sh" <<'EOF'
+      if [ -z "$R" ]; then
+        PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        export PATH
+      fi
       INIT_SYS="$1"
       SERVICE="$2"
       MIN_KEYS="$3"
       REQ_AUTH="$4"
+      DERP_DOM="$5"
+      REQ_METRICS="$6"
+      PORT_OVR="$7"
+      TOK_OVR="$8"
+      CA_OVR="$9"
+      MIN_CERT_DAYS="${10}"
+      _my_uid=$(id -u)
+      _tab=$(printf '\t')
+      _cr=$(printf '\r')
+      _sq=$(printf '\047')
       fail_derp() {
         echo "$1"
         exit 0
       }
-      INIT_MNT=$(readlink /proc/1/ns/mnt 2>/dev/null || true)
+      file_uid() { stat -c "%u" "$1" 2>/dev/null || stat -f "%u" "$1" 2>/dev/null || true; }
+      file_uid_deref() { stat -Lc "%u" "$1" 2>/dev/null || stat -Lf "%u" "$1" 2>/dev/null || true; }
+      check_anc_entry() {
+        _cae="$1"
+        if [ -L "$_cae" ]; then
+          _cluid=$(file_uid "$_cae")
+          [ "$_cluid" = "0" ] || [ "$_cluid" = "$_my_uid" ] || return 1
+        fi
+        _cauid=$(file_uid_deref "$_cae")
+        [ "$_cauid" = "0" ] || [ "$_cauid" = "$_my_uid" ] || return 1
+        _camode=$(ls -ldL "$_cae" 2>/dev/null | awk '{print $1}' || true)
+        case "$_camode" in
+          ""|*+*) return 1 ;;
+          d????w*|d???????w*)
+            case "$_camode" in
+              d????????[tT]*) [ "$_cauid" = "0" ] || return 1 ;;
+              *) return 1 ;;
+            esac
+            ;;
+          d*) ;;
+          *) return 1 ;;
+        esac
+        return 0
+      }
+      walk_namei_ancestors() {
+        _wn_in="$1"
+        case "$_wn_in" in /*) ;; *) return 1 ;; esac
+        check_anc_entry "/" || return 1
+        _wn_cur="/"
+        _wn_rem="${_wn_in#/}"
+        _wn_hops=0
+        while [ -n "$_wn_rem" ]; do
+          case "$_wn_rem" in
+            */*) _wn_seg="${_wn_rem%%/*}"; _wn_rem="${_wn_rem#*/}" ;;
+            *)   _wn_seg="$_wn_rem"; _wn_rem="" ;;
+          esac
+          case "$_wn_seg" in
+            ""|".") continue ;;
+            "..") _wn_cur=$(dirname "$_wn_cur"); continue ;;
+          esac
+          if [ "$_wn_cur" = "/" ]; then _wn_next="/$_wn_seg"; else _wn_next="$_wn_cur/$_wn_seg"; fi
+          check_anc_entry "$_wn_next" || return 1
+          if [ -L "$_wn_next" ]; then
+            _wn_hops=$((_wn_hops + 1))
+            [ "$_wn_hops" -le 40 ] || return 1
+            _wn_rl=$(readlink "$_wn_next" 2>/dev/null || true)
+            [ -n "$_wn_rl" ] || return 1
+            case "$_wn_rl" in
+              /*) _wn_cur="/"; _wn_rem="${_wn_rl#/}${_wn_rem:+/$_wn_rem}" ;;
+              *)  _wn_rem="${_wn_rl}${_wn_rem:+/$_wn_rem}" ;;
+            esac
+          else
+            _wn_cur="$_wn_next"
+          fi
+        done
+        return 0
+      }
+      check_real_dir_and_ancestors() {
+        _crd="$1"
+        case "$_crd" in /*) ;; *) return 1 ;; esac
+        case "${_crd}/" in */../*|*/./*|*//*) return 1 ;; esac
+        [ -d "$_crd" ] && [ ! -L "$_crd" ] || return 1
+        _duid=$(file_uid "$_crd")
+        { [ "$_duid" = "0" ] || [ "$_duid" = "$_my_uid" ]; } || return 1
+        _dm=$(ls -ld "$_crd" 2>/dev/null | awk '{print $1}' || true)
+        case "$_dm" in ""|?????w*|????????w*|*+*) return 1 ;; d*) ;; *) return 1 ;; esac
+        walk_namei_ancestors "$_crd"
+      }
+      check_priv_token_file() {
+        _pf="$1"
+        case "$_pf" in /*/*) ;; *) return 1 ;; esac
+        case "$_pf" in */../*|*/..|*/./*|*/.|*//*|*[!A-Za-z0-9._/-]*) return 1 ;; esac
+        [ -f "$_pf" ] && [ ! -L "$_pf" ] && [ -r "$_pf" ] || return 1
+        _fuid=$(file_uid "$_pf")
+        { [ "$_fuid" = "0" ] || [ "$_fuid" = "$_my_uid" ]; } || return 1
+        _pdir=$(dirname "$_pf")
+        check_real_dir_and_ancestors "$_pdir" || return 1
+        _fm=$(ls -ld "$_pf" 2>/dev/null | awk '{print $1}' || true)
+        case "$_fm" in -[r-][w-]-------|-[r-][w-]-------.|-[r-][w-]-------@) return 0 ;; *) return 1 ;; esac
+      }
+      check_trusted_ro_file() {
+        _tf="$1"
+        case "$_tf" in /*/*) ;; *) return 1 ;; esac
+        case "$_tf" in */../*|*/..|*/./*|*/.|*//*|*[!A-Za-z0-9._@/-]*) return 1 ;; esac
+        [ -f "$_tf" ] && [ ! -L "$_tf" ] && [ -r "$_tf" ] || return 1
+        _fuid=$(file_uid "$_tf")
+        { [ "$_fuid" = "0" ] || [ "$_fuid" = "$_my_uid" ]; } || return 1
+        _pdir=$(dirname "$_tf")
+        check_real_dir_and_ancestors "$_pdir" || return 1
+        _fm=$(ls -ld "$_tf" 2>/dev/null | awk '{print $1}' || true)
+        case "$_fm" in ""|?????w*|????????w*|*+*) return 1 ;; -*) return 0 ;; *) return 1 ;; esac
+      }
+
+      INIT_MNT=$(readlink "$R/proc/1/ns/mnt" 2>/dev/null || true)
       for p in $(pidof derper 2>/dev/null || true); do
-        if [ -n "$INIT_MNT" ] && [ -L "/proc/$p/ns/mnt" ]; then
-          _pmnt=$(readlink "/proc/$p/ns/mnt" 2>/dev/null || true)
+        if [ -n "$INIT_MNT" ] && [ -L "$R/proc/$p/ns/mnt" ]; then
+          _pmnt=$(readlink "$R/proc/$p/ns/mnt" 2>/dev/null || true)
           [ -z "$_pmnt" ] || [ "$_pmnt" = "$INIT_MNT" ] || continue
         fi
-        awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); exit} END{exit rc}' "/proc/$p/status" 2>/dev/null && fail_derp "legacy_go_derper"
+        awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); exit} END{exit rc}' "$R/proc/$p/status" 2>/dev/null && fail_derp "legacy_go_derper"
       done
       case "$INIT_SYS" in
         systemd) systemctl is-active --quiet "$SERVICE" 2>/dev/null || fail_derp "svc_inactive" ;;
@@ -3231,12 +3598,12 @@ EOF
       DPID=""
       DCOUNT=0
       for p in $(pidof keel-derper 2>/dev/null || true); do
-        if [ -n "$INIT_MNT" ] && [ -L "/proc/$p/ns/mnt" ]; then
-          _pmnt=$(readlink "/proc/$p/ns/mnt" 2>/dev/null || true)
+        if [ -n "$INIT_MNT" ] && [ -L "$R/proc/$p/ns/mnt" ]; then
+          _pmnt=$(readlink "$R/proc/$p/ns/mnt" 2>/dev/null || true)
           [ -z "$_pmnt" ] || [ "$_pmnt" = "$INIT_MNT" ] || continue
         fi
-        awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); exit} END{exit rc}' "/proc/$p/status" 2>/dev/null || continue
-        cmdline=$(tr "\0" " " 2>/dev/null < "/proc/$p/cmdline" || true)
+        awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); exit} END{exit rc}' "$R/proc/$p/status" 2>/dev/null || continue
+        cmdline=$(tr "\0" " " 2>/dev/null < "$R/proc/$p/cmdline" || true)
         case "$cmdline" in
           (/usr/local/bin/keel-derper\ *|keel-derper\ *)
             DPID="$p"
@@ -3245,14 +3612,14 @@ EOF
         esac
       done
       [ "$DCOUNT" -eq 1 ] && [ -n "$DPID" ] || fail_derp "pid_count:$DCOUNT"
-      VER_OUT=$(/usr/local/bin/keel-derper --version 2>/dev/null || /usr/local/bin/keel-derper derper --version 2>/dev/null || true)
+      VER_OUT=$("$R/usr/local/bin/keel-derper" --version 2>/dev/null || "$R/usr/local/bin/keel-derper" derper --version 2>/dev/null || true)
       VER=$(printf '%s\n' "$VER_OUT" | head -n 1 | awk '{print $NF}')
       [ -n "$VER" ] || VER="unknown"
-      RSS=$(awk '/^VmRSS:/ {print $2}' "/proc/$DPID/status" 2>/dev/null || echo 0)
+      RSS=$(awk '/^VmRSS:/ {print $2}' "$R/proc/$DPID/status" 2>/dev/null || echo 0)
       [ -n "$RSS" ] || RSS=0
-      FDS=$(ls -1 "/proc/$DPID/fd" 2>/dev/null | wc -l | tr -d " ")
+      FDS=$(ls -1 "$R/proc/$DPID/fd" 2>/dev/null | wc -l | tr -d " ")
       [ -n "$FDS" ] || FDS=0
-      AK_PATH=$(tr "\0" "\n" 2>/dev/null < "/proc/$DPID/cmdline" | awk '
+      AK_PATH=$(tr "\0" "\n" 2>/dev/null < "$R/proc/$DPID/cmdline" | awk '
         want_ak { ak = $0; want_ak = 0; next }
         $0 == "--authorized-keys-file" { want_ak = 1; next }
         /^--authorized-keys-file=/ { ak = substr($0, 24); next }
@@ -3268,9 +3635,16 @@ EOF
         case "$AK_PATH" in
           */../*|*/..|*/./*|*/.|*//*) fail_derp "bad_auth_keys_path" ;;
         esac
+        if [ -n "$R" ]; then
+          case "$AK_PATH" in "$R"/*) ;; /*) AK_PATH="${R}${AK_PATH}" ;; esac
+        fi
         [ -f "$AK_PATH" ] && [ ! -L "$AK_PATH" ] || fail_derp "missing_auth_keys_file"
-        AK_UID=$(stat -c "%u" "$AK_PATH" 2>/dev/null || stat -f "%u" "$AK_PATH" 2>/dev/null || true)
-        [ "$AK_UID" = "0" ] || fail_derp "bad_auth_keys_owner"
+        AK_UID=$(file_uid "$AK_PATH")
+        if [ -n "$R" ]; then
+          { [ "$AK_UID" = "0" ] || [ "$AK_UID" = "$_my_uid" ]; } || fail_derp "bad_auth_keys_owner"
+        else
+          [ "$AK_UID" = "0" ] || fail_derp "bad_auth_keys_owner"
+        fi
         MODE_TOK=$(ls -ld "$AK_PATH" 2>/dev/null | awk '{print $1}' || true)
         case "$MODE_TOK" in
           -rw-------|-rw-------.|-rw-------@|-r--------|-r--------.|-r--------@) ;;
@@ -3278,8 +3652,12 @@ EOF
         esac
         AK_DIR=$(dirname "$AK_PATH")
         [ -d "$AK_DIR" ] && [ ! -L "$AK_DIR" ] || fail_derp "bad_auth_keys_dir"
-        AK_DUID=$(stat -c "%u" "$AK_DIR" 2>/dev/null || stat -f "%u" "$AK_DIR" 2>/dev/null || true)
-        [ "$AK_DUID" = "0" ] || fail_derp "bad_auth_keys_dir_owner"
+        AK_DUID=$(file_uid "$AK_DIR")
+        if [ -n "$R" ]; then
+          { [ "$AK_DUID" = "0" ] || [ "$AK_DUID" = "$_my_uid" ]; } || fail_derp "bad_auth_keys_dir_owner"
+        else
+          [ "$AK_DUID" = "0" ] || fail_derp "bad_auth_keys_dir_owner"
+        fi
         DMODE_TOK=$(ls -ld "$AK_DIR" 2>/dev/null | awk '{print $1}' || true)
         case "$DMODE_TOK" in
           ""|?????w*|????????w*|*+*) fail_derp "bad_auth_keys_dir_mode" ;;
@@ -3306,7 +3684,720 @@ EOF
         esac
         [ "$AK_COUNT" -ge "$MIN_KEYS" ] || fail_derp "low_auth_keys:$AK_COUNT"
       fi
-      echo "OK $RSS $FDS $VER $AK_COUNT"
+
+      # Discover --metrics-listen / --metrics-token-file / --allow-insecure-metrics-http from unit/conf + live /proc/$DPID/cmdline.
+      set --
+      if [ "$INIT_SYS" = "openrc" ]; then
+        _cd="$R/etc/conf.d"
+        [ ! -L "$_cd" ] || fail_derp "metrics_symlink_config_dir"
+        _cf="$_cd/$SERVICE"
+        [ ! -L "$_cf" ] || fail_derp "metrics_symlink_config"
+        if [ -e "$_cf" ]; then
+          check_trusted_ro_file "$_cf" || fail_derp "metrics_untrusted_service_config"
+          set -- "$@" "shell:$_cf"
+        fi
+      elif [ "$INIT_SYS" = "systemd" ]; then
+        _unit_masked=0
+        for _ud in "$R/etc/systemd/system" "$R/run/systemd/system" "$R/usr/lib/systemd/system" "$R/lib/systemd/system"; do
+          [ ! -L "$_ud" ] || fail_derp "metrics_symlink_unit_dir"
+          _bu="$_ud/${SERVICE}.service"
+          if [ -L "$_bu" ]; then
+            _rl=$(readlink "$_bu" 2>/dev/null || true)
+            if [ "$_rl" = "/dev/null" ]; then
+              _unit_masked=1
+              break
+            fi
+            fail_derp "metrics_symlink_unit"
+          elif [ -e "$_bu" ]; then
+            check_trusted_ro_file "$_bu" || fail_derp "metrics_untrusted_service_unit"
+            set -- "$@" "unit:$_bu"
+            break
+          fi
+        done
+        if [ "$_unit_masked" = "0" ]; then
+          _seen_ddirs="|"
+          _seen_dbases="|"
+          _drop_specs=""
+          for _ud in "$R/etc/systemd/system" "$R/run/systemd/system" "$R/usr/lib/systemd/system" "$R/lib/systemd/system"; do
+            _dd="$_ud/${SERVICE}.service.d"
+            [ ! -L "$_dd" ] || fail_derp "metrics_symlink_unit_dir"
+            [ -d "$_dd" ] || continue
+            check_real_dir_and_ancestors "$_dd" || fail_derp "metrics_untrusted_service_unit"
+            _pdd=$(cd "$_dd" 2>/dev/null && pwd -P || true)
+            [ -n "$_pdd" ] || fail_derp "metrics_untrusted_service_unit"
+            case "$_seen_ddirs" in *"|$_pdd|"*) continue ;; esac
+            _seen_ddirs="${_seen_ddirs}${_pdd}|"
+            for _df in "$_dd"/*.conf; do
+              [ -e "$_df" ] || [ -L "$_df" ] || continue
+              _dbn=$(basename "$_df")
+              case "$_seen_dbases" in *"|$_dbn|"*) continue ;; esac
+              _seen_dbases="${_seen_dbases}${_dbn}|"
+              if [ -L "$_df" ]; then
+                _rl=$(readlink "$_df" 2>/dev/null || true)
+                if [ "$_rl" = "/dev/null" ]; then continue; fi
+                fail_derp "metrics_symlink_unit"
+              fi
+              check_trusted_ro_file "$_df" || fail_derp "metrics_untrusted_service_unit"
+              _drop_specs="${_drop_specs}${_drop_specs:+
+}${_dbn}:${_df}"
+            done
+          done
+          if [ -n "$_drop_specs" ]; then
+            _sorted_drops=$(printf '%s\n' "$_drop_specs" | LC_ALL=C sort)
+            _oifs="$IFS"
+            IFS=$(printf '\n.'); IFS="${IFS%.}"
+            for _dsp in $_sorted_drops; do
+              IFS="$_oifs"
+              set -- "$@" "unit:${_dsp#*:}"
+            done
+            IFS="$_oifs"
+          fi
+        fi
+      fi
+
+      CFG_LISTEN=""
+      CFG_TOK=""
+      CFG_INSEC=0
+      if [ "$#" -gt 0 ]; then
+        CFG_PARSED=$(LC_ALL=C awk -v sq="$_sq" '
+          function is_ws(c) { return (c == " " || c == tab || c == cr || c == lf) }
+          function trim_s(s,   a, b) {
+            a = 1; b = length(s)
+            while (a <= b && is_ws(substr(s, a, 1))) a++
+            while (b >= a && is_ws(substr(s, b, 1))) b--
+            return (a > b) ? "" : substr(s, a, b - a + 1)
+          }
+          function unquote(s,   c1) {
+            s = trim_s(s)
+            c1 = substr(s, 1, 1)
+            if ((c1 == dq || c1 == sq) && substr(s, length(s), 1) == c1 && length(s) >= 2) {
+              s = substr(s, 2, length(s) - 2)
+            }
+            return s
+          }
+          function has_unit_cont(s,   k, nbs) {
+            s = trim_s(s)
+            k = length(s); nbs = 0
+            while (k >= 1 && substr(s, k, 1) == bs) { nbs++; k-- }
+            return (nbs % 2 == 1)
+          }
+          function strip_last_bs(s,   p) {
+            p = length(s)
+            while (p >= 1 && is_ws(substr(s, p, 1))) p--
+            if (p >= 1 && substr(s, p, 1) == bs) return substr(s, 1, p - 1) " "
+            return s
+          }
+          function set_listen(v,   lv) {
+            v = unquote(v)
+            lv = tolower(v)
+            if (lv == "" || lv == "none" || lv == "off" || lv == "disabled") listen = ""
+            else listen = v
+          }
+          function scan_cli_tokens(str,   n, i, a, t, bv) {
+            n = split(str, a, /[[:space:]]+/)
+            for (i = 1; i <= n; i++) {
+              if (a[i] == "") continue
+              t = unquote(a[i])
+              if (t == "--metrics-listen") {
+                if (i < n) set_listen(a[++i]); else bad_syntax = 1
+              } else if (index(t, "--metrics-listen=") == 1) {
+                set_listen(substr(t, 18))
+              } else if (t == "--metrics-token-file") {
+                if (i < n) tok = unquote(a[++i]); else bad_syntax = 1
+              } else if (index(t, "--metrics-token-file=") == 1) {
+                tok = unquote(substr(t, 22))
+              } else if (t == "--allow-insecure-metrics-http") {
+                insec = 1
+              } else if (index(t, "--allow-insecure-metrics-http=") == 1) {
+                bv = tolower(unquote(substr(t, 31)))
+                if (bv == "true" || bv == "1") insec = 1
+                else if (bv == "false" || bv == "0") insec = 0
+                else bad_syntax = 1
+              }
+            }
+          }
+          function process_unit_line(full,   ts, inner, rhs) {
+            ts = trim_s(full)
+            if (substr(ts, 1, 1) == lb && substr(ts, length(ts), 1) == rb) {
+              inner = substr(ts, 2, length(ts) - 2)
+              if (index(inner, rb) == 0) {
+                in_service = (inner == "Service")
+                return
+              }
+            }
+            if (in_service && ts ~ /^ExecStart[[:space:]]*=/) {
+              rhs = ts
+              sub(/^ExecStart[[:space:]]*=[[:space:]]*/, "", rhs)
+              if (rhs == "") {
+                listen = ""; tok = ""; insec = 0
+              } else {
+                scan_cli_tokens(rhs)
+              }
+            }
+          }
+          function is_derp_shell_var(s) {
+            return (s ~ /^[[:space:]]*(export[[:space:]]+)?((keel_derper|derper)_(metrics_listen|metrics_token_file|metrics_args|extra_args|flags|args)|command_args)=/)
+          }
+          function process_shell_stmt(full,   rhs, uv) {
+            if (full ~ /^[[:space:]]*(export[[:space:]]+)?(keel_derper|derper)_metrics_listen=/) {
+              rhs = full; sub(/^[[:space:]]*(export[[:space:]]+)?(keel_derper|derper)_metrics_listen=/, "", rhs)
+              set_listen(rhs)
+            } else if (full ~ /^[[:space:]]*(export[[:space:]]+)?(keel_derper|derper)_metrics_token_file=/) {
+              rhs = full; sub(/^[[:space:]]*(export[[:space:]]+)?(keel_derper|derper)_metrics_token_file=/, "", rhs)
+              tok = unquote(rhs)
+            } else if (full ~ /^[[:space:]]*(export[[:space:]]+)?(keel_derper|derper)_metrics_args=/) {
+              rhs = full; sub(/^[[:space:]]*(export[[:space:]]+)?(keel_derper|derper)_metrics_args=/, "", rhs)
+              uv = unquote(rhs)
+              if (uv == "") { listen = ""; tok = ""; insec = 0 }
+              else scan_cli_tokens(uv)
+            } else if (full ~ /^[[:space:]]*(export[[:space:]]+)?((keel_derper|derper)_(extra_args|flags|args)|command_args)=/) {
+              rhs = full; sub(/^[[:space:]]*(export[[:space:]]+)?((keel_derper|derper)_(extra_args|flags|args)|command_args)=/, "", rhs)
+              scan_cli_tokens(unquote(rhs))
+            }
+          }
+          function feed_shell_line(line,   i, n, ch, prev, ts) {
+            if (sh_q == "" && sh_buf == "") {
+              ts = trim_s(line)
+              if (ts == "" || substr(ts, 1, 1) == "#") return
+            }
+            n = length(line); prev = ""
+            for (i = 1; i <= n; i++) {
+              ch = substr(line, i, 1)
+              if (sh_q == "") {
+                if (ch == dq || ch == sq) {
+                  sh_q = ch; sh_buf = sh_buf ch; prev = ch
+                } else if (ch == "#" && (i == 1 || prev == " " || prev == tab)) {
+                  break
+                } else if (ch == bs && i == n) {
+                  return
+                } else if (ch == bs && i < n) {
+                  i++; sh_buf = sh_buf substr(line, i, 1); prev = ""
+                } else {
+                  sh_buf = sh_buf ch; prev = ch
+                }
+              } else if (sh_q == dq) {
+                if (sh_esc) {
+                  sh_buf = sh_buf ch; sh_esc = 0
+                } else if (ch == bs && i == n) {
+                  return
+                } else if (ch == bs) {
+                  sh_buf = sh_buf ch; sh_esc = 1
+                } else if (ch == dq) {
+                  sh_buf = sh_buf ch; sh_q = ""
+                } else {
+                  sh_buf = sh_buf ch
+                }
+              } else {
+                if (ch == sq) {
+                  sh_buf = sh_buf ch; sh_q = ""
+                } else {
+                  sh_buf = sh_buf ch
+                }
+              }
+            }
+            if (sh_q != "") {
+              sh_buf = sh_buf " "
+            } else {
+              process_shell_stmt(sh_buf)
+              sh_buf = ""
+            }
+          }
+          BEGIN {
+            dq = sprintf("%c", 34); bs = sprintf("%c", 92)
+            tab = sprintf("%c", 9); lf = sprintf("%c", 10); cr = sprintf("%c", 13)
+            lb = sprintf("%c", 91); rb = sprintf("%c", 93)
+            listen = ""; tok = ""; insec = 0; bad_syntax = 0
+            for (fi = 1; fi < ARGC; fi++) {
+              spec = ARGV[fi]
+              sep = index(spec, ":")
+              mode = substr(spec, 1, sep - 1)
+              path = substr(spec, sep + 1)
+              cont = ""; in_service = 0; sh_buf = ""; sh_q = ""; sh_esc = 0
+              while ((rc = (getline line < path)) > 0) {
+                if (length(line) >= 1 && substr(line, length(line), 1) == cr) {
+                  line = substr(line, 1, length(line) - 1)
+                }
+                if (mode == "unit") {
+                  ut = trim_s(line)
+                  if (substr(ut, 1, 1) == "#" || substr(ut, 1, 1) == ";") continue
+                  if (has_unit_cont(line)) {
+                    cont = cont strip_last_bs(line)
+                    continue
+                  }
+                  full = cont line; cont = ""
+                  process_unit_line(full)
+                } else {
+                  feed_shell_line(line)
+                }
+              }
+              if (rc < 0) { print "ERR:metrics_config_read_error"; exit 0 }
+              if (mode == "unit" && cont != "") { process_unit_line(cont); cont = "" }
+              if (mode != "unit" && sh_buf != "") {
+                if (sh_q != "" && is_derp_shell_var(sh_buf)) bad_syntax = 1
+                else if (sh_q == "") process_shell_stmt(sh_buf)
+                sh_buf = ""; sh_q = ""; sh_esc = 0
+              }
+              close(path)
+            }
+            if (bad_syntax) { print "ERR:metrics_bad_config_syntax"; exit 0 }
+            printf "OK\n%s\n%s\n%d\n", listen, tok, insec
+            exit 0
+          }
+        ' "$@")
+        _cfg_st=$(printf '%s\n' "$CFG_PARSED" | sed -n '1p')
+        case "$_cfg_st" in
+          OK) ;;
+          ERR:*) fail_derp "${_cfg_st#ERR:}" ;;
+          *) fail_derp "metrics_config_parse_failed" ;;
+        esac
+        CFG_LISTEN=$(printf '%s\n' "$CFG_PARSED" | sed -n '2p')
+        CFG_TOK=$(printf '%s\n' "$CFG_PARSED" | sed -n '3p')
+        CFG_INSEC=$(printf '%s\n' "$CFG_PARSED" | sed -n '4p')
+      fi
+      [ -n "$CFG_INSEC" ] || CFG_INSEC=0
+
+      # Overlay live /proc/$DPID/cmdline flags (exact NUL-delimited argv).
+      _live_parsed=$(LC_ALL=C tr '\000' '\n' < "$R/proc/$DPID/cmdline" 2>/dev/null | LC_ALL=C awk -v init_l="$CFG_LISTEN" -v init_t="$CFG_TOK" -v init_i="$CFG_INSEC" '
+        function set_l(v, lv) { lv = tolower(v); if (lv == "" || lv == "none" || lv == "off" || lv == "disabled") l = ""; else l = v }
+        BEGIN { l = init_l; t = init_t; ins = init_i + 0 }
+        { a[++n] = $0 }
+        END {
+          for (i = 2; i <= n; i++) {
+            v = a[i]
+            if (v == "--metrics-listen" && i < n) set_l(a[++i])
+            else if (index(v, "--metrics-listen=") == 1) set_l(substr(v, 18))
+            else if (v == "--metrics-token-file" && i < n) t = a[++i]
+            else if (index(v, "--metrics-token-file=") == 1) t = substr(v, 22)
+            else if (v == "--allow-insecure-metrics-http") ins = 1
+            else if (index(v, "--allow-insecure-metrics-http=") == 1) {
+              bv = tolower(substr(v, 31))
+              if (bv == "true" || bv == "1") ins = 1
+              else if (bv == "false" || bv == "0") ins = 0
+            }
+          }
+          printf "%s\n%s\n%d\n", l, t, ins
+        }
+      ')
+      CFG_LISTEN=$(printf '%s\n' "$_live_parsed" | sed -n '1p')
+      CFG_TOK=$(printf '%s\n' "$_live_parsed" | sed -n '2p')
+      CFG_INSEC=$(printf '%s\n' "$_live_parsed" | sed -n '3p')
+      [ -n "$CFG_INSEC" ] || CFG_INSEC=0
+
+      DECLARED=0
+      RESOLVE_OPT=""
+      _url_is_loop=1
+      if [ -n "$CFG_LISTEN" ]; then
+        DECLARED=1
+        _chk_loc=0
+        _if_dump=""
+        if [ -z "$R" ] || [ "${KEEL_SMOKE_CHECK_LOCAL_IP:-0}" = "1" ]; then
+          _chk_loc=1
+          case "$CFG_LISTEN" in
+            127.*|0.0.0.0:*|"[::1]:"*|"[::]:"*) ;;
+            *)
+              if command -v ip >/dev/null 2>&1; then
+                _if_dump=$(ip -o addr show 2>/dev/null || true)
+              fi
+              if [ -z "$_if_dump" ] && command -v ifconfig >/dev/null 2>&1; then
+                _if_dump=$(ifconfig -a 2>/dev/null || true)
+              fi
+              ;;
+          esac
+        fi
+        _addr_info=$(printf '%s\n' "$_if_dump" | LC_ALL=C awk -v raw="$CFG_LISTEN" -v chk_loc="$_chk_loc" '
+          function hex_val(s,   i, c, p, v) {
+            v = 0; s = tolower(s)
+            for (i = 1; i <= length(s); i++) {
+              c = substr(s, i, 1)
+              p = index("0123456789abcdef", c)
+              if (p == 0) return -1
+              v = v * 16 + (p - 1)
+            }
+            return v
+          }
+          function parse_ipv4(ip, oct,   n, k) {
+            n = split(ip, oct, ".")
+            if (n != 4) return 0
+            for (k = 1; k <= 4; k++) {
+              if (oct[k] !~ /^(0|[1-9][0-9]*)$/ || length(oct[k]) > 3) return 0
+              oct[k] = oct[k] + 0
+              if (oct[k] > 255) return 0
+            }
+            return 1
+          }
+          function parse_ipv6(ip, seg,   tmp, dc, lpart, rpart, nl, nr, la, ra, i, k, z, n, ga, o4, tail, ppos) {
+            if (ip == "" || index(ip, ":::") > 0) return 0
+            if (substr(ip, 1, 1) == ":" && substr(ip, 1, 2) != "::") return 0
+            if (substr(ip, length(ip), 1) == ":" && substr(ip, length(ip) - 1, 2) != "::") return 0
+            tmp = ip; dc = 0
+            while ((ppos = index(tmp, "::")) > 0) { dc++; tmp = substr(tmp, ppos + 2) }
+            if (dc > 1) return 0
+            if (index(ip, ".") > 0) {
+              n = split(ip, ga, ":")
+              tail = ga[n]
+              if (!parse_ipv4(tail, o4)) return 0
+              ip = substr(ip, 1, length(ip) - length(tail)) sprintf("%x:%x", o4[1] * 256 + o4[2], o4[3] * 256 + o4[4])
+            }
+            if ((ppos = index(ip, "::")) > 0) {
+              lpart = substr(ip, 1, ppos - 1); rpart = substr(ip, ppos + 2)
+              nl = (lpart == "") ? 0 : split(lpart, la, ":")
+              nr = (rpart == "") ? 0 : split(rpart, ra, ":")
+              if (nl + nr > 7) return 0
+              k = 0
+              for (i = 1; i <= nl; i++) {
+                if (la[i] !~ /^[0-9a-fA-F]+$/ || length(la[i]) > 4) return 0
+                seg[++k] = hex_val(la[i])
+              }
+              z = 8 - nl - nr
+              for (i = 1; i <= z; i++) seg[++k] = 0
+              for (i = 1; i <= nr; i++) {
+                if (ra[i] !~ /^[0-9a-fA-F]+$/ || length(ra[i]) > 4) return 0
+                seg[++k] = hex_val(ra[i])
+              }
+            } else {
+              n = split(ip, ga, ":")
+              if (n != 8) return 0
+              for (i = 1; i <= 8; i++) {
+                if (ga[i] !~ /^[0-9a-fA-F]+$/ || length(ga[i]) > 4) return 0
+                seg[i] = hex_val(ga[i])
+              }
+            }
+            return 1
+          }
+          function norm_v6_key(seg) {
+            return sprintf("v6:%04x:%04x:%04x:%04x:%04x:%04x:%04x:%04x", seg[1], seg[2], seg[3], seg[4], seg[5], seg[6], seg[7], seg[8])
+          }
+          function norm_v4_key(oct) {
+            return sprintf("v4:%d.%d.%d.%d", oct[1], oct[2], oct[3], oct[4])
+          }
+          {
+            if (chk_loc + 0 == 1) {
+              for (i = 1; i <= NF; i++) {
+                tok = $i
+                sub(/^[aA][dD][dD][rR]:/, "", tok)
+                sub(/\/.*$/, "", tok)
+                sub(/%.*$/, "", tok)
+                if (tok == "") continue
+                if (index(tok, ":") > 0) {
+                  if (parse_ipv6(tok, lseg)) local_ips[norm_v6_key(lseg)] = 1
+                } else if (index(tok, ".") > 0) {
+                  if (parse_ipv4(tok, loct)) local_ips[norm_v4_key(loct)] = 1
+                }
+              }
+            }
+          }
+          END {
+            lb = sprintf("%c", 91); rb = sprintf("%c", 93)
+            allowed = "0123456789abcdefABCDEF.:" lb rb
+            if (raw == "") { print "ERR:metrics_unsafe_listen"; exit 0 }
+            for (ci = 1; ci <= length(raw); ci++) {
+              if (index(allowed, substr(raw, ci, 1)) == 0) { print "ERR:metrics_unsafe_listen"; exit 0 }
+            }
+            if (substr(raw, 1, 1) == lb) {
+              rpos = index(raw, rb)
+              if (rpos <= 2 || substr(raw, rpos + 1, 1) != ":") { print "ERR:metrics_malformed_listen"; exit 0 }
+              ip = substr(raw, 2, rpos - 2)
+              port_s = substr(raw, rpos + 2)
+              if (index(ip, lb) > 0 || index(port_s, lb) > 0 || index(port_s, rb) > 0) { print "ERR:metrics_malformed_listen"; exit 0 }
+              fam = 6
+            } else {
+              cpos = index(raw, ":")
+              if (cpos <= 1 || index(substr(raw, cpos + 1), ":") > 0) { print "ERR:metrics_malformed_listen"; exit 0 }
+              ip = substr(raw, 1, cpos - 1)
+              port_s = substr(raw, cpos + 1)
+              if (index(raw, lb) > 0 || index(raw, rb) > 0) { print "ERR:metrics_malformed_listen"; exit 0 }
+              fam = 4
+            }
+            if (port_s !~ /^[1-9][0-9]*$/ || length(port_s) > 5 || (port_s + 0) > 65535) { print "ERR:metrics_bad_port"; exit 0 }
+            if (fam == 4) {
+              if (!parse_ipv4(ip, oct)) { print "ERR:metrics_malformed_listen"; exit 0 }
+              nkey = norm_v4_key(oct)
+              if (oct[1] == 127) {
+                printf "OK\nloopback\n%s\n%s\n1\n", ip, port_s
+              } else if (oct[1] == 0 && oct[2] == 0 && oct[3] == 0 && oct[4] == 0) {
+                printf "OK\nunspec\n127.0.0.1\n%s\n1\n", port_s
+              } else {
+                if (chk_loc + 0 == 1 && !(nkey in local_ips)) { print "ERR:metrics_nonlocal_ip"; exit 0 }
+                printf "OK\nunicast\n%s\n%s\n0\n", ip, port_s
+              }
+            } else {
+              if (!parse_ipv6(ip, seg)) { print "ERR:metrics_malformed_listen"; exit 0 }
+              nkey = norm_v6_key(seg)
+              z17 = (seg[1]==0 && seg[2]==0 && seg[3]==0 && seg[4]==0 && seg[5]==0 && seg[6]==0 && seg[7]==0)
+              v4loop = (seg[1]==0 && seg[2]==0 && seg[3]==0 && seg[4]==0 && seg[5]==0 && seg[6]==65535 && int(seg[7]/256)==127)
+              if ((z17 && seg[8] == 1) || v4loop) {
+                cip = v4loop ? ("[" tolower(ip) "]") : "[::1]"
+                printf "OK\nloopback\n%s\n%s\n1\n", cip, port_s
+              } else if (z17 && seg[8] == 0) {
+                printf "OK\nunspec\n[::1]\n%s\n1\n", port_s
+              } else {
+                if (chk_loc + 0 == 1 && !(nkey in local_ips)) { print "ERR:metrics_nonlocal_ip"; exit 0 }
+                printf "OK\nunicast\n[%s]\n%s\n0\n", tolower(ip), port_s
+              }
+            }
+            exit 0
+          }
+        ')
+        _ast=$(printf '%s\n' "$_addr_info" | sed -n '1p')
+        case "$_ast" in
+          OK) ;;
+          ERR:*) fail_derp "${_ast#ERR:}" ;;
+          *) fail_derp "metrics_malformed_listen" ;;
+        esac
+        _akind=$(printf '%s\n' "$_addr_info" | sed -n '2p')
+        _conn_h=$(printf '%s\n' "$_addr_info" | sed -n '3p')
+        _mp=$(printf '%s\n' "$_addr_info" | sed -n '4p')
+        _url_is_loop=$(printf '%s\n' "$_addr_info" | sed -n '5p')
+        [ -n "$PORT_OVR" ] && _mp="$PORT_OVR"
+        if [ "$_akind" = "loopback" ]; then
+          _url_is_loop=1
+          M_URL="http://${_conn_h}:${_mp}/metrics"
+        elif [ "$CFG_INSEC" = "1" ]; then
+          [ "$_akind" = "unspec" ] && _url_is_loop=1
+          M_URL="http://${_conn_h}:${_mp}/metrics"
+        else
+          [ -n "$DERP_DOM" ] || fail_derp "metrics_missing_derp_domain"
+          _url_is_loop=0
+          M_URL="https://${DERP_DOM}:${_mp}/metrics"
+          RESOLVE_OPT="${DERP_DOM}:${_mp}:${_conn_h}"
+        fi
+      elif [ -n "$PORT_OVR" ]; then
+        DECLARED=1
+        _url_is_loop=1
+        M_URL="http://127.0.0.1:${PORT_OVR}/metrics"
+      else
+        DECLARED=0
+        _url_is_loop=1
+        M_URL="http://127.0.0.1:9093/metrics"
+      fi
+
+      TOK_F="${TOK_OVR:-$CFG_TOK}"
+      if [ -n "$TOK_F" ]; then
+        case "$TOK_F" in
+          /*/*) ;;
+          *) fail_derp "metrics_untrusted_token_file" ;;
+        esac
+        case "$TOK_F" in
+          */../*|*/..|*/./*|*/.|*//*|*[!A-Za-z0-9._/-]*) fail_derp "metrics_untrusted_token_file" ;;
+        esac
+        if [ -n "$R" ]; then
+          case "$TOK_F" in "$R"/*) ;; /*) TOK_F="${R}${TOK_F}" ;; esac
+        fi
+      fi
+      TOK_VAL=""
+      if [ -n "$TOK_F" ]; then
+        check_priv_token_file "$TOK_F" || fail_derp "metrics_untrusted_token_file"
+        _tsz=$(wc -c < "$TOK_F" 2>/dev/null | tr -d " \t\r\n" || true)
+        case "$_tsz" in ""|*[!0-9]*) fail_derp "metrics_unreadable_token_file" ;; esac
+        [ "$_tsz" -le 4096 ] || fail_derp "metrics_oversized_token_file"
+        _tnz=$(LC_ALL=C tr -d '\000' < "$TOK_F" 2>/dev/null | wc -c | tr -d " \t\r\n" || true)
+        [ "$_tnz" = "$_tsz" ] || fail_derp "metrics_invalid_token_chars"
+        _tok_parsed=$(LC_ALL=C awk '
+          BEGIN {
+            dq = sprintf("%c", 34); bs = sprintf("%c", 92); lf = sprintf("%c", 10)
+            ws = " " sprintf("%c%c%c%c", 9, 10, 12, 13)
+          }
+          { buf = (NR == 1) ? $0 : buf lf $0 }
+          END {
+            a = 1; b = length(buf)
+            while (a <= b && index(ws, substr(buf, a, 1)) > 0) a++
+            while (b >= a && index(ws, substr(buf, b, 1)) > 0) b--
+            buf = (a > b) ? "" : substr(buf, a, b - a + 1)
+            n = length(buf)
+            if (n < 16 || n > 512) { print "ERR:metrics_invalid_token_length"; exit 0 }
+            if (buf ~ /[^!-~]/) { print "ERR:metrics_invalid_token_chars"; exit 0 }
+            if (index(buf, dq) > 0 || index(buf, bs) > 0) { print "ERR:metrics_quote_in_token"; exit 0 }
+            printf "OK:%s\n", buf
+          }
+        ' "$TOK_F")
+        case "$_tok_parsed" in
+          OK:*) TOK_VAL="${_tok_parsed#OK:}" ;;
+          ERR:*) fail_derp "${_tok_parsed#ERR:}" ;;
+          *) fail_derp "metrics_invalid_token_chars" ;;
+        esac
+        case "$M_URL" in
+          http://*)
+            [ "$_url_is_loop" = "1" ] || fail_derp "metrics_refusing_cleartext_token"
+            ;;
+        esac
+      fi
+
+      CA_F="$CA_OVR"
+      if [ -n "$CA_F" ] && [ -n "$R" ]; then
+        case "$CA_F" in "$R"/*) ;; /*) CA_F="${R}${CA_F}" ;; esac
+      fi
+      set -- -q -gfsS --max-redirs 0 --max-time 8 --max-filesize 262144
+      if [ -n "$RESOLVE_OPT" ]; then
+        set -- "$@" --resolve "$RESOLVE_OPT"
+      fi
+      if [ -n "$CA_F" ]; then
+        check_trusted_ro_file "$CA_F" || fail_derp "metrics_untrusted_ca_cert"
+        set -- "$@" --cacert "$CA_F"
+      fi
+
+      M_STATE="skip"; M_CLIENTS="-"; M_AK="-"; M_CERT_D="-"
+      _c_rc=0
+      if [ -n "$TOK_VAL" ]; then
+        _m_body=$(printf 'header = "Authorization: Bearer %s"\n' "$TOK_VAL" | curl "$@" -K - -- "$M_URL" 2>/dev/null) || _c_rc=$?
+      else
+        _m_body=$(curl "$@" -- "$M_URL" 2>/dev/null) || _c_rc=$?
+      fi
+      if [ "$_c_rc" -ne 0 ]; then
+        if [ "$_c_rc" -eq 7 ] && [ "$DECLARED" = "0" ] && [ "$REQ_METRICS" = "0" ]; then
+          M_STATE="skip"
+        else
+          fail_derp "metrics_scrape_failed_curl_${_c_rc}"
+        fi
+      else
+        [ -n "$_m_body" ] || fail_derp "metrics_empty_body"
+        _dm_parsed=$(printf '%s\n' "$_m_body" | LC_ALL=C awk -v want_ver="$VER" -v req_auth="$REQ_AUTH" -v min_keys="$MIN_KEYS" -v min_cert_days="$MIN_CERT_DAYS" '
+          function fail_m(msg) { print "ERR:" msg; failed = 1; exit 0 }
+          function parse_all_labels(lstr, out_map,   rem, eq, key, val, ch, esc, out, rest, i, found) {
+            rem = lstr
+            gsub(/^[ \t]+|[ \t]+$/, "", rem)
+            while (rem != "") {
+              eq = index(rem, "=")
+              if (eq <= 1) return 0
+              key = substr(rem, 1, eq - 1)
+              gsub(/^[ \t]+|[ \t]+$/, "", key)
+              if (key !~ /^[a-zA-Z_][a-zA-Z0-9_]*$/) return 0
+              rem = substr(rem, eq + 1)
+              sub(/^[ \t]+/, "", rem)
+              if (substr(rem, 1, 1) != "\"") return 0
+              rem = substr(rem, 2)
+              out = ""; esc = 0; val = ""; rest = ""; found = 0
+              for (i = 1; i <= length(rem); i++) {
+                ch = substr(rem, i, 1)
+                if (esc) {
+                  if (ch == "\\" || ch == "\"") out = out ch
+                  else if (ch == "n") out = out "\n"
+                  else return 0
+                  esc = 0
+                } else if (ch == "\\") {
+                  esc = 1
+                } else if (ch == "\"") {
+                  val = out; rest = substr(rem, i + 1); found = 1; break
+                } else {
+                  out = out ch
+                }
+              }
+              if (!found) return 0
+              if (key in out_map) return 0
+              out_map[key] = val
+              sub(/^[ \t]+/, "", rest)
+              if (rest == "") { rem = ""; break }
+              if (substr(rest, 1, 1) != ",") return 0
+              rem = substr(rest, 2)
+              gsub(/^[ \t]+/, "", rem)
+            }
+            return 1
+          }
+          function is_uint(s) { return (s ~ /^[0-9]+$/) }
+          function is_fin_num(s) { return (s ~ /^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$/) }
+          function clear_map(m,   k) { for (k in m) delete m[k] }
+          {
+            line = $0
+            if (line ~ /^[ \t]*$/ || line ~ /^[ \t]*#/) next
+            sub(/^[ \t]+/, "", line)
+            sub(/[ \t]+$/, "", line)
+            if (!match(line, /^[a-zA-Z_:][a-zA-Z0-9_:]*/)) fail_m("metrics_corrupt")
+            name = substr(line, RSTART, RLENGTH)
+            rest = substr(line, RLENGTH + 1)
+            has_lbl = 0; lstr = ""; after = rest
+            if (substr(rest, 1, 1) == "{") {
+              has_lbl = 1
+              in_q = 0; esc = 0; cpos = 0
+              for (i = 2; i <= length(rest); i++) {
+                ch = substr(rest, i, 1)
+                if (in_q) {
+                  if (esc) esc = 0
+                  else if (ch == "\\") esc = 1
+                  else if (ch == "\"") in_q = 0
+                } else {
+                  if (ch == "\"") in_q = 1
+                  else if (ch == "}") { cpos = i; break }
+                }
+              }
+              if (cpos == 0) fail_m("metrics_corrupt")
+              lstr = substr(rest, 2, cpos - 2)
+              after = substr(rest, cpos + 1)
+            }
+            if (after !~ /^[ \t]+/) fail_m("metrics_corrupt")
+            sub(/^[ \t]+/, "", after)
+            nt = split(after, toks, /[ \t]+/)
+            if (nt < 1 || nt > 2) fail_m("metrics_corrupt")
+            if (nt == 2 && toks[2] !~ /^-?[0-9]+$/) fail_m("metrics_corrupt")
+            vr = toks[1]
+            if (!is_fin_num(vr)) fail_m("metrics_corrupt")
+
+            if (name == "keel_derper_build_info") {
+              if (saw_bi || !has_lbl || vr + 0 != 1) fail_m("metrics_ver_mismatch")
+              clear_map(lm)
+              if (!parse_all_labels(lstr, lm) || !("version" in lm)) fail_m("metrics_ver_mismatch")
+              bv = lm["version"]
+              if (bv !~ /^[A-Za-z0-9._+-]{1,64}$/) fail_m("metrics_ver_mismatch")
+              saw_bi = 1; bi_ver = bv
+              next
+            }
+            if (name == "keel_derper_reloads_total") {
+              if (!has_lbl) fail_m("metrics_corrupt")
+              clear_map(lm)
+              if (!parse_all_labels(lstr, lm) || !("target" in lm) || !("result" in lm)) fail_m("metrics_corrupt")
+              if (!is_uint(vr)) fail_m("metrics_corrupt")
+              rk = lm["target"] ":" lm["result"]
+              if (rk in reloads) fail_m("metrics_corrupt")
+              reloads[rk] = vr + 0
+              next
+            }
+            if (!has_lbl) {
+              if (name == "keel_derper_authorized_keys" || name == "keel_derper_clients_active") {
+                if (name in vals) fail_m("metrics_corrupt")
+                if (!is_uint(vr)) fail_m("metrics_corrupt")
+                vals[name] = vr + 0
+              } else if (name == "keel_derper_tls_cert_remaining_seconds") {
+                if (name in vals) fail_m("metrics_corrupt")
+                vals[name] = vr + 0
+              }
+            }
+          }
+          END {
+            if (failed) exit 0
+            if (!saw_bi || want_ver == "unknown" || bi_ver != want_ver) { print "ERR:metrics_ver_mismatch"; exit 0 }
+            if (req_auth == "1") {
+              if (!("keel_derper_authorized_keys" in vals)) { print "ERR:metrics_missing_auth_keys"; exit 0 }
+              if (vals["keel_derper_authorized_keys"] < min_keys + 0) { print "ERR:metrics_low_auth_keys"; exit 0 }
+            }
+            if (!("keel_derper_tls_cert_remaining_seconds" in vals)) { print "ERR:metrics_missing_cert_remaining"; exit 0 }
+            cert_rem = vals["keel_derper_tls_cert_remaining_seconds"]
+            if (cert_rem < (min_cert_days + 0) * 86400) { print "ERR:metrics_cert_expiring"; exit 0 }
+            if (!("tls:err" in reloads) || !("authorized_keys:err" in reloads)) { print "ERR:metrics_missing_reload_err"; exit 0 }
+            if (reloads["tls:err"] != 0) { print "ERR:metrics_reload_err_tls"; exit 0 }
+            if (reloads["authorized_keys:err"] != 0) { print "ERR:metrics_reload_err_authkeys"; exit 0 }
+            clients_out = ("keel_derper_clients_active" in vals) ? vals["keel_derper_clients_active"] : "-"
+            ak_out = ("keel_derper_authorized_keys" in vals) ? vals["keel_derper_authorized_keys"] : "-"
+            cert_days = int(cert_rem / 86400)
+            printf "OK %s %s %d\n", clients_out, ak_out, cert_days
+          }
+        ')
+        case "$_dm_parsed" in
+          OK\ *)
+            set -f
+            set -- $_dm_parsed
+            set +f
+            M_STATE="ok"
+            M_CLIENTS="${2:--}"
+            M_AK="${3:--}"
+            M_CERT_D="${4:--}"
+            ;;
+          ERR:*)
+            fail_derp "${_dm_parsed#ERR:}"
+            ;;
+          *)
+            fail_derp "metrics_corrupt"
+            ;;
+        esac
+      fi
+      echo "OK $RSS $FDS $VER $AK_COUNT $M_STATE $M_CLIENTS $M_AK $M_CERT_D"
 EOF
     DERP_REQ_AUTH="${FLEET_DERP_REQUIRE_AUTHKEYS:-1}"
     case "$DERP_REQ_AUTH" in
@@ -3331,6 +4422,7 @@ EOF
       _di="${3:-}"
       _dsudo="${4:-0}"
       _dsvc="${5:-}"
+      _ddom="${6:-}"
       case "$_dh" in
         ""|-*|*[!a-zA-Z0-9._-]*) echo "ERROR: Invalid host in FLEET_DERP_RELAYS: $_dh" >&2; exit 2 ;;
       esac
@@ -3341,6 +4433,11 @@ EOF
       case "$_dsvc" in
         ""|-*|*[!a-zA-Z0-9._@-]*) echo "ERROR: Invalid service in FLEET_DERP_RELAYS: $_dsvc" >&2; exit 2 ;;
       esac
+      if [ -n "$_ddom" ]; then
+        case "$_ddom" in
+          -*|.*|*.|*..*|*[!A-Za-z0-9.-]*) echo "ERROR: Invalid domain '$_ddom' in FLEET_DERP_RELAYS" >&2; exit 2 ;;
+        esac
+      fi
       if in_word_list "$_dh" "$EXCLUDE_NODES"; then
         set -f
         continue
@@ -3355,9 +4452,9 @@ EOF
         while [ "$attempt" -lt 2 ]; do
           : > "$TMPD/derp-${_dr_idx}.out"
           if [ "$_dsudo" = "1" ]; then
-            ssh_stdin_exec "$_dh" "sudo -n sh -s '$_di' '$_dsvc' '$FLEET_MIN_NODES_ONLINE' '$DERP_REQ_AUTH'" < "$TMPD/derp-check.sh" > "$TMPD/derp-${_dr_idx}.out" 2>/dev/null &
+            ssh_stdin_exec "$_dh" "sudo -n sh -s '$_di' '$_dsvc' '$FLEET_MIN_NODES_ONLINE' '$DERP_REQ_AUTH' '$_ddom' '$REQ_DERP_METRICS' '$DERP_METRICS_PORT_OVR' '$DERP_METRICS_TOK_OVR' '$DERP_METRICS_CA_OVR' '$MIN_CERT_DAYS'" < "$TMPD/derp-check.sh" > "$TMPD/derp-${_dr_idx}.out" 2>/dev/null &
           else
-            ssh_stdin_exec "$_dh" "sh -s '$_di' '$_dsvc' '$FLEET_MIN_NODES_ONLINE' '$DERP_REQ_AUTH'" < "$TMPD/derp-check.sh" > "$TMPD/derp-${_dr_idx}.out" 2>/dev/null &
+            ssh_stdin_exec "$_dh" "sh -s '$_di' '$_dsvc' '$FLEET_MIN_NODES_ONLINE' '$DERP_REQ_AUTH' '$_ddom' '$REQ_DERP_METRICS' '$DERP_METRICS_PORT_OVR' '$DERP_METRICS_TOK_OVR' '$DERP_METRICS_CA_OVR' '$MIN_CERT_DAYS'" < "$TMPD/derp-check.sh" > "$TMPD/derp-${_dr_idx}.out" 2>/dev/null &
           fi
           ssh_pid=$!
           wait "$ssh_pid" || true
@@ -3387,6 +4484,8 @@ EOF
     derp_ver_drift=""
     derp_bad=""
     derp_min_ak=""
+    derp_metrics_ok=0
+    derp_metrics_skip=0
     set -f
     for _di_item in $DERP_LIST; do
       _dr_idx="${_di_item%%:*}"
@@ -3399,10 +4498,18 @@ EOF
           set -f
           set -- $line
           set +f
-          d_rss="${2:-0}"; d_fd="${3:-0}"; d_ver="${4:-unknown}"; d_ak="${5:--}"
+          d_rss="${2:-0}"; d_fd="${3:-0}"; d_ver="${4:-unknown}"; d_ak="${5:--}"; d_m_state="${6:-missing}"
           case "$d_rss$d_fd" in
             *[!0-9]*|"")
               derp_bad="${derp_bad:+$derp_bad, }${_dh}(bad_stats)"
+              set -f
+              continue
+              ;;
+          esac
+          case "$d_m_state" in
+            ok|skip) ;;
+            *)
+              derp_bad="${derp_bad:+$derp_bad, }${_dh}(bad_metrics)"
               set -f
               continue
               ;;
@@ -3418,6 +4525,11 @@ EOF
             derp_ok=$((derp_ok + 1))
             [ "$d_rss" -gt "$derp_max_rss" ] && derp_max_rss="$d_rss"
             [ "$d_fd" -gt "$derp_max_fd" ] && derp_max_fd="$d_fd"
+            if [ "$d_m_state" = "ok" ]; then
+              derp_metrics_ok=$((derp_metrics_ok + 1))
+            else
+              derp_metrics_skip=$((derp_metrics_skip + 1))
+            fi
             case "$d_ak" in
               ""|*[!0-9]*) ;;
               *)
@@ -3436,19 +4548,27 @@ EOF
     done
     set +f
 
+    if [ "$derp_metrics_ok" -eq "$DERP_EXPECTED" ]; then
+      derp_metrics_lbl="metrics=ok"
+    elif [ "$derp_metrics_skip" -eq "$DERP_EXPECTED" ]; then
+      derp_metrics_lbl="metrics=skip"
+    else
+      derp_metrics_lbl="metrics=ok(${derp_metrics_ok}/${DERP_EXPECTED},skip=${derp_metrics_skip})"
+    fi
+
     if [ "$DERP_EXPECTED" -eq 0 ]; then
       :
     elif [ "$derp_ok" = "$DERP_EXPECTED" ] && [ -z "$derp_bad" ] && [ -z "$derp_ver_drift" ]; then
-      ok "derp keel-derper (${DERP_EXPECTED})" "${DERP_EXPECTED}/${DERP_EXPECTED} ver=${derp_ver:-?} max_rss=${derp_max_rss}kB max_fd=${derp_max_fd} auth_keys=${derp_min_ak:--}"
+      ok "derp keel-derper (${DERP_EXPECTED})" "${DERP_EXPECTED}/${DERP_EXPECTED} ver=${derp_ver:-?} max_rss=${derp_max_rss}kB max_fd=${derp_max_fd} auth_keys=${derp_min_ak:--} ${derp_metrics_lbl}"
     elif [ "$derp_ok" = "$DERP_EXPECTED" ] && [ -z "$derp_bad" ]; then
-      bad "derp keel-derper (${DERP_EXPECTED})" "${DERP_EXPECTED}/${DERP_EXPECTED} version_drift (${derp_ver} vs ${derp_ver_drift}) max_rss=${derp_max_rss}kB max_fd=${derp_max_fd}"
+      bad "derp keel-derper (${DERP_EXPECTED})" "${DERP_EXPECTED}/${DERP_EXPECTED} version_drift (${derp_ver} vs ${derp_ver_drift}) max_rss=${derp_max_rss}kB max_fd=${derp_max_fd} ${derp_metrics_lbl}"
     else
       bad "derp keel-derper (${DERP_EXPECTED})" "${derp_ok}/${DERP_EXPECTED} bad: ${derp_bad:-unknown}"
     fi
   fi
 
   if [ "$VERBOSE" = "1" ]; then
-    printf '\n%-8s %-7s %-10s %9s %4s %9s %-19s %-10s %s\n' "NODE" "VER" "UPTIME" "RSS_KB" "FD" "UDP_DROPS" "APK" "SPLIT_DNS" "SSHD"
+    printf '\n%-8s %-7s %-10s %9s %4s %9s %5s %-7s %-19s %-10s %s\n' "NODE" "VER" "UPTIME" "RSS_KB" "FD" "UDP_DROPS" "TUN_Q" "MTU_BH" "APK" "SPLIT_DNS" "SSHD"
     set -f
     for n in $FLEET_NODES; do
       set +f
@@ -3458,17 +4578,29 @@ EOF
           set -f
           set -- $line
           set +f
-          printf '%-8s %-7s %-10s %9s %4s %9s %-19s %-10s %s\n' "$n" "${4:-?}" "${5:--}" "${2:-?}" "${3:-?}" "${6:-?}" "${7:--}" "${9:--}" "${8:--}"
+          v_tun_q="-"
+          v_mtu_bh="-"
+          if [ "${10:-}" = "ok" ]; then
+            v_tun_q="${11:--}"
+            _v_det="${13:-0}"
+            _v_clr="${14:-0}"
+            _v_act=0
+            if [ "$_v_det" -gt "$_v_clr" ]; then
+              _v_act=$((_v_det - _v_clr))
+            fi
+            v_mtu_bh="${_v_act}/${_v_det}"
+          fi
+          printf '%-8s %-7s %-10s %9s %4s %9s %5s %-7s %-19s %-10s %s\n' "$n" "${4:-?}" "${5:--}" "${2:-?}" "${3:-?}" "${6:-?}" "$v_tun_q" "$v_mtu_bh" "${7:--}" "${9:--}" "${8:--}"
           ;;
         *)
-          printf '%-8s %-7s %-10s %9s %4s %9s %-19s %-10s %s\n' "$n" "ERR" "-" "-" "-" "-" "-" "-" "$line"
+          printf '%-8s %-7s %-10s %9s %4s %9s %5s %-7s %-19s %-10s %s\n' "$n" "ERR" "-" "-" "-" "-" "-" "-" "-" "-" "$line"
           ;;
       esac
       set -f
     done
     set +f
     if [ -n "$DERP_RELAYS_CFG" ] && [ "$DERP_EXPECTED" -gt 0 ]; then
-      printf '\n%-8s %-15s %-7s %9s %4s %s\n' "DERP" "SERVICE" "VER" "RSS_KB" "FD" "AUTH_KEYS"
+      printf '\n%-8s %-15s %-7s %9s %4s %-9s %-7s %s\n' "DERP" "SERVICE" "VER" "RSS_KB" "FD" "AUTH_KEYS" "CERT_D" "METRICS"
       set -f
       for _di_item in $DERP_LIST; do
         _dr_idx="${_di_item%%:*}"
@@ -3482,10 +4614,10 @@ EOF
             set -f
             set -- $line
             set +f
-            printf '%-8s %-15s %-7s %9s %4s %s\n' "$_dh" "$_dsvc" "${4:-?}" "${2:-?}" "${3:-?}" "${5:--}"
+            printf '%-8s %-15s %-7s %9s %4s %-9s %-7s %s\n' "$_dh" "$_dsvc" "${4:-?}" "${2:-?}" "${3:-?}" "${5:--}" "${9:--}" "${6:--}"
             ;;
           *)
-            printf '%-8s %-15s %-7s %9s %4s %s\n' "$_dh" "$_dsvc" "ERR" "-" "-" "$line"
+            printf '%-8s %-15s %-7s %9s %4s %-9s %-7s %s\n' "$_dh" "$_dsvc" "ERR" "-" "-" "-" "-" "$line"
             ;;
         esac
         set -f

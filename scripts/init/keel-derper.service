@@ -5,8 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# Optional Prometheus /metrics listener: append `--metrics-listen 127.0.0.1:9093` (non-loopback terminates TLS automatically and requires `--metrics-token-file /etc/derper/metrics.token`).
-ExecStart=/usr/local/bin/keel-derper --cert-path /etc/derper/certs/derp.example.com.crt --key-path /etc/derper/certs/derp.example.com.key --server-key-path /etc/derper/derper.key --authorized-keys-file /etc/derper/authorized_keys
+# Prometheus /metrics listener defaults to loopback 127.0.0.1:9093 (set `--metrics-listen=off` to disable; non-loopback terminates TLS automatically and requires `--metrics-token-file /etc/derper/metrics.token`).
+ExecStart=/usr/local/bin/keel-derper --cert-path /etc/derper/certs/derp.example.com.crt --key-path /etc/derper/certs/derp.example.com.key --server-key-path /etc/derper/derper.key --authorized-keys-file /etc/derper/authorized_keys --metrics-listen 127.0.0.1:9093
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=3
