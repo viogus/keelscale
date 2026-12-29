@@ -493,7 +493,7 @@ if [ -d "$R/proc/$old_pid" ]; then
 fi
 rm -f "$R/state/real_daemon_pid"
 if [ -f "$TEST_TMP/term_ignore_mode/${MOCK_NODE:-none}" ] && grep -q '^BEHAVIOR="broken"$' "$R/usr/local/bin/keelscaled" 2>/dev/null; then
-  sh -c 'trap "" TERM; sleep 90' </dev/null >/dev/null 2>&1 &
+  sh -c 'trap "" TERM; exec sleep 90' </dev/null >/dev/null 2>&1 &
   new_pid=$!
   printf '%s\n' "$new_pid" >> "$TEST_TMP/bg_kill_pids"
   printf '%s\n' "$new_pid" > "$R/state/real_daemon_pid"
@@ -1206,6 +1206,13 @@ run_deploy --stage vps --nodes n-sys >"$TMP/out.7ciii" 2>&1 || rc=$?
 [ "$rc" -eq 75 ] || { cat "$TMP/out.7ciii" >&2; fail "Scenario 7c-iii: expected exit 75, got $rc"; }
 [ "$(cat "$NS/var/run/keelscale-deploy/owner")" = "foreign-owner-7c" ] || fail "Scenario 7c-iii: foreign staging dir was clobbered"
 [ "$(cat "$NS/var/run/keelscale-rollback/owner")" = "foreign-owner-7c" ] || fail "Scenario 7c-iii: foreign rollback dir was clobbered"
-ok "Scenario 7c: up_rc=129, live phase1.pid mid-Phase-1 drop, and foreign staging guard all passed"
+# Foreign active staging dir WITHOUT any rollback dir must also exit 75 untouched!
+rm -rf "$NS/var/run/keelscale-rollback"
+date +%s > "$NS/var/run/keelscale-deploy/ts"
+rc=0
+run_deploy --stage vps --nodes n-sys >"$TMP/out.7civ" 2>&1 || rc=$?
+[ "$rc" -eq 75 ] || { cat "$TMP/out.7civ" >&2; fail "Scenario 7c-iv: expected exit 75 for active foreign staging dir (no RB), got $rc"; }
+[ "$(cat "$NS/var/run/keelscale-deploy/owner")" = "foreign-owner-7c" ] || fail "Scenario 7c-iv: active foreign staging dir was clobbered"
+ok "Scenario 7c: up_rc=129, live phase1.pid mid-Phase-1 drop, and foreign staging guards (with & without RB) all passed"
 
 echo "PASS: all in-band node/router watchdog regression tests succeeded ($SH_BIN)"
