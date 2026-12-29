@@ -51,6 +51,11 @@ done
 target="$1"
 shift
 remote_cmd="$*"
+cmd_bytes=$(printf '%s' "$remote_cmd" | wc -c | tr -d ' ')
+if [ "$cmd_bytes" -gt 9000 ]; then
+  echo "mock ssh (dropbear): Exit: String too long (${cmd_bytes} > 9000)" >&2
+  exit 255
+fi
 node="${target#*@}"
 node_root="$TEST_TMP/nodes/$node/root"
 [ -d "$node_root" ] || { echo "mock ssh: unknown host $node" >&2; exit 255; }

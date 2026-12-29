@@ -941,16 +941,29 @@ stream_derp_to_node_stage() {
 }
 
 run_node_root_cmd() {
-  # $1 = node, $2 = N_SUDO (0|1), $3 = sh script (single-quote safe: must not contain literal ')
-  [ "$#" -eq 3 ] || die "Internal error: run_node_root_cmd expected 3 arguments, got $#"
-  local node="$1" use_sudo="$2" cmd="$3"
+  # $1 = node, $2 = N_SUDO (0|1), $3 = sh script (single-quote safe: must not contain literal '),
+  # $4 = optional process-identity tag (validated via validate_rb_token; embedded in sh -c argv for /proc/$pid/cmdline)
+  # Streams $3 over stdin with an atomic EOF sentinel trailer and redirects child fd 0 to /dev/null
+  # before eval so SSH exec strings stay <200B (well under OpenWrt Dropbear's 9000B MAX_CMD_LEN)
+  # and mid-stream TCP resets fail closed (exit 255) without evaluating partial scripts.
+  [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || die "Internal error: run_node_root_cmd expected 3 or 4 arguments, got $#"
+  local node="$1" use_sudo="$2" cmd="$3" tag="${4:-}" hdr="" eof_tag="#__KEEL_EOF_$$__" runner=""
   case "$cmd" in
     *"'"*) die "Internal error: remote command contains literal single quote" ;;
+    *"$eof_tag"*) die "Internal error: remote command contains reserved EOF sentinel" ;;
   esac
+  if [ -n "$tag" ]; then
+    validate_rb_token "$tag"
+    hdr="# ${tag}
+"
+  fi
+  runner="${hdr}_ks_s=\$(cat) && exec </dev/null && case \"\$_ks_s\" in *\"
+${eof_tag}\") eval \"unset _ks_s
+\$_ks_s\" ;; *) exit 255 ;; esac"
   if [ "$use_sudo" = "1" ]; then
-    ssh_node_n "$node" "sudo -n sh -eu -c '$cmd'"
+    (trap - PIPE; printf '%s\n%s\n' "$cmd" "$eof_tag") | ssh_node_io "$node" "sudo -n sh -eu -c '$runner'"
   else
-    ssh_node_n "$node" "sh -eu -c '$cmd'"
+    (trap - PIPE; printf '%s\n%s\n' "$cmd" "$eof_tag") | ssh_node_io "$node" "sh -eu -c '$runner'"
   fi
 }
 
@@ -3084,7 +3097,7 @@ deploy_one() {
       rm -f \"\$RB/phase1.pid\"
       echo \"WATCHDOG_ARMED \$_wd_pid\"
       exit 0
-    ") || up_rc=$?
+    " "$rb_token") || up_rc=$?
   else
     printf '  [%-7s] %-7s: UPDATING (%s -> %s, %s, init=%s, sw=%s)...\n' "$stage" "$node" "$r_short" "$want_short" "$init_sys" "$init_sync" "$sw_sync"
     _do_st_rc=0
@@ -3336,7 +3349,7 @@ deploy_one() {
       rm -f \"\$RB/phase1.pid\"
       echo \"WATCHDOG_ARMED \$_wd_pid\"
       exit 0
-    ") || up_rc=$?
+    " "$rb_token") || up_rc=$?
   fi
 
   if [ "$up_rc" -eq 75 ]; then

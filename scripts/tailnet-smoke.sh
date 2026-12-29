@@ -785,6 +785,31 @@ ssh_stdin_exec() {
   set +f
   exec ssh "$@"
 }
+ssh_stdin_script() {
+  # $1 = host, $2 = root prefix ("sudo -n " or ""), $3 = sh script, $4.. = single-quote-safe positional args
+  # Streams $3 over stdin with an atomic EOF sentinel trailer and redirects child fd 0 to /dev/null
+  # so SSH exec strings stay <300B (well below OpenWrt Dropbear's 9000B MAX_CMD_LEN).
+  _sss_host="$1"; _sss_pfx="$2"; _sss_cmd="$3"; shift 3
+  _sss_eof="#__KEEL_SMOKE_EOF_$$__"
+  case "$_sss_cmd" in
+    *"$_sss_eof"*) echo "ERROR: internal smoke script contains reserved EOF sentinel" >&2; return 1 ;;
+  esac
+  _sss_args=""
+  for _sss_a in "$@"; do
+    case "$_sss_a" in *"'"*) echo "ERROR: unsafe single quote in ssh_stdin_script arg" >&2; return 1 ;; esac
+    _sss_args="${_sss_args} '$_sss_a'"
+  done
+  _sss_runner="_ks_s=\$(cat) && exec </dev/null && case \"\$_ks_s\" in *\"
+${_sss_eof}\") eval \"unset _ks_s
+\$_ks_s\" ;; *) exit 255 ;; esac"
+  _sss_spec=$(ssh_spec_for "$_sss_host")
+  validate_ssh_target "$_sss_spec"
+  set -f
+  # shellcheck disable=SC2086
+  set -- $SSH_BASE $_sss_spec "${_sss_pfx}sh -eu -c '$_sss_runner' _${_sss_args}"
+  set +f
+  (trap - PIPE; printf '%s\n%s\n' "$_sss_cmd" "$_sss_eof") | ssh "$@"
+}
 is_control_sudo_host() {
   in_word_list "$1" "${KEEL_HA_SUDO_HOSTS:-${HS_SUDO_HOSTS:-}}" || in_word_list "$1" "${FLEET_SMOKE_SUDO_NODES:-}"
 }
@@ -869,7 +894,7 @@ run_remote_kc_subcmd() {
   _rkc_mode="$2"
   _rkc_pfx=$(control_root_prefix "$_rkc_host")
   _rkc_rsnip=$(smoke_ctrl_root_snippet)
-  ssh_n "$_rkc_host" "${_rkc_pfx}sh -eu -c '
+  _rkc_script="
     $_rkc_rsnip
     if [ -z \"\$R\" ]; then
       PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"
@@ -1039,7 +1064,8 @@ run_remote_kc_subcmd() {
     else
       \"\$KC_BIN\" nodes list --json --manifest \"\$MAN_P\" --noise-key-path \"\$NK_P\" --state-file \"\$ST_P\"
     fi
-  ' _ \"$_rkc_mode\"" 2>/dev/null
+  "
+  ssh_stdin_script "$_rkc_host" "$_rkc_pfx" "$_rkc_script" "$_rkc_mode" 2>/dev/null
 }
 
 run_remote_kc_metrics_scrape() {
@@ -1047,7 +1073,7 @@ run_remote_kc_metrics_scrape() {
   _rms_host="$1"
   _rms_pfx=$(control_root_prefix "$_rms_host")
   _rms_rsnip=$(smoke_ctrl_root_snippet)
-  ssh_n "$_rms_host" "${_rms_pfx}sh -eu -c '
+  _rms_script="
     $_rms_rsnip
     if [ -z \"\$R\" ]; then
       PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"
@@ -1921,7 +1947,8 @@ run_remote_kc_metrics_scrape() {
       exit 0
     fi
     printf \"DECLARED=%s INSEC=%s\\n__BODY__\\n%s\\n\" \"\$DECLARED\" \"\$CFG_INSEC\" \"\$_body\"
-  ' _ '$CTRL_METRICS_URL_OVR' '$CTRL_METRICS_TOK_OVR' '$CTRL_METRICS_CA_OVR' '$HS_DOMAIN'" 2>/dev/null
+  "
+  ssh_stdin_script "$_rms_host" "$_rms_pfx" "$_rms_script" "$CTRL_METRICS_URL_OVR" "$CTRL_METRICS_TOK_OVR" "$CTRL_METRICS_CA_OVR" "$HS_DOMAIN" 2>/dev/null
 }
 
 ha_raw=""

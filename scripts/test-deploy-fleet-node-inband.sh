@@ -282,14 +282,46 @@ done
 target="$1"
 shift
 remote_cmd="$*"
+cmd_bytes=$(printf '%s' "$remote_cmd" | wc -c | tr -d ' ')
+printf '%s\n' "$cmd_bytes" >> "$TEST_TMP/ssh_cmd_bytes.log"
+# Enforce OpenWrt Dropbear MAX_CMD_LEN (9000 bytes) on every SSH exec request.
+if [ "$cmd_bytes" -gt 9000 ]; then
+  echo "mock ssh (dropbear): Exit: String too long (${cmd_bytes} > 9000)" >&2
+  exit 255
+fi
 node="${target#*@}"
 node_root="$TEST_TMP/nodes/$node/root"
 [ -d "$node_root" ] || { echo "mock ssh: unknown host $node" >&2; exit 255; }
 
+in_file=""
+inspect_cmd="$remote_cmd"
+if [ "$stdin_null" = "0" ]; then
+  case "$remote_cmd" in
+    *"_ks_s=\$(cat)"*)
+      in_file="$TEST_TMP/ssh_in.$$"
+      cat > "$in_file"
+      if [ -f "$TEST_TMP/truncate_stdin_once/$node" ]; then
+        rm -f "$TEST_TMP/truncate_stdin_once/$node"
+        # Strip final 2 lines (removing EOF sentinel trailer) to simulate mid-stream TCP reset.
+        sed '$d' "$in_file" | sed '$d' > "${in_file}.trunc"
+        mv -f "${in_file}.trunc" "$in_file"
+      elif [ -f "$TEST_TMP/truncate_phase1_stdin_once/$node" ] && grep -q 'phase1\.pid' "$in_file" 2>/dev/null; then
+        rm -f "$TEST_TMP/truncate_phase1_stdin_once/$node"
+        # Truncate Phase 1 mid-script (first 80 lines, no EOF sentinel) to simulate mid-Phase-1 stream reset.
+        sed -n '1,80p' "$in_file" > "${in_file}.trunc"
+        mv -f "${in_file}.trunc" "$in_file"
+      fi
+      inspect_cmd="$remote_cmd
+$(cat "$in_file")"
+      ;;
+  esac
+fi
+
 # Safety guard: refuse any remote command that does not honor KEEL_DEPLOY_NODE_TEST_ROOT.
-case "$remote_cmd" in
+case "$inspect_cmd" in
   *KEEL_DEPLOY_NODE_TEST_ROOT*) ;;
   *)
+    [ -z "$in_file" ] || rm -f "$in_file"
     echo "mock ssh: refusing remote command without KEEL_DEPLOY_NODE_TEST_ROOT guard" >&2
     exit 97
     ;;
@@ -297,9 +329,10 @@ esac
 
 # Simulate Phase 1 SSH drop before arming (watchdog.pid absent, RB absent).
 if [ -f "$TEST_TMP/phase1_drop_before_arm/$node" ]; then
-  case "$remote_cmd" in
+  case "$inspect_cmd" in
     *watchdog.sh*)
       rm -f "$TEST_TMP/phase1_drop_before_arm/$node"
+      [ -z "$in_file" ] || rm -f "$in_file"
       echo "mock ssh: simulated drop before arming on $node" >&2
       exit 255
       ;;
@@ -308,7 +341,7 @@ fi
 
 # Simulate in-band tunnel outage during Phase 2 reconnect polling.
 is_phase2_poll=0
-case "$remote_cmd" in
+case "$inspect_cmd" in
   *keelscale-commit-*) is_phase2_poll=1 ;;
 esac
 
@@ -329,6 +362,7 @@ if [ "$is_phase2_poll" = "1" ]; then
       fi
     fi
     if [ "$cur_ok" != "1" ]; then
+      [ -z "$in_file" ] || rm -f "$in_file"
       printf 'sever_drop\n' >> "$TEST_TMP/drop_log.$node"
       echo "mock ssh: tunnel severed on $node (awaiting local watchdog recovery)" >&2
       exit 255
@@ -339,6 +373,7 @@ if [ "$is_phase2_poll" = "1" ]; then
     if [ "$rem" -gt 0 ]; then
       rem=$((rem - 1))
       printf '%s\n' "$rem" > "$TEST_TMP/drop_remaining/$node"
+      [ -z "$in_file" ] || rm -f "$in_file"
       printf 'transient_drop\n' >> "$TEST_TMP/drop_log.$node"
       echo "mock ssh: transient tunnel drop (rc=255) on $node" >&2
       exit 255
@@ -352,16 +387,25 @@ export PATH="$TEST_TMP/nodebin:$PATH"
 
 # Simulate mid-Phase-1 SSH drop while the real Phase 1 process is still alive (phase1.pid).
 if [ -f "$TEST_TMP/phase1_live_pid_drop/$node" ]; then
-  case "$remote_cmd" in
+  case "$inspect_cmd" in
     *phase1.pid*)
       rm -f "$TEST_TMP/phase1_live_pid_drop/$node"
       export MOCK_NODE="$node"
       export KEEL_DEPLOY_NODE_TEST_ROOT="$node_root"
       export PATH="$TEST_TMP/nodebin:$PATH"
-      (
-        exec </dev/null >/dev/null 2>&1
-        "$SH_BIN" -c "$remote_cmd"
-      ) &
+      if [ -n "$in_file" ]; then
+        (
+          exec <"$in_file" >/dev/null 2>&1
+          rm -f "$in_file"
+          "$SH_BIN" -c "$remote_cmd"
+        ) &
+        in_file=""
+      else
+        (
+          exec </dev/null >/dev/null 2>&1
+          "$SH_BIN" -c "$remote_cmd"
+        ) &
+      fi
       _p1_wait=0
       while [ ! -s "$node_root/var/run/keelscale-rollback/phase1.pid" ] && [ "$_p1_wait" -lt 20 ]; do
         sleep 1
@@ -378,6 +422,9 @@ rc=0
 out_file="$TEST_TMP/ssh_out.$$"
 if [ "$stdin_null" = "1" ]; then
   "$SH_BIN" -c "$remote_cmd" </dev/null >"$out_file" || rc=$?
+elif [ -n "$in_file" ]; then
+  "$SH_BIN" -c "$remote_cmd" <"$in_file" >"$out_file" || rc=$?
+  rm -f "$in_file"
 else
   "$SH_BIN" -c "$remote_cmd" >"$out_file" || rc=$?
 fi
@@ -1214,5 +1261,31 @@ run_deploy --stage vps --nodes n-sys >"$TMP/out.7civ" 2>&1 || rc=$?
 [ "$rc" -eq 75 ] || { cat "$TMP/out.7civ" >&2; fail "Scenario 7c-iv: expected exit 75 for active foreign staging dir (no RB), got $rc"; }
 [ "$(cat "$NS/var/run/keelscale-deploy/owner")" = "foreign-owner-7c" ] || fail "Scenario 7c-iv: active foreign staging dir was clobbered"
 ok "Scenario 7c: up_rc=129, live phase1.pid mid-Phase-1 drop, and foreign staging guards (with & without RB) all passed"
+
+# ---------------------------------------------------------------------------
+# Scenario 8: OpenWrt Dropbear MAX_CMD_LEN (< 9000B; <= 1500B budget) &
+# fail-closed mid-stream stdin truncation guard (exits 255 without eval).
+# ---------------------------------------------------------------------------
+max_cmd_bytes=$(sort -n "$TMP/ssh_cmd_bytes.log" | tail -n 1)
+[ -n "$max_cmd_bytes" ] && [ "$max_cmd_bytes" -le 1500 ] || fail "Scenario 8: max SSH exec command length ${max_cmd_bytes:-empty} exceeded 1500B Dropbear-safe budget"
+
+reset_nodes
+mkdir -p "$TMP/truncate_stdin_once" "$TMP/truncate_phase1_stdin_once"
+: > "$TMP/truncate_stdin_once/r1"
+rc=0
+run_deploy --stage routers --nodes r1 --apk "$APK_GOOD" >"$TMP/out.8a" 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || { cat "$TMP/out.8a" >&2; fail "Scenario 8a: expected truncated stdin probe to fail closed"; }
+[ "$("$TMP/nodebin/sha256sum" "$TMP/nodes/r1/root/usr/local/bin/keelscaled" | awk '{print $1}')" = "$OLD_ARM_SHA" ] || fail "Scenario 8a: truncated stdin probe mutated r1 binary"
+[ ! -e "$TMP/nodes/r1/root/var/run/keelscale-rollback" ] || fail "Scenario 8a: truncated stdin probe left rollback dir behind"
+
+reset_nodes
+: > "$TMP/truncate_phase1_stdin_once/r1"
+rc=0
+(KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=10 run_deploy --stage routers --nodes r1 --apk "$APK_GOOD" >"$TMP/out.8b" 2>&1) || rc=$?
+[ "$rc" -ne 0 ] || { cat "$TMP/out.8b" >&2; fail "Scenario 8b: expected truncated Phase 1 stdin to fail closed"; }
+[ "$("$TMP/nodebin/sha256sum" "$TMP/nodes/r1/root/usr/local/bin/keelscaled" | awk '{print $1}')" = "$OLD_ARM_SHA" ] || fail "Scenario 8b: truncated Phase 1 stdin partially evaluated and mutated r1 binary"
+[ ! -e "$TMP/nodes/r1/root/var/run/keelscale-rollback" ] || fail "Scenario 8b: truncated Phase 1 stdin created rollback dir via partial eval"
+[ ! -e "$TMP/nodes/r1/root/var/run/keelscale-deploy" ] || fail "Scenario 8b: staging dir was not cleaned after NOT_ARMED fallback"
+ok "Scenario 8: max SSH exec command=${max_cmd_bytes}B (<=1500B Dropbear budget) and truncated probe/Phase 1 stdin failed closed without partial eval"
 
 echo "PASS: all in-band node/router watchdog regression tests succeeded ($SH_BIN)"
