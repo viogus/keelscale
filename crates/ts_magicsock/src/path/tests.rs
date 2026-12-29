@@ -2959,7 +2959,19 @@ fn v099_stale_latency_reset_and_fast_to_slow_roam_fall_back_to_5s_ping_timeout()
     roam.prune_expired_pings(t_r1 + Duration::from_millis(600));
     assert_eq!(roam.in_flight_len(), 0);
 
-    let t_r2 = t_r1 + Duration::from_millis(700);
+    // An interleaved 700 ms padded 1200 B MTU Pong that leaves `quality`/`ewma_rtt` stuck at 10 ms
+    // must NOT refresh `last_pong_at` or clear `consecutive_small_probe_losses`!
+    let t_mtu = t_r1 + Duration::from_millis(620);
+    roam.note_mtu_probe_sent(tx(90), ep, t_mtu);
+    roam.note_pong(tx(90), ep, t_mtu + Duration::from_millis(700));
+    assert_eq!(
+        roam.best_quality(t_mtu + Duration::from_millis(700))
+            .unwrap()
+            .ewma_rtt(),
+        Some(Duration::from_millis(10))
+    );
+
+    let t_r2 = t_mtu + Duration::from_millis(720);
     roam.note_ping_sent(tx(3), ep, t_r2);
     assert_eq!(
         roam.next_small_probe_expiry(t_r2),
@@ -2968,14 +2980,14 @@ fn v099_stale_latency_reset_and_fast_to_slow_roam_fall_back_to_5s_ping_timeout()
     roam.prune_expired_pings(t_r2 + Duration::from_millis(600));
     assert_eq!(roam.in_flight_len(), 0);
 
-    // After 2 consecutive small-probe losses with no intervening Pong, probe #3 MUST fall back
-    // to full 5,000 ms PING_TIMEOUT so the 700 ms roam Pong lands and resets loss streak.
+    // After 2 consecutive small-probe losses with no intervening quality-updating Pong, probe #3
+    // MUST fall back to full 5,000 ms PING_TIMEOUT so the 700 ms roam Pong lands and recovers.
     let t_r3 = t_r2 + Duration::from_millis(700);
     roam.note_ping_sent(tx(4), ep, t_r3);
     assert_eq!(
         roam.next_small_probe_expiry(t_r3),
         Some(Duration::from_secs(5)),
-        "after 2 consecutive small-probe losses, timeout must fall back to full 5s PING_TIMEOUT"
+        "after 2 consecutive small-probe losses (even across non-updating MTU pong), timeout must fall back to full 5s PING_TIMEOUT"
     );
     roam.prune_expired_pings(t_r3 + Duration::from_millis(699));
     assert_eq!(roam.in_flight_len(), 1);
@@ -2983,4 +2995,17 @@ fn v099_stale_latency_reset_and_fast_to_slow_roam_fall_back_to_5s_ping_timeout()
         .note_pong(tx(4), ep, t_r3 + Duration::from_millis(700))
         .expect("700 ms roam pong must match and recover");
     assert_eq!(rtt, Duration::from_millis(700));
+
+    // Also verify two simultaneous losses after `last_pong_at > 60s` accumulate `sample_count == 2`
+    // rather than resetting `ProbeQuality` on each duplicate address in `lost_addrs`.
+    let mut batch = PeerPaths::default();
+    batch.add_netmap_candidates([ep]);
+    let tb = Instant::now();
+    batch.note_active(tb);
+    batch.note_ping_sent(tx(1), ep, tb);
+    batch.note_pong(tx(1), ep, tb + Duration::from_millis(5));
+    batch.note_ping_sent(tx(2), ep, tb + Duration::from_secs(61));
+    batch.note_ping_sent(tx(3), ep, tb + Duration::from_secs(61));
+    batch.prune_expired_pings(tb + Duration::from_secs(67));
+    assert_eq!(batch.direct_candidates_diag(tb + Duration::from_secs(67))[0].sample_count, 2);
 }

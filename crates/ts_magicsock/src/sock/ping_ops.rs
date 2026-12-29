@@ -159,7 +159,8 @@ impl MagicSock {
 
     pub(super) fn notify_standby_if_degraded(&self, peers: &[DiscoPublicKey], now: Instant) {
         for peer in peers {
-            if self.wants_relay_standby(peer, now) {
+            if !self.is_relay_alloc_cooldown_full(peer, now) && self.wants_relay_standby(peer, now)
+            {
                 let allowed = lock(&self.paths)
                     .get_mut(peer)
                     .is_some_and(|pp| pp.allow_degraded_standby_wake(now));

@@ -944,13 +944,23 @@ impl MagicSock {
                 });
             return !in_reselect_cooldown;
         }
-        let in_alloc_cooldown = lock(&self.relay_alloc)
+        true
+    }
+
+    /// Whether `target_disco` has already saturated `MAX_RELAY_SLOTS_PER_PEER` (`2`) allocation
+    /// attempts inside the active `RELAY_ALLOC_COOLDOWN` (`5s`) window.
+    pub(crate) fn is_relay_alloc_cooldown_full(
+        &self,
+        target_disco: &DiscoPublicKey,
+        now: Instant,
+    ) -> bool {
+        lock(&self.relay_alloc)
             .attempts_by_target
-            .get(peer)
+            .get(target_disco)
             .is_some_and(|w| {
                 now.saturating_duration_since(w.window_start) < RELAY_ALLOC_COOLDOWN
-            });
-        !in_alloc_cooldown
+                    && w.servers.len() >= MAX_RELAY_SLOTS_PER_PEER
+            })
     }
 
     /// Classify relay servers currently holding a slot for `target_peer`:
@@ -1051,11 +1061,6 @@ impl MagicSock {
         )?;
         match st.attempts_by_target.get_mut(&target_peer_disco) {
             Some(w) if now.saturating_duration_since(w.window_start) < RELAY_ALLOC_COOLDOWN => {
-                if w.servers.len() >= MAX_RELAY_SLOTS_PER_PEER
-                    || w.servers.contains(&relay_server_disco)
-                {
-                    return Ok(None);
-                }
                 w.servers.push(relay_server_disco);
             }
             _ => {

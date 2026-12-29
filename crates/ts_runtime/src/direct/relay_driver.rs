@@ -1159,6 +1159,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v099_relay_driver_rotates_to_third_relay_after_5s_cooldown() {
+        tokio::time::pause();
+        let our_disco = DiscoPrivateKey::random();
+        let me_key = NodePrivateKey::random().public_key();
+        let sock = MagicSock::bind("127.0.0.1:0".parse().unwrap(), our_disco.clone(), me_key)
+            .await
+            .unwrap();
+        sock.set_path_policy(PathPolicy::RelayOnly);
+
+        let reg = ts_derp::RegionId(core::num::NonZeroU32::new(901).unwrap());
+        let mut me_node = mk_peer(1, "100.64.0.1", our_disco.public_key(), false);
+        me_node.node_key = me_key;
+        me_node.derp_region = Some(reg);
+
+        let mut srvs = Vec::new();
+        let mut db = PeerDb::default();
+        for (i, (id, ip)) in [(11, "100.64.0.11"), (12, "100.64.0.12"), (13, "100.64.0.13")]
+            .into_iter()
+            .enumerate()
+        {
+            let mut srv = mk_peer(id, ip, DiscoPrivateKey::random().public_key(), false);
+            srv.node_key = NodePrivateKey::from([0x30 + i as u8; 32]).public_key();
+            srv.derp_region = Some(reg);
+            srv.peer_relay = true;
+            let _ = db.upsert(&srv);
+            srvs.push(srv);
+        }
+        let target_disco = DiscoPrivateKey::random().public_key();
+        let mut target_node = mk_peer(9, "100.64.0.9", target_disco, false);
+        target_node.derp_region = Some(reg);
+        let _ = db.upsert(&target_node);
+
+        let peer_db = Arc::new(RwLock::new(Some(Arc::new(db))));
+        let self_node = Arc::new(RwLock::new(Some(me_node)));
+        let mut caps = BTreeMap::new();
+        caps.insert(
+            PeerCapName::RELAY.as_ref().to_owned(),
+            vec!["{}".to_owned()],
+        );
+        let (_grants_tx, grants_rx) = watch::channel(Arc::new(vec![CapGrant {
+            src_pfxs: vec!["100.64.0.1/32".parse().unwrap()],
+            src_node_caps: vec![],
+            dst_pfxs: vec![
+                "100.64.0.11/32".parse().unwrap(),
+                "100.64.0.12/32".parse().unwrap(),
+                "100.64.0.13/32".parse().unwrap(),
+            ],
+            caps,
+        }]));
+        let relay = CapturingDiscoRelay::default();
+        let mut attempts = HashMap::new();
+
+        sock.note_peer_activity(&target_disco, discovery_now());
+
+        // Round at t=0s sends to the first 2 relays and records cursor=2.
+        drive_relay_alloc_round(&sock, &peer_db, &self_node, &grants_rx, &relay, &mut attempts)
+            .await;
+        let first_two: Vec<NodePublicKey> = relay.sent.lock().unwrap().iter().map(|&(k, _)| k).collect();
+        assert_eq!(first_two.len(), 2);
+        assert_eq!(attempts.get(&target_disco).copied(), Some(2));
+
+        // Round at t=2s (inside 5s cooldown) MUST preserve cursor=2 and send 0 duplicate frames.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        drive_relay_alloc_round(&sock, &peer_db, &self_node, &grants_rx, &relay, &mut attempts)
+            .await;
+        assert_eq!(relay.sent.lock().unwrap().len(), 2);
+        assert_eq!(
+            attempts.get(&target_disco).copied(),
+            Some(2),
+            "wants_relay_standby must stay true at t=2s so attempts_by_target keeps cursor=2"
+        );
+
+        // Round at t=6s (past 5s cooldown) MUST rotate to the 3rd relay server!
+        tokio::time::advance(Duration::from_secs(4)).await;
+        drive_relay_alloc_round(&sock, &peer_db, &self_node, &grants_rx, &relay, &mut attempts)
+            .await;
+        let sent_after: Vec<NodePublicKey> = relay.sent.lock().unwrap().iter().map(|&(k, _)| k).collect();
+        assert!(sent_after.len() >= 3);
+        let third = srvs
+            .iter()
+            .map(|s| s.node_key)
+            .find(|k| !first_two.contains(k))
+            .unwrap();
+        assert!(
+            sent_after[2..].contains(&third),
+            "rotation after 5s cooldown must probe the 3rd relay server instead of looping on [srv1, srv2]"
+        );
+    }
+
+    #[tokio::test]
     async fn via_announcement_retries_after_transient_disco_send_failure() {
         use core::num::NonZeroU32;
         use std::sync::Mutex;

@@ -126,12 +126,15 @@ impl Candidate {
         let was_blackholed = self.mtu.blackhole;
         let quality_stale = self
             .quality_at
-            .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE);
+            .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE)
+            || self
+                .last_pong_at
+                .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE);
         self.mtu.probe_failures = 0;
-        self.last_pong_at = Some(now);
-        self.consecutive_small_probe_losses = 0;
         if was_blackholed {
             self.latency = Some(latency);
+            self.last_pong_at = Some(now);
+            self.consecutive_small_probe_losses = 0;
             if quality_stale || self.quality.sample_count() == 0 {
                 self.quality = ProbeQuality::default();
                 self.quality.record_pong(latency);
@@ -162,6 +165,8 @@ impl Candidate {
             }
             if self.latency.is_none() || quality_stale {
                 self.latency = Some(latency);
+                self.last_pong_at = Some(now);
+                self.consecutive_small_probe_losses = 0;
                 if quality_stale {
                     self.quality = ProbeQuality::default();
                 }

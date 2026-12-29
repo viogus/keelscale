@@ -1610,20 +1610,19 @@ impl PeerPaths {
         });
         for addr in lost_addrs {
             if let Some(cand) = candidates.get_mut(&addr) {
-                let quality_stale = cand
+                let quality_at_stale = cand
+                    .quality_at
+                    .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE);
+                let pong_stale = cand
                     .last_pong_at
-                    .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE)
-                    || cand
-                        .quality_at
-                        .is_none_or(|at| {
-                            now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE
-                        });
+                    .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE);
+                let quality_stale = quality_at_stale || pong_stale;
                 let was_degraded = !quality_stale
                     && cand.quality.sample_count() > 0
                     && cand.quality.is_degraded();
                 let was_loss_degraded = !quality_stale
                     && cand.quality.loss_pct() >= crate::quality::DEGRADED_DIRECT_LOSS_PCT;
-                if quality_stale {
+                if quality_at_stale || (pong_stale && cand.quality.ewma_rtt().is_some()) {
                     cand.quality = ProbeQuality::default();
                 }
                 cand.quality_at = Some(now);
@@ -1697,13 +1696,19 @@ impl PeerPaths {
                 }
                 rx
             } else {
+                let prev_pong_stale = cand
+                    .last_pong_at
+                    .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE);
                 cand.mtu.note_small_pong_sent(sent);
                 cand.latency = Some(latency);
                 cand.last_pong_at = Some(now);
                 cand.consecutive_small_probe_losses = 0;
-                if cand
-                    .quality_at
-                    .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE)
+                if prev_pong_stale
+                    || cand
+                        .quality_at
+                        .is_none_or(|at| {
+                            now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE
+                        })
                 {
                     cand.quality = ProbeQuality::default();
                 }

@@ -12882,26 +12882,74 @@ async fn v099_flapping_degraded_pongs_coalesce_standby_notify_and_alloc_cooldown
         .expect("degraded edge after 5s cooldown must wake relay_standby_notify again")
         .unwrap();
 
-    // `prepare_relay_alloc_request` enforces `RELAY_ALLOC_COOLDOWN` before sealing and
-    // `wants_relay_standby` suppresses duplicate standby wakes during cooldown.
-    let srv_disco = DiscoPrivateKey::random().public_key();
+    // `prepare_relay_alloc_request` enforces `RELAY_ALLOC_COOLDOWN` before sealing while keeping
+    // `wants_relay_standby` true (so `relay_driver` preserves its `attempts_by_target` rotation
+    // cursor across >= 3 relays and can still fill the 2nd parallel race slot);
+    // `notify_standby_if_degraded` suppresses duplicate wakeups once all 2 slots are in cooldown.
+    let srv1 = DiscoPrivateKey::random().public_key();
+    let srv2 = DiscoPrivateKey::random().public_key();
+    let srv3 = DiscoPrivateKey::random().public_key();
     let peer_node = ts_keys::NodePrivateKey::random().public_key();
     assert!(
-        a.prepare_relay_alloc_request(srv_disco, peer, peer_node, Some(1))
+        a.prepare_relay_alloc_request(srv1, peer, peer_node, Some(1))
             .unwrap()
             .is_some()
     );
     assert_eq!(lock(&a.relay_alloc).pending_by_gen.len(), 1);
     assert!(
-        a.prepare_relay_alloc_request(srv_disco, peer, peer_node, Some(1))
+        a.prepare_relay_alloc_request(srv1, peer, peer_node, Some(1))
             .unwrap()
             .is_none(),
-        "repeat prepare_relay_alloc_request within 5s cooldown must short-circuit before sealing"
+        "repeat prepare_relay_alloc_request for srv1 within 5s cooldown must short-circuit before sealing"
     );
-    assert_eq!(lock(&a.relay_alloc).pending_by_gen.len(), 1);
     assert!(
-        !a.wants_relay_standby(&peer, MagicSock::clock_now()),
-        "wants_relay_standby must return false while peer is within 5s RELAY_ALLOC_COOLDOWN"
+        a.wants_relay_standby(&peer, MagicSock::clock_now()),
+        "wants_relay_standby must stay true during 5s alloc cooldown so relay_driver retains rotation cursor and 2nd race slot"
+    );
+    assert!(!a.is_relay_alloc_cooldown_full(&peer, MagicSock::clock_now()));
+    assert!(
+        a.prepare_relay_alloc_request(srv2, peer, peer_node, Some(1))
+            .unwrap()
+            .is_some(),
+        "2nd distinct relay server must be permitted to race in parallel within 5s window"
+    );
+    assert_eq!(lock(&a.relay_alloc).pending_by_gen.len(), 2);
+    assert!(a.is_relay_alloc_cooldown_full(&peer, MagicSock::clock_now()));
+    assert!(
+        a.prepare_relay_alloc_request(srv3, peer, peer_node, Some(1))
+            .unwrap()
+            .is_none(),
+        "3rd relay server must be rejected before sealing while full pair is in 5s cooldown"
+    );
+    assert_eq!(lock(&a.relay_alloc).pending_by_gen.len(), 2);
+
+    // Even if `last_degraded_standby_wake_at` is clear, `notify_standby_if_degraded` stays quiet
+    // while `is_relay_alloc_cooldown_full` is true.
+    lock(&a.paths).get_mut(&peer).unwrap().invalidate_best();
+    send_and_pong(220).await;
+    let _ = tokio::time::timeout(Duration::ZERO, standby.notified()).await;
+    let mut w_full = tokio::spawn({
+        let s = standby.clone();
+        async move { s.notified().await }
+    });
+    tokio::task::yield_now().await;
+    a.notify_standby_if_degraded(&[peer], MagicSock::clock_now());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut w_full)
+            .await
+            .is_err(),
+        "notify_standby_if_degraded must suppress wakeup when alloc cooldown pair is full"
+    );
+    w_full.abort();
+
+    // After 5s cooldown elapses, `is_relay_alloc_cooldown_full` clears and `srv3` rotates in.
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert!(!a.is_relay_alloc_cooldown_full(&peer, MagicSock::clock_now()));
+    assert!(
+        a.prepare_relay_alloc_request(srv3, peer, peer_node, Some(1))
+            .unwrap()
+            .is_some(),
+        "after 5s cooldown, 3rd relay server must rotate in cleanly"
     );
 }
 
