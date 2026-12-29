@@ -2892,3 +2892,95 @@ fn v099_healthy_244ms_zero_loss_direct_caps_verify_probes_at_3_and_stays_direct(
         "silent-disco must suppress all degraded rapid-verify pings"
     );
 }
+
+#[test]
+fn v099_stale_latency_reset_and_fast_to_slow_roam_fall_back_to_5s_ping_timeout() {
+    let ep: SocketAddr = "198.51.100.25:41641".parse().unwrap();
+
+    // Part A: `quality_at` / `last_pong_at` older than 60s (`REMEMBERED_QUALITY_MAX_AGE`) across
+    // multiple SipHash bucket orders must NOT let stale `cand.latency = 5 ms` collapse a younger
+    // probe's timeout from `5,000 ms` to `600 ms`.
+    for seed in 0..16u8 {
+        let mut p = PeerPaths::default();
+        p.add_netmap_candidates([ep]);
+        let t0 = Instant::now();
+        p.note_active(t0);
+        p.note_ping_sent(tx(1), ep, t0);
+        p.note_pong(tx(1), ep, t0 + Duration::from_millis(5));
+        assert_eq!(p.stored_latency(ep), Some(Duration::from_millis(5)));
+
+        let t_ping1 = t0 + Duration::from_secs(56);
+        let t_ping2 = t0 + Duration::from_millis(60_200);
+        let old_tx = [seed.wrapping_mul(13).wrapping_add(1); 12];
+        let young_tx = [seed.wrapping_mul(29).wrapping_add(7); 12];
+        p.note_ping_sent(old_tx, ep, t_ping1);
+        p.note_ping_sent(young_tx, ep, t_ping2);
+
+        // At `t0 + 61.1s`: `old_tx` (age 5.1s >= 5s) expires and resets `quality` while leaving
+        // stale `cand.latency = 5 ms` intact; `young_tx` (age 0.9s < 5s) MUST stay alive!
+        let t_prune = t0 + Duration::from_millis(61_100);
+        p.prune_expired_pings(t_prune);
+        assert_eq!(
+            p.in_flight_len(),
+            1,
+            "seed {seed}: stale 5 ms latency must not expire young probe at 900 ms after quality reset"
+        );
+        assert_eq!(
+            p.next_small_probe_expiry(t_prune),
+            Some(Duration::from_millis(4_100)),
+            "seed {seed}: young probe must retain full 5,000 ms PING_TIMEOUT after stale quality reset"
+        );
+
+        let t_ping3 = t0 + Duration::from_millis(61_200);
+        p.note_ping_sent(tx(200), ep, t_ping3);
+        p.prune_expired_pings(t0 + Duration::from_millis(62_000));
+        assert_eq!(
+            p.in_flight_len(),
+            2,
+            "seed {seed}: subsequent probe after loss-reset must also retain full 5,000 ms PING_TIMEOUT"
+        );
+    }
+
+    // Part B: 10 ms LAN -> 700 ms slow-link roam recovers cleanly after 2 consecutive small-probe
+    // losses by falling back to full 5,000 ms PING_TIMEOUT instead of locking out forever at 600 ms.
+    let mut roam = PeerPaths::default();
+    roam.add_netmap_candidates([ep]);
+    let t0 = Instant::now();
+    roam.note_active(t0);
+    roam.note_ping_sent(tx(1), ep, t0);
+    roam.note_pong(tx(1), ep, t0 + Duration::from_millis(10));
+
+    let t_r1 = t0 + Duration::from_millis(100);
+    roam.note_ping_sent(tx(2), ep, t_r1);
+    assert_eq!(
+        roam.next_small_probe_expiry(t_r1),
+        Some(Duration::from_millis(600))
+    );
+    roam.prune_expired_pings(t_r1 + Duration::from_millis(600));
+    assert_eq!(roam.in_flight_len(), 0);
+
+    let t_r2 = t_r1 + Duration::from_millis(700);
+    roam.note_ping_sent(tx(3), ep, t_r2);
+    assert_eq!(
+        roam.next_small_probe_expiry(t_r2),
+        Some(Duration::from_millis(600))
+    );
+    roam.prune_expired_pings(t_r2 + Duration::from_millis(600));
+    assert_eq!(roam.in_flight_len(), 0);
+
+    // After 2 consecutive small-probe losses with no intervening Pong, probe #3 MUST fall back
+    // to full 5,000 ms PING_TIMEOUT so the 700 ms roam Pong lands and resets loss streak.
+    let t_r3 = t_r2 + Duration::from_millis(700);
+    roam.note_ping_sent(tx(4), ep, t_r3);
+    assert_eq!(
+        roam.next_small_probe_expiry(t_r3),
+        Some(Duration::from_secs(5)),
+        "after 2 consecutive small-probe losses, timeout must fall back to full 5s PING_TIMEOUT"
+    );
+    roam.prune_expired_pings(t_r3 + Duration::from_millis(699));
+    assert_eq!(roam.in_flight_len(), 1);
+    let rtt = roam
+        .note_pong(tx(4), ep, t_r3 + Duration::from_millis(700))
+        .expect("700 ms roam pong must match and recover");
+    assert_eq!(rtt, Duration::from_millis(700));
+}

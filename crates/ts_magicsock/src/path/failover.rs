@@ -82,8 +82,10 @@ impl PeerPaths {
 
     pub(super) fn small_probe_timeout_at(cand: Option<&Candidate>, now: Instant) -> Duration {
         cand.filter(|c| {
-            c.quality_at
-                .is_some_and(|at| now.saturating_duration_since(at) <= REMEMBERED_QUALITY_MAX_AGE)
+            c.quality.ewma_rtt().is_some()
+                && c.consecutive_small_probe_losses < 2
+                && c.last_pong_at
+                    .is_some_and(|at| now.saturating_duration_since(at) <= REMEMBERED_QUALITY_MAX_AGE)
         })
         .map_or(PING_TIMEOUT, Self::candidate_small_probe_timeout)
     }
@@ -137,11 +139,22 @@ impl PeerPaths {
         let Some(cand) = self.candidates.get(&best) else {
             return false;
         };
-        if cand
-            .quality_at
-            .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE)
+        if cand.quality.ewma_rtt().is_none()
+            || cand
+                .last_pong_at
+                .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE)
             || !cand.quality.is_degraded()
             || cand.quality.sample_count() >= DEGRADED_VERIFY_TARGET_SAMPLES
+        {
+            return false;
+        }
+        let in_flight_verify = self
+            .in_flight
+            .values()
+            .filter(|i| !i.is_mtu_probe && i.track_loss && i.to == best)
+            .count();
+        if usize::from(cand.quality.sample_count()).saturating_add(in_flight_verify)
+            >= usize::from(DEGRADED_VERIFY_TARGET_SAMPLES)
         {
             return false;
         }
@@ -157,26 +170,29 @@ impl PeerPaths {
         }
         let best = self.best_addr(now)?;
         let cand = self.candidates.get(&best)?;
-        let rtt = cand.quality.ewma_rtt().or(cand.latency)?;
+        let rtt = cand.quality.ewma_rtt()?;
         let spacing = rtt
             .saturating_mul(2)
             .clamp(DEGRADED_VERIFY_MIN_SPACING, DEGRADED_VERIFY_MAX_SPACING);
-        if self.degraded_verify_addr != Some(best) || self.degraded_verify_probes_sent == 0 {
-            if let Some(lp) = cand.last_ping
-                && cand.quality_at.is_some_and(|qa| lp > qa)
-            {
-                return Some(
-                    spacing
-                        .saturating_sub(now.saturating_duration_since(lp))
-                        .max(Duration::from_millis(1)),
-                );
+        let base = if self.degraded_verify_addr != Some(best)
+            || self.degraded_verify_probes_sent == 0
+        {
+            match (cand.last_ping, cand.last_pong_at) {
+                (Some(lp), Some(lpa)) if lp > lpa => Some(lp),
+                _ => None,
             }
+        } else {
+            match (self.last_degraded_verify_at, cand.last_ping) {
+                (Some(lv), Some(lp)) => Some(lv.max(lp)),
+                (a, b) => a.or(b),
+            }
+        };
+        let Some(base) = base else {
             return Some(Duration::from_millis(1));
-        }
-        let last = self.last_degraded_verify_at?;
+        };
         Some(
             spacing
-                .saturating_sub(now.saturating_duration_since(last))
+                .saturating_sub(now.saturating_duration_since(base))
                 .max(Duration::from_millis(1)),
         )
     }
@@ -186,7 +202,8 @@ impl PeerPaths {
     /// Emits at most `DEGRADED_VERIFY_MAX_PROBES` (`3`) probes per active degraded episode,
     /// spaced by `clamp(2 * rtt, 250 ms, 600 ms)`, strictly when `!self.heartbeat_disabled`,
     /// `best_addr(now)` is `Some(best)` with fresh `cand.quality.is_degraded()` and
-    /// `sample_count() < 4`, and recent outbound data/wakeup activity exists (`<= 15s`).
+    /// `sample_count() < 4` (and `sample_count() + in_flight_verify < 4`), and recent outbound
+    /// data/wakeup activity exists (`<= 15s`).
     /// Returns `Some((best, spacing))` when a verify probe should be emitted immediately.
     pub fn degraded_verify_ping_due(&mut self, now: Instant) -> Option<(SocketAddr, Duration)> {
         if self.heartbeat_disabled {
@@ -197,17 +214,18 @@ impl PeerPaths {
             self.clear_degraded_verify_state();
             return None;
         };
-        let Some((quality_fresh, is_degraded, sample_count, rtt, last_ping, quality_at)) =
+        let Some((quality_fresh, is_degraded, sample_count, rtt, last_ping, last_pong_at)) =
             self.candidates.get(&best).map(|c| {
                 (
-                    c.quality_at.is_some_and(|at| {
-                        now.saturating_duration_since(at) <= REMEMBERED_QUALITY_MAX_AGE
-                    }),
+                    c.quality.ewma_rtt().is_some()
+                        && c.last_pong_at.is_some_and(|at| {
+                            now.saturating_duration_since(at) <= REMEMBERED_QUALITY_MAX_AGE
+                        }),
                     c.quality.is_degraded(),
                     c.quality.sample_count(),
-                    c.quality.ewma_rtt().or(c.latency),
+                    c.quality.ewma_rtt(),
                     c.last_ping,
-                    c.quality_at,
+                    c.last_pong_at,
                 )
             })
         else {
@@ -222,7 +240,14 @@ impl PeerPaths {
             self.clear_degraded_verify_state();
             self.degraded_verify_addr = Some(best);
         }
+        let in_flight_verify = self
+            .in_flight
+            .values()
+            .filter(|i| !i.is_mtu_probe && i.track_loss && i.to == best)
+            .count();
         if sample_count >= DEGRADED_VERIFY_TARGET_SAMPLES
+            || usize::from(sample_count).saturating_add(in_flight_verify)
+                >= usize::from(DEGRADED_VERIFY_TARGET_SAMPLES)
             || self.degraded_verify_probes_sent >= DEGRADED_VERIFY_MAX_PROBES
             || !self.has_recent_verify_activity(now)
         {
@@ -232,19 +257,18 @@ impl PeerPaths {
         let spacing = rtt
             .saturating_mul(2)
             .clamp(DEGRADED_VERIFY_MIN_SPACING, DEGRADED_VERIFY_MAX_SPACING);
-        if self.degraded_verify_probes_sent == 0 {
-            if let Some(lp) = last_ping
-                && quality_at.is_some_and(|qa| lp > qa)
-                && now.saturating_duration_since(lp) < spacing
-            {
-                return None;
-            }
-            self.degraded_verify_probes_sent = 1;
-            self.last_degraded_verify_at = Some(now);
-            return Some((best, spacing));
-        }
-        let last_verify = self.last_degraded_verify_at.unwrap_or(now);
-        if now.saturating_duration_since(last_verify) < spacing {
+        let base = match (self.degraded_verify_probes_sent, last_ping, last_pong_at) {
+            (0, Some(lp), Some(lpa)) if lp > lpa => Some(lp),
+            (0, _, _) => None,
+            (_, Some(lp), _) => Some(match self.last_degraded_verify_at {
+                Some(lv) => lv.max(lp),
+                None => lp,
+            }),
+            (_, None, _) => self.last_degraded_verify_at,
+        };
+        if let Some(base) = base
+            && now.saturating_duration_since(base) < spacing
+        {
             return None;
         }
         self.degraded_verify_probes_sent = self.degraded_verify_probes_sent.saturating_add(1);
@@ -327,14 +351,21 @@ impl PeerPaths {
         {
             inflight.track_loss = false;
             if let Some(cand) = self.candidates.get_mut(&inflight.to) {
-                if cand
-                    .quality_at
+                let quality_stale = cand
+                    .last_pong_at
                     .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE)
-                {
+                    || cand
+                        .quality_at
+                        .is_none_or(|at| {
+                            now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE
+                        });
+                if quality_stale {
                     cand.quality = ProbeQuality::default();
                 }
                 cand.quality_at = Some(now);
                 cand.quality.record_loss();
+                cand.consecutive_small_probe_losses =
+                    cand.consecutive_small_probe_losses.saturating_add(1);
             }
         }
         let now_degraded = self

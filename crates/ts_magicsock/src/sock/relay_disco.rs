@@ -1990,6 +1990,8 @@ impl MagicSock {
                     confirmed_target,
                 ) = {
                     let now = Self::clock_now();
+                    let allow_degraded_verify =
+                        self.path_policy() == crate::quality::PathPolicy::Auto;
                     let mut clear_urgent = false;
                     let mut paths = lock(&self.paths);
                     let direct_hit = if let Some(pp) = paths.get_mut(&sender) {
@@ -2004,7 +2006,11 @@ impl MagicSock {
                                 let is_degraded =
                                     pp.best_quality(now).is_some_and(|q| q.is_degraded());
                                 let became_deg = is_degraded && (!had_best || !was_degraded);
-                                let verify = pp.has_degraded_verify_work(now);
+                                let verify =
+                                    allow_degraded_verify && pp.has_degraded_verify_work(now);
+                                if verify {
+                                    self.has_probe_maintenance.store(true, Ordering::Release);
+                                }
                                 (
                                     rtt,
                                     !had_best,
@@ -2048,7 +2054,12 @@ impl MagicSock {
                                             pp.best_quality(now).is_some_and(|q| q.is_degraded());
                                         let became_deg =
                                             is_degraded && (!had_best || !was_degraded);
-                                        let verify = pp.has_degraded_verify_work(now);
+                                        let verify = allow_degraded_verify
+                                            && pp.has_degraded_verify_work(now);
+                                        if verify {
+                                            self.has_probe_maintenance
+                                                .store(true, Ordering::Release);
+                                        }
                                         (
                                             active,
                                             was_armed,
@@ -2198,14 +2209,14 @@ impl MagicSock {
                     if newly_confirmed || mtu_state_changed {
                         self.path_confirmed_notify.notify_one();
                     }
-                    let wake_standby_for_degraded = became_degraded
-                        && confirmed_target
-                            .is_some_and(|(owner, _)| self.wants_relay_standby(&owner, Self::clock_now()));
-                    if mtu_state_changed || wake_standby_for_degraded {
+                    if mtu_state_changed {
                         self.relay_standby_notify.notify_one();
+                    } else if became_degraded
+                        && let Some((owner, _)) = confirmed_target
+                    {
+                        self.notify_standby_if_degraded(&[owner], Self::clock_now());
                     }
                     if needs_verify {
-                        self.has_probe_maintenance.store(true, Ordering::Release);
                         self.fast_failover_notify.notify_one();
                     }
                     if self.disco_sender_is_member(&sender) {

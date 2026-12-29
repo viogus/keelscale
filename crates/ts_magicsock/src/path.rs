@@ -284,6 +284,13 @@ struct Candidate {
     quality: ProbeQuality,
     /// When `quality` was last updated from a pong or attributed loss.
     quality_at: Option<Instant>,
+    /// When the most recent actual solicited `Pong` arrived for this candidate (NEVER refreshed
+    /// on timeout loss attribution, preventing stale RTT lockouts across long idle gaps or
+    /// fast-to-slow link roams).
+    last_pong_at: Option<Instant>,
+    /// Consecutive unanswered small-probe timeouts observed since the last solicited `Pong`
+    /// (`>= 2` falls back to full `PING_TIMEOUT = 5,000 ms` so fast-to-slow roams self-recover).
+    consecutive_small_probe_losses: u8,
     /// True once a solicited `Pong` returned from the exact canonical `(ip, port)` of this
     /// candidate (`RT2 H-1`, `Dual 2A M-3`), preserved across netmap reconcile.
     source_verified: bool,
@@ -421,6 +428,9 @@ pub struct PeerPaths {
     /// Sticky edge latch set when `best` crosses into `is_degraded()` or `>= 15%` loss via a
     /// small-probe timeout.
     quality_degraded_changed: bool,
+    /// Last time a degraded-direct edge fired `relay_standby_notify` for this peer, enforcing
+    /// `RELAY_ALLOC_COOLDOWN` (`5s`) coalescing against `179 <-> 181 ms` EWMA / loss flapping.
+    last_degraded_standby_wake_at: Option<Instant>,
 }
 
 impl PeerPaths {
@@ -814,6 +824,19 @@ impl PeerPaths {
         core::mem::take(&mut self.quality_degraded_changed)
     }
 
+    /// Coalesce degraded-direct `relay_standby_notify` wakeups per peer behind
+    /// `RELAY_ALLOC_COOLDOWN` (`5s`) so `179 <-> 181 ms` jitter or candidate flips cannot spam
+    /// full-mesh relay allocator scans.
+    pub fn allow_degraded_standby_wake(&mut self, now: Instant) -> bool {
+        if self.last_degraded_standby_wake_at.is_some_and(|prev| {
+            now.saturating_duration_since(prev) < crate::sock::RELAY_ALLOC_COOLDOWN
+        }) {
+            return false;
+        }
+        self.last_degraded_standby_wake_at = Some(now);
+        true
+    }
+
     /// Detect whether `best_addr(now)` transitioned from `Some` to `None` since the previous check
     /// (for example due to natural `TRUST_DURATION` expiry).
     pub fn take_trust_lapsed(&mut self, now: Instant) -> bool {
@@ -1134,10 +1157,13 @@ impl PeerPaths {
         self.last_mtu_recovery_probe_at = None;
         self.mtu_state_changed = false;
         self.quality_degraded_changed = false;
+        self.last_degraded_standby_wake_at = None;
         self.in_flight.clear();
         for cand in self.candidates.values_mut() {
             cand.local_ip = None;
             cand.gso_disabled = false;
+            cand.last_pong_at = None;
+            cand.consecutive_small_probe_losses = 0;
             cand.mtu.reset();
         }
         had_active
@@ -1206,6 +1232,7 @@ impl PeerPaths {
         self.last_mtu_recovery_probe_at = None;
         self.mtu_state_changed = false;
         self.quality_degraded_changed = false;
+        self.last_degraded_standby_wake_at = None;
         self.in_flight.clear();
         self.last_full_ping = None;
         for cand in self.candidates.values_mut() {
@@ -1559,28 +1586,41 @@ impl PeerPaths {
     }
 
     /// Prune expired in-flight probes (RTT-adaptive `candidate_small_probe_timeout` once a
-    /// candidate has a fresh RTT, else full `PING_TIMEOUT` for small probes; RTT-adaptive
-    /// `candidate_mtu_probe_timeout` for padded `1200 B` MTU probes) and attribute losses.
+    /// candidate has a fresh real-Pong RTT and `< 2` consecutive small-probe losses, else full
+    /// `PING_TIMEOUT` for small probes; RTT-adaptive `candidate_mtu_probe_timeout` for padded
+    /// `1200 B` MTU probes) and attribute losses.
     pub fn prune_expired_pings(&mut self, now: Instant) {
         let trusted_best = self.best_addr(now);
         let candidates = &mut self.candidates;
         let quality_degraded_changed = &mut self.quality_degraded_changed;
-        // Phase 1: prune expired non-MTU small probes first so `cand.quality.loss_pct()` is
-        // deterministically up-to-date regardless of `HashMap` SipHash bucket order (`[A4-I2]`).
+        // Phase 1: snapshot small-probe expiry decisions against immutable `candidates` first so
+        // expiry order is independent of `HashMap` SipHash bucket order (`lost_addrs` stays empty
+        // and unallocated on healthy paths).
+        let mut lost_addrs: Vec<SocketAddr> = Vec::new();
         self.in_flight.retain(|_, inflight| {
             if inflight.is_mtu_probe {
                 return true;
             }
             let timeout = Self::small_probe_timeout_at(candidates.get(&inflight.to), now);
             let alive = now.saturating_duration_since(inflight.sent) < timeout;
-            if !alive
-                && inflight.track_loss
-                && let Some(cand) = candidates.get_mut(&inflight.to)
-            {
+            if !alive && inflight.track_loss {
+                lost_addrs.push(inflight.to);
+            }
+            alive
+        });
+        for addr in lost_addrs {
+            if let Some(cand) = candidates.get_mut(&addr) {
                 let quality_stale = cand
-                    .quality_at
-                    .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE);
-                let was_degraded = !quality_stale && cand.quality.sample_count() > 0 && cand.quality.is_degraded();
+                    .last_pong_at
+                    .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE)
+                    || cand
+                        .quality_at
+                        .is_none_or(|at| {
+                            now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE
+                        });
+                let was_degraded = !quality_stale
+                    && cand.quality.sample_count() > 0
+                    && cand.quality.is_degraded();
                 let was_loss_degraded = !quality_stale
                     && cand.quality.loss_pct() >= crate::quality::DEGRADED_DIRECT_LOSS_PCT;
                 if quality_stale {
@@ -1588,7 +1628,9 @@ impl PeerPaths {
                 }
                 cand.quality_at = Some(now);
                 cand.quality.record_loss();
-                if trusted_best == Some(inflight.to) {
+                cand.consecutive_small_probe_losses =
+                    cand.consecutive_small_probe_losses.saturating_add(1);
+                if trusted_best == Some(addr) {
                     let now_degraded = cand.quality.is_degraded();
                     let now_loss_degraded =
                         cand.quality.loss_pct() >= crate::quality::DEGRADED_DIRECT_LOSS_PCT;
@@ -1598,8 +1640,7 @@ impl PeerPaths {
                     }
                 }
             }
-            alive
-        });
+        }
         // Phase 2: evaluate expired padded MTU probes against the updated small-probe quality.
         self.prune_expired_mtu_probes(now);
     }
@@ -1658,6 +1699,8 @@ impl PeerPaths {
             } else {
                 cand.mtu.note_small_pong_sent(sent);
                 cand.latency = Some(latency);
+                cand.last_pong_at = Some(now);
+                cand.consecutive_small_probe_losses = 0;
                 if cand
                     .quality_at
                     .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE)

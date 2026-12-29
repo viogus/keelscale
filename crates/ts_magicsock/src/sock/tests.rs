@@ -12755,7 +12755,7 @@ async fn v099_first_degraded_pong_immediately_wakes_relay_standby_notify() {
         other => panic!("expected Ping, got {other:?}"),
     };
     let _ = tokio::time::timeout(Duration::ZERO, standby.notified()).await;
-    let h_waiter = tokio::spawn({
+    let mut h_waiter = tokio::spawn({
         let s = standby.clone();
         async move { s.notified().await }
     });
@@ -12771,10 +12771,137 @@ async fn v099_first_degraded_pong_immediately_wakes_relay_standby_notify() {
     .unwrap();
     assert!(!a.wants_relay_standby(&healthy_peer, MagicSock::clock_now()));
     assert!(
-        tokio::time::timeout(Duration::from_millis(20), h_waiter)
+        tokio::time::timeout(Duration::from_millis(20), &mut h_waiter)
             .await
             .is_err(),
         "healthy 25 ms direct Pong must NOT fire relay_standby_notify"
+    );
+    h_waiter.abort();
+}
+
+#[tokio::test]
+async fn v099_flapping_degraded_pongs_coalesce_standby_notify_and_alloc_cooldown_skips_seal() {
+    tokio::time::pause();
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(1001);
+    let peer = fx.peer.public_key();
+    let (a, _sends) = relay_client(&our_disco).await;
+    let peer_sock = std::net::UdpSocket::bind(localhost()).unwrap();
+    peer_sock.set_nonblocking(true).unwrap();
+    let direct_ep = peer_sock.local_addr().unwrap();
+    a.add_peer_endpoints_unfiltered(peer, [direct_ep]);
+
+    let standby = a.relay_standby_notify();
+    let send_and_pong = |rtt_ms: u64| {
+        let a = a.clone();
+        let fx_peer = fx.peer.clone();
+        let our_pub = our_disco.public_key();
+        async move {
+            let now = MagicSock::clock_now();
+            a.note_peer_activity(&peer, now);
+            let tx_id = disco::random_tx_id();
+            {
+                let mut paths = lock(&a.paths);
+                a.peer_paths_entry(&mut paths, peer)
+                    .note_ping_sent(tx_id, direct_ep, now);
+            }
+            tokio::time::advance(Duration::from_millis(rtt_ms)).await;
+            let pong = disco::seal_pong(&fx_peer, &our_pub, tx_id, direct_ep).unwrap();
+            a.demux_datagram(crate::receive_batch::Datagram::plain(
+                PacketMut::from(pong.as_slice()),
+                direct_ep,
+            ))
+            .await
+            .unwrap();
+        }
+    };
+
+    // Initial 185 ms degraded Pong fires `relay_standby_notify` immediately.
+    let _ = tokio::time::timeout(Duration::ZERO, standby.notified()).await;
+    let w1 = tokio::spawn({
+        let s = standby.clone();
+        async move { s.notified().await }
+    });
+    tokio::task::yield_now().await;
+    send_and_pong(185).await;
+    tokio::time::timeout(Duration::from_millis(20), w1)
+        .await
+        .expect("first 185 ms degraded Pong must wake relay_standby_notify")
+        .unwrap();
+
+    // Dip below 180 ms (EWMA drops below 180 ms after several 150 ms pongs), then jump back
+    // above 180 ms inside the 5s `RELAY_ALLOC_COOLDOWN` window: repeat wakeup MUST be suppressed.
+    for _ in 0..4 {
+        send_and_pong(150).await;
+    }
+    assert!(
+        !lock(&a.paths)
+            .get(&peer)
+            .unwrap()
+            .best_quality(MagicSock::clock_now())
+            .unwrap()
+            .is_degraded()
+    );
+    let _ = tokio::time::timeout(Duration::ZERO, standby.notified()).await;
+    let mut w2 = tokio::spawn({
+        let s = standby.clone();
+        async move { s.notified().await }
+    });
+    tokio::task::yield_now().await;
+    for _ in 0..4 {
+        send_and_pong(220).await;
+    }
+    assert!(
+        a.wants_relay_standby(&peer, MagicSock::clock_now()),
+        "re-degraded peer must report wants_relay_standby=true before any alloc"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut w2)
+            .await
+            .is_err(),
+        "flapping degraded edge inside 5s RELAY_ALLOC_COOLDOWN must coalesce relay_standby_notify"
+    );
+    w2.abort();
+
+    // After 5s cooldown elapses, a fresh non-degraded -> degraded transition notifies again.
+    tokio::time::advance(Duration::from_secs(5)).await;
+    for _ in 0..4 {
+        send_and_pong(150).await;
+    }
+    let _ = tokio::time::timeout(Duration::ZERO, standby.notified()).await;
+    let w3 = tokio::spawn({
+        let s = standby.clone();
+        async move { s.notified().await }
+    });
+    tokio::task::yield_now().await;
+    for _ in 0..4 {
+        send_and_pong(220).await;
+    }
+    tokio::time::timeout(Duration::from_millis(20), w3)
+        .await
+        .expect("degraded edge after 5s cooldown must wake relay_standby_notify again")
+        .unwrap();
+
+    // `prepare_relay_alloc_request` enforces `RELAY_ALLOC_COOLDOWN` before sealing and
+    // `wants_relay_standby` suppresses duplicate standby wakes during cooldown.
+    let srv_disco = DiscoPrivateKey::random().public_key();
+    let peer_node = ts_keys::NodePrivateKey::random().public_key();
+    assert!(
+        a.prepare_relay_alloc_request(srv_disco, peer, peer_node, Some(1))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(lock(&a.relay_alloc).pending_by_gen.len(), 1);
+    assert!(
+        a.prepare_relay_alloc_request(srv_disco, peer, peer_node, Some(1))
+            .unwrap()
+            .is_none(),
+        "repeat prepare_relay_alloc_request within 5s cooldown must short-circuit before sealing"
+    );
+    assert_eq!(lock(&a.relay_alloc).pending_by_gen.len(), 1);
+    assert!(
+        !a.wants_relay_standby(&peer, MagicSock::clock_now()),
+        "wants_relay_standby must return false while peer is within 5s RELAY_ALLOC_COOLDOWN"
     );
 }
 

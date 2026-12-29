@@ -128,6 +128,8 @@ impl Candidate {
             .quality_at
             .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE);
         self.mtu.probe_failures = 0;
+        self.last_pong_at = Some(now);
+        self.consecutive_small_probe_losses = 0;
         if was_blackholed {
             self.latency = Some(latency);
             if quality_stale || self.quality.sample_count() == 0 {

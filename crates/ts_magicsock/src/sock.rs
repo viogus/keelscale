@@ -41,7 +41,10 @@ mod relay_alloc;
 mod relay_disco;
 mod replay;
 
-pub(crate) use self::bind::{canonical_socket_addr, try_set_so_mark, tune_socket_buffers};
+pub(crate) use self::{
+    bind::{canonical_socket_addr, try_set_so_mark, tune_socket_buffers},
+    relay_alloc::RELAY_ALLOC_COOLDOWN,
+};
 pub use self::{
     bind::ReceivedData,
     io::DirectTransport,

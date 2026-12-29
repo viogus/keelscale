@@ -39,7 +39,7 @@ const MAX_READY_VIA_ANNOUNCEMENTS: usize = 64;
 const PENDING_RELAY_ALLOC_TTL: Duration = Duration::from_secs(10);
 
 /// Per-target-peer cooldown between successive outbound `AllocateUDPRelayEndpointRequest`s.
-const RELAY_ALLOC_COOLDOWN: Duration = Duration::from_secs(5);
+pub(crate) const RELAY_ALLOC_COOLDOWN: Duration = Duration::from_secs(5);
 
 /// Minimum cooldown between re-selection attempts when a peer already holds a confirmed
 /// `PeerRelay` leg that has degraded (`>= 15%` loss or `>= 320 ms` RTT).
@@ -944,7 +944,13 @@ impl MagicSock {
                 });
             return !in_reselect_cooldown;
         }
-        true
+        let in_alloc_cooldown = lock(&self.relay_alloc)
+            .attempts_by_target
+            .get(peer)
+            .is_some_and(|w| {
+                now.saturating_duration_since(w.window_start) < RELAY_ALLOC_COOLDOWN
+            });
+        !in_alloc_cooldown
     }
 
     /// Classify relay servers currently holding a slot for `target_peer`:
@@ -1014,6 +1020,16 @@ impl MagicSock {
         }
         st.prune(now);
         if st.pending_by_gen.len() >= MAX_PENDING_RELAY_ALLOCS {
+            return Ok(None);
+        }
+        // Enforce per-target cooldown BEFORE CSPRNG generation and X25519/NaCl sealing so
+        // cooldown-rejected calls perform zero crypto or allocation work.
+        let in_alloc_cooldown = st.attempts_by_target.get(&target_peer_disco).is_some_and(|w| {
+            now.saturating_duration_since(w.window_start) < RELAY_ALLOC_COOLDOWN
+                && (w.servers.len() >= MAX_RELAY_SLOTS_PER_PEER
+                    || w.servers.contains(&relay_server_disco))
+        });
+        if in_alloc_cooldown {
             return Ok(None);
         }
         let generation = {
