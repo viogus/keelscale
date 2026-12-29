@@ -1,0 +1,998 @@
+#!/bin/sh
+# Offline zero-network regression tests for Task 1:
+# In-band node/router two-phase upgrades & SIGHUP-immune self-healing watchdog
+# in scripts/deploy-fleet.sh.
+#
+# Covers:
+#   1. In-band .apk router upgrade (procd + apk) with 3 transient SSH rc=255 drops.
+#   2. In-band static-binary node upgrades (systemd & openrc+sudo) where Phase 1 itself
+#      exits rc=255 after arming plus 2 transient Phase 2 drops.
+#   3. Broken new .apk and static binary self-brick recovery while controller SSH is
+#      completely severed until the remote detached watchdog restores the old 0.9.8
+#      binary + init + switch + service state locally.
+#   4. Foreign / stale / active-PID / symlinked /var/run/keelscale-rollback guard (exit 75).
+#   5. Transient 1-tick false-positive Running crash guard (no premature commit; rollback).
+#   6. Additional safety checks: commit-marker TTL self-expiry, ROLLED_BACK_FAILED preserving
+#      /var/run/keelscale-rollback (next deploy exits 75), and Phase 1 drop before arming.
+set -eu
+umask 077
+
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+DEPLOY_SRC="$ROOT/scripts/deploy-fleet.sh"
+
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck -S warning "$0" || {
+    echo "shellcheck failed on $0" >&2
+    exit 1
+  }
+  shellcheck -S warning -e SC3043 "$DEPLOY_SRC" || {
+    echo "shellcheck failed on $DEPLOY_SRC" >&2
+    exit 1
+  }
+fi
+
+# Prefer dash (Ubuntu CI /bin/sh) so any non-POSIX construct fails immediately.
+SH_BIN="sh"
+if command -v dash >/dev/null 2>&1; then
+  SH_BIN="dash"
+  dash -n "$0" || {
+    echo "dash -n failed on $0" >&2
+    exit 1
+  }
+fi
+export SH_BIN
+
+# Ensure zero bashisms in this suite (shellcheck -S warning enforces SC3043 / no `local`).
+if grep -v '^[[:space:]]*#' "$0" | grep -v 'bashism-check-skip' | grep -En '\[\[|\$RANDOM|pipefail' >/dev/null 2>&1; then # bashism-check-skip
+  echo "FAIL: non-POSIX bashism detected in $0" >&2
+  exit 1
+fi
+
+# /tmp ensures clean absolute paths matching [A-Za-z0-9._/-] on macOS and Linux.
+TMP=$(mktemp -d "/tmp/keel-inband-test.XXXXXX")
+chmod 0700 "$TMP"
+BG_KILL_PIDS=""
+cleanup() {
+  if [ -n "$BG_KILL_PIDS" ]; then
+    for _kp in $BG_KILL_PIDS; do
+      kill "$_kp" 2>/dev/null || true
+    done
+  fi
+  rm -rf "$TMP"
+}
+trap cleanup EXIT HUP INT TERM
+
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+ok()   { printf 'ok: %s\n' "$*"; }
+
+file_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+mkdir -p \
+  "$TMP/repo/scripts/init" \
+  "$TMP/repo/target/x86_64-unknown-linux-musl/release" \
+  "$TMP/repo/target/aarch64-unknown-linux-musl/release" \
+  "$TMP/localbin" \
+  "$TMP/nodebin" \
+  "$TMP/drop_remaining" \
+  "$TMP/phase1_drop_after_arm" \
+  "$TMP/phase1_drop_before_arm" \
+  "$TMP/sever_until_old" \
+  "$TMP/force_stop_fail" \
+  "$TMP/apk_out"
+chmod 0700 "$TMP/repo" "$TMP/localbin" "$TMP/nodebin"
+
+cp -f "$ROOT/Cargo.toml" "$TMP/repo/Cargo.toml"
+ln -s "$DEPLOY_SRC" "$TMP/repo/scripts/deploy-fleet.sh"
+for f in keel-control-ha.sh keel-control-backup.sh keelscale-switch.sh package-openwrt.sh; do
+  cp -f "$ROOT/scripts/$f" "$TMP/repo/scripts/$f"
+  chmod 0755 "$TMP/repo/scripts/$f"
+done
+for f in keelscaled.service keelscaled.openrc keelscaled.procd \
+  keel-control.service keel-control-ha.service keel-control.openrc keel-control-ha.openrc; do
+  cp -f "$ROOT/scripts/init/$f" "$TMP/repo/scripts/init/$f"
+done
+
+PKG_VER=$(awk -F'"' '/^version =/{print $2; exit}' "$ROOT/Cargo.toml")
+OW_PKG_VER=$(printf '%s' "$PKG_VER" | sed -E 's/-([A-Za-z]+)\.([0-9]+)/_\1\2/g; s/-/_/g')
+ROUTER_APK_PKG="keelscale-${OW_PKG_VER}-r1"
+[ -n "$PKG_VER" ] || fail "could not parse Cargo.toml version"
+
+# Build minimal valid static ELF64 little-endian AArch64 blobs (with distinct bytes for SHA-256).
+make_fake_elf_arm64() {
+  _out="$1"
+  _tag="$2"
+  python3 - "$_out" "$_tag" <<'PY'
+import struct, sys
+out, tag = sys.argv[1], sys.argv[2].encode("utf-8")
+# 64-byte ELF64 LE AArch64 header (e_phnum=0, no PT_INTERP).
+hdr = bytearray(64)
+hdr[0:6] = b"\x7fELF\x02\x01"
+hdr[6] = 1
+struct.pack_into("<H", hdr, 16, 2)     # ET_EXEC
+struct.pack_into("<H", hdr, 18, 183)   # EM_AARCH64
+struct.pack_into("<I", hdr, 20, 1)     # EV_CURRENT
+struct.pack_into("<Q", hdr, 32, 64)    # e_phoff
+struct.pack_into("<H", hdr, 52, 64)    # e_ehsize
+struct.pack_into("<H", hdr, 54, 56)    # e_phentsize
+with open(out, "wb") as fh:
+    fh.write(hdr)
+    fh.write(b"KEEL_TEST_ARM64:" + tag + b"\n")
+PY
+  chmod 0755 "$_out"
+}
+
+make_fake_keelscaled_script() {
+  _dst="$1"
+  _arch_tag="$2"
+  _ver="$3"
+  _behavior="$4"
+  cat > "$_dst" <<EOF
+#!/bin/sh
+# TEST_STATIC_ELF_${_arch_tag}
+set -eu
+R="\${KEEL_DEPLOY_NODE_TEST_ROOT:?}"
+VER="$_ver"
+BEHAVIOR="$_behavior"
+cmd="\${1:-}"
+case "\$cmd" in
+  status)
+    if [ ! -f "\$R/state/keelscaled.active" ] || [ ! -f "\$R/run/keelscaled.pid" ]; then
+      echo '{"backend_state": "Stopped"}'
+      exit 0
+    fi
+    pid=\$(cat "\$R/run/keelscaled.pid" 2>/dev/null || true)
+    if [ -z "\$pid" ] || [ ! -d "\$R/proc/\$pid" ]; then
+      echo '{"backend_state": "Stopped"}'
+      exit 0
+    fi
+    case "\$BEHAVIOR" in
+      good)
+        printf '{"backend_state": "Running", "version": "%s"}\n' "\$VER"
+        ;;
+      broken)
+        printf '{"backend_state": "Starting", "version": "%s"}\n' "\$VER"
+        ;;
+      one_tick)
+        if [ ! -f "\$R/state/one_tick_seen.\$pid" ]; then
+          : > "\$R/state/one_tick_seen.\$pid"
+          printf '{"backend_state": "Running", "version": "%s"}\n' "\$VER"
+        else
+          # Simulate crash after tick 1 false-positive Running!
+          rm -f "\$R/state/keelscaled.active" "\$R/run/keelscaled.pid"
+          rm -rf "\$R/proc/\$pid"
+          echo '{"backend_state": "Stopped"}'
+          exit 1
+        fi
+        ;;
+      *)
+        exit 1
+        ;;
+    esac
+    exit 0
+    ;;
+  *)
+    printf 'keelscaled-mock %s\n' "\$VER"
+    exit 0
+    ;;
+esac
+EOF
+  chmod 0755 "$_dst"
+}
+
+# Build test artifacts
+make_fake_elf_arm64 "$TMP/elf-arm64-old" "v0.9.8-old"
+make_fake_elf_arm64 "$TMP/elf-arm64-good" "v0.9.9-good"
+make_fake_elf_arm64 "$TMP/elf-arm64-broken" "v0.9.9-broken"
+make_fake_elf_arm64 "$TMP/elf-arm64-onetick" "v0.9.9-onetick"
+
+OLD_ARM_SHA=$(file_sha256 "$TMP/elf-arm64-old")
+GOOD_ARM_SHA=$(file_sha256 "$TMP/elf-arm64-good")
+BROKEN_ARM_SHA=$(file_sha256 "$TMP/elf-arm64-broken")
+ONETICK_ARM_SHA=$(file_sha256 "$TMP/elf-arm64-onetick")
+
+sh "$ROOT/scripts/package-openwrt.sh" \
+  --bin "$TMP/elf-arm64-good" \
+  --arch aarch64_cortex-a53 \
+  --version "$OW_PKG_VER" \
+  --release 1 \
+  --out-dir "$TMP/apk_out" >/dev/null
+APK_GOOD="$TMP/apk_out/keelscale-${OW_PKG_VER}-r1-aarch64_cortex-a53.apk"
+
+mkdir -p "$TMP/apk_broken" "$TMP/apk_onetick"
+sh "$ROOT/scripts/package-openwrt.sh" \
+  --bin "$TMP/elf-arm64-broken" \
+  --arch aarch64_cortex-a53 \
+  --version "$OW_PKG_VER" \
+  --release 1 \
+  --out-dir "$TMP/apk_broken" >/dev/null
+APK_BROKEN="$TMP/apk_broken/keelscale-${OW_PKG_VER}-r1-aarch64_cortex-a53.apk"
+
+sh "$ROOT/scripts/package-openwrt.sh" \
+  --bin "$TMP/elf-arm64-onetick" \
+  --arch aarch64_cortex-a53 \
+  --version "$OW_PKG_VER" \
+  --release 1 \
+  --out-dir "$TMP/apk_onetick" >/dev/null
+APK_ONETICK="$TMP/apk_onetick/keelscale-${OW_PKG_VER}-r1-aarch64_cortex-a53.apk"
+
+make_fake_keelscaled_script "$TMP/x86-old" "X86_64" "0.9.8" "good"
+make_fake_keelscaled_script "$TMP/x86-good" "X86_64" "$PKG_VER" "good"
+make_fake_keelscaled_script "$TMP/x86-broken" "X86_64" "$PKG_VER" "broken"
+make_fake_keelscaled_script "$TMP/x86-onetick" "X86_64" "$PKG_VER" "one_tick"
+
+OLD_X86_SHA=$(file_sha256 "$TMP/x86-old")
+GOOD_X86_SHA=$(file_sha256 "$TMP/x86-good")
+
+REAL_PROCD_SHA=$(file_sha256 "$ROOT/scripts/init/keelscaled.procd")
+REAL_SWITCH_SHA=$(file_sha256 "$ROOT/scripts/keelscale-switch.sh")
+REAL_SVC_SHA=$(file_sha256 "$ROOT/scripts/init/keelscaled.service")
+REAL_OPENRC_SHA=$(file_sha256 "$ROOT/scripts/init/keelscaled.openrc")
+
+# Local mock tools: file, ssh
+cat > "$TMP/localbin/file" <<'SH'
+#!/bin/sh
+set -eu
+if [ "${1:-}" = "-b" ] && [ -f "${2:-}" ]; then
+  if grep -q '^# TEST_STATIC_ELF_X86_64$' "$2" 2>/dev/null; then
+    echo "ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked"
+    exit 0
+  fi
+  if grep -q '^# TEST_STATIC_ELF_AARCH64$' "$2" 2>/dev/null; then
+    echo "ELF 64-bit LSB pie executable, ARM aarch64, version 1 (SYSV), static-pie linked"
+    exit 0
+  fi
+fi
+exec /usr/bin/file "$@"
+SH
+
+cat > "$TMP/localbin/ssh" <<'SH'
+#!/bin/sh
+set -eu
+stdin_null=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -n) stdin_null=1; shift ;;
+    -4|-6) shift ;;
+    -o|-p|-l) shift 2 ;;
+    -*) echo "mock ssh: unsupported flag $1" >&2; exit 255 ;;
+    *) break ;;
+  esac
+done
+[ "$#" -ge 2 ] || { echo "mock ssh: missing target or command" >&2; exit 255; }
+target="$1"
+shift
+remote_cmd="$*"
+node="${target#*@}"
+node_root="$TEST_TMP/nodes/$node/root"
+[ -d "$node_root" ] || { echo "mock ssh: unknown host $node" >&2; exit 255; }
+
+# Safety guard: refuse any remote command that does not honor KEEL_DEPLOY_NODE_TEST_ROOT.
+case "$remote_cmd" in
+  *KEEL_DEPLOY_NODE_TEST_ROOT*) ;;
+  *)
+    echo "mock ssh: refusing remote command without KEEL_DEPLOY_NODE_TEST_ROOT guard" >&2
+    exit 97
+    ;;
+esac
+
+# Simulate Phase 1 SSH drop before arming (watchdog.pid absent, RB absent).
+if [ -f "$TEST_TMP/phase1_drop_before_arm/$node" ]; then
+  case "$remote_cmd" in
+    *watchdog.sh*)
+      rm -f "$TEST_TMP/phase1_drop_before_arm/$node"
+      echo "mock ssh: simulated drop before arming on $node" >&2
+      exit 255
+      ;;
+  esac
+fi
+
+# Simulate in-band tunnel outage during Phase 2 reconnect polling.
+is_phase2_poll=0
+case "$remote_cmd" in
+  *keelscale-commit-*) is_phase2_poll=1 ;;
+esac
+
+if [ "$is_phase2_poll" = "1" ]; then
+  printf 'poll\n' >> "$TEST_TMP/poll_count.$node"
+  # Sever SSH completely until old 0.9.8 binary is restored and Running!
+  if [ -f "$TEST_TMP/sever_until_old/$node" ]; then
+    want_old=$(cat "$TEST_TMP/sever_until_old/$node")
+    cur_sha=""
+    if [ -f "$node_root/usr/local/bin/keelscaled" ]; then
+      cur_sha=$(sha256sum "$node_root/usr/local/bin/keelscaled" | awk '{print $1}')
+    fi
+    cur_ok=0
+    if [ "$cur_sha" = "$want_old" ] && [ -f "$node_root/state/keelscaled.active" ]; then
+      cur_pid=$(cat "$node_root/run/keelscaled.pid" 2>/dev/null || true)
+      if [ -n "$cur_pid" ] && [ -d "$node_root/proc/$cur_pid" ]; then
+        cur_ok=1
+      fi
+    fi
+    if [ "$cur_ok" != "1" ]; then
+      printf 'sever_drop\n' >> "$TEST_TMP/drop_log.$node"
+      echo "mock ssh: tunnel severed on $node (awaiting local watchdog recovery)" >&2
+      exit 255
+    fi
+  fi
+  if [ -f "$TEST_TMP/drop_remaining/$node" ]; then
+    rem=$(cat "$TEST_TMP/drop_remaining/$node")
+    if [ "$rem" -gt 0 ]; then
+      rem=$((rem - 1))
+      printf '%s\n' "$rem" > "$TEST_TMP/drop_remaining/$node"
+      printf 'transient_drop\n' >> "$TEST_TMP/drop_log.$node"
+      echo "mock ssh: transient tunnel drop (rc=255) on $node" >&2
+      exit 255
+    fi
+  fi
+fi
+
+export MOCK_NODE="$node"
+export KEEL_DEPLOY_NODE_TEST_ROOT="$node_root"
+export PATH="$TEST_TMP/nodebin:$PATH"
+
+rc=0
+out_file="$TEST_TMP/ssh_out.$$"
+if [ "$stdin_null" = "1" ]; then
+  "$SH_BIN" -c "$remote_cmd" </dev/null >"$out_file" || rc=$?
+else
+  "$SH_BIN" -c "$remote_cmd" >"$out_file" || rc=$?
+fi
+
+# If Phase 1 just armed the watchdog and test requested mid-handoff rc=255, return 255!
+if [ "$rc" -eq 0 ] && [ -f "$TEST_TMP/phase1_drop_after_arm/$node" ] && grep -q 'WATCHDOG_ARMED' "$out_file" 2>/dev/null; then
+  rm -f "$TEST_TMP/phase1_drop_after_arm/$node"
+  rm -f "$out_file"
+  printf 'phase1_handoff_drop\n' >> "$TEST_TMP/drop_log.$node"
+  echo "mock ssh: simulated Phase 1 mid-restart disconnect (rc=255) on $node" >&2
+  exit 255
+fi
+
+cat "$out_file"
+rm -f "$out_file"
+exit "$rc"
+SH
+chmod 0755 "$TMP/localbin/file" "$TMP/localbin/ssh"
+
+# Remote nodebin mocks
+cat > "$TMP/nodebin/sudo" <<'SH'
+#!/bin/sh
+set -eu
+[ "${1:-}" = "-n" ] || { echo "mock sudo requires -n" >&2; exit 1; }
+shift
+printf '%s sudo\n' "${MOCK_NODE:-unknown}" >> "$TEST_TMP/sudo.log"
+exec "$@"
+SH
+
+cat > "$TMP/nodebin/uname" <<'SH'
+#!/bin/sh
+set -eu
+if [ "${1:-}" = "-m" ] && [ -n "${KEEL_DEPLOY_NODE_TEST_ROOT:-}" ] && [ -f "$KEEL_DEPLOY_NODE_TEST_ROOT/.arch" ]; then
+  cat "$KEEL_DEPLOY_NODE_TEST_ROOT/.arch"
+  exit 0
+fi
+exec /usr/bin/uname "$@"
+SH
+
+cat > "$TMP/nodebin/sha256sum" <<'SH'
+#!/bin/sh
+set -eu
+if [ -x /usr/bin/sha256sum ]; then
+  exec /usr/bin/sha256sum "$@"
+elif [ -x /bin/sha256sum ]; then
+  exec /bin/sha256sum "$@"
+elif [ -x /sbin/sha256sum ]; then
+  exec /sbin/sha256sum "$@"
+else
+  exec /usr/bin/shasum -a 256 "$@"
+fi
+SH
+
+cat > "$TMP/nodebin/chown" <<'SH'
+#!/bin/sh
+exit 0
+SH
+
+cat > "$TMP/nodebin/pidof" <<'SH'
+#!/bin/sh
+set -eu
+R="${KEEL_DEPLOY_NODE_TEST_ROOT:?}"
+proc="${1:-}"
+if [ -f "$R/state/${proc}.active" ] && [ -f "$R/run/${proc}.pid" ]; then
+  cat "$R/run/${proc}.pid"
+  exit 0
+fi
+exit 1
+SH
+
+cat > "$TMP/nodebin/pgrep" <<'SH'
+#!/bin/sh
+set -eu
+[ "${1:-}" = "-x" ] && shift
+exec pidof "$@"
+SH
+
+cat > "$TMP/nodebin/sim-restart-keelscaled" <<'SH'
+#!/bin/sh
+set -eu
+R="${KEEL_DEPLOY_NODE_TEST_ROOT:?}"
+old_pid=$(cat "$R/run/keelscaled.pid" 2>/dev/null || echo 1000)
+new_pid=$((old_pid + 1))
+if [ -d "$R/proc/$old_pid" ]; then
+  rm -rf "$R/proc/$old_pid"
+fi
+mkdir -p "$R/proc/$new_pid/ns"
+ln -s "mnt:[4026531840]" "$R/proc/$new_pid/ns/mnt"
+printf 'Name:\tkeelscaled\nState:\tS (sleeping)\nUid:\t0\t0\t0\t0\n' > "$R/proc/$new_pid/status"
+printf '/usr/local/bin/keelscaled\000--state-dir\000/etc/keelscale\000' > "$R/proc/$new_pid/cmdline"
+printf '%s\n' "$new_pid" > "$R/run/keelscaled.pid"
+: > "$R/state/keelscaled.active"
+printf 'restart %s->%s\n' "$old_pid" "$new_pid" >> "$R/state/events.log"
+SH
+
+cat > "$TMP/nodebin/systemctl" <<'SH'
+#!/bin/sh
+set -eu
+R="${KEEL_DEPLOY_NODE_TEST_ROOT:?}"
+[ "$(cat "$R/.init")" = "systemd" ] || { echo "systemctl called on non-systemd node" >&2; exit 1; }
+op="${1:-}"
+shift || true
+u="${1:-}"
+u="${u%.service}"
+case "$op" in
+  daemon-reload) exit 0 ;;
+  is-active) [ "${1:-}" = "--quiet" ] && u="${2%.service}"; [ -f "$R/state/${u}.active" ] ;;
+  is-enabled) [ "${1:-}" = "--quiet" ] && u="${2%.service}"; [ -f "$R/state/${u}.enabled" ] ;;
+  enable) : > "$R/state/${u}.enabled" ;;
+  disable) rm -f "$R/state/${u}.enabled" ;;
+  stop)
+    if [ "$u" = "keelscaled" ] && [ -f "$TEST_TMP/force_stop_fail/${MOCK_NODE:-none}" ]; then
+      printf 'stop_refused %s\n' "$u" >> "$R/state/events.log"
+      exit 1
+    fi
+    printf 'stop %s\n' "$u" >> "$R/state/events.log"
+    rm -f "$R/state/${u}.active"
+    if [ "$u" = "keelscaled" ] && [ -f "$R/run/keelscaled.pid" ]; then
+      _op=$(cat "$R/run/keelscaled.pid" 2>/dev/null || true)
+      [ -z "$_op" ] || rm -rf "$R/proc/$_op"
+      rm -f "$R/run/keelscaled.pid"
+    fi
+    ;;
+  start|restart)
+    if [ "$u" = "keelscaled" ]; then
+      sim-restart-keelscaled
+    else
+      : > "$R/state/${u}.active"
+    fi
+    ;;
+  *) echo "mock systemctl: unsupported op $op" >&2; exit 1 ;;
+esac
+SH
+
+cat > "$TMP/nodebin/rc-service" <<'SH'
+#!/bin/sh
+set -eu
+R="${KEEL_DEPLOY_NODE_TEST_ROOT:?}"
+[ "$(cat "$R/.init")" = "openrc" ] || { echo "rc-service called on non-openrc node" >&2; exit 1; }
+svc="${1%.service}"
+op="$2"
+case "$op" in
+  status) [ -f "$R/state/${svc}.active" ] ;;
+  stop)
+    printf 'stop %s\n' "$svc" >> "$R/state/events.log"
+    rm -f "$R/state/${svc}.active"
+    if [ "$svc" = "keelscaled" ] && [ -f "$R/run/keelscaled.pid" ]; then
+      _op=$(cat "$R/run/keelscaled.pid" 2>/dev/null || true)
+      [ -z "$_op" ] || rm -rf "$R/proc/$_op"
+      rm -f "$R/run/keelscaled.pid"
+    fi
+    ;;
+  start|restart)
+    if [ "$svc" = "keelscaled" ]; then
+      sim-restart-keelscaled
+    else
+      : > "$R/state/${svc}.active"
+    fi
+    ;;
+  *) echo "mock rc-service: unsupported op $op" >&2; exit 1 ;;
+esac
+SH
+
+cat > "$TMP/nodebin/rc-update" <<'SH'
+#!/bin/sh
+set -eu
+R="${KEEL_DEPLOY_NODE_TEST_ROOT:?}"
+op="$1"
+case "$op" in
+  show)
+    for f in "$R"/state/*.enabled; do
+      [ -e "$f" ] || continue
+      printf ' %s | default\n' "$(basename "$f" .enabled)"
+    done
+    ;;
+  add) : > "$R/state/$2.enabled" ;;
+  del) rm -f "$R/state/$2.enabled" ;;
+esac
+SH
+
+cat > "$TMP/nodebin/apk" <<'SH'
+#!/bin/sh
+set -eu
+R="${KEEL_DEPLOY_NODE_TEST_ROOT:?}"
+op="${1:-}"
+shift || true
+case "$op" in
+  info)
+    if [ "${1:-}" = "-e" ] && [ "${2:-}" = "keelscale" ]; then
+      [ -f "$R/state/apk.pkg" ]
+      exit $?
+    fi
+    exit 1
+    ;;
+  list)
+    if [ "${1:-}" = "-I" ] && [ "${2:-}" = "keelscale" ] && [ -f "$R/state/apk.pkg" ]; then
+      cat "$R/state/apk.pkg"
+      exit 0
+    fi
+    exit 0
+    ;;
+  del)
+    rm -f "$R/state/apk.pkg"
+    exit 0
+    ;;
+  add)
+    apk_path=""
+    for arg in "$@"; do apk_path="$arg"; done
+    [ -f "$apk_path" ] || { echo "mock apk: missing $apk_path" >&2; exit 1; }
+    # Verify no-restart sentinel is honored during Phase 1!
+    [ -f "$R/var/run/keelscale-deploy/no-restart" ] || {
+      echo "mock apk: missing no-restart sentinel during apk add" >&2
+      exit 1
+    }
+    python3 - "$apk_path" "$R" <<'PY'
+import gzip, io, os, sys, tarfile, zlib
+apk_path, root = sys.argv[1], sys.argv[2]
+raw = open(apk_path, "rb").read()
+d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+d.decompress(raw)
+data_gz = d.unused_data
+data_tar = gzip.decompress(data_gz)
+pkgver = ""
+ctrl_tar = gzip.decompress(raw[:len(raw) - len(data_gz)])
+with tarfile.open(fileobj=io.BytesIO(ctrl_tar + b"\x00" * 1024), mode="r:") as ctf:
+    for ln in ctf.extractfile(".PKGINFO").read().decode("utf-8").splitlines():
+        if ln.startswith("pkgver = "):
+            pkgver = ln.split(" = ", 1)[1].strip()
+with tarfile.open(fileobj=io.BytesIO(data_tar), mode="r:") as dtf:
+    for m in dtf.getmembers():
+        dst = os.path.join(root, m.name.lstrip("/"))
+        if m.isdir():
+            os.makedirs(dst, exist_ok=True)
+        elif m.isfile():
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            data = dtf.extractfile(m).read()
+            if os.path.islink(dst):
+                os.unlink(dst)
+            with open(dst, "wb") as fh:
+                fh.write(data)
+            os.chmod(dst, m.mode & 0o7777)
+        elif m.issym():
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.lexists(dst):
+                os.unlink(dst)
+            os.symlink(m.linkname, dst)
+with open(os.path.join(root, "state", "apk.pkg"), "w", encoding="utf-8") as fh:
+    fh.write(f"keelscale-{pkgver}\n")
+PY
+    exit 0
+    ;;
+  *)
+    echo "mock apk: unsupported op $op" >&2
+    exit 1
+    ;;
+esac
+SH
+
+chmod 0755 "$TMP/localbin/file" "$TMP/localbin/ssh" \
+  "$TMP/nodebin/sudo" "$TMP/nodebin/uname" "$TMP/nodebin/sha256sum" \
+  "$TMP/nodebin/chown" "$TMP/nodebin/pidof" "$TMP/nodebin/pgrep" \
+  "$TMP/nodebin/sim-restart-keelscaled" "$TMP/nodebin/systemctl" \
+  "$TMP/nodebin/rc-service" "$TMP/nodebin/rc-update" "$TMP/nodebin/apk"
+
+# Mock known_hosts and fleet.env
+printf 'r1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\n' > "$TMP/known_hosts"
+chmod 0600 "$TMP/known_hosts"
+
+cat > "$TMP/fleet.env" <<EOF
+FLEET_CONFIGURED=1
+FLEET_SSH_KNOWN_HOSTS=$TMP/known_hosts
+FLEET_CANARY_NODES=""
+FLEET_VPS_NODES="n-sys n-orc"
+FLEET_ROUTER_NODES="r1"
+FLEET_X86_OPENRC_SUDO_NODES="n-orc"
+FLEET_X86_SYSTEMD_NODES="n-sys"
+FLEET_ARM_SYSTEMD_NODES=""
+FLEET_ARM_PROCD_NODES="r1"
+EOF
+chmod 0600 "$TMP/fleet.env"
+
+reset_nodes() {
+  rm -rf "$TMP/nodes" "$TMP/drop_remaining"/* "$TMP/phase1_drop_after_arm"/* \
+    "$TMP/phase1_drop_before_arm"/* "$TMP/sever_until_old"/* "$TMP/force_stop_fail"/* \
+    "$TMP"/poll_count.* "$TMP"/drop_log.* "$TMP/sudo.log"
+
+  # 1) r1: OpenWrt procd + apk router (aarch64)
+  R="$TMP/nodes/r1/root"
+  mkdir -p "$R/usr/local/bin" "$R/usr/local/sbin" "$R/usr/bin" \
+    "$R/etc/init.d" "$R/etc/rc.d" "$R/etc/keelscale" "$R/var/run" \
+    "$R/run" "$R/state" "$R/proc/1/ns" "$R/proc/3001/ns"
+  printf 'aarch64\n' > "$R/.arch"
+  printf 'procd\n' > "$R/.init"
+  : > "$R/etc/openwrt_release"
+  cp -f "$TMP/elf-arm64-old" "$R/usr/local/bin/keelscaled"
+  chmod 0755 "$R/usr/local/bin/keelscaled"
+  ln -sf keelscaled "$R/usr/local/bin/keel"
+  ln -sf ../local/bin/keelscaled "$R/usr/bin/keel"
+  printf '#!/bin/sh /etc/rc.common\n# old-procd-0.9.8\n' > "$R/etc/init.d/keelscaled"
+  chmod 0755 "$R/etc/init.d/keelscaled"
+  printf '#!/bin/sh\n# old-switch-0.9.8\n' > "$R/usr/local/sbin/keelscale-switch.sh"
+  chmod 0755 "$R/usr/local/sbin/keelscale-switch.sh"
+  printf 'keelscale-0.9.8-r1\n' > "$R/state/apk.pkg"
+  : > "$R/state/keelscaled.active"
+  : > "$R/state/keelscaled.enabled"
+  : > "$R/etc/rc.d/S80keelscaled"
+  printf '3001\n' > "$R/run/keelscaled.pid"
+  ln -s "mnt:[4026531840]" "$R/proc/3001/ns/mnt"
+  printf 'Name:\tkeelscaled\nState:\tS (sleeping)\nUid:\t0\t0\t0\t0\n' > "$R/proc/3001/status"
+  printf '/usr/local/bin/keelscaled\000--state-dir\000/etc/keelscale\000' > "$R/proc/3001/cmdline"
+  cat > "$R/state/sha_behavior" <<EOF
+$OLD_ARM_SHA good
+$GOOD_ARM_SHA good
+$BROKEN_ARM_SHA broken
+$ONETICK_ARM_SHA one_tick
+EOF
+  # Mock /etc/rc.common for procd init dispatch in isolated test root
+  cat > "$R/etc/rc.common" <<'SH_RC'
+#!/bin/sh
+set -eu
+R="${KEEL_DEPLOY_NODE_TEST_ROOT:?}"
+init_file="$1"
+op="$2"
+[ -f "$init_file" ] || exit 1
+svc=$(basename "$init_file")
+case "$op" in
+  running) [ -f "$R/state/${svc}.active" ] ;;
+  enable)
+    : > "$R/state/${svc}.enabled"
+    [ "$svc" = "keelscaled" ] && : > "$R/etc/rc.d/S80keelscaled"
+    ;;
+  disable)
+    rm -f "$R/state/${svc}.enabled"
+    [ "$svc" = "keelscaled" ] && rm -f "$R/etc/rc.d/S80keelscaled"
+    ;;
+  stop)
+    printf 'stop %s\n' "$svc" >> "$R/state/events.log"
+    rm -f "$R/state/${svc}.active"
+    if [ "$svc" = "keelscaled" ] && [ -f "$R/run/keelscaled.pid" ]; then
+      _op=$(cat "$R/run/keelscaled.pid" 2>/dev/null || true)
+      [ -z "$_op" ] || rm -rf "$R/proc/$_op"
+      rm -f "$R/run/keelscaled.pid"
+    fi
+    ;;
+  start|restart)
+    if [ "$svc" = "keelscaled" ]; then
+      sim-restart-keelscaled
+    else
+      : > "$R/state/${svc}.active"
+    fi
+    ;;
+  *) exit 1 ;;
+esac
+SH_RC
+  chmod 0755 "$R/etc/rc.common"
+  # Mock keel.mock for ELF64 .apk router in unprivileged non-ARM test host
+  cat > "$R/usr/local/bin/keel.mock" <<'SH_KM'
+#!/bin/sh
+set -eu
+R="${KEEL_DEPLOY_NODE_TEST_ROOT:?}"
+[ "${1:-}" = "status" ] || exit 1
+if [ ! -f "$R/state/keelscaled.active" ] || [ ! -f "$R/run/keelscaled.pid" ]; then
+  echo '{"backend_state": "Stopped"}'
+  exit 0
+fi
+pid=$(cat "$R/run/keelscaled.pid" 2>/dev/null || true)
+if [ -z "$pid" ] || [ ! -d "$R/proc/$pid" ]; then
+  echo '{"backend_state": "Stopped"}'
+  exit 0
+fi
+sha=$(sha256sum "$R/usr/local/bin/keelscaled" | awk '{print $1}')
+beh=$(awk -v s="$sha" '$1==s{print $2; exit}' "$R/state/sha_behavior" 2>/dev/null || true)
+case "$beh" in
+  good)
+    echo '{"backend_state": "Running"}'
+    ;;
+  broken)
+    echo '{"backend_state": "Starting"}'
+    ;;
+  one_tick)
+    if [ ! -f "$R/state/one_tick_seen.$pid" ]; then
+      : > "$R/state/one_tick_seen.$pid"
+      echo '{"backend_state": "Running"}'
+    else
+      rm -f "$R/state/keelscaled.active" "$R/run/keelscaled.pid"
+      rm -rf "$R/proc/$pid"
+      echo '{"backend_state": "Stopped"}'
+      exit 1
+    fi
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+SH_KM
+  chmod 0755 "$R/usr/local/bin/keel.mock"
+
+  # 2) n-sys (systemd, root) and n-orc (openrc, sudo)
+  for nd in n-sys n-orc; do
+    R="$TMP/nodes/$nd/root"
+    mkdir -p "$R/usr/local/bin" "$R/usr/local/sbin" "$R/etc/systemd/system" \
+      "$R/etc/init.d" "$R/var/run" "$R/run" "$R/state" "$R/proc/1/ns" "$R/proc/4001/ns"
+    printf 'x86_64\n' > "$R/.arch"
+    cp -f "$TMP/x86-old" "$R/usr/local/bin/keelscaled"
+    chmod 0755 "$R/usr/local/bin/keelscaled"
+    ln -sf keelscaled "$R/usr/local/bin/keel"
+    printf '#!/bin/sh\n# old-switch-0.9.8\n' > "$R/usr/local/sbin/keelscale-switch.sh"
+    chmod 0755 "$R/usr/local/sbin/keelscale-switch.sh"
+    if [ "$nd" = "n-sys" ]; then
+      printf 'systemd\n' > "$R/.init"
+      printf '# old-systemd-unit-0.9.8\n' > "$R/etc/systemd/system/keelscaled.service"
+    else
+      printf 'openrc\n' > "$R/.init"
+      printf '#!/sbin/openrc-run\n# old-openrc-0.9.8\n' > "$R/etc/init.d/keelscaled"
+      chmod 0755 "$R/etc/init.d/keelscaled"
+    fi
+    : > "$R/state/keelscaled.active"
+    : > "$R/state/keelscaled.enabled"
+    printf '4001\n' > "$R/run/keelscaled.pid"
+    ln -s "mnt:[4026531840]" "$R/proc/4001/ns/mnt"
+    printf 'Name:\tkeelscaled\nState:\tS (sleeping)\nUid:\t0\t0\t0\t0\n' > "$R/proc/4001/status"
+    printf '/usr/local/bin/keelscaled\000--state-dir\000/var/lib/keelscale\000' > "$R/proc/4001/cmdline"
+  done
+}
+
+run_deploy() {
+  TEST_TMP="$TMP" \
+  KEEL_FLEET_ENV="$TMP/fleet.env" \
+  KEEL_DEPLOY_NODE_TEST_ROOT="$TMP/nodes" \
+  KEEL_DEPLOY_COMMIT_MARKER_TTL_SECS="${KEEL_DEPLOY_COMMIT_MARKER_TTL_SECS:-5}" \
+  PATH="$TMP/localbin:$PATH" \
+  "$SH_BIN" "$TMP/repo/scripts/deploy-fleet.sh" --no-build --skip-smoke "$@"
+}
+
+# ---------------------------------------------------------------------------
+# Scenario 1: In-band .apk router upgrade with 3 transient SSH rc=255 drops
+# ---------------------------------------------------------------------------
+reset_nodes
+printf '3\n' > "$TMP/drop_remaining/r1"
+OUT="$TMP/out.1"
+if ! run_deploy --stage routers --nodes r1 --apk "$APK_GOOD" >"$OUT" 2>&1; then
+  cat "$OUT" >&2
+  fail "Scenario 1: expected .apk router upgrade to succeed despite 3 transient SSH 255 drops"
+fi
+grep -q 'UPDATED OK via apk' "$OUT" || { cat "$OUT" >&2; fail "Scenario 1: missing 'UPDATED OK via apk'"; }
+[ "$(wc -l < "$TMP/drop_log.r1" | tr -d ' ')" -eq 3 ] || fail "Scenario 1: expected exactly 3 transient drops"
+R1="$TMP/nodes/r1/root"
+[ "$(file_sha256 "$R1/usr/local/bin/keelscaled")" = "$GOOD_ARM_SHA" ] || fail "Scenario 1: router binary SHA mismatch"
+[ "$(file_sha256 "$R1/etc/init.d/keelscaled")" = "$REAL_PROCD_SHA" ] || fail "Scenario 1: router init SHA mismatch"
+[ "$(file_sha256 "$R1/usr/local/sbin/keelscale-switch.sh")" = "$REAL_SWITCH_SHA" ] || fail "Scenario 1: router switch SHA mismatch"
+[ "$(cat "$R1/state/apk.pkg")" = "$ROUTER_APK_PKG" ] || fail "Scenario 1: router apk.pkg mismatch"
+[ ! -e "$R1/var/run/keelscale-rollback" ] && [ ! -L "$R1/var/run/keelscale-rollback" ] || fail "Scenario 1: rollback dir not cleaned"
+[ -z "$(find "$R1/var/run" -maxdepth 1 -name 'keelscale-commit-*' 2>/dev/null)" ] || fail "Scenario 1: commit marker not cleaned"
+[ "$(cat "$R1/run/keelscaled.pid")" != "3001" ] || fail "Scenario 1: daemon PID did not change"
+! grep -q '^stop ' "$R1/state/events.log" || fail "Scenario 1: unexpected rollback stop occurred"
+ok "Scenario 1: in-band .apk router upgrade succeeded after 3 SSH rc=255 drops with zero rollback"
+
+# ---------------------------------------------------------------------------
+# Scenario 2: In-band static-binary upgrades (systemd & openrc+sudo) where
+# Phase 1 exits rc=255 after arming + 2 transient Phase 2 drops
+# ---------------------------------------------------------------------------
+reset_nodes
+cp -f "$TMP/x86-good" "$TMP/repo/target/x86_64-unknown-linux-musl/release/keelscaled"
+: > "$TMP/phase1_drop_after_arm/n-sys"
+: > "$TMP/phase1_drop_after_arm/n-orc"
+printf '2\n' > "$TMP/drop_remaining/n-sys"
+printf '2\n' > "$TMP/drop_remaining/n-orc"
+OUT="$TMP/out.2"
+if ! run_deploy --stage vps --nodes n-sys,n-orc >"$OUT" 2>&1; then
+  cat "$OUT" >&2
+  fail "Scenario 2: expected systemd & openrc upgrades to succeed despite Phase 1 rc=255 + 2 drops"
+fi
+for nd in n-sys n-orc; do
+  NR="$TMP/nodes/$nd/root"
+  grep -q "$nd.*UPDATED OK" "$OUT" || { cat "$OUT" >&2; fail "Scenario 2: missing UPDATED OK for $nd"; }
+  [ "$(file_sha256 "$NR/usr/local/bin/keelscaled")" = "$GOOD_X86_SHA" ] || fail "Scenario 2: $nd binary SHA mismatch"
+  [ "$(file_sha256 "$NR/usr/local/sbin/keelscale-switch.sh")" = "$REAL_SWITCH_SHA" ] || fail "Scenario 2: $nd switch SHA mismatch"
+  [ ! -e "$NR/var/run/keelscale-rollback" ] && [ ! -L "$NR/var/run/keelscale-rollback" ] || fail "Scenario 2: $nd rollback dir not cleaned"
+  [ ! -e "$NR/usr/local/bin/keelscaled.prev" ] || fail "Scenario 2: $nd keelscaled.prev not cleaned"
+  [ -z "$(find "$NR/var/run" -maxdepth 1 -name 'keelscale-commit-*' 2>/dev/null)" ] || fail "Scenario 2: $nd commit marker not cleaned"
+  [ "$(cat "$NR/run/keelscaled.pid")" != "4001" ] || fail "Scenario 2: $nd PID did not change"
+  [ "$(wc -l < "$TMP/drop_log.$nd" | tr -d ' ')" -eq 3 ] || fail "Scenario 2: $nd expected 1 phase1 drop + 2 phase2 drops"
+done
+[ "$(file_sha256 "$TMP/nodes/n-sys/root/etc/systemd/system/keelscaled.service")" = "$REAL_SVC_SHA" ] || fail "Scenario 2: n-sys unit SHA mismatch"
+[ "$(file_sha256 "$TMP/nodes/n-orc/root/etc/init.d/keelscaled")" = "$REAL_OPENRC_SHA" ] || fail "Scenario 2: n-orc openrc SHA mismatch"
+grep -q '^n-orc sudo$' "$TMP/sudo.log" || fail "Scenario 2: expected sudo -n for openrc node n-orc"
+ok "Scenario 2: in-band systemd & openrc+sudo binary upgrades succeeded after Phase 1 rc=255 + 2 drops"
+
+# ---------------------------------------------------------------------------
+# Scenario 3: Broken new .apk and binary self-brick recovery with SSH severed
+# ---------------------------------------------------------------------------
+reset_nodes
+printf '%s\n' "$OLD_ARM_SHA" > "$TMP/sever_until_old/r1"
+OUT="$TMP/out.3a"
+rc=0
+KEEL_DEPLOY_NODE_WATCHDOG_SECS=3 KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=25 \
+  run_deploy --stage routers --nodes r1 --apk "$APK_BROKEN" >"$OUT" 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || { cat "$OUT" >&2; fail "Scenario 3a: broken .apk must exit non-zero"; }
+grep -q 'ROLLED_BACK_LOCAL' "$OUT" || { cat "$OUT" >&2; fail "Scenario 3a: expected ROLLED_BACK_LOCAL"; }
+R1="$TMP/nodes/r1/root"
+[ "$(file_sha256 "$R1/usr/local/bin/keelscaled")" = "$OLD_ARM_SHA" ] || fail "Scenario 3a: old 0.9.8 binary not restored"
+grep -q 'old-procd-0.9.8' "$R1/etc/init.d/keelscaled" || fail "Scenario 3a: old init script not restored"
+grep -q 'old-switch-0.9.8' "$R1/usr/local/sbin/keelscale-switch.sh" || fail "Scenario 3a: old switch script not restored"
+[ -f "$R1/state/keelscaled.active" ] && [ -f "$R1/state/keelscaled.enabled" ] || fail "Scenario 3a: old service state not restored"
+[ ! -e "$R1/var/run/keelscale-rollback" ] && [ ! -L "$R1/var/run/keelscale-rollback" ] || fail "Scenario 3a: rollback dir must be removed after local restore so retries are not blocked"
+[ -z "$(find "$R1/var/run" -maxdepth 1 -name 'keelscale-commit-*' 2>/dev/null)" ] || fail "Scenario 3a: commit marker not cleaned"
+[ -f "$TMP/drop_log.r1" ] || fail "Scenario 3a: expected SSH sever drops while broken binary was active"
+# Verify subsequent retry is NOT blocked by exit 75 (tunnel behaves normally for good apk now)!
+grep -q 'reinstall a known-good .apk' "$OUT" || { cat "$OUT" >&2; fail "Scenario 3a: expected apk db reconcile warning"; }
+rm -f "$TMP/sever_until_old/r1"
+rc_retry=0
+run_deploy --stage routers --nodes r1 --apk "$APK_GOOD" >"$TMP/out.3a-retry" 2>&1 || rc_retry=$?
+[ "$rc_retry" -eq 0 ] || { cat "$TMP/out.3a-retry" >&2; fail "Scenario 3a: retry after autonomous rollback must succeed (rc=$rc_retry)"; }
+
+reset_nodes
+cp -f "$TMP/x86-broken" "$TMP/repo/target/x86_64-unknown-linux-musl/release/keelscaled"
+printf '%s\n' "$OLD_X86_SHA" > "$TMP/sever_until_old/n-sys"
+OUT="$TMP/out.3b"
+rc=0
+KEEL_DEPLOY_NODE_WATCHDOG_SECS=3 KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=25 \
+  run_deploy --stage vps --nodes n-sys >"$OUT" 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || { cat "$OUT" >&2; fail "Scenario 3b: broken binary must exit non-zero"; }
+grep -q 'ROLLED_BACK_LOCAL' "$OUT" || { cat "$OUT" >&2; fail "Scenario 3b: expected ROLLED_BACK_LOCAL"; }
+NS="$TMP/nodes/n-sys/root"
+[ "$(file_sha256 "$NS/usr/local/bin/keelscaled")" = "$OLD_X86_SHA" ] || fail "Scenario 3b: old 0.9.8 binary not restored"
+grep -q 'old-systemd-unit-0.9.8' "$NS/etc/systemd/system/keelscaled.service" || fail "Scenario 3b: old systemd unit not restored"
+grep -q 'old-switch-0.9.8' "$NS/usr/local/sbin/keelscale-switch.sh" || fail "Scenario 3b: old switch script not restored"
+[ -f "$NS/state/keelscaled.active" ] && [ -f "$NS/state/keelscaled.enabled" ] || fail "Scenario 3b: old service state not restored"
+[ ! -e "$NS/var/run/keelscale-rollback" ] && [ ! -L "$NS/var/run/keelscale-rollback" ] || fail "Scenario 3b: rollback dir not cleaned after local restore"
+[ -z "$(find "$NS/var/run" -maxdepth 1 -name 'keelscale-commit-*' 2>/dev/null)" ] || fail "Scenario 3b: commit marker not cleaned"
+ok "Scenario 3: broken .apk & static binary autonomously rolled back while SSH was severed, and retry succeeded"
+
+# ---------------------------------------------------------------------------
+# Scenario 4: Foreign / stale / active-PID / symlinked rollback guard (exit 75)
+# ---------------------------------------------------------------------------
+reset_nodes
+R1="$TMP/nodes/r1/root"
+mkdir -m 0700 "$R1/var/run/keelscale-rollback"
+printf 'foreign-token-123\n' > "$R1/var/run/keelscale-rollback/owner"
+: > "$R1/var/run/keelscale-rollback/applied"
+rc=0
+run_deploy --stage routers --nodes r1 --apk "$APK_GOOD" >"$TMP/out.4a" 2>&1 || rc=$?
+[ "$rc" -eq 75 ] || { cat "$TMP/out.4a" >&2; fail "Scenario 4a: expected exit 75 for foreign rollback dir, got $rc"; }
+[ "$(file_sha256 "$R1/usr/local/bin/keelscaled")" = "$OLD_ARM_SHA" ] || fail "Scenario 4a: foreign rollback guard failed to protect binary"
+grep -q 'old-procd-0.9.8' "$R1/etc/init.d/keelscaled" || fail "Scenario 4a: foreign rollback guard failed to protect init"
+[ -f "$R1/var/run/keelscale-rollback/owner" ] || fail "Scenario 4a: foreign rollback dir was deleted"
+
+# 4b: active foreign watchdog PID
+sleep 60 &
+_fake_wd_pid=$!
+BG_KILL_PIDS="$BG_KILL_PIDS $_fake_wd_pid"
+rm -f "$R1/var/run/keelscale-rollback/applied"
+printf '%s\n' "$_fake_wd_pid" > "$R1/var/run/keelscale-rollback/watchdog.pid"
+rc=0
+run_deploy --stage routers --nodes r1 --apk "$APK_GOOD" >"$TMP/out.4b" 2>&1 || rc=$?
+[ "$rc" -eq 75 ] || { cat "$TMP/out.4b" >&2; fail "Scenario 4b: expected exit 75 for active foreign watchdog PID, got $rc"; }
+grep -qi 'ACTIVE_ROLLBACK_WATCHDOG\|active' "$TMP/out.4b" || { cat "$TMP/out.4b" >&2; fail "Scenario 4b: expected active watchdog diagnostic"; }
+kill "$_fake_wd_pid" 2>/dev/null || true
+
+# 4c: symlinked rollback path
+rm -rf "$R1/var/run/keelscale-rollback"
+ln -s "$TMP/nonexistent-target" "$R1/var/run/keelscale-rollback"
+rc=0
+run_deploy --stage routers --nodes r1 --apk "$APK_GOOD" >"$TMP/out.4c" 2>&1 || rc=$?
+[ "$rc" -eq 75 ] || { cat "$TMP/out.4c" >&2; fail "Scenario 4c: expected exit 75 for symlinked rollback path, got $rc"; }
+[ -L "$R1/var/run/keelscale-rollback" ] || fail "Scenario 4c: symlinked rollback path was removed"
+ok "Scenario 4: foreign, active-PID, and symlinked /var/run/keelscale-rollback all exited 75 untouched"
+
+# ---------------------------------------------------------------------------
+# Scenario 5: Transient 1-tick false-positive Running crash guard
+# ---------------------------------------------------------------------------
+reset_nodes
+printf '%s\n' "$OLD_ARM_SHA" > "$TMP/sever_until_old/r1"
+OUT="$TMP/out.5a"
+rc=0
+KEEL_DEPLOY_NODE_WATCHDOG_SECS=3 KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=25 \
+  run_deploy --stage routers --nodes r1 --apk "$APK_ONETICK" >"$OUT" 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || { cat "$OUT" >&2; fail "Scenario 5a: 1-tick crash must NOT commit"; }
+grep -q 'ROLLED_BACK_LOCAL' "$OUT" || { cat "$OUT" >&2; fail "Scenario 5a: expected ROLLED_BACK_LOCAL after 1-tick crash"; }
+[ "$(file_sha256 "$TMP/nodes/r1/root/usr/local/bin/keelscaled")" = "$OLD_ARM_SHA" ] || fail "Scenario 5a: old 0.9.8 binary not restored"
+[ ! -e "$TMP/nodes/r1/root/var/run/keelscale-rollback" ] || fail "Scenario 5a: rollback dir not cleaned"
+
+reset_nodes
+cp -f "$TMP/x86-onetick" "$TMP/repo/target/x86_64-unknown-linux-musl/release/keelscaled"
+printf '%s\n' "$OLD_X86_SHA" > "$TMP/sever_until_old/n-sys"
+OUT="$TMP/out.5b"
+rc=0
+KEEL_DEPLOY_NODE_WATCHDOG_SECS=3 KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=25 \
+  run_deploy --stage vps --nodes n-sys >"$OUT" 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || { cat "$OUT" >&2; fail "Scenario 5b: 1-tick crash must NOT commit"; }
+grep -q 'ROLLED_BACK_LOCAL' "$OUT" || { cat "$OUT" >&2; fail "Scenario 5b: expected ROLLED_BACK_LOCAL after 1-tick crash"; }
+[ "$(file_sha256 "$TMP/nodes/n-sys/root/usr/local/bin/keelscaled")" = "$OLD_X86_SHA" ] || fail "Scenario 5b: old 0.9.8 binary not restored"
+ok "Scenario 5: transient 1-tick false-positive Running did not commit and rolled back cleanly"
+
+# ---------------------------------------------------------------------------
+# Scenario 6a: ROLLED_BACK_FAILED leaves /var/run/keelscale-rollback intact
+# ---------------------------------------------------------------------------
+reset_nodes
+cp -f "$TMP/x86-broken" "$TMP/repo/target/x86_64-unknown-linux-musl/release/keelscaled"
+: > "$TMP/force_stop_fail/n-sys"
+OUT="$TMP/out.6a"
+rc=0
+KEEL_DEPLOY_NODE_WATCHDOG_SECS=3 KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=25 \
+  run_deploy --stage vps --nodes n-sys >"$OUT" 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || { cat "$OUT" >&2; fail "Scenario 6a: expected non-zero exit when local rollback fails"; }
+grep -q 'ROLLED_BACK_FAILED' "$OUT" || { cat "$OUT" >&2; fail "Scenario 6a: expected ROLLED_BACK_FAILED"; }
+[ -d "$TMP/nodes/n-sys/root/var/run/keelscale-rollback" ] || fail "Scenario 6a: rollback dir must remain intact after ROLLED_BACK_FAILED"
+rc2=0
+run_deploy --stage vps --nodes n-sys >"$TMP/out.6a-retry" 2>&1 || rc2=$?
+[ "$rc2" -eq 75 ] || { cat "$TMP/out.6a-retry" >&2; fail "Scenario 6a: subsequent retry after ROLLED_BACK_FAILED must exit 75, got $rc2"; }
+
+# ---------------------------------------------------------------------------
+# Scenario 6b: Unclaimed commit marker self-expires after TTL
+# ---------------------------------------------------------------------------
+reset_nodes
+cp -f "$TMP/x86-good" "$TMP/repo/target/x86_64-unknown-linux-musl/release/keelscaled"
+printf '99\n' > "$TMP/drop_remaining/n-sys"
+OUT="$TMP/out.6b"
+rc=0
+KEEL_DEPLOY_NODE_WATCHDOG_SECS=5 \
+KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=2 \
+KEEL_DEPLOY_COMMIT_MARKER_TTL_SECS=2 \
+  run_deploy --stage vps --nodes n-sys >"$OUT" 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || { cat "$OUT" >&2; fail "Scenario 6b: expected reconnect timeout non-zero"; }
+_i=0
+_seen_marker=0
+_expired=0
+while [ "$_i" -lt 10 ]; do
+  _m=$(find "$TMP/nodes/n-sys/root/var/run" -maxdepth 1 -name 'keelscale-commit-*' 2>/dev/null || true)
+  if [ -n "$_m" ]; then
+    _seen_marker=1
+  elif [ "$_seen_marker" = "1" ]; then
+    _expired=1
+    break
+  fi
+  sleep 1
+  _i=$((_i + 1))
+done
+[ "$_expired" = "1" ] || fail "Scenario 6b: unclaimed commit marker did not self-expire (seen=$_seen_marker)"
+
+# ---------------------------------------------------------------------------
+# Scenario 6c: Phase 1 drop before arming fails closed
+# ---------------------------------------------------------------------------
+reset_nodes
+cp -f "$TMP/x86-good" "$TMP/repo/target/x86_64-unknown-linux-musl/release/keelscaled"
+: > "$TMP/phase1_drop_before_arm/n-sys"
+OUT="$TMP/out.6c"
+rc=0
+KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=4 \
+  run_deploy --stage vps --nodes n-sys >"$OUT" 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || { cat "$OUT" >&2; fail "Scenario 6c: Phase 1 drop before arming must fail closed"; }
+! grep -q 'UPDATED OK' "$OUT" || { cat "$OUT" >&2; fail "Scenario 6c: must never report UPDATED OK when Phase 1 dropped before arming"; }
+[ "$(file_sha256 "$TMP/nodes/n-sys/root/usr/local/bin/keelscaled")" = "$OLD_X86_SHA" ] || fail "Scenario 6c: old binary should remain intact"
+ok "Scenario 6: ROLLED_BACK_FAILED preserves backup (retry exits 75), TTL expires unclaimed marker, and pre-arm drop fails closed"
+
+echo "PASS: all in-band node/router watchdog regression tests succeeded ($SH_BIN)"
