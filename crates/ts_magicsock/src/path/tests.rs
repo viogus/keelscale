@@ -2764,3 +2764,131 @@ fn v098_smart_path_and_derp_metrics_counters_increment() {
         assert!(rendered.contains(expected), "missing metric {expected}");
     }
 }
+
+#[test]
+fn v099_unmeasured_candidate_retains_full_5s_ping_timeout() {
+    let ep: SocketAddr = "198.51.100.19:41641".parse().unwrap();
+    let mut p = PeerPaths::default();
+    p.add_netmap_candidates([ep]);
+    let t0 = Instant::now();
+    p.note_active(t0);
+    p.note_ping_sent(tx(1), ep, t0);
+
+    // At 1,000 ms (and even 4,999 ms), an unmeasured candidate MUST NOT attribute loss.
+    p.prune_expired_pings(t0 + Duration::from_millis(1000));
+    assert_eq!(
+        p.in_flight_len(),
+        1,
+        "unmeasured cold candidate must retain its in-flight ping past 1,000 ms"
+    );
+    p.prune_expired_pings(t0 + Duration::from_millis(4999));
+    assert_eq!(
+        p.in_flight_len(),
+        1,
+        "unmeasured cold candidate must retain its in-flight ping up to full 5,000 ms PING_TIMEOUT"
+    );
+    assert_eq!(p.remembered_direct_quality(t0 + Duration::from_millis(4999)), None);
+
+    // At 5,000 ms it finally expires and records loss.
+    p.prune_expired_pings(t0 + Duration::from_millis(5000));
+    assert_eq!(p.in_flight_len(), 0);
+}
+
+#[test]
+fn v099_measured_degraded_candidate_attributes_loss_on_rtt_adaptive_timeout() {
+    let ep: SocketAddr = "198.51.100.20:41641".parse().unwrap();
+    let mut p = PeerPaths::default();
+    p.add_netmap_candidates([ep]);
+    let t0 = Instant::now();
+    p.note_active(t0);
+    p.note_ping_sent(tx(1), ep, t0);
+    p.note_pong(tx(1), ep, t0 + Duration::from_millis(190));
+
+    let t_send = t0 + Duration::from_millis(200);
+    p.note_ping_sent(tx(2), ep, t_send);
+
+    // 4 * 190 ms + 200 ms = 960 ms.
+    assert_eq!(
+        p.next_small_probe_expiry(t_send),
+        Some(Duration::from_millis(960))
+    );
+    p.prune_expired_pings(t_send + Duration::from_millis(959));
+    assert_eq!(p.in_flight_len(), 1);
+    assert_eq!(
+        p.best_quality(t_send + Duration::from_millis(959))
+            .unwrap()
+            .loss_pct(),
+        0
+    );
+
+    p.prune_expired_pings(t_send + Duration::from_millis(960));
+    assert_eq!(p.in_flight_len(), 0);
+    let q = p.best_quality(t_send + Duration::from_millis(960)).unwrap();
+    assert_eq!(q.sample_count(), 2);
+    assert_eq!(q.loss_pct(), 50);
+}
+
+#[test]
+fn v099_healthy_244ms_zero_loss_direct_caps_verify_probes_at_3_and_stays_direct() {
+    use crate::quality::{ActiveUdpLeg, PathPolicy, ProbeQuality, choose_udp_leg};
+
+    let ep: SocketAddr = "198.51.100.24:41641".parse().unwrap();
+    let mut p = PeerPaths::default();
+    p.add_netmap_candidates([ep]);
+    let t0 = Instant::now();
+    p.note_active(t0);
+    p.note_ping_sent(tx(1), ep, t0);
+    let t_pong1 = t0 + Duration::from_millis(244);
+    p.note_pong(tx(1), ep, t_pong1);
+
+    // Verify spacing is clamp(2 * 244ms, 250ms, 600ms) = 488ms, and at most 3 verify pings fire.
+    let mut sent = 0usize;
+    let mut now = t_pong1;
+    for step in 0..12 {
+        if let Some((addr, wait)) = p.degraded_verify_ping_due(now) {
+            assert_eq!(addr, ep);
+            assert_eq!(wait, Duration::from_millis(488));
+            sent += 1;
+            let probe_tx = tx(10 + step as u8);
+            p.note_ping_sent(probe_tx, addr, now);
+            p.note_pong(probe_tx, addr, now + Duration::from_millis(244));
+        }
+        now += Duration::from_millis(488);
+    }
+    assert_eq!(sent, 3, "must cap degraded verify burst at exactly 3 probes");
+    let q = p.best_quality(now).unwrap();
+    assert_eq!(q.sample_count(), 4);
+    assert_eq!(q.loss_pct(), 0);
+    assert_eq!(p.degraded_verify_ping_due(now), None);
+
+    // Direct (244 ms, 0% loss) stays selected against a 220 ms (weighted 258 ms) PeerRelay.
+    let mut rq = ProbeQuality::default();
+    rq.record_pong(Duration::from_millis(220));
+    assert_eq!(
+        rq.effective_score_ms(crate::quality::DEFAULT_RELAY_COST_PERMILLE, crate::quality::DEFAULT_RELAY_HOP_OVERHEAD_MS),
+        Some(258)
+    );
+    assert_eq!(
+        choose_udp_leg(
+            PathPolicy::Auto,
+            None,
+            Some(q),
+            Some(rq),
+            Some(ActiveUdpLeg::Direct)
+        ),
+        Some(ActiveUdpLeg::Direct)
+    );
+
+    // `silent-disco` (`heartbeat_disabled = true`) emits 0 verify probes.
+    let mut silent = PeerPaths::default();
+    silent.add_netmap_candidates([ep]);
+    silent.set_heartbeat_disabled(true);
+    silent.note_active(t0);
+    silent.note_ping_sent(tx(1), ep, t0);
+    silent.note_pong(tx(1), ep, t0 + Duration::from_millis(244));
+    assert_eq!(
+        silent.degraded_verify_ping_due(t0 + Duration::from_millis(244)),
+        None,
+        "silent-disco must suppress all degraded rapid-verify pings"
+    );
+}

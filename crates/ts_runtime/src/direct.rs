@@ -1074,6 +1074,7 @@ async fn run_pinger(sock: Arc<MagicSock>, mut shutdown: tokio::sync::watch::Rece
     while !*shutdown.borrow() {
         let drive_fast = match next_fast_wait {
             Some(wait) => {
+                let wait = wait.max(Duration::from_millis(1));
                 tokio::select! {
                     biased;
                     _ = shutdown.changed() => break,

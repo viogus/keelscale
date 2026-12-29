@@ -31,6 +31,11 @@ use ts_keys::DiscoPublicKey;
 
 use crate::{disco::TxId, quality::ProbeQuality};
 
+mod failover;
+mod mtu;
+pub use failover::FastFailoverAction;
+use mtu::CandidateMtuState;
+
 /// How long a confirmed best path is trusted before it must be re-validated by a new pong.
 ///
 /// Matches Go magicsock's `trustUDPAddrDuration` (6.5s).
@@ -160,76 +165,6 @@ pub(crate) const DIRECT_RX_STAMP_THROTTLE: Duration = Duration::from_millis(50);
 /// steady-state bidirectional traffic).
 const DIRECT_RX_FRESH_WINDOW: Duration = Duration::from_millis(100);
 
-/// Lower/upper bounds (`150ms..=800ms`) on `4 * ewma_rtt` of outbound silence without any inbound
-/// direct UDP packet before emitting the first rapid blackhole probe (`150ms` stays well above
-/// Linux `40ms` delayed-ACK timers while scaling automatically up to `800ms` on high-RTT links).
-const FAST_FAILOVER_SUSPECT_MIN: Duration = Duration::from_millis(150);
-const FAST_FAILOVER_SUSPECT_MAX: Duration = Duration::from_millis(800);
-
-/// Lower/upper bounds (`120ms..=500ms`) on `3 * ewma_rtt` spacing between rapid blackhole probes,
-/// giving both LAN/regional links (`>= 6x..120x` RTT) and high-RTT links (`3x` RTT) full
-/// round-trip headroom without false loss attribution.
-const FAST_FAILOVER_PROBE_MIN: Duration = Duration::from_millis(120);
-const FAST_FAILOVER_PROBE_MAX: Duration = Duration::from_millis(500);
-
-/// Consecutive unanswered rapid blackhole probes (`3`) required to expire `trust_until` early
-/// instead of waiting out the full `6.5s` `TRUST_DURATION`.
-const FAST_FAILOVER_MAX_UNANSWERED: u8 = 3;
-
-/// Window (`15s`) after outbound WireGuard data activity during which low-cadence padded `1200 B`
-/// MTU probes validate the confirmed direct `best` path (`0` padded probes when idle or control-only).
-const MTU_ACTIVE_DATA_WINDOW: Duration = Duration::from_secs(15);
-
-/// Minimum RTT-scaled timeout (`1.5s`, up to `PING_TIMEOUT = 5s`) before an unanswered padded
-/// `1200 B` MTU probe is evaluated for differential small-vs-large packet loss.
-const MTU_PROBE_MIN_TIMEOUT: Duration = Duration::from_millis(1500);
-
-/// Spacing (`2s`) between initial or suspect (`failures in 1..3`) padded MTU probes.
-const MTU_PROBE_SUSPECT_INTERVAL: Duration = Duration::from_secs(2);
-
-/// Steady-state cadence (`15s`, `~80 B/s` during active data transfers) for padded MTU validation
-/// once a direct candidate has passed at least one `1200 B` probe.
-const MTU_PROBE_VERIFIED_INTERVAL: Duration = Duration::from_secs(15);
-
-/// Base background recovery re-probe cadence (`30s`) for a direct candidate flagged
-/// `mtu_blackhole`, backed off exponentially (`30s -> 60s -> 120s -> 240s -> 300s`) across
-/// repeated blackhole episodes until sustained verified health returns.
-const MTU_RECOVERY_PROBE_INTERVAL: Duration = Duration::from_secs(30);
-const MTU_RECOVERY_MAX_INTERVAL: Duration = Duration::from_secs(300);
-
-/// Consecutive padded `1200 B` recovery `Pong`s (`2`) required to clear `mtu_blackhole` (keeping
-/// `mtu_verified = false` on exit so the next `2s` tick immediately re-validates under bulk load).
-const MTU_RECOVERY_CONFIRM_THRESHOLD: u8 = 2;
-
-/// Consecutive differential padded-probe timeouts (`3`, each paired with a confirmed small `124 B`
-/// `Pong` sent at/after the padded probe and `<= 25%` small-packet loss) required to flag
-/// `mtu_blackhole`.
-const MTU_BLACKHOLE_THRESHOLD: u8 = 3;
-const MTU_DIFFERENTIAL_MAX_SMALL_LOSS_PCT: u8 = 25;
-
-/// Minimum spacing (`250ms`) between `last_data_tx_at` updates on steady-state WireGuard TX bursts.
-const DATA_TX_STAMP_THROTTLE: Duration = Duration::from_millis(250);
-
-/// Next step computed by [`PeerPaths::step_fast_failover`] for an active peer with unanswered
-/// outbound direct-UDP traffic.
-#[derive(Debug, PartialEq, Eq)]
-pub enum FastFailoverAction {
-    /// Peer is idle, receiving healthy inbound traffic, under `silent-disco`, or has no trusted
-    /// direct path to monitor.
-    Idle,
-    /// Re-check after this non-zero duration.
-    Wait(Duration),
-    /// Emit a rapid blackhole probe to `best` now and re-check after `next_wait`.
-    Probe {
-        best: SocketAddr,
-        next_wait: Duration,
-        became_degraded: bool,
-    },
-    /// Three rapid probes went unanswered: `trust_until` was cleared immediately and any eligible
-    /// alternate candidates are returned for immediate discovery probing.
-    ExpiredBest { discovery_addrs: Vec<SocketAddr> },
-}
-
 /// Latency at or below which the confirmed best path is "good enough" that we stop full-pinging the
 /// other candidates — Go magicsock `goodEnoughLatency` (5ms), the `wantFullPingLocked` quiet-down.
 /// On a good direct path (e.g. same-DC / LAN <5ms — common for the fork's public-VPS topology) this
@@ -352,51 +287,8 @@ struct Candidate {
     /// True once a solicited `Pong` returned from the exact canonical `(ip, port)` of this
     /// candidate (`RT2 H-1`, `Dual 2A M-3`), preserved across netmap reconcile.
     source_verified: bool,
-    /// True once at least one solicited `Pong` answered a padded `1200 B` MTU probe on this
-    /// candidate (cleared on `mtu_blackhole`, `invalidate_best`, or `invalidate_disco_path`).
-    mtu_verified: bool,
-    /// True when `MTU_BLACKHOLE_THRESHOLD` consecutive padded `1200 B` MTU probes timed out while
-    /// contemporaneous small `124 B` Disco `Ping`s succeeded with low loss.
-    mtu_blackhole: bool,
-    /// Consecutive differential padded-probe timeouts observed since the last padded `Pong`.
-    mtu_probe_failures: u8,
-    /// Consecutive recovery padded `Pong`s observed while `mtu_blackhole` is active (`0..2`).
-    mtu_recovery_successes: u8,
-    /// When the most recent recovery padded `Pong` arrived while `mtu_blackhole` was active
-    /// (stamped only on `Pong` receipt, never on probe send, so retried/cancelled sends cannot
-    /// artificially keep partial recovery progress alive past `REMEMBERED_QUALITY_MAX_AGE`).
-    last_mtu_recovery_pong_at: Option<Instant>,
-    /// Repeated `mtu_blackhole` episode count driving `30s..=300s` exponential recovery backoff.
-    mtu_blackhole_episodes: u8,
-    /// Consecutive verified `1200 B` `Pong`s observed since clearing `mtu_blackhole` (resets
-    /// `mtu_blackhole_episodes` once `>= 2`).
-    mtu_verified_streak: u8,
-    /// When we last sent a padded `1200 B` MTU probe to this candidate.
-    last_mtu_probe_at: Option<Instant>,
-    /// `sent` timestamp of the most recent small (`124 B`) Disco `Ping` answered by a `Pong` on
-    /// this candidate (prevents delayed pre-outage pongs from faking differential health).
-    last_small_pong_sent_at: Option<Instant>,
-}
-
-impl Candidate {
-    #[inline]
-    fn has_fresh_recovery_progress(&self, now: Instant) -> bool {
-        self.mtu_recovery_successes > 0
-            && self
-                .last_mtu_recovery_pong_at
-                .is_some_and(|prev| now.saturating_duration_since(prev) <= REMEMBERED_QUALITY_MAX_AGE)
-    }
-
-    #[inline]
-    fn mtu_recovery_interval(&self, now: Instant) -> Duration {
-        if self.has_fresh_recovery_progress(now) {
-            return MTU_PROBE_SUSPECT_INTERVAL;
-        }
-        let shift = self.mtu_blackhole_episodes.saturating_sub(1).min(4);
-        MTU_RECOVERY_PROBE_INTERVAL
-            .saturating_mul(1u32 << shift)
-            .min(MTU_RECOVERY_MAX_INTERVAL)
-    }
+    /// Padded `1200 B` path-MTU probe and blackhole recovery state.
+    mtu: CandidateMtuState,
 }
 
 /// Read-only diagnostic snapshot of a single direct UDP candidate endpoint for `keel path`.
@@ -520,6 +412,15 @@ pub struct PeerPaths {
     last_mtu_recovery_probe_at: Option<Instant>,
     /// Sticky edge latch set whenever any candidate's `mtu_blackhole` transitions `false <-> true`.
     mtu_state_changed: bool,
+    /// Number of rapid degraded quality-verification probes sent in the current episode (`0..=3`).
+    degraded_verify_probes_sent: u8,
+    /// Timestamp when the most recent rapid degraded quality-verification probe was sent.
+    last_degraded_verify_at: Option<Instant>,
+    /// Candidate address bound to the active degraded verification episode.
+    degraded_verify_addr: Option<SocketAddr>,
+    /// Sticky edge latch set when `best` crosses into `is_degraded()` or `>= 15%` loss via a
+    /// small-probe timeout.
+    quality_degraded_changed: bool,
 }
 
 impl PeerPaths {
@@ -879,205 +780,6 @@ impl PeerPaths {
         self.pending_fast_probe_txid = Some(tx_id);
     }
 
-    fn candidate_mtu_probe_timeout(cand: &Candidate) -> Duration {
-        let rtt = cand
-            .quality
-            .ewma_rtt()
-            .or(cand.latency)
-            .unwrap_or(Duration::from_millis(50));
-        rtt.saturating_mul(3)
-            .saturating_add(Duration::from_millis(250))
-            .clamp(MTU_PROBE_MIN_TIMEOUT, PING_TIMEOUT)
-    }
-
-    /// Record outbound WireGuard data activity for MTU probe scheduling (`250ms`-throttled).
-    #[inline]
-    pub fn note_data_tx(&mut self, now: Instant) {
-        if let Some(prev) = self.last_data_tx_at
-            && now.saturating_duration_since(prev) < DATA_TX_STAMP_THROTTLE
-        {
-            return;
-        }
-        self.last_data_tx_at = Some(self.last_data_tx_at.map_or(now, |t| t.max(now)));
-    }
-
-    /// Candidate addresses due for a padded `1200 B` direct-UDP MTU probe as of `now` (`<= 2`:
-    /// the trusted `best` path plus at most 1 background recovery candidate every `30s`).
-    pub fn mtu_probes_due(&self, now: Instant) -> Vec<SocketAddr> {
-        if self.heartbeat_disabled || !self.is_active(now) {
-            return Vec::new();
-        }
-        let Some(data_tx) = self.last_data_tx_at else {
-            return Vec::new();
-        };
-        let data_age = now.saturating_duration_since(data_tx);
-        if data_age > SESSION_ACTIVE_TIMEOUT {
-            return Vec::new();
-        }
-
-        let has_live_mtu_inflight = |addr: SocketAddr, cand: &Candidate| -> bool {
-            let timeout = Self::candidate_mtu_probe_timeout(cand);
-            self.in_flight.values().any(|i| {
-                i.is_mtu_probe && i.to == addr && now.saturating_duration_since(i.sent) < timeout
-            })
-        };
-
-        let mut out = Vec::new();
-        let mut queued_unconfirmed_recovery = false;
-        let trusted_best = self.best_addr(now);
-        // Note: matching Go `handlePongConnLocked` asymmetric-NAT compatibility, `best_addr(now)`
-        // does not require `source_verified == true`, so padded probes follow the exact same
-        // trusted `best` endpoint that already receives WireGuard data packets.
-        if let Some(best) = trusted_best
-            && let Some(cand) = self.candidates.get(&best)
-            && !has_live_mtu_inflight(best, cand)
-        {
-            let due = if cand.mtu_blackhole {
-                let rec_ivl = cand.mtu_recovery_interval(now);
-                cand.last_mtu_probe_at
-                    .is_none_or(|t| now.saturating_duration_since(t) >= rec_ivl)
-            } else if data_age <= MTU_ACTIVE_DATA_WINDOW {
-                let interval = if cand.mtu_verified && cand.mtu_probe_failures == 0 {
-                    MTU_PROBE_VERIFIED_INTERVAL
-                } else {
-                    MTU_PROBE_SUSPECT_INTERVAL
-                };
-                cand.last_mtu_probe_at
-                    .is_none_or(|t| now.saturating_duration_since(t) >= interval)
-            } else {
-                false
-            };
-            if due {
-                if cand.mtu_blackhole && !cand.has_fresh_recovery_progress(now) {
-                    queued_unconfirmed_recovery = true;
-                }
-                out.push(best);
-            }
-        }
-
-        // Background recovery for at most 1 demoted `mtu_blackhole` candidate per peer every
-        // `30s..=300s` (with a `2s` confirming follow-up after 1 fresh passing recovery Pong) so a
-        // healed primary candidate can reclaim `best` without oscillating.
-        let peer_recovery_ready = !queued_unconfirmed_recovery
-            && self
-                .last_mtu_recovery_probe_at
-                .is_none_or(|t| now.saturating_duration_since(t) >= MTU_RECOVERY_PROBE_INTERVAL);
-        if let Some((&rec_addr, _)) = self
-            .candidates
-            .iter()
-            .filter(|&(&addr, cand)| {
-                if Some(addr) == trusted_best
-                    || !cand.mtu_blackhole
-                    || has_live_mtu_inflight(addr, cand)
-                {
-                    return false;
-                }
-                let fresh_progress = cand.has_fresh_recovery_progress(now);
-                if !fresh_progress && !peer_recovery_ready {
-                    return false;
-                }
-                let rec_ivl = cand.mtu_recovery_interval(now);
-                cand.last_mtu_probe_at
-                    .is_none_or(|t| now.saturating_duration_since(t) >= rec_ivl)
-            })
-            .min_by_key(|&(&addr, cand)| {
-                (
-                    !cand.has_fresh_recovery_progress(now),
-                    cand.last_mtu_probe_at,
-                    addr,
-                )
-            })
-        {
-            out.push(rec_addr);
-        }
-
-        out
-    }
-
-    /// Whether a due `1200 B` padded MTU probe to `addr` requires a companion `124 B` small Disco
-    /// `Ping` on the same tick (needed for differential timeout proof on non-blackholed paths, not
-    /// needed for background recovery probes on already-`mtu_blackhole` candidates).
-    #[inline]
-    pub fn needs_companion_small_ping(&self, addr: SocketAddr, _now: Instant) -> bool {
-        self.candidates
-            .get(&addr)
-            .is_some_and(|cand| !cand.mtu_blackhole)
-    }
-
-    /// Record a padded `1200 B` MTU probe dispatched to `to` at `sent`.
-    pub fn note_mtu_probe_sent(&mut self, tx_id: TxId, to: SocketAddr, sent: Instant) {
-        self.prune_expired_pings(sent);
-        if !self.candidates.contains_key(&to)
-            || self
-                .in_flight
-                .values()
-                .any(|i| i.is_mtu_probe && i.to == to)
-        {
-            return;
-        }
-        let mut prev_mtu_probe_at = None;
-        let mut prev_peer_recovery_at = None;
-        if let Some(cand) = self.candidates.get_mut(&to) {
-            prev_mtu_probe_at = cand.last_mtu_probe_at;
-            if prev_mtu_probe_at
-                .is_some_and(|prev| sent.saturating_duration_since(prev) > REMEMBERED_QUALITY_MAX_AGE)
-            {
-                cand.mtu_probe_failures = 0;
-            }
-            if cand.mtu_recovery_successes > 0 && !cand.has_fresh_recovery_progress(sent) {
-                cand.mtu_recovery_successes = 0;
-                cand.last_mtu_recovery_pong_at = None;
-            }
-            cand.last_mtu_probe_at = Some(sent);
-            if cand.mtu_blackhole && cand.mtu_recovery_successes == 0 {
-                prev_peer_recovery_at = Some(self.last_mtu_recovery_probe_at);
-                self.last_mtu_recovery_probe_at = Some(sent);
-            }
-        }
-        self.in_flight.insert(
-            tx_id,
-            InFlight {
-                to,
-                sent,
-                track_loss: false,
-                is_mtu_probe: true,
-                prev_mtu_probe_at,
-                prev_peer_recovery_at,
-            },
-        );
-    }
-
-    /// Remove a previously recorded in-flight probe when socket emission was suppressed or failed
-    /// locally before transmission.
-    ///
-    /// Rolls back `PeerPaths::last_mtu_recovery_probe_at` only if this exact probe updated it
-    /// (`prev_peer_recovery_at == Some(_)`). When `keep_cand_cooldown_on_err` is `true` (local
-    /// seal/send failure rather than `only_tcp_443` `Ok(false)`), keeps `cand.last_mtu_probe_at`
-    /// stamped and resets any partial `mtu_recovery_successes` on `mtu_blackhole` candidates so
-    /// persistent local `ENETUNREACH` errors neither retry every `2s` nor starve sibling recovery
-    /// candidates.
-    pub fn cancel_inflight_ping(&mut self, tx_id: &TxId, keep_cand_cooldown_on_err: bool) {
-        if let Some(inflight) = self.in_flight.remove(tx_id)
-            && inflight.is_mtu_probe
-        {
-            if let Some(cand) = self.candidates.get_mut(&inflight.to) {
-                if keep_cand_cooldown_on_err {
-                    if cand.mtu_blackhole {
-                        cand.mtu_recovery_successes = 0;
-                        cand.last_mtu_recovery_pong_at = None;
-                    }
-                } else if cand.last_mtu_probe_at == Some(inflight.sent) {
-                    cand.last_mtu_probe_at = inflight.prev_mtu_probe_at;
-                }
-            }
-            if let Some(prev_peer_rec) = inflight.prev_peer_recovery_at
-                && self.last_mtu_recovery_probe_at == Some(inflight.sent)
-            {
-                self.last_mtu_recovery_probe_at = prev_peer_rec;
-            }
-        }
-    }
-
     /// Single-lookup snapshot `(addr, local_ip, allow_gso, quality, mtu_blackhole)` of the
     /// currently trusted `best` direct path for the WireGuard TX hot path and `peek_udp_leg`.
     #[inline]
@@ -1103,45 +805,13 @@ impl PeerPaths {
             cand.local_ip,
             !cand.gso_disabled,
             quality,
-            cand.mtu_blackhole,
+            cand.mtu.blackhole,
         ))
     }
 
-    /// Whether the currently trusted `best` direct path has a confirmed large-packet/MTU blackhole.
-    pub fn is_best_mtu_blackholed(&self, now: Instant) -> bool {
-        self.best_addr(now)
-            .and_then(|best| self.candidates.get(&best))
-            .is_some_and(|c| c.mtu_blackhole)
-    }
-
-    /// Whether the most recently stored `best` direct candidate (within `REMEMBERED_QUALITY_MAX_AGE`),
-    /// or every remaining fresh measured candidate when `best` is absent/stale, has a confirmed
-    /// large-packet/MTU blackhole.
-    pub fn remembered_direct_mtu_blackholed(&self, now: Instant) -> bool {
-        let fresh = |c: &Candidate| {
-            c.quality_at
-                .is_some_and(|at| now.saturating_duration_since(at) <= REMEMBERED_QUALITY_MAX_AGE)
-                && c.quality.ewma_rtt().is_some()
-        };
-        if let Some(best) = self.best
-            && let Some(cand) = self.candidates.get(&best)
-            && fresh(cand)
-        {
-            return cand.mtu_blackhole;
-        }
-        let mut any_fresh_bh = false;
-        for c in self.candidates.values().filter(|c| fresh(c)) {
-            if !c.mtu_blackhole {
-                return false;
-            }
-            any_fresh_bh = true;
-        }
-        any_fresh_bh
-    }
-
-    /// Consume any pending `mtu_blackhole` edge transition (`false <-> true`) for notifications.
-    pub fn take_mtu_state_changed(&mut self) -> bool {
-        core::mem::take(&mut self.mtu_state_changed)
+    /// Consume any pending direct-quality degradation edge triggered by a small-probe timeout.
+    pub fn take_quality_degraded_changed(&mut self) -> bool {
+        core::mem::take(&mut self.quality_degraded_changed)
     }
 
     /// Detect whether `best_addr(now)` transitioned from `Some` to `None` since the previous check
@@ -1152,116 +822,9 @@ impl PeerPaths {
         self.was_trusted_on_last_tick = trusted_now;
         if !trusted_now {
             self.clear_fast_failover_state();
+            self.clear_degraded_verify_state();
         }
         lapsed
-    }
-
-    /// Advance the RTT-adaptive rapid blackhole probe state machine as of `now`.
-    pub fn step_fast_failover(&mut self, now: Instant) -> FastFailoverAction {
-        let Some(tx_since) = self.unanswered_direct_tx_since else {
-            return FastFailoverAction::Idle;
-        };
-        if self.heartbeat_disabled
-            || now.saturating_duration_since(tx_since) > SESSION_ACTIVE_TIMEOUT
-        {
-            self.clear_fast_failover_state();
-            return FastFailoverAction::Idle;
-        }
-        let Some(best) = self.best_addr(now) else {
-            self.clear_fast_failover_state();
-            return FastFailoverAction::Idle;
-        };
-        if self.last_direct_rx_at.is_some_and(|rx| rx >= tx_since) {
-            self.clear_fast_failover_state();
-            return FastFailoverAction::Idle;
-        }
-
-        let rtt = self
-            .best_quality(now)
-            .and_then(|q| q.ewma_rtt())
-            .or_else(|| self.candidates.get(&best).and_then(|c| c.latency))
-            .unwrap_or(Duration::from_millis(25));
-        let min_rtt_window = rtt
-            .min(PING_TIMEOUT)
-            .saturating_add(Duration::from_millis(100));
-        let suspect_silence = rtt
-            .saturating_mul(4)
-            .clamp(FAST_FAILOVER_SUSPECT_MIN, FAST_FAILOVER_SUSPECT_MAX)
-            .max(min_rtt_window);
-        let probe_spacing = rtt
-            .saturating_mul(3)
-            .clamp(FAST_FAILOVER_PROBE_MIN, FAST_FAILOVER_PROBE_MAX)
-            .max(min_rtt_window);
-
-        if self.fast_probes_sent == 0 {
-            let elapsed = now.saturating_duration_since(tx_since);
-            if elapsed < suspect_silence {
-                return FastFailoverAction::Wait(
-                    (suspect_silence - elapsed).max(Duration::from_millis(1)),
-                );
-            }
-            self.fast_probes_sent = 1;
-            self.last_fast_probe_at = Some(now);
-            return FastFailoverAction::Probe {
-                best,
-                next_wait: probe_spacing,
-                became_degraded: false,
-            };
-        }
-
-        let last_probe = self.last_fast_probe_at.unwrap_or(tx_since);
-        let since_probe = now.saturating_duration_since(last_probe);
-        if since_probe < probe_spacing {
-            return FastFailoverAction::Wait(
-                (probe_spacing - since_probe).max(Duration::from_millis(1)),
-            );
-        }
-
-        // Previous rapid probe went unanswered across a full RTT-scaled window (`>= 3 * ewma_rtt`,
-        // `>= 200ms`): attribute its loss immediately and disarm `track_loss` on the retained
-        // `in_flight` entry so a 5s prune never double-counts it while a very late pong can still
-        // match and recover.
-        let was_degraded = self
-            .candidates
-            .get(&best)
-            .is_some_and(|c| c.quality.sample_count() > 0 && c.quality.is_degraded());
-        if let Some(prev_tx) = self.pending_fast_probe_txid.take()
-            && let Some(inflight) = self.in_flight.get_mut(&prev_tx)
-            && inflight.track_loss
-        {
-            inflight.track_loss = false;
-            if let Some(cand) = self.candidates.get_mut(&inflight.to) {
-                if cand
-                    .quality_at
-                    .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE)
-                {
-                    cand.quality = ProbeQuality::default();
-                }
-                cand.quality_at = Some(now);
-                cand.quality.record_loss();
-            }
-        }
-        let now_degraded = self
-            .candidates
-            .get(&best)
-            .is_some_and(|c| c.quality.sample_count() > 0 && c.quality.is_degraded());
-        let became_degraded = !was_degraded && now_degraded;
-
-        if self.fast_probes_sent >= FAST_FAILOVER_MAX_UNANSWERED {
-            self.trust_until = None;
-            self.was_trusted_on_last_tick = false;
-            self.clear_fast_failover_state();
-            let discovery_addrs = self.candidates_to_ping(now);
-            return FastFailoverAction::ExpiredBest { discovery_addrs };
-        }
-
-        self.fast_probes_sent = self.fast_probes_sent.saturating_add(1);
-        self.last_fast_probe_at = Some(now);
-        FastFailoverAction::Probe {
-            best,
-            next_wait: probe_spacing,
-            became_degraded,
-        }
     }
 
     /// Note: any confirmed `mtu_blackhole` state is intentionally retained when `disabled` becomes
@@ -1272,11 +835,10 @@ impl PeerPaths {
         self.heartbeat_disabled = disabled;
         if disabled {
             self.clear_fast_failover_state();
+            self.clear_degraded_verify_state();
             self.in_flight.retain(|_, i| !i.is_mtu_probe);
             for cand in self.candidates.values_mut() {
-                cand.mtu_probe_failures = 0;
-                cand.mtu_recovery_successes = 0;
-                cand.last_mtu_recovery_pong_at = None;
+                cand.mtu.clear_transient();
             }
         } else {
             self.clear_pending_udp_rx();
@@ -1568,21 +1130,15 @@ impl PeerPaths {
         self.best_confirmed_at = None;
         self.clear_pending_udp_rx();
         self.clear_fast_failover_state();
+        self.clear_degraded_verify_state();
         self.last_mtu_recovery_probe_at = None;
         self.mtu_state_changed = false;
+        self.quality_degraded_changed = false;
         self.in_flight.clear();
         for cand in self.candidates.values_mut() {
             cand.local_ip = None;
             cand.gso_disabled = false;
-            cand.mtu_verified = false;
-            cand.mtu_blackhole = false;
-            cand.mtu_probe_failures = 0;
-            cand.mtu_recovery_successes = 0;
-            cand.last_mtu_recovery_pong_at = None;
-            cand.mtu_blackhole_episodes = 0;
-            cand.mtu_verified_streak = 0;
-            cand.last_mtu_probe_at = None;
-            cand.last_small_pong_sent_at = None;
+            cand.mtu.reset();
         }
         had_active
     }
@@ -1646,8 +1202,10 @@ impl PeerPaths {
         self.best_source_verified = false;
         self.clear_pending_udp_rx();
         self.clear_fast_failover_state();
+        self.clear_degraded_verify_state();
         self.last_mtu_recovery_probe_at = None;
         self.mtu_state_changed = false;
+        self.quality_degraded_changed = false;
         self.in_flight.clear();
         self.last_full_ping = None;
         for cand in self.candidates.values_mut() {
@@ -1732,6 +1290,8 @@ impl PeerPaths {
             self.last_mtu_recovery_probe_at = None;
             self.clear_pending_udp_rx();
             self.clear_fast_failover_state();
+            self.clear_degraded_verify_state();
+            self.quality_degraded_changed = false;
         }
 
         // Drop any in-flight pings aimed at removed addresses so a late pong can't resurrect a
@@ -1783,8 +1343,8 @@ impl PeerPaths {
                     effective_score_ms: score,
                     is_degraded: fresh && c.quality.sample_count() > 0 && c.quality.is_degraded(),
                     gso_disabled: c.gso_disabled,
-                    mtu_verified: c.mtu_verified && !c.mtu_blackhole,
-                    mtu_blackhole: c.mtu_blackhole,
+                    mtu_verified: c.mtu.verified && !c.mtu.blackhole,
+                    mtu_blackhole: c.mtu.blackhole,
                 }
             })
             .collect();
@@ -1826,7 +1386,7 @@ impl PeerPaths {
         };
         // If the current `best` is confirmed MTU-blackholed, un-quiet discovery so alternate
         // non-blackholed candidates (e.g. IPv4 alongside broken-MTU IPv6) are probed promptly.
-        if self.candidates.get(&best).is_some_and(|c| c.mtu_blackhole) {
+        if self.candidates.get(&best).is_some_and(|c| c.mtu.blackhole) {
             return true;
         }
         // Rung 3: a good-enough best quiets discovery indefinitely (Go returns false here and
@@ -1998,82 +1558,50 @@ impl PeerPaths {
         }
     }
 
-    /// Prune expired in-flight probes (`PING_TIMEOUT` for small probes; RTT-adaptive
+    /// Prune expired in-flight probes (RTT-adaptive `candidate_small_probe_timeout` once a
+    /// candidate has a fresh RTT, else full `PING_TIMEOUT` for small probes; RTT-adaptive
     /// `candidate_mtu_probe_timeout` for padded `1200 B` MTU probes) and attribute losses.
     pub fn prune_expired_pings(&mut self, now: Instant) {
+        let trusted_best = self.best_addr(now);
         let candidates = &mut self.candidates;
-        let mtu_state_changed = &mut self.mtu_state_changed;
+        let quality_degraded_changed = &mut self.quality_degraded_changed;
         // Phase 1: prune expired non-MTU small probes first so `cand.quality.loss_pct()` is
         // deterministically up-to-date regardless of `HashMap` SipHash bucket order (`[A4-I2]`).
         self.in_flight.retain(|_, inflight| {
             if inflight.is_mtu_probe {
                 return true;
             }
-            let alive = now.saturating_duration_since(inflight.sent) < PING_TIMEOUT;
+            let timeout = Self::small_probe_timeout_at(candidates.get(&inflight.to), now);
+            let alive = now.saturating_duration_since(inflight.sent) < timeout;
             if !alive
                 && inflight.track_loss
                 && let Some(cand) = candidates.get_mut(&inflight.to)
             {
-                if cand
+                let quality_stale = cand
                     .quality_at
-                    .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE)
-                {
+                    .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE);
+                let was_degraded = !quality_stale && cand.quality.sample_count() > 0 && cand.quality.is_degraded();
+                let was_loss_degraded = !quality_stale
+                    && cand.quality.loss_pct() >= crate::quality::DEGRADED_DIRECT_LOSS_PCT;
+                if quality_stale {
                     cand.quality = ProbeQuality::default();
                 }
                 cand.quality_at = Some(now);
                 cand.quality.record_loss();
-            }
-            alive
-        });
-        // Phase 2: evaluate expired padded MTU probes against the updated small-probe quality.
-        self.in_flight.retain(|_, inflight| {
-            if !inflight.is_mtu_probe {
-                return true;
-            }
-            let timeout = candidates
-                .get(&inflight.to)
-                .map_or(MTU_PROBE_MIN_TIMEOUT, Self::candidate_mtu_probe_timeout);
-            let alive = now.saturating_duration_since(inflight.sent) < timeout;
-            if !alive
-                && let Some(cand) = candidates.get_mut(&inflight.to)
-            {
-                let not_suspended =
-                    now.saturating_duration_since(inflight.sent) <= REMEMBERED_QUALITY_MAX_AGE;
-                if cand.mtu_blackhole {
-                    if cand.mtu_recovery_successes > 0 {
-                        cand.mtu_recovery_successes = 0;
-                        cand.last_mtu_recovery_pong_at = None;
-                        if not_suspended {
-                            cand.mtu_blackhole_episodes =
-                                cand.mtu_blackhole_episodes.saturating_add(1).min(8);
-                        }
-                    }
-                } else {
-                    let small_ok = not_suspended
-                        && cand
-                            .last_small_pong_sent_at
-                            .is_some_and(|small_sent| small_sent >= inflight.sent)
-                        && cand.quality.loss_pct() <= MTU_DIFFERENTIAL_MAX_SMALL_LOSS_PCT;
-                    if small_ok {
-                        cand.mtu_verified_streak = 0;
-                        cand.mtu_probe_failures = cand.mtu_probe_failures.saturating_add(1);
-                        if cand.mtu_probe_failures >= MTU_BLACKHOLE_THRESHOLD {
-                            cand.mtu_blackhole = true;
-                            cand.mtu_verified = false;
-                            cand.mtu_recovery_successes = 0;
-                            cand.last_mtu_recovery_pong_at = None;
-                            cand.mtu_blackhole_episodes =
-                                cand.mtu_blackhole_episodes.saturating_add(1).min(8);
-                            *mtu_state_changed = true;
-                            crate::metrics::metrics().mtu_blackhole_detected.inc();
-                        }
-                    } else {
-                        cand.mtu_probe_failures = 0;
+                if trusted_best == Some(inflight.to) {
+                    let now_degraded = cand.quality.is_degraded();
+                    let now_loss_degraded =
+                        cand.quality.loss_pct() >= crate::quality::DEGRADED_DIRECT_LOSS_PCT;
+                    if (!was_degraded && now_degraded) || (!was_loss_degraded && now_loss_degraded)
+                    {
+                        *quality_degraded_changed = true;
                     }
                 }
             }
             alive
         });
+        // Phase 2: evaluate expired padded MTU probes against the updated small-probe quality.
+        self.prune_expired_mtu_probes(now);
     }
 
     /// Record a pong for `tx_id` received from `from`. Returns the measured latency if the tx id
@@ -2121,57 +1649,14 @@ impl PeerPaths {
                     cand.source = CandidateSource::Learned;
                 }
             }
-            let mut count_direct_rx = true;
-            if is_mtu_probe {
-                let was_blackholed = cand.mtu_blackhole;
-                let quality_stale = cand
-                    .quality_at
-                    .is_none_or(|at| now.saturating_duration_since(at) > REMEMBERED_QUALITY_MAX_AGE);
-                cand.mtu_probe_failures = 0;
-                if was_blackholed {
-                    cand.latency = Some(latency);
-                    if quality_stale || cand.quality.sample_count() == 0 {
-                        cand.quality = ProbeQuality::default();
-                        cand.quality.record_pong(latency);
-                    } else {
-                        cand.quality.refresh_rtt_preserving_loss(latency);
-                    }
-                    cand.quality_at = Some(now);
-                    cand.mtu_recovery_successes = cand.mtu_recovery_successes.saturating_add(1);
-                    cand.last_mtu_recovery_pong_at = Some(now);
-                    if cand.mtu_recovery_successes >= MTU_RECOVERY_CONFIRM_THRESHOLD {
-                        cand.mtu_blackhole = false;
-                        cand.mtu_recovery_successes = 0;
-                        cand.last_mtu_recovery_pong_at = None;
-                        // Keep `mtu_verified = false` on recovery exit so the next `2s` pinger tick
-                        // immediately validates `1200 B` delivery under real bulk traffic (`[RT-I1]`).
-                        cand.mtu_verified = false;
-                        cand.mtu_verified_streak = 0;
-                        self.mtu_state_changed = true;
-                        crate::metrics::metrics().mtu_blackhole_cleared.inc();
-                    } else if self.best != Some(to) {
-                        count_direct_rx = false;
-                    }
-                } else {
-                    cand.mtu_verified = true;
-                    cand.mtu_verified_streak = cand.mtu_verified_streak.saturating_add(1);
-                    if cand.mtu_verified_streak >= 2 {
-                        cand.mtu_blackhole_episodes = 0;
-                    }
-                    if cand.latency.is_none() || quality_stale {
-                        cand.latency = Some(latency);
-                        if quality_stale {
-                            cand.quality = ProbeQuality::default();
-                        }
-                        cand.quality_at = Some(now);
-                        cand.quality.record_pong(latency);
-                    }
+            let count_direct_rx = if is_mtu_probe {
+                let (rx, changed) = cand.record_mtu_pong(latency, now, self.best == Some(to));
+                if changed {
+                    self.mtu_state_changed = true;
                 }
+                rx
             } else {
-                cand.last_small_pong_sent_at = Some(
-                    cand.last_small_pong_sent_at
-                        .map_or(sent, |prev| prev.max(sent)),
-                );
+                cand.mtu.note_small_pong_sent(sent);
                 cand.latency = Some(latency);
                 if cand
                     .quality_at
@@ -2181,7 +1666,8 @@ impl PeerPaths {
                 }
                 cand.quality_at = Some(now);
                 cand.quality.record_pong(latency);
-            }
+                true
+            };
             if count_direct_rx {
                 self.note_direct_rx(now);
             }
@@ -2447,13 +1933,13 @@ impl PeerPaths {
         let (confirmed_verified, confirmed_blackholed) = self
             .candidates
             .get(&confirmed)
-            .map_or((false, false), |c| (c.source_verified, c.mtu_blackhole));
+            .map_or((false, false), |c| (c.source_verified, c.mtu.blackhole));
         let better = self
             .best
             .and_then(|addr| {
                 self.candidates
                     .get(&addr)
-                    .and_then(|c| c.latency.map(|rtt| ((addr, rtt), c.mtu_blackhole)))
+                    .and_then(|c| c.latency.map(|rtt| ((addr, rtt), c.mtu.blackhole)))
             })
             .is_none_or(|(current, current_blackholed)| {
                 if !confirmed_blackholed && current_blackholed {

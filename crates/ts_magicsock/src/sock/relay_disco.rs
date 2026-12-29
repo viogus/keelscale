@@ -1981,19 +1981,38 @@ impl MagicSock {
                     return Ok(());
                 }
                 let local_ip = self.sanitize_local_ip(local_ip);
-                let (latency, newly_confirmed, mtu_state_changed, confirmed_target) = {
+                let (
+                    latency,
+                    newly_confirmed,
+                    mtu_state_changed,
+                    became_degraded,
+                    needs_verify,
+                    confirmed_target,
+                ) = {
                     let now = Self::clock_now();
                     let mut clear_urgent = false;
                     let mut paths = lock(&self.paths);
                     let direct_hit = if let Some(pp) = paths.get_mut(&sender) {
                         let target = pp.in_flight_target(&tx_id);
                         let had_best = pp.best_addr(now).is_some();
+                        let was_degraded = pp.best_quality(now).is_some_and(|q| q.is_degraded());
                         let was_armed = pp.has_unanswered_direct_tx();
                         let res = pp
                             .note_pong_from_with_local_ip(tx_id, from, local_ip, now, sender)
                             .map(|rtt| {
                                 let mtu_chg = pp.take_mtu_state_changed();
-                                (rtt, !had_best, mtu_chg, target.map(|t| (sender, t)))
+                                let is_degraded =
+                                    pp.best_quality(now).is_some_and(|q| q.is_degraded());
+                                let became_deg = is_degraded && (!had_best || !was_degraded);
+                                let verify = pp.has_degraded_verify_work(now);
+                                (
+                                    rtt,
+                                    !had_best,
+                                    mtu_chg,
+                                    became_deg,
+                                    verify,
+                                    target.map(|t| (sender, t)),
+                                )
                             });
                         if res.is_some() {
                             if was_armed && !paths.has_any_unanswered_direct_tx() {
@@ -2006,7 +2025,9 @@ impl MagicSock {
                         None
                     };
                     let out = match direct_hit {
-                        Some((rtt, newly, mtu_chg, tgt)) => (Some(rtt), newly, mtu_chg, tgt),
+                        Some((rtt, newly, mtu_chg, became_deg, verify, tgt)) => {
+                            (Some(rtt), newly, mtu_chg, became_deg, verify, tgt)
+                        }
                         // Also check entries carrying `sender` in their inactive slot: before a
                         // promoted key moves `PeerPaths`, outbound probes to `inactive_disco`
                         // live on the active key's `PeerPaths`.
@@ -2015,31 +2036,50 @@ impl MagicSock {
                                 |(active, pp)| {
                                     let target = pp.in_flight_target(&tx_id);
                                     let had_best = pp.best_addr(now).is_some();
+                                    let was_degraded =
+                                        pp.best_quality(now).is_some_and(|q| q.is_degraded());
                                     let was_armed = pp.has_unanswered_direct_tx();
                                     pp.note_pong_from_with_local_ip(
                                         tx_id, from, local_ip, now, sender,
                                     )
                                     .map(|rtt| {
                                         let mtu_chg = pp.take_mtu_state_changed();
+                                        let is_degraded =
+                                            pp.best_quality(now).is_some_and(|q| q.is_degraded());
+                                        let became_deg =
+                                            is_degraded && (!had_best || !was_degraded);
+                                        let verify = pp.has_degraded_verify_work(now);
                                         (
                                             active,
                                             was_armed,
                                             Some(rtt),
                                             !had_best,
                                             mtu_chg,
+                                            became_deg,
+                                            verify,
                                             target.map(|t| (active, t)),
                                         )
                                     })
                                 },
                             );
-                            if let Some((active, was_armed, rtt, newly, mtu_chg, tgt)) = res {
+                            if let Some((
+                                active,
+                                was_armed,
+                                rtt,
+                                newly,
+                                mtu_chg,
+                                became_deg,
+                                verify,
+                                tgt,
+                            )) = res
+                            {
                                 if was_armed && !paths.has_any_unanswered_direct_tx() {
                                     clear_urgent = true;
                                 }
                                 paths.sync_peer_candidates(active);
-                                (rtt, newly, mtu_chg, tgt)
+                                (rtt, newly, mtu_chg, became_deg, verify, tgt)
                             } else {
-                                (None, false, false, None)
+                                (None, false, false, false, false, None)
                             }
                         }
                     };
@@ -2158,8 +2198,15 @@ impl MagicSock {
                     if newly_confirmed || mtu_state_changed {
                         self.path_confirmed_notify.notify_one();
                     }
-                    if mtu_state_changed {
+                    let wake_standby_for_degraded = became_degraded
+                        && confirmed_target
+                            .is_some_and(|(owner, _)| self.wants_relay_standby(&owner, Self::clock_now()));
+                    if mtu_state_changed || wake_standby_for_degraded {
                         self.relay_standby_notify.notify_one();
+                    }
+                    if needs_verify {
+                        self.has_probe_maintenance.store(true, Ordering::Release);
+                        self.fast_failover_notify.notify_one();
                     }
                     if self.disco_sender_is_member(&sender) {
                         self.note_reflexive(src, ReflexiveSource::PeerPong);

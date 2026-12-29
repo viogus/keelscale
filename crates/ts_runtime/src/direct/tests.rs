@@ -2762,3 +2762,232 @@ async fn multiqueue_inline_rx_decrypts_in_parallel_into_flow_hashed_down_lanes_a
         3
     );
 }
+
+#[tokio::test]
+async fn v099_degraded_lossy_direct_converges_to_peer_relay_sub_1300ms() {
+    use ts_magicsock::{DerpSource, SelectedUdpLeg, relay_server::UdpRelayServer};
+
+    tokio::time::pause();
+    let srv = UdpRelayServer::bind_on(
+        "127.0.0.1:0".parse().unwrap(),
+        DiscoPrivateKey::random(),
+        vec![],
+        Arc::new(|| vec![std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+    )
+    .await
+    .unwrap();
+    srv.allow_loopback_for_test();
+
+    let a_disco = DiscoPrivateKey::random();
+    let a_node = NodePrivateKey::random().public_key();
+    let b_disco = DiscoPrivateKey::random();
+    let b_node = NodePrivateKey::random().public_key();
+    let b_pub = b_disco.public_key();
+
+    let sock_a = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), a_disco.clone(), a_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_relay_server_verifier(Arc::new(|_| true))
+            .with_peer_cap_version(Arc::new(|_| Some(ts_capability::CapabilityVersion::CURRENT))),
+    );
+    let sock_b = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), b_disco.clone(), b_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_relay_server_verifier(Arc::new(|_| true))
+            .with_peer_cap_version(Arc::new(|_| Some(ts_capability::CapabilityVersion::CURRENT))),
+    );
+    sock_a.allow_loopback_relay();
+    sock_b.allow_loopback_relay();
+
+    let a_addr = sock_a.local_addr().unwrap();
+    let b_addr = sock_b.local_addr().unwrap();
+    let srv_addr = srv.local_addr();
+
+    // Direct proxy: forwards A -> B with 191 ms RTT, silently dropping packet #2 (verify probe #1:
+    // 1/3 = 33% loss on verify burst!).
+    let direct_proxy = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let direct_proxy_addr = direct_proxy.local_addr().unwrap();
+    let direct_tx_cnt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let direct_rx_cnt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let direct_proxy_task = tokio::spawn({
+        let p = direct_proxy.clone();
+        let tx_c = direct_tx_cnt.clone();
+        let rx_c = direct_rx_cnt.clone();
+        async move {
+            let mut buf = [0u8; 2048];
+            let mut a_to_b_count = 0usize;
+            while let Ok((n, from)) = p.recv_from(&mut buf).await {
+                let data = buf[..n].to_vec();
+                let p2 = p.clone();
+                if from == a_addr {
+                    let idx = a_to_b_count;
+                    a_to_b_count += 1;
+                    tx_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx == 1 {
+                        // Drop verify probe #1 (33% loss across the 3 verify probes).
+                        continue;
+                    }
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(191)).await;
+                        drop(p2.send_to(&data, b_addr).await);
+                    });
+                } else {
+                    rx_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tokio::spawn(async move {
+                        drop(p2.send_to(&data, a_addr).await);
+                    });
+                }
+            }
+        }
+    });
+
+    // Relay proxy: adds 155 ms RTT (0% loss) -> weighted score ceil(155 * 1.15) + 5 = 184 ms.
+    let relay_proxy = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let relay_proxy_addr = relay_proxy.local_addr().unwrap();
+    let relay_proxy_task = tokio::spawn({
+        let p = relay_proxy.clone();
+        async move {
+            let mut buf = [0u8; 2048];
+            let mut fwd_idx = 0usize;
+            while let Ok((n, from)) = p.recv_from(&mut buf).await {
+                let data = buf[..n].to_vec();
+                let p2 = p.clone();
+                if from == a_addr {
+                    // Delay relay ping/pong by 155 ms so PeerRelay measures 155 ms RTT (0% loss).
+                    let delay = if fwd_idx < 2 {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_millis(155)
+                    };
+                    fwd_idx += 1;
+                    tokio::spawn(async move {
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        drop(p2.send_to(&data, srv_addr).await);
+                    });
+                } else {
+                    tokio::spawn(async move {
+                        drop(p2.send_to(&data, a_addr).await);
+                    });
+                }
+            }
+        }
+    });
+
+    let pump_a = tokio::spawn({
+        let s = sock_a.clone();
+        async move { while let Ok(Some(_)) = s.recv_data().await {} }
+    });
+    let pump_b = tokio::spawn({
+        let s = sock_b.clone();
+        async move { while let Ok(Some(_)) = s.recv_data().await {} }
+    });
+
+    // Start direct wakeup FIRST (no PeerRelay confirmed yet), with `run_pinger` running.
+    // Once the first 191 ms direct Pong arrives, `relay_standby_notify` must fire immediately,
+    // triggering the 155 ms 0%-loss PeerRelay (weighted score 184 ms) handshake in parallel.
+    let standby = sock_a.relay_standby_notify();
+    let _ = tokio::time::timeout(Duration::ZERO, standby.notified()).await;
+    sock_a.set_netmap_endpoints(b_pub, [direct_proxy_addr]);
+    sock_b.set_netmap_endpoints(a_disco.public_key(), [direct_proxy_addr]);
+    let t_start = discovery_now();
+    sock_a.note_peer_activity(&b_pub, t_start);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let pinger = tokio::spawn(run_pinger(sock_a.clone(), stopped));
+
+    let relay_trigger = tokio::spawn({
+        let s_a = sock_a.clone();
+        let s_b = sock_b.clone();
+        let a_disco = a_disco.clone();
+        let b_disco = b_disco.clone();
+        let standby = standby.clone();
+        let srv = srv.clone();
+        async move {
+            standby.notified().await;
+            let mut ep = srv
+                .allocate_endpoint([a_disco.public_key(), b_pub])
+                .expect("allocate relay endpoint");
+            let mut via_for_b = ts_magicsock::seal_call_me_maybe_via(&a_disco, &b_pub, &ep)
+                .expect("seal via for b");
+            ep.addr_ports = vec![relay_proxy_addr];
+            let mut via_for_a =
+                ts_magicsock::seal_call_me_maybe_via(&b_disco, &a_disco.public_key(), &ep)
+                    .expect("seal via for a");
+            s_b.handle_relayed_disco(
+                &mut via_for_b,
+                DerpSource {
+                    node_key: a_node,
+                    region_id: 1,
+                },
+            )
+            .await;
+            s_a.handle_relayed_disco(
+                &mut via_for_a,
+                DerpSource {
+                    node_key: b_node,
+                    region_id: 1,
+                },
+            )
+            .await;
+        }
+    });
+
+    let mut saw_direct = false;
+    let mut converged_at: Option<Duration> = None;
+    let mut standby_woke_at: Option<Duration> = None;
+    for ms in 1..=2000u64 {
+        tokio::time::advance(Duration::from_millis(1)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        if standby_woke_at.is_none() && relay_trigger.is_finished() {
+            standby_woke_at = Some(Duration::from_millis(ms));
+        }
+        match sock_a.select_udp_leg(&b_pub, discovery_now()) {
+            Some(SelectedUdpLeg::Direct { .. }) => saw_direct = true,
+            Some(SelectedUdpLeg::PeerRelay { .. }) if saw_direct => {
+                converged_at = Some(Duration::from_millis(ms));
+                break;
+            }
+            _ => {}
+        }
+    }
+    let trigger_done = relay_trigger.is_finished();
+    if !trigger_done {
+        relay_trigger.abort();
+    }
+    stop.send(true).unwrap();
+    pinger.await.unwrap();
+    pump_a.abort();
+    pump_b.abort();
+    direct_proxy_task.abort();
+    relay_proxy_task.abort();
+    let diag = sock_a.peer_path_diagnostic(&b_pub);
+    srv.shutdown().await;
+
+    let dtx = direct_tx_cnt.load(std::sync::atomic::Ordering::Relaxed);
+    let drx = direct_rx_cnt.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        trigger_done,
+        "relay_standby_notify did not fire in 2000ms (dtx={dtx} drx={drx} saw_direct={saw_direct} diag={diag:?})"
+    );
+    let woke_at = standby_woke_at.expect("standby notifier must trigger immediately");
+    assert!(
+        woke_at <= Duration::from_millis(250),
+        "expected relay_standby_notify immediately after 191 ms Pong, got {woke_at:?} (dtx={dtx} drx={drx})"
+    );
+    let elapsed = converged_at.unwrap_or_else(|| {
+        panic!(
+            "degraded 191 ms 33%-loss direct link must switch from Direct to PeerRelay within 2,000 ms (dtx={dtx} drx={drx} woke_at={woke_at:?} diag={diag:?})"
+        )
+    });
+    assert!(
+        elapsed <= Duration::from_millis(1300),
+        "expected Direct -> PeerRelay convergence <= 1,300 ms, got {elapsed:?} (dtx={dtx} drx={drx} diag={diag:?})"
+    );
+}

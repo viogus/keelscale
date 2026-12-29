@@ -12689,3 +12689,92 @@ async fn unsent_mtu_probe_on_transient_send_error_cancels_inflight_without_phant
     }
 }
 
+#[tokio::test]
+async fn v099_first_degraded_pong_immediately_wakes_relay_standby_notify() {
+    tokio::time::pause();
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(999);
+    let peer = fx.peer.public_key();
+    let (a, _sends) = relay_client(&our_disco).await;
+    let peer_sock = std::net::UdpSocket::bind(localhost()).unwrap();
+    peer_sock.set_nonblocking(true).unwrap();
+    let direct_ep = peer_sock.local_addr().unwrap();
+    a.add_peer_endpoints_unfiltered(peer, [direct_ep]);
+
+    let t0 = MagicSock::clock_now();
+    a.note_peer_activity(&peer, t0);
+    a.send_pings_at(t0).await.unwrap();
+    let mut frames = Vec::new();
+    recv_nonblock_async(&peer_sock, &mut frames).await;
+    let tx_id = match disco::open(&fx.peer, &mut frames[0]).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected Ping, got {other:?}"),
+    };
+
+    let standby = a.relay_standby_notify();
+    let _ = tokio::time::timeout(Duration::ZERO, standby.notified()).await;
+    let waiter = tokio::spawn({
+        let s = standby.clone();
+        async move { s.notified().await }
+    });
+    tokio::task::yield_now().await;
+
+    // First direct Pong arrives at 191 ms (>= DEGRADED_DIRECT_RTT = 180 ms).
+    tokio::time::advance(Duration::from_millis(191)).await;
+    let pong = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, direct_ep).unwrap();
+    a.demux_datagram(crate::receive_batch::Datagram::plain(
+        PacketMut::from(pong.as_slice()),
+        direct_ep,
+    ))
+    .await
+    .unwrap();
+
+    assert!(
+        a.wants_relay_standby(&peer, MagicSock::clock_now()),
+        "first 191 ms direct Pong must immediately flip wants_relay_standby=true without waiting out 2.5s grace"
+    );
+    tokio::time::timeout(Duration::from_millis(20), waiter)
+        .await
+        .expect("first 191 ms direct Pong must wake relay_standby_notify within <20 ms")
+        .unwrap();
+
+    // Sanity guard: a healthy 25 ms first Pong for a different peer must NOT wake relay_standby_notify.
+    let healthy_fx = RelayFixture::new(1000);
+    let healthy_peer = healthy_fx.peer.public_key();
+    let healthy_sock = std::net::UdpSocket::bind(localhost()).unwrap();
+    healthy_sock.set_nonblocking(true).unwrap();
+    let healthy_ep = healthy_sock.local_addr().unwrap();
+    a.add_peer_endpoints_unfiltered(healthy_peer, [healthy_ep]);
+    let t1 = MagicSock::clock_now();
+    a.note_peer_activity(&healthy_peer, t1);
+    a.send_pings_at(t1).await.unwrap();
+    frames.clear();
+    recv_nonblock_async(&healthy_sock, &mut frames).await;
+    let h_tx = match disco::open(&healthy_fx.peer, &mut frames[0]).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected Ping, got {other:?}"),
+    };
+    let _ = tokio::time::timeout(Duration::ZERO, standby.notified()).await;
+    let h_waiter = tokio::spawn({
+        let s = standby.clone();
+        async move { s.notified().await }
+    });
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(25)).await;
+    let h_pong =
+        disco::seal_pong(&healthy_fx.peer, &our_disco.public_key(), h_tx, healthy_ep).unwrap();
+    a.demux_datagram(crate::receive_batch::Datagram::plain(
+        PacketMut::from(h_pong.as_slice()),
+        healthy_ep,
+    ))
+    .await
+    .unwrap();
+    assert!(!a.wants_relay_standby(&healthy_peer, MagicSock::clock_now()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), h_waiter)
+            .await
+            .is_err(),
+        "healthy 25 ms direct Pong must NOT fire relay_standby_notify"
+    );
+}
+

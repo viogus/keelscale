@@ -72,6 +72,8 @@ impl MagicSock {
                 Vec::new();
             let mut any_trust_lapsed = false;
             let mut any_mtu_changed = false;
+            let mut degraded_peers: Vec<DiscoPublicKey> = Vec::new();
+            let mut any_probe_maint = false;
             {
                 let mut paths = lock(&self.paths);
                 let mut expired_pending = false;
@@ -85,6 +87,9 @@ impl MagicSock {
                     pp.prune_expired_pings(now);
                     if pp.take_mtu_state_changed() {
                         any_mtu_changed = true;
+                    }
+                    if pp.take_quality_degraded_changed() {
+                        degraded_peers.push(peer);
                     }
                     // Apply Go's cadence gates (heartbeat only while active, 5s discovery floor on
                     // non-best candidates, good-enough quiet-down, 60s upgrade re-probe) so the on-wire
@@ -108,6 +113,9 @@ impl MagicSock {
                         to_mtu_ping.push((peer, mtu_addr, local_ip, mtu_tx));
                     }
                     Self::queue_candidate_pings(peer, None, pp, addrs, now, &mut to_ping);
+                    if pp.has_tracked_small_inflight() || pp.has_degraded_verify_work(now) {
+                        any_probe_maint = true;
+                    }
                 }
                 if expired_pending {
                     let live_pending = paths.values().filter(|p| p.has_pending_udp_rx()).count();
@@ -120,10 +128,14 @@ impl MagicSock {
                     self.has_unanswered_direct_tx
                         .store(false, Ordering::Release);
                 }
+                self.has_probe_maintenance
+                    .store(any_probe_maint, Ordering::Release);
             }
             if any_trust_lapsed || any_mtu_changed {
                 self.path_confirmed_notify.notify_one();
                 self.relay_standby_notify.notify_one();
+            } else {
+                self.notify_standby_if_degraded(&degraded_peers, now);
             }
             let mut sent = self.emit_disco_pings_with_padding(to_ping, 0).await?;
             if !to_mtu_ping.is_empty() {
@@ -141,16 +153,29 @@ impl MagicSock {
         Ok(direct + relayed)
     }
 
-    /// Drive RTT-adaptive rapid blackhole probing across peers with unanswered outbound direct-UDP
-    /// traffic as of `now`, returning the next wake deadline (`None` when all peers are idle or
-    /// healthy so the pinger sleeps with zero extra timer wakeups).
+    fn notify_standby_if_degraded(&self, peers: &[DiscoPublicKey], now: Instant) {
+        for peer in peers {
+            if self.wants_relay_standby(peer, now) {
+                self.relay_standby_notify.notify_one();
+                return;
+            }
+        }
+    }
+
+    /// Drive RTT-adaptive rapid blackhole probing, small-probe timeout pruning, and bounded
+    /// degraded quality-verification pings across active direct peers as of `now`, returning the
+    /// next wake deadline (`None` when all peers are idle or healthy so the pinger sleeps with
+    /// zero extra timer wakeups).
     pub async fn drive_fast_failover_at(&self, now: Instant) -> Result<Option<Duration>, Error> {
         if self.only_tcp_443() || !self.path_policy().allows_direct() {
             self.has_unanswered_direct_tx
                 .store(false, Ordering::Release);
+            self.has_probe_maintenance.store(false, Ordering::Release);
             return Ok(None);
         }
-        if !self.has_unanswered_direct_tx.load(Ordering::Acquire) {
+        if !self.has_unanswered_direct_tx.load(Ordering::Acquire)
+            && !self.has_probe_maintenance.load(Ordering::Acquire)
+        {
             return Ok(None);
         }
 
@@ -160,51 +185,99 @@ impl MagicSock {
         let mut any_expired = false;
         let mut any_degraded = false;
         let mut any_mtu_changed = false;
+        let mut degraded_peers: Vec<DiscoPublicKey> = Vec::new();
         {
             let mut paths = lock(&self.paths);
             let mut any_armed = false;
+            let mut any_probe_maint = false;
             for (&peer, pp) in paths.iter_mut() {
-                if !pp.has_unanswered_direct_tx() {
+                if !pp.has_unanswered_direct_tx()
+                    && !pp.has_tracked_small_inflight()
+                    && !pp.has_degraded_verify_work(now)
+                {
                     continue;
                 }
-                match pp.step_fast_failover(now) {
-                    crate::path::FastFailoverAction::Idle => {}
-                    crate::path::FastFailoverAction::Wait(wait) => {
-                        any_armed = true;
-                        next_wait = Some(next_wait.map_or(wait, |cur| cur.min(wait)));
+                pp.prune_expired_pings(now);
+                any_mtu_changed |= pp.take_mtu_state_changed();
+                if pp.take_quality_degraded_changed() {
+                    degraded_peers.push(peer);
+                }
+                if pp.has_unanswered_direct_tx() {
+                    match pp.step_fast_failover(now) {
+                        crate::path::FastFailoverAction::Idle => {}
+                        crate::path::FastFailoverAction::Wait(wait) => {
+                            any_armed = true;
+                            next_wait = Some(next_wait.map_or(wait, |cur| cur.min(wait)));
+                        }
+                        crate::path::FastFailoverAction::Probe {
+                            best,
+                            next_wait: wait,
+                            became_degraded,
+                        } => {
+                            any_armed = true;
+                            any_degraded |= became_degraded;
+                            next_wait = Some(next_wait.map_or(wait, |cur| cur.min(wait)));
+                            let local_ip = pp.candidate_local_ip(best);
+                            let tx_id = disco::random_tx_id();
+                            pp.note_fast_probe_sent(tx_id, best, now);
+                            any_mtu_changed |= pp.take_mtu_state_changed();
+                            if pp.take_quality_degraded_changed() {
+                                degraded_peers.push(peer);
+                            }
+                            to_ping.push((peer, best, local_ip, tx_id));
+                        }
+                        crate::path::FastFailoverAction::ExpiredBest { discovery_addrs } => {
+                            any_expired = true;
+                            any_degraded = true;
+                            Self::queue_candidate_pings(
+                                peer,
+                                None,
+                                pp,
+                                discovery_addrs,
+                                now,
+                                &mut to_ping,
+                            );
+                            any_mtu_changed |= pp.take_mtu_state_changed();
+                            if pp.take_quality_degraded_changed() {
+                                degraded_peers.push(peer);
+                            }
+                        }
                     }
-                    crate::path::FastFailoverAction::Probe {
-                        best,
-                        next_wait: wait,
-                        became_degraded,
-                    } => {
-                        any_armed = true;
-                        any_degraded |= became_degraded;
-                        next_wait = Some(next_wait.map_or(wait, |cur| cur.min(wait)));
-                        let local_ip = pp.candidate_local_ip(best);
-                        let tx_id = disco::random_tx_id();
-                        pp.note_fast_probe_sent(tx_id, best, now);
-                        any_mtu_changed |= pp.take_mtu_state_changed();
-                        to_ping.push((peer, best, local_ip, tx_id));
+                }
+                if let Some((verify_addr, verify_wait)) = pp.degraded_verify_ping_due(now) {
+                    let local_ip = pp.candidate_local_ip(verify_addr);
+                    let tx_id = disco::random_tx_id();
+                    pp.note_ping_sent(tx_id, verify_addr, now);
+                    any_mtu_changed |= pp.take_mtu_state_changed();
+                    if pp.take_quality_degraded_changed() {
+                        degraded_peers.push(peer);
                     }
-                    crate::path::FastFailoverAction::ExpiredBest { discovery_addrs } => {
-                        any_expired = true;
-                        any_degraded = true;
-                        Self::queue_candidate_pings(
-                            peer,
-                            None,
-                            pp,
-                            discovery_addrs,
-                            now,
-                            &mut to_ping,
-                        );
-                        any_mtu_changed |= pp.take_mtu_state_changed();
-                    }
+                    to_ping.push((peer, verify_addr, local_ip, tx_id));
+                    let wait = verify_wait.max(Duration::from_millis(1));
+                    next_wait = Some(next_wait.map_or(wait, |cur| cur.min(wait)));
+                } else if let Some(verify_wait) = pp.next_degraded_verify_wait(now) {
+                    let wait = verify_wait.max(Duration::from_millis(1));
+                    next_wait = Some(next_wait.map_or(wait, |cur| cur.min(wait)));
+                }
+                if pp.best_addr(now).is_some()
+                    && let Some(exp_wait) = pp.next_small_probe_expiry(now)
+                {
+                    any_probe_maint = true;
+                    let wait = exp_wait.max(Duration::from_millis(1));
+                    next_wait = Some(next_wait.map_or(wait, |cur| cur.min(wait)));
+                }
+                if pp.has_degraded_verify_work(now) {
+                    any_probe_maint = true;
                 }
             }
             if !any_armed {
                 self.has_unanswered_direct_tx
                     .store(false, Ordering::Release);
+            }
+            if !any_probe_maint {
+                self.has_probe_maintenance.store(false, Ordering::Release);
+            } else {
+                self.has_probe_maintenance.store(true, Ordering::Release);
             }
         }
 
@@ -213,6 +286,8 @@ impl MagicSock {
         }
         if any_degraded || any_mtu_changed {
             self.relay_standby_notify.notify_one();
+        } else {
+            self.notify_standby_if_degraded(&degraded_peers, now);
         }
         if !to_ping.is_empty() {
             self.emit_disco_pings(to_ping).await?;
@@ -316,7 +391,7 @@ impl MagicSock {
         }
         let mut to_ping: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)> =
             Vec::new();
-        let mtu_changed = {
+        let (mtu_changed, quality_degraded) = {
             let mut paths = lock(&self.paths);
             let Some(pp) = paths.get_mut(peer) else {
                 return Ok(0);
@@ -326,11 +401,16 @@ impl MagicSock {
             }
             let addrs = pp.candidates_to_ping(now);
             Self::queue_candidate_pings(*peer, None, pp, addrs, now, &mut to_ping);
-            pp.take_mtu_state_changed()
+            if pp.has_tracked_small_inflight() {
+                self.has_probe_maintenance.store(true, Ordering::Release);
+            }
+            (pp.take_mtu_state_changed(), pp.take_quality_degraded_changed())
         };
         if mtu_changed {
             self.path_confirmed_notify.notify_one();
             self.relay_standby_notify.notify_one();
+        } else if quality_degraded {
+            self.notify_standby_if_degraded(&[*peer], now);
         }
 
         self.emit_disco_pings(to_ping).await
@@ -365,7 +445,7 @@ impl MagicSock {
 
         let mut to_ping: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)> =
             Vec::new();
-        let mtu_changed = {
+        let (mtu_changed, quality_degraded) = {
             let mut paths = lock(&self.paths);
             let Some(pp) = paths.get_mut(path_owner) else {
                 return Ok(0);
@@ -380,11 +460,16 @@ impl MagicSock {
                 .collect();
             let extra_seal = (*seal_to != *path_owner).then_some(*seal_to);
             Self::queue_candidate_pings(*path_owner, extra_seal, pp, addrs, now, &mut to_ping);
-            pp.take_mtu_state_changed()
+            if pp.has_tracked_small_inflight() {
+                self.has_probe_maintenance.store(true, Ordering::Release);
+            }
+            (pp.take_mtu_state_changed(), pp.take_quality_degraded_changed())
         };
         if mtu_changed {
             self.path_confirmed_notify.notify_one();
             self.relay_standby_notify.notify_one();
+        } else if quality_degraded {
+            self.notify_standby_if_degraded(&[*path_owner], now);
         }
 
         self.emit_disco_pings(to_ping).await
@@ -610,7 +695,7 @@ impl MagicSock {
             },
         }
 
-        let (plan, mtu_changed) = {
+        let (plan, mtu_changed, quality_degraded) = {
             let mut paths = lock(&self.paths);
             let Some(pp) = paths.get_mut(peer) else {
                 return Ok(None);
@@ -655,11 +740,20 @@ impl MagicSock {
                     }
                 }
             };
-            (out_plan, pp.take_mtu_state_changed())
+            if pp.has_tracked_small_inflight() {
+                self.has_probe_maintenance.store(true, Ordering::Release);
+            }
+            (
+                out_plan,
+                pp.take_mtu_state_changed(),
+                pp.take_quality_degraded_changed(),
+            )
         };
         if mtu_changed {
             self.path_confirmed_notify.notify_one();
             self.relay_standby_notify.notify_one();
+        } else if quality_degraded {
+            self.notify_standby_if_degraded(&[*peer], now);
         }
 
         match plan {

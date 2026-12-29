@@ -319,6 +319,9 @@ pub struct MagicSock {
     /// very first inbound authenticated packet disarms it immediately without waiting for the 50ms
     /// throttle window.
     has_unanswered_direct_tx: AtomicBool,
+    /// `true` while any peer has a tracked small direct probe in flight or an active bounded
+    /// degraded verification episode needing prompt RTT-adaptive timeout/verify wakeups.
+    has_probe_maintenance: AtomicBool,
     /// Whether control has told this node that its network tolerates nothing but TCP on port 443
     /// (the `only-tcp-443` node attribute on the **self** node, Go magicsock's `Conn.onlyTCP443`).
     ///
@@ -634,6 +637,7 @@ impl MagicSock {
                 ]
             })),
             has_unanswered_direct_tx: AtomicBool::new(false),
+            has_probe_maintenance: AtomicBool::new(false),
             only_tcp_443: AtomicBool::new(false),
             ping_waiters: Default::default(),
             path_confirmed_notify: Arc::new(Notify::new()),
@@ -1164,6 +1168,7 @@ impl MagicSock {
             let had = paths.invalidate_all_best();
             self.has_pending_udp_rx.store(false, Ordering::Release);
             self.has_unanswered_direct_tx.store(false, Ordering::Release);
+            self.has_probe_maintenance.store(false, Ordering::Release);
             had
         };
         lock(&self.stun_in_flight).clear();

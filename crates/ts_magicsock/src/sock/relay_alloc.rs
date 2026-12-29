@@ -393,6 +393,7 @@ impl MagicSock {
             self.has_pending_udp_rx.store(false, Ordering::Release);
             self.has_unanswered_direct_tx
                 .store(false, Ordering::Release);
+            self.has_probe_maintenance.store(false, Ordering::Release);
         } else if !prev.allows_direct() {
             let mut paths = lock(&self.paths);
             for pp in paths.values_mut() {
