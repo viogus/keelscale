@@ -31,14 +31,17 @@ if command -v shellcheck >/dev/null 2>&1; then
   }
 fi
 
-# Prefer dash (Ubuntu CI /bin/sh) so any non-POSIX construct fails immediately.
-SH_BIN="sh"
-if command -v dash >/dev/null 2>&1; then
+# Prefer dash (Ubuntu CI /bin/sh) unless KEEL_INBAND_SH_BIN overrides it (e.g. testing /bin/sh).
+if [ -n "${KEEL_INBAND_SH_BIN:-}" ]; then
+  SH_BIN="$KEEL_INBAND_SH_BIN"
+elif command -v dash >/dev/null 2>&1; then
   SH_BIN="dash"
   dash -n "$0" || {
     echo "dash -n failed on $0" >&2
     exit 1
   }
+else
+  SH_BIN="sh"
 fi
 export SH_BIN
 
@@ -55,8 +58,13 @@ BG_KILL_PIDS=""
 cleanup() {
   if [ -n "$BG_KILL_PIDS" ]; then
     for _kp in $BG_KILL_PIDS; do
-      kill "$_kp" 2>/dev/null || true
+      kill -9 "$_kp" 2>/dev/null || true
     done
+  fi
+  if [ -f "$TMP/bg_kill_pids" ]; then
+    while read -r _kp || [ -n "$_kp" ]; do
+      [ -n "$_kp" ] && kill -9 "$_kp" 2>/dev/null || true
+    done < "$TMP/bg_kill_pids"
   fi
   rm -rf "$TMP"
 }
@@ -82,8 +90,14 @@ mkdir -p \
   "$TMP/drop_remaining" \
   "$TMP/phase1_drop_after_arm" \
   "$TMP/phase1_drop_before_arm" \
+  "$TMP/phase1_drop_129_after_arm" \
+  "$TMP/phase1_live_pid_drop" \
+  "$TMP/slow_phase1" \
   "$TMP/sever_until_old" \
-  "$TMP/force_stop_fail" \
+  "$TMP/force_restore_fail" \
+  "$TMP/term_ignore_mode" \
+  "$TMP/check_child_signals" \
+  "$TMP/send_hup_to_wd" \
   "$TMP/apk_out"
 chmod 0700 "$TMP/repo" "$TMP/localbin" "$TMP/nodebin"
 
@@ -305,7 +319,7 @@ if [ "$is_phase2_poll" = "1" ]; then
     want_old=$(cat "$TEST_TMP/sever_until_old/$node")
     cur_sha=""
     if [ -f "$node_root/usr/local/bin/keelscaled" ]; then
-      cur_sha=$(sha256sum "$node_root/usr/local/bin/keelscaled" | awk '{print $1}')
+      cur_sha=$("$TEST_TMP/nodebin/sha256sum" "$node_root/usr/local/bin/keelscaled" | awk '{print $1}')
     fi
     cur_ok=0
     if [ "$cur_sha" = "$want_old" ] && [ -f "$node_root/state/keelscaled.active" ]; then
@@ -336,6 +350,30 @@ export MOCK_NODE="$node"
 export KEEL_DEPLOY_NODE_TEST_ROOT="$node_root"
 export PATH="$TEST_TMP/nodebin:$PATH"
 
+# Simulate mid-Phase-1 SSH drop while the real Phase 1 process is still alive (phase1.pid).
+if [ -f "$TEST_TMP/phase1_live_pid_drop/$node" ]; then
+  case "$remote_cmd" in
+    *phase1.pid*)
+      rm -f "$TEST_TMP/phase1_live_pid_drop/$node"
+      export MOCK_NODE="$node"
+      export KEEL_DEPLOY_NODE_TEST_ROOT="$node_root"
+      export PATH="$TEST_TMP/nodebin:$PATH"
+      (
+        exec </dev/null >/dev/null 2>&1
+        "$SH_BIN" -c "$remote_cmd"
+      ) &
+      _p1_wait=0
+      while [ ! -s "$node_root/var/run/keelscale-rollback/phase1.pid" ] && [ "$_p1_wait" -lt 20 ]; do
+        sleep 1
+        _p1_wait=$((_p1_wait + 1))
+      done
+      printf 'phase1_live_pid_drop\n' >> "$TEST_TMP/drop_log.$node"
+      echo "mock ssh: simulated mid-Phase-1 disconnect with live phase1.pid on $node" >&2
+      exit 255
+      ;;
+  esac
+fi
+
 rc=0
 out_file="$TEST_TMP/ssh_out.$$"
 if [ "$stdin_null" = "1" ]; then
@@ -344,7 +382,14 @@ else
   "$SH_BIN" -c "$remote_cmd" >"$out_file" || rc=$?
 fi
 
-# If Phase 1 just armed the watchdog and test requested mid-handoff rc=255, return 255!
+# If Phase 1 just armed the watchdog and test requested mid-handoff rc=255 or rc=129, simulate it!
+if [ "$rc" -eq 0 ] && [ -f "$TEST_TMP/phase1_drop_129_after_arm/$node" ] && grep -q 'WATCHDOG_ARMED' "$out_file" 2>/dev/null; then
+  rm -f "$TEST_TMP/phase1_drop_129_after_arm/$node"
+  rm -f "$out_file"
+  printf 'phase1_handoff_129\n' >> "$TEST_TMP/drop_log.$node"
+  echo "mock ssh: simulated Phase 1 SIGHUP exit (rc=129) on $node" >&2
+  exit 129
+fi
 if [ "$rc" -eq 0 ] && [ -f "$TEST_TMP/phase1_drop_after_arm/$node" ] && grep -q 'WATCHDOG_ARMED' "$out_file" 2>/dev/null; then
   rm -f "$TEST_TMP/phase1_drop_after_arm/$node"
   rm -f "$out_file"
@@ -395,6 +440,11 @@ SH
 
 cat > "$TMP/nodebin/chown" <<'SH'
 #!/bin/sh
+set -eu
+if [ -n "${MOCK_NODE:-}" ] && [ -f "$TEST_TMP/slow_phase1/$MOCK_NODE" ] && [ -s "${KEEL_DEPLOY_NODE_TEST_ROOT:-/nonexistent}/var/run/keelscale-rollback/phase1.pid" ]; then
+  rm -f "$TEST_TMP/slow_phase1/$MOCK_NODE"
+  sleep 3
+fi
 exit 0
 SH
 
@@ -404,8 +454,13 @@ set -eu
 R="${KEEL_DEPLOY_NODE_TEST_ROOT:?}"
 proc="${1:-}"
 if [ -f "$R/state/${proc}.active" ] && [ -f "$R/run/${proc}.pid" ]; then
-  cat "$R/run/${proc}.pid"
-  exit 0
+  _p=$(cat "$R/run/${proc}.pid" 2>/dev/null || true)
+  if [ -n "$_p" ] && [ -f "$R/state/real_daemon_pid" ] && [ "$(cat "$R/state/real_daemon_pid" 2>/dev/null || true)" = "$_p" ]; then
+    if ! kill -0 "$_p" 2>/dev/null; then
+      exit 1
+    fi
+  fi
+  [ -n "$_p" ] && printf '%s\n' "$_p" && exit 0
 fi
 exit 1
 SH
@@ -421,10 +476,29 @@ cat > "$TMP/nodebin/sim-restart-keelscaled" <<'SH'
 #!/bin/sh
 set -eu
 R="${KEEL_DEPLOY_NODE_TEST_ROOT:?}"
+if [ -f "$TEST_TMP/check_child_signals/${MOCK_NODE:-none}" ]; then
+  python3 -c 'import signal; print(int(signal.getsignal(signal.SIGHUP)==signal.SIG_IGN), int(signal.getsignal(signal.SIGINT)==signal.SIG_IGN), int(signal.getsignal(signal.SIGTERM)==signal.SIG_IGN))' > "$R/state/child_sig_ign"
+fi
+if [ -f "$TEST_TMP/send_hup_to_wd/${MOCK_NODE:-none}" ] && [ -f "$R/var/run/keelscale-rollback/watchdog.pid" ]; then
+  _wdp=$(cat "$R/var/run/keelscale-rollback/watchdog.pid" 2>/dev/null || true)
+  if [ -n "$_wdp" ]; then
+    rm -f "$TEST_TMP/send_hup_to_wd/${MOCK_NODE:-none}"
+    kill -HUP "$_wdp" 2>/dev/null || true
+    printf 'hup_sent %s\n' "$_wdp" >> "$R/state/events.log"
+  fi
+fi
 old_pid=$(cat "$R/run/keelscaled.pid" 2>/dev/null || echo 1000)
-new_pid=$((old_pid + 1))
 if [ -d "$R/proc/$old_pid" ]; then
   rm -rf "$R/proc/$old_pid"
+fi
+rm -f "$R/state/real_daemon_pid"
+if [ -f "$TEST_TMP/term_ignore_mode/${MOCK_NODE:-none}" ] && grep -q '^BEHAVIOR="broken"$' "$R/usr/local/bin/keelscaled" 2>/dev/null; then
+  sh -c 'trap "" TERM; sleep 90' </dev/null >/dev/null 2>&1 &
+  new_pid=$!
+  printf '%s\n' "$new_pid" >> "$TEST_TMP/bg_kill_pids"
+  printf '%s\n' "$new_pid" > "$R/state/real_daemon_pid"
+else
+  new_pid=$((old_pid + 1))
 fi
 mkdir -p "$R/proc/$new_pid/ns"
 ln -s "mnt:[4026531840]" "$R/proc/$new_pid/ns/mnt"
@@ -451,19 +525,30 @@ case "$op" in
   enable) : > "$R/state/${u}.enabled" ;;
   disable) rm -f "$R/state/${u}.enabled" ;;
   stop)
-    if [ "$u" = "keelscaled" ] && [ -f "$TEST_TMP/force_stop_fail/${MOCK_NODE:-none}" ]; then
-      printf 'stop_refused %s\n' "$u" >> "$R/state/events.log"
-      exit 1
+    if [ "$u" = "keelscaled" ] && [ -f "$R/state/real_daemon_pid" ]; then
+      _rp=$(cat "$R/state/real_daemon_pid" 2>/dev/null || true)
+      if [ -n "$_rp" ]; then
+        kill -TERM "$_rp" 2>/dev/null || true
+        sleep 1
+        if kill -0 "$_rp" 2>/dev/null; then
+          printf 'stop_term_ignored %s\n' "$_rp" >> "$R/state/events.log"
+          exit 0
+        fi
+      fi
     fi
     printf 'stop %s\n' "$u" >> "$R/state/events.log"
     rm -f "$R/state/${u}.active"
     if [ "$u" = "keelscaled" ] && [ -f "$R/run/keelscaled.pid" ]; then
       _op=$(cat "$R/run/keelscaled.pid" 2>/dev/null || true)
       [ -z "$_op" ] || rm -rf "$R/proc/$_op"
-      rm -f "$R/run/keelscaled.pid"
+      rm -f "$R/run/keelscaled.pid" "$R/state/real_daemon_pid"
     fi
     ;;
   start|restart)
+    if [ "$u" = "keelscaled" ] && [ -f "$TEST_TMP/force_restore_fail/${MOCK_NODE:-none}" ] && grep -q '^BEHAVIOR="good"$' "$R/usr/local/bin/keelscaled" 2>/dev/null; then
+      printf 'restart_refused %s\n' "$u" >> "$R/state/events.log"
+      exit 1
+    fi
     if [ "$u" = "keelscaled" ]; then
       sim-restart-keelscaled
     else
@@ -622,8 +707,17 @@ EOF
 chmod 0600 "$TMP/fleet.env"
 
 reset_nodes() {
+  if [ -f "$TMP/bg_kill_pids" ]; then
+    while read -r _kp || [ -n "$_kp" ]; do
+      [ -n "$_kp" ] && kill -9 "$_kp" 2>/dev/null || true
+    done < "$TMP/bg_kill_pids"
+    rm -f "$TMP/bg_kill_pids"
+  fi
   rm -rf "$TMP/nodes" "$TMP/drop_remaining"/* "$TMP/phase1_drop_after_arm"/* \
-    "$TMP/phase1_drop_before_arm"/* "$TMP/sever_until_old"/* "$TMP/force_stop_fail"/* \
+    "$TMP/phase1_drop_before_arm"/* "$TMP/phase1_drop_129_after_arm"/* \
+    "$TMP/phase1_live_pid_drop"/* "$TMP/slow_phase1"/* \
+    "$TMP/sever_until_old"/* "$TMP/force_restore_fail"/* \
+    "$TMP/term_ignore_mode"/* "$TMP/check_child_signals"/* "$TMP/send_hup_to_wd"/* \
     "$TMP"/poll_count.* "$TMP"/drop_log.* "$TMP/sudo.log"
 
   # 1) r1: OpenWrt procd + apk router (aarch64)
@@ -835,8 +929,10 @@ reset_nodes
 printf '%s\n' "$OLD_ARM_SHA" > "$TMP/sever_until_old/r1"
 OUT="$TMP/out.3a"
 rc=0
-KEEL_DEPLOY_NODE_WATCHDOG_SECS=3 KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=25 \
-  run_deploy --stage routers --nodes r1 --apk "$APK_BROKEN" >"$OUT" 2>&1 || rc=$?
+(
+  KEEL_DEPLOY_NODE_WATCHDOG_SECS=3 KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=25 \
+    run_deploy --stage routers --nodes r1 --apk "$APK_BROKEN" >"$OUT" 2>&1
+) || rc=$?
 [ "$rc" -ne 0 ] || { cat "$OUT" >&2; fail "Scenario 3a: broken .apk must exit non-zero"; }
 grep -q 'ROLLED_BACK_LOCAL' "$OUT" || { cat "$OUT" >&2; fail "Scenario 3a: expected ROLLED_BACK_LOCAL"; }
 R1="$TMP/nodes/r1/root"
@@ -859,8 +955,10 @@ cp -f "$TMP/x86-broken" "$TMP/repo/target/x86_64-unknown-linux-musl/release/keel
 printf '%s\n' "$OLD_X86_SHA" > "$TMP/sever_until_old/n-sys"
 OUT="$TMP/out.3b"
 rc=0
-KEEL_DEPLOY_NODE_WATCHDOG_SECS=3 KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=25 \
-  run_deploy --stage vps --nodes n-sys >"$OUT" 2>&1 || rc=$?
+(
+  KEEL_DEPLOY_NODE_WATCHDOG_SECS=3 KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=25 \
+    run_deploy --stage vps --nodes n-sys >"$OUT" 2>&1
+) || rc=$?
 [ "$rc" -ne 0 ] || { cat "$OUT" >&2; fail "Scenario 3b: broken binary must exit non-zero"; }
 grep -q 'ROLLED_BACK_LOCAL' "$OUT" || { cat "$OUT" >&2; fail "Scenario 3b: expected ROLLED_BACK_LOCAL"; }
 NS="$TMP/nodes/n-sys/root"
@@ -915,8 +1013,10 @@ reset_nodes
 printf '%s\n' "$OLD_ARM_SHA" > "$TMP/sever_until_old/r1"
 OUT="$TMP/out.5a"
 rc=0
-KEEL_DEPLOY_NODE_WATCHDOG_SECS=3 KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=25 \
-  run_deploy --stage routers --nodes r1 --apk "$APK_ONETICK" >"$OUT" 2>&1 || rc=$?
+(
+  KEEL_DEPLOY_NODE_WATCHDOG_SECS=3 KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=25 \
+    run_deploy --stage routers --nodes r1 --apk "$APK_ONETICK" >"$OUT" 2>&1
+) || rc=$?
 [ "$rc" -ne 0 ] || { cat "$OUT" >&2; fail "Scenario 5a: 1-tick crash must NOT commit"; }
 grep -q 'ROLLED_BACK_LOCAL' "$OUT" || { cat "$OUT" >&2; fail "Scenario 5a: expected ROLLED_BACK_LOCAL after 1-tick crash"; }
 [ "$(file_sha256 "$TMP/nodes/r1/root/usr/local/bin/keelscaled")" = "$OLD_ARM_SHA" ] || fail "Scenario 5a: old 0.9.8 binary not restored"
@@ -927,8 +1027,10 @@ cp -f "$TMP/x86-onetick" "$TMP/repo/target/x86_64-unknown-linux-musl/release/kee
 printf '%s\n' "$OLD_X86_SHA" > "$TMP/sever_until_old/n-sys"
 OUT="$TMP/out.5b"
 rc=0
-KEEL_DEPLOY_NODE_WATCHDOG_SECS=3 KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=25 \
-  run_deploy --stage vps --nodes n-sys >"$OUT" 2>&1 || rc=$?
+(
+  KEEL_DEPLOY_NODE_WATCHDOG_SECS=3 KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=25 \
+    run_deploy --stage vps --nodes n-sys >"$OUT" 2>&1
+) || rc=$?
 [ "$rc" -ne 0 ] || { cat "$OUT" >&2; fail "Scenario 5b: 1-tick crash must NOT commit"; }
 grep -q 'ROLLED_BACK_LOCAL' "$OUT" || { cat "$OUT" >&2; fail "Scenario 5b: expected ROLLED_BACK_LOCAL after 1-tick crash"; }
 [ "$(file_sha256 "$TMP/nodes/n-sys/root/usr/local/bin/keelscaled")" = "$OLD_X86_SHA" ] || fail "Scenario 5b: old 0.9.8 binary not restored"
@@ -939,11 +1041,13 @@ ok "Scenario 5: transient 1-tick false-positive Running did not commit and rolle
 # ---------------------------------------------------------------------------
 reset_nodes
 cp -f "$TMP/x86-broken" "$TMP/repo/target/x86_64-unknown-linux-musl/release/keelscaled"
-: > "$TMP/force_stop_fail/n-sys"
+: > "$TMP/force_restore_fail/n-sys"
 OUT="$TMP/out.6a"
 rc=0
-KEEL_DEPLOY_NODE_WATCHDOG_SECS=3 KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=25 \
-  run_deploy --stage vps --nodes n-sys >"$OUT" 2>&1 || rc=$?
+(
+  KEEL_DEPLOY_NODE_WATCHDOG_SECS=3 KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=25 \
+    run_deploy --stage vps --nodes n-sys >"$OUT" 2>&1
+) || rc=$?
 [ "$rc" -ne 0 ] || { cat "$OUT" >&2; fail "Scenario 6a: expected non-zero exit when local rollback fails"; }
 grep -q 'ROLLED_BACK_FAILED' "$OUT" || { cat "$OUT" >&2; fail "Scenario 6a: expected ROLLED_BACK_FAILED"; }
 [ -d "$TMP/nodes/n-sys/root/var/run/keelscale-rollback" ] || fail "Scenario 6a: rollback dir must remain intact after ROLLED_BACK_FAILED"
@@ -959,10 +1063,12 @@ cp -f "$TMP/x86-good" "$TMP/repo/target/x86_64-unknown-linux-musl/release/keelsc
 printf '99\n' > "$TMP/drop_remaining/n-sys"
 OUT="$TMP/out.6b"
 rc=0
-KEEL_DEPLOY_NODE_WATCHDOG_SECS=5 \
-KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=2 \
-KEEL_DEPLOY_COMMIT_MARKER_TTL_SECS=2 \
-  run_deploy --stage vps --nodes n-sys >"$OUT" 2>&1 || rc=$?
+(
+  KEEL_DEPLOY_NODE_WATCHDOG_SECS=5 \
+  KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=2 \
+  KEEL_DEPLOY_COMMIT_MARKER_TTL_SECS=2 \
+    run_deploy --stage vps --nodes n-sys >"$OUT" 2>&1
+) || rc=$?
 [ "$rc" -ne 0 ] || { cat "$OUT" >&2; fail "Scenario 6b: expected reconnect timeout non-zero"; }
 _i=0
 _seen_marker=0
@@ -988,11 +1094,118 @@ cp -f "$TMP/x86-good" "$TMP/repo/target/x86_64-unknown-linux-musl/release/keelsc
 : > "$TMP/phase1_drop_before_arm/n-sys"
 OUT="$TMP/out.6c"
 rc=0
-KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=4 \
-  run_deploy --stage vps --nodes n-sys >"$OUT" 2>&1 || rc=$?
+(
+  KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=4 \
+    run_deploy --stage vps --nodes n-sys >"$OUT" 2>&1
+) || rc=$?
 [ "$rc" -ne 0 ] || { cat "$OUT" >&2; fail "Scenario 6c: Phase 1 drop before arming must fail closed"; }
 ! grep -q 'UPDATED OK' "$OUT" || { cat "$OUT" >&2; fail "Scenario 6c: must never report UPDATED OK when Phase 1 dropped before arming"; }
 [ "$(file_sha256 "$TMP/nodes/n-sys/root/usr/local/bin/keelscaled")" = "$OLD_X86_SHA" ] || fail "Scenario 6c: old binary should remain intact"
 ok "Scenario 6: ROLLED_BACK_FAILED preserves backup (retry exits 75), TTL expires unclaimed marker, and pre-arm drop fails closed"
+
+# ---------------------------------------------------------------------------
+# Scenario 7a: Broken daemon ignoring SIGTERM is killed via SIGKILL fallback
+# after >=15s stop wait and rolls back cleanly to ROLLED_BACK_LOCAL.
+# ---------------------------------------------------------------------------
+reset_nodes
+cp -f "$TMP/x86-broken" "$TMP/repo/target/x86_64-unknown-linux-musl/release/keelscaled"
+: > "$TMP/term_ignore_mode/n-sys"
+printf '%s\n' "$OLD_X86_SHA" > "$TMP/sever_until_old/n-sys"
+OUT="$TMP/out.7a"
+rc=0
+(
+  KEEL_DEPLOY_NODE_WATCHDOG_SECS=2 \
+  KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=45 \
+    run_deploy --stage vps --nodes n-sys >"$OUT" 2>&1
+) || rc=$?
+[ "$rc" -ne 0 ] || { cat "$OUT" >&2; fail "Scenario 7a: SIGTERM-ignoring broken daemon must fail deploy"; }
+grep -q 'ROLLED_BACK_LOCAL' "$OUT" || {
+  cat "$OUT" >&2
+  cat "$TMP/nodes/n-sys/root/state/events.log" >&2 || true
+  cat "$TMP/nodes/n-sys/root/var/run/keelscale-rollback/watchdog.log" >&2 || true
+  ls -la "$TMP/nodes/n-sys/root/var/run" >&2 || true
+  fail "Scenario 7a: expected ROLLED_BACK_LOCAL after SIGKILL fallback (not stop_failed)"
+}
+grep -q 'stop_term_ignored ' "$TMP/nodes/n-sys/root/state/events.log" || fail "Scenario 7a: expected broken daemon to ignore SIGTERM first"
+_tpid=$(awk '/^stop_term_ignored /{print $2; exit}' "$TMP/nodes/n-sys/root/state/events.log")
+[ -n "$_tpid" ] && ! kill -0 "$_tpid" 2>/dev/null || fail "Scenario 7a: SIGTERM-ignoring daemon pid=$_tpid is still alive after SIGKILL fallback"
+[ "$(file_sha256 "$TMP/nodes/n-sys/root/usr/local/bin/keelscaled")" = "$OLD_X86_SHA" ] || fail "Scenario 7a: old binary not restored"
+[ ! -e "$TMP/nodes/n-sys/root/var/run/keelscale-rollback" ] || fail "Scenario 7a: rollback dir not cleaned"
+ok "Scenario 7a: SIGTERM-ignoring broken daemon killed via SIGKILL after >=15s and rolled back locally"
+
+# ---------------------------------------------------------------------------
+# Scenario 7b: Restarted OpenRC daemon does NOT inherit SIG_IGN on SIGHUP/SIGTERM
+# while watchdog.sh itself survives an explicit SIGHUP starting from SIG_DFL.
+# (POSIX mandates SIG_IGN on SIGINT for non-interactive async `cmd &` lists.)
+# ---------------------------------------------------------------------------
+reset_nodes
+cp -f "$TMP/x86-good" "$TMP/repo/target/x86_64-unknown-linux-musl/release/keelscaled"
+: > "$TMP/check_child_signals/n-orc"
+: > "$TMP/send_hup_to_wd/n-orc"
+OUT="$TMP/out.7b"
+if ! python3 -c '
+import os, signal, subprocess, sys
+signal.signal(signal.SIGHUP, signal.SIG_DFL)
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+env = dict(os.environ)
+env["TEST_TMP"] = sys.argv[1]
+env["KEEL_FLEET_ENV"] = sys.argv[1] + "/fleet.env"
+env["KEEL_DEPLOY_NODE_TEST_ROOT"] = sys.argv[1] + "/nodes"
+env["KEEL_DEPLOY_COMMIT_MARKER_TTL_SECS"] = "5"
+env["PATH"] = sys.argv[1] + "/localbin:" + env.get("PATH", "")
+with open(sys.argv[3], "wb") as out:
+    rc = subprocess.call([sys.argv[2], sys.argv[1] + "/repo/scripts/deploy-fleet.sh", "--no-build", "--skip-smoke", "--stage", "vps", "--nodes", "n-orc"], env=env, stdout=out, stderr=subprocess.STDOUT)
+sys.exit(rc)
+' "$TMP" "$SH_BIN" "$OUT"; then
+  cat "$OUT" >&2
+  fail "Scenario 7b: expected OpenRC upgrade to survive SIGHUP on watchdog and commit"
+fi
+grep -q 'n-orc.*UPDATED OK' "$OUT" || { cat "$OUT" >&2; fail "Scenario 7b: missing UPDATED OK for n-orc"; }
+grep -q 'hup_sent ' "$TMP/nodes/n-orc/root/state/events.log" || fail "Scenario 7b: SIGHUP was not sent to watchdog.sh"
+_sig_ign=$(cat "$TMP/nodes/n-orc/root/state/child_sig_ign")
+case "$_sig_ign" in
+  "0 "*" 0") ;;
+  *) fail "Scenario 7b: restarted daemon inherited SIG_IGN on HUP or TERM ($_sig_ign)" ;;
+esac
+ok "Scenario 7b: watchdog survived SIGHUP (from SIG_DFL) while restarted OpenRC daemon kept SIG_DFL for HUP/TERM"
+
+# ---------------------------------------------------------------------------
+# Scenario 7c: up_rc=129 post-arm, mid-Phase-1 rc=255 with live phase1.pid,
+# and foreign staging dir untouched on exit 75.
+# ---------------------------------------------------------------------------
+reset_nodes
+cp -f "$TMP/x86-good" "$TMP/repo/target/x86_64-unknown-linux-musl/release/keelscaled"
+: > "$TMP/phase1_drop_129_after_arm/n-sys"
+OUT="$TMP/out.7ci"
+if ! run_deploy --stage vps --nodes n-sys >"$OUT" 2>&1; then
+  cat "$OUT" >&2
+  fail "Scenario 7c-i: expected post-arm up_rc=129 to converge cleanly"
+fi
+grep -q 'n-sys.*UPDATED OK' "$OUT" || { cat "$OUT" >&2; fail "Scenario 7c-i: missing UPDATED OK"; }
+
+reset_nodes
+cp -f "$TMP/x86-good" "$TMP/repo/target/x86_64-unknown-linux-musl/release/keelscaled"
+: > "$TMP/phase1_live_pid_drop/n-sys"
+: > "$TMP/slow_phase1/n-sys"
+OUT="$TMP/out.7cii"
+if ! (KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=30 run_deploy --stage vps --nodes n-sys >"$OUT" 2>&1); then
+  cat "$OUT" >&2
+  fail "Scenario 7c-ii: expected mid-Phase-1 rc=255 with live phase1.pid to wait and converge cleanly"
+fi
+grep -q 'n-sys.*UPDATED OK' "$OUT" || { cat "$OUT" >&2; fail "Scenario 7c-ii: missing UPDATED OK"; }
+[ ! -e "$TMP/nodes/n-sys/root/var/run/keelscale-rollback" ] || fail "Scenario 7c-ii: rollback dir not cleaned"
+
+reset_nodes
+NS="$TMP/nodes/n-sys/root"
+mkdir -m 0700 "$NS/var/run/keelscale-rollback" "$NS/var/run/keelscale-deploy"
+printf 'foreign-owner-7c\n' > "$NS/var/run/keelscale-rollback/owner"
+printf 'foreign-owner-7c\n' > "$NS/var/run/keelscale-deploy/owner"
+rc=0
+run_deploy --stage vps --nodes n-sys >"$TMP/out.7ciii" 2>&1 || rc=$?
+[ "$rc" -eq 75 ] || { cat "$TMP/out.7ciii" >&2; fail "Scenario 7c-iii: expected exit 75, got $rc"; }
+[ "$(cat "$NS/var/run/keelscale-deploy/owner")" = "foreign-owner-7c" ] || fail "Scenario 7c-iii: foreign staging dir was clobbered"
+[ "$(cat "$NS/var/run/keelscale-rollback/owner")" = "foreign-owner-7c" ] || fail "Scenario 7c-iii: foreign rollback dir was clobbered"
+ok "Scenario 7c: up_rc=129, live phase1.pid mid-Phase-1 drop, and foreign staging guard all passed"
 
 echo "PASS: all in-band node/router watchdog regression tests succeeded ($SH_BIN)"

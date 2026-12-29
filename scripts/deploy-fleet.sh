@@ -704,6 +704,7 @@ validate_positive_int() {
   case "$2" in
     ""|0*|*[!0-9]*) die "$1 must be a positive integer: '$2'" ;;
   esac
+  [ "${#2}" -le 9 ] || die "$1 is too large: '$2'"
 }
 
 validate_rb_token() {
@@ -719,6 +720,164 @@ validate_sha256_hex() {
   [ "${#1}" -eq 64 ]
 }
 
+node_proc_helpers_snippet() {
+  # Must contain zero literal single quotes so it embeds safely in run_node_root_cmd.
+  cat <<'EOF_NPROC'
+node_init_pr() {
+  PR=""
+  if [ -z "$R" ]; then
+    [ -d /proc ] || return 1
+    PR="/proc"
+  elif [ -d "$R/proc" ]; then
+    PR="$R/proc"
+  fi
+  return 0
+}
+node_pid_alive_nz() {
+  _npa_p="$1"
+  case "$_npa_p" in ""|0*|*[!0-9]*) return 1 ;; esac
+  if [ -n "$PR" ]; then
+    if [ -d "${PR}/${_npa_p}" ]; then
+      _npa_st=""
+      if [ -r "${PR}/${_npa_p}/status" ]; then
+        while read -r _npa_k _npa_v _npa_r; do
+          if [ "$_npa_k" = "State:" ]; then _npa_st="$_npa_v"; break; fi
+        done < "${PR}/${_npa_p}/status" 2>/dev/null || true
+      fi
+      [ "$_npa_st" = "Z" ] && return 1
+      return 0
+    fi
+  fi
+  kill -0 "$_npa_p" 2>/dev/null
+}
+node_enum_keel_pids() {
+  _nek_raw=""
+  if command -v pidof >/dev/null 2>&1; then
+    _nek_rc=0
+    _nek_raw=$(pidof keelscaled 2>/dev/null) || _nek_rc=$?
+    case "$_nek_rc" in
+      0|1)
+        printf "%s\n" "$_nek_raw"
+        return 0
+        ;;
+    esac
+  fi
+  if command -v pgrep >/dev/null 2>&1; then
+    _nek_rc=0
+    _nek_raw=$(pgrep -x keelscaled 2>/dev/null) || _nek_rc=$?
+    case "$_nek_rc" in
+      0|1)
+        printf "%s\n" "$_nek_raw"
+        return 0
+        ;;
+    esac
+  fi
+  if [ -n "$PR" ] && [ -d "$PR" ]; then
+    _nek_out=""
+    for _nek_d in "$PR"/[0-9]*; do
+      [ -d "$_nek_d" ] || continue
+      _nek_out="${_nek_out:+$_nek_out }${_nek_d##*/}"
+    done
+    printf "%s\n" "$_nek_out"
+    return 0
+  fi
+  return 1
+}
+node_is_host_keel_pid() {
+  _nih_p="$1"
+  case "$_nih_p" in ""|0*|*[!0-9]*) return 1 ;; esac
+  if [ -z "$PR" ]; then
+    [ -z "$R" ] && return 1
+    return 0
+  fi
+  [ -d "${PR}/${_nih_p}" ] || return 1
+  _nih_init_mnt=$(readlink "${PR}/1/ns/mnt" 2>/dev/null || true)
+  if [ -n "$_nih_init_mnt" ] && [ -L "${PR}/${_nih_p}/ns/mnt" ]; then
+    _nih_pmnt=$(readlink "${PR}/${_nih_p}/ns/mnt" 2>/dev/null || true)
+    [ -z "$_nih_pmnt" ] || [ "$_nih_pmnt" = "$_nih_init_mnt" ] || return 1
+  fi
+  _nih_uid=""
+  _nih_st=""
+  if [ -r "${PR}/${_nih_p}/status" ]; then
+    while read -r _nih_k _nih_v _nih_r; do
+      case "$_nih_k" in
+        Uid:) _nih_uid="$_nih_v" ;;
+        State:) _nih_st="$_nih_v" ;;
+      esac
+    done < "${PR}/${_nih_p}/status" 2>/dev/null || true
+  fi
+  [ "$_nih_st" = "Z" ] && return 1
+  if [ -z "$R" ]; then
+    if [ -z "$_nih_uid" ]; then
+      [ -d "${PR}/${_nih_p}" ] && _nih_uid="0" || return 1
+    fi
+    [ "$_nih_uid" = "0" ] || return 1
+  fi
+  _nih_cmd=$(tr "\0" " " 2>/dev/null < "${PR}/${_nih_p}/cmdline" || true)
+  case "$_nih_cmd" in
+    "${R}/usr/local/bin/keelscaled"\ --*|"${R}/usr/local/bin/keelscaled"\ |"${R}/usr/local/bin/keelscaled"|/usr/local/bin/keelscaled\ --*|/usr/local/bin/keelscaled\ |/usr/local/bin/keelscaled)
+      return 0
+      ;;
+  esac
+  return 1
+}
+node_list_host_keel_pids() {
+  _nlh_raw=$(node_enum_keel_pids) || return 1
+  _nlh_out=""
+  for _nlh_p in $_nlh_raw; do
+    if node_is_host_keel_pid "$_nlh_p"; then
+      case " $_nlh_out " in
+        *" $_nlh_p "*) continue ;;
+      esac
+      _nlh_out="${_nlh_out:+$_nlh_out }$_nlh_p"
+    fi
+  done
+  printf "%s\n" "$_nlh_out"
+}
+node_old_pids_alive() {
+  _nop_list="$1"
+  [ -n "$_nop_list" ] || return 1
+  for _nop_p in $_nop_list; do
+    if node_is_host_keel_pid "$_nop_p"; then
+      return 0
+    fi
+  done
+  return 1
+}
+node_is_new_keel_pid() {
+  _nin_p="$1"
+  _nin_sha="$2"
+  node_is_host_keel_pid "$_nin_p" || return 1
+  if [ -n "$PR" ] && { [ -L "${PR}/${_nin_p}/exe" ] || [ -e "${PR}/${_nin_p}/exe" ]; }; then
+    _nin_exe=$(readlink "${PR}/${_nin_p}/exe" 2>/dev/null || true)
+    case "$_nin_exe" in
+      *"(deleted)"*) return 1 ;;
+    esac
+    if [ -z "$R" ] && [ -r "${PR}/${_nin_p}/exe" ]; then
+      _nin_es=$(sha256sum "${PR}/${_nin_p}/exe" 2>/dev/null | cut -d" " -f1 || true)
+      [ "$_nin_es" = "$_nin_sha" ] || return 1
+    fi
+  fi
+  return 0
+}
+node_find_new_keel_pid() {
+  _nfn_excl="$1"
+  _nfn_sha="$2"
+  _nfn_list=$(node_list_host_keel_pids) || return 1
+  for _nfn_p in $_nfn_list; do
+    case " $_nfn_excl " in
+      *" $_nfn_p "*) continue ;;
+    esac
+    if node_is_new_keel_pid "$_nfn_p" "$_nfn_sha"; then
+      printf "%s\n" "$_nfn_p"
+      return 0
+    fi
+  done
+  return 1
+}
+EOF_NPROC
+}
+
 node_remote_root_snippet() {
   if [ -n "${KEEL_DEPLOY_NODE_TEST_ROOT:-}" ]; then
     validate_node_clean_path "$KEEL_DEPLOY_NODE_TEST_ROOT" || return 1
@@ -730,36 +889,46 @@ node_remote_root_snippet() {
 }
 
 stream_to_node_stage() {
-  local node="$1" use_sudo="$2" bin_src="$3" init_src="$4" sw_src="$5" r_snip
+  local node="$1" use_sudo="$2" bin_src="$3" init_src="$4" sw_src="$5" st_token="${6:-}" r_snip
   r_snip=$(node_remote_root_snippet) || die "Invalid KEEL_DEPLOY_NODE_TEST_ROOT: ${KEEL_DEPLOY_NODE_TEST_ROOT:-}"
-  local init_stage="${r_snip}; umask 077 && rm -rf \"\$R/var/run/keelscale-deploy\" && mkdir -m 0700 \"\$R/var/run/keelscale-deploy\" && { cat > \"\$R/var/run/keelscale-deploy/keelscaled.new\" || { rm -rf \"\$R/var/run/keelscale-deploy\"; exit 1; }; }"
+  if [ -n "$st_token" ]; then
+    validate_rb_token "$st_token"
+  fi
+  local init_stage="${r_snip}; umask 077; if [ -e \"\$R/var/run/keelscale-rollback\" ] || [ -L \"\$R/var/run/keelscale-rollback\" ]; then echo FOREIGN_ROLLBACK_STAGE_GUARD >&2; exit 75; fi; if [ -L \"\$R/var/run/keelscale-deploy\" ]; then echo SYMLINK_DEPLOY_DIR >&2; exit 75; fi; rm -rf \"\$R/var/run/keelscale-deploy\" && mkdir -m 0700 \"\$R/var/run/keelscale-deploy\" && { printf \"%s\\n\" \"${st_token}\" > \"\$R/var/run/keelscale-deploy/owner\" && cat > \"\$R/var/run/keelscale-deploy/keelscaled.new\" || { rm -rf \"\$R/var/run/keelscale-deploy\"; exit 1; }; }"
   local init_file_stage="${r_snip}; umask 077 && [ -d \"\$R/var/run/keelscale-deploy\" ] && [ ! -L \"\$R/var/run/keelscale-deploy\" ] && { cat > \"\$R/var/run/keelscale-deploy/init.new\" || { rm -rf \"\$R/var/run/keelscale-deploy\"; exit 1; }; }"
   local sw_file_stage="${r_snip}; umask 077 && [ -d \"\$R/var/run/keelscale-deploy\" ] && [ ! -L \"\$R/var/run/keelscale-deploy\" ] && { cat > \"\$R/var/run/keelscale-deploy/switch.new\" || { rm -rf \"\$R/var/run/keelscale-deploy\"; exit 1; }; }"
   local prefix=""
   [ "$use_sudo" = "1" ] && prefix="sudo -n "
-  ssh_node_io "$node" "${prefix}sh -eu -c '$init_stage'" < "$bin_src" || return 1
-  ssh_node_io "$node" "${prefix}sh -eu -c '$init_file_stage'" < "$init_src" || return 1
-  ssh_node_io "$node" "${prefix}sh -eu -c '$sw_file_stage'" < "$sw_src" || return 1
+  ssh_node_io "$node" "${prefix}sh -eu -c '$init_stage'" < "$bin_src" || return $?
+  ssh_node_io "$node" "${prefix}sh -eu -c '$init_file_stage'" < "$init_src" || return $?
+  ssh_node_io "$node" "${prefix}sh -eu -c '$sw_file_stage'" < "$sw_src" || return $?
 }
 
 stream_apk_to_node_stage() {
-  local node="$1" use_sudo="$2" apk_src="$3" r_snip
+  local node="$1" use_sudo="$2" apk_src="$3" st_token="${4:-}" r_snip
   r_snip=$(node_remote_root_snippet) || die "Invalid KEEL_DEPLOY_NODE_TEST_ROOT: ${KEEL_DEPLOY_NODE_TEST_ROOT:-}"
-  local apk_stage="${r_snip}; umask 077 && rm -rf \"\$R/var/run/keelscale-deploy\" && mkdir -m 0700 \"\$R/var/run/keelscale-deploy\" && { cat > \"\$R/var/run/keelscale-deploy/keelscale.apk\" || { rm -rf \"\$R/var/run/keelscale-deploy\"; exit 1; }; }"
+  if [ -n "$st_token" ]; then
+    validate_rb_token "$st_token"
+  fi
+  local apk_stage="${r_snip}; umask 077; if [ -e \"\$R/var/run/keelscale-rollback\" ] || [ -L \"\$R/var/run/keelscale-rollback\" ]; then echo FOREIGN_ROLLBACK_STAGE_GUARD >&2; exit 75; fi; if [ -L \"\$R/var/run/keelscale-deploy\" ]; then echo SYMLINK_DEPLOY_DIR >&2; exit 75; fi; rm -rf \"\$R/var/run/keelscale-deploy\" && mkdir -m 0700 \"\$R/var/run/keelscale-deploy\" && { printf \"%s\\n\" \"${st_token}\" > \"\$R/var/run/keelscale-deploy/owner\" && cat > \"\$R/var/run/keelscale-deploy/keelscale.apk\" || { rm -rf \"\$R/var/run/keelscale-deploy\"; exit 1; }; }"
   local prefix=""
   [ "$use_sudo" = "1" ] && prefix="sudo -n "
-  ssh_node_io "$node" "${prefix}sh -eu -c '$apk_stage'" < "$apk_src" || return 1
+  ssh_node_io "$node" "${prefix}sh -eu -c '$apk_stage'" < "$apk_src" || return $?
 }
 
 stream_watchdog_to_node_stage() {
   _sw_node="$1"
   _sw_sudo="$2"
   _sw_src="$3"
+  _sw_token="${4:-}"
+  if [ -n "$_sw_token" ]; then
+    validate_rb_token "$_sw_token"
+  fi
   _sw_rsnip=$(node_remote_root_snippet) || return 1
-  _sw_stage="${_sw_rsnip}; umask 077 && [ -d \"\$R/var/run/keelscale-deploy\" ] && [ ! -L \"\$R/var/run/keelscale-deploy\" ] && { cat > \"\$R/var/run/keelscale-deploy/watchdog.sh\" && chmod 0700 \"\$R/var/run/keelscale-deploy/watchdog.sh\" || { rm -rf \"\$R/var/run/keelscale-deploy\"; exit 1; }; }"
+  _sw_stage="${_sw_rsnip}; umask 077 && [ -d \"\$R/var/run/keelscale-deploy\" ] && [ ! -L \"\$R/var/run/keelscale-deploy\" ] && { if [ -n \"$_sw_token\" ] && [ -f \"\$R/var/run/keelscale-deploy/owner\" ] && [ ! -L \"\$R/var/run/keelscale-deploy/owner\" ] && [ \"\$(cat \"\$R/var/run/keelscale-deploy/owner\" 2>/dev/null || true)\" != \"$_sw_token\" ]; then echo FOREIGN_DEPLOY_DIR >&2; exit 75; fi; cat > \"\$R/var/run/keelscale-deploy/watchdog.sh\" && chmod 0700 \"\$R/var/run/keelscale-deploy/watchdog.sh\" || { rm -rf \"\$R/var/run/keelscale-deploy\"; exit 1; }; }"
   _sw_prefix=""
   [ "$_sw_sudo" = "1" ] && _sw_prefix="sudo -n "
-  ssh_node_io "$_sw_node" "${_sw_prefix}sh -eu -c '$_sw_stage'" < "$_sw_src" || return 1
+  ssh_node_io "$_sw_node" "${_sw_prefix}sh -eu -c '$_sw_stage'" < "$_sw_src" || return $?
 }
 
 stream_derp_to_node_stage() {
@@ -1375,15 +1544,6 @@ $SHA_ARM  aarch64-unknown-linux-musl/release/keelscaled
 EOF
 fi
 
-restart_service_cmd() {
-  case "$1" in
-    systemd) echo 'systemctl restart keelscaled' ;;
-    openrc)  echo 'rc-service keelscaled restart' ;;
-    procd)   echo '/etc/init.d/keelscaled restart' ;;
-    *)       die "Unknown init type: $1" ;;
-  esac
-}
-
 init_script_meta() {
   # Sets globals: I_SRC I_DST I_MODE I_SHA
   case "$1" in
@@ -1434,7 +1594,9 @@ render_node_watchdog_script() {
   printf '%s\n' '#!/bin/sh'
   printf '%s\n' 'set -u'
   printf '%s\n' 'umask 077'
-  printf '%s\n' "trap '' HUP INT TERM"
+  # Caught ':' (not SIG_IGN '') keeps watchdog immune to HUP/INT/TERM while
+  # POSIX execve resets caught signals to SIG_DFL in restarted child daemons.
+  printf '%s\n' "trap ':' HUP INT TERM"
   printf '%s\n' "$_rw_rsnip"
   printf "INIT_SYS='%s'\n" "$_rw_init"
   printf "USE_APK='%s'\n" "$_rw_apk"
@@ -1444,16 +1606,11 @@ render_node_watchdog_script() {
   printf "WANT_SHA='%s'\n" "$_rw_want_sha"
   printf "WATCHDOG_SECS='%s'\n" "$_rw_wd_secs"
   printf "COMMIT_TTL_SECS='%s'\n" "$_rw_ttl_secs"
+  node_proc_helpers_snippet
   cat <<'EOF_WD'
 RB="${R}/var/run/keelscale-rollback"
 COMMIT_FILE="${R}/var/run/keelscale-commit-${RB_TOKEN}"
-PR=""
-if [ -z "$R" ]; then
-  [ -d /proc ] || { echo "MISSING_PROCFS" >&2; exit 1; }
-  PR="/proc"
-elif [ -d "$R/proc" ]; then
-  PR="$R/proc"
-fi
+node_init_pr || { echo "MISSING_PROCFS" >&2; exit 1; }
 
 log_wd() {
   printf '[watchdog %s] %s\n' "$(date +%s 2>/dev/null || echo 0)" "$*"
@@ -1486,10 +1643,16 @@ schedule_commit_ttl() {
   _sct_file="$1"
   _sct_ttl="$2"
   (
-    trap '' HUP INT TERM
+    trap ':' HUP INT TERM
     cd /
     exec </dev/null >/dev/null 2>&1
-    sleep "$_sct_ttl"
+    _sct_end=$(( $(wd_now_s) + _sct_ttl ))
+    _sct_iter=0
+    _sct_max=$((_sct_ttl * 4 + 10))
+    while [ "$(wd_now_s)" -lt "$_sct_end" ] && [ "$_sct_iter" -lt "$_sct_max" ]; do
+      sleep 1
+      _sct_iter=$((_sct_iter + 1))
+    done
     if [ -f "$_sct_file" ] && [ ! -L "$_sct_file" ]; then
       rm -f "$_sct_file"
     fi
@@ -1582,95 +1745,19 @@ keel_status_running() {
   printf '%s\n' "$_ks_out" | grep -Eq '"backend_state"[[:space:]]*:[[:space:]]*"Running"'
 }
 
-enum_keel_pids() {
-  _ekp_raw=""
-  if command -v pidof >/dev/null 2>&1; then
-    _ekp_rc=0
-    _ekp_raw=$(pidof keelscaled 2>/dev/null) || _ekp_rc=$?
-    case "$_ekp_rc" in
-      0|1) printf '%s\n' "$_ekp_raw"; return 0 ;;
-    esac
-  fi
-  if command -v pgrep >/dev/null 2>&1; then
-    _ekp_rc=0
-    _ekp_raw=$(pgrep -x keelscaled 2>/dev/null) || _ekp_rc=$?
-    case "$_ekp_rc" in
-      0|1) printf '%s\n' "$_ekp_raw"; return 0 ;;
-    esac
-  fi
-  if [ -n "$PR" ] && [ -d "$PR" ]; then
-    for _ekp_d in "$PR"/[0-9]*; do
-      [ -d "$_ekp_d" ] || continue
-      _ekp_raw="${_ekp_raw:+$_ekp_raw }${_ekp_d##*/}"
-    done
-    printf '%s\n' "$_ekp_raw"
-    return 0
-  fi
-  return 1
+host_keel_alive() {
+  _hka_pids=$(node_list_host_keel_pids 2>/dev/null || true)
+  [ -n "$_hka_pids" ]
 }
 
-find_live_keel_pid() {
-  _flk_excl="${1:-}"
-  _flk_pids=$(enum_keel_pids) || return 1
-  _flk_init_mnt=""
-  [ -n "$PR" ] && _flk_init_mnt=$(readlink "${PR}/1/ns/mnt" 2>/dev/null || true)
-  for _flk_p in $_flk_pids; do
-    case "$_flk_p" in ""|0*|*[!0-9]*) continue ;; esac
-    if [ -n "$_flk_excl" ] && [ "$_flk_p" = "$_flk_excl" ]; then
-      continue
-    fi
-    if [ -n "$PR" ]; then
-      [ -d "${PR}/${_flk_p}" ] || continue
-      if [ -n "$_flk_init_mnt" ] && [ -L "${PR}/${_flk_p}/ns/mnt" ]; then
-        _flk_pmnt=$(readlink "${PR}/${_flk_p}/ns/mnt" 2>/dev/null || true)
-        [ -z "$_flk_pmnt" ] || [ "$_flk_pmnt" = "$_flk_init_mnt" ] || continue
-      fi
-      _flk_uid=""
-      _flk_st=""
-      if [ -r "${PR}/${_flk_p}/status" ]; then
-        while read -r _flk_k _flk_v _flk_rest; do
-          case "$_flk_k" in
-            Uid:) _flk_uid="$_flk_v" ;;
-            State:) _flk_st="$_flk_v" ;;
-          esac
-        done < "${PR}/${_flk_p}/status" 2>/dev/null || true
-      fi
-      [ "$_flk_st" = "Z" ] && continue
-      if [ -z "$R" ]; then
-        if [ -z "$_flk_uid" ]; then
-          [ -d "${PR}/${_flk_p}" ] && _flk_uid="0" || continue
-        fi
-        [ "$_flk_uid" = "0" ] || continue
-      fi
-      _flk_cmd=$(tr '\0' ' ' 2>/dev/null < "${PR}/${_flk_p}/cmdline" || true)
-      case "$_flk_cmd" in
-        "${R}/usr/local/bin/keelscaled"\ --*|"${R}/usr/local/bin/keelscaled"\ |"${R}/usr/local/bin/keelscaled"|/usr/local/bin/keelscaled\ --*|/usr/local/bin/keelscaled\ |/usr/local/bin/keelscaled)
-          printf '%s\n' "$_flk_p"
-          return 0
-          ;;
-      esac
-    else
-      printf '%s\n' "$_flk_p"
-      return 0
+kill_host_keel_pids() {
+  _khk_pids=$(node_list_host_keel_pids 2>/dev/null || true)
+  for _khk_p in $_khk_pids; do
+    if node_is_host_keel_pid "$_khk_p"; then
+      log_wd "sending SIGKILL to verified host keelscaled pid=${_khk_p}"
+      kill -9 "$_khk_p" 2>/dev/null || true
     fi
   done
-  return 1
-}
-
-old_pid_alive() {
-  [ -n "$OLD_PID" ] || return 1
-  if [ -n "$PR" ]; then
-    [ -d "${PR}/${OLD_PID}" ] || return 1
-    return 0
-  fi
-  return 1
-}
-
-host_keel_alive() {
-  if find_live_keel_pid "" >/dev/null 2>&1; then
-    return 0
-  fi
-  return 1
 }
 
 bin_sha_matches() {
@@ -1723,6 +1810,7 @@ read_bool_marker() {
 finish_rollback_failure() {
   _frf_reason="$1"
   log_wd "ROLLED_BACK_FAILED ${_frf_reason}; preserving ${RB}"
+  rmdir "${RB}/action.lock" 2>/dev/null || true
   write_atomic_file "$COMMIT_FILE" "ROLLED_BACK_FAILED ${_frf_reason}" 0600 || true
   if [ -f "$COMMIT_FILE" ] && [ ! -L "$COMMIT_FILE" ]; then
     schedule_commit_ttl "$COMMIT_FILE" "$COMMIT_TTL_SECS"
@@ -1739,6 +1827,9 @@ do_local_rollback() {
   if [ ! -f "${RB}/applied" ] || [ -L "${RB}/applied" ]; then
     rm -f "${R}/usr/local/bin/keelscaled.prev"
     rm -rf "$RB"
+    if [ -e "$RB" ] || [ -L "$RB" ]; then
+      finish_rollback_failure "rb_cleanup_failed"
+    fi
     write_atomic_file "$COMMIT_FILE" "ROLLED_BACK_LOCAL not_applied" 0600 || true
     if [ -f "$COMMIT_FILE" ] && [ ! -L "$COMMIT_FILE" ]; then
       schedule_commit_ttl "$COMMIT_FILE" "$COMMIT_TTL_SECS"
@@ -1748,12 +1839,33 @@ do_local_rollback() {
 
   log_wd "starting autonomous local rollback (reason=${_dlr_reason}, use_apk=${USE_APK})"
   keel_svc_cmd stop >/dev/null 2>&1 || true
+  # Wait >= 15 full 1s sleeps (strictly exceeding OpenWrt procd term_timeout 10).
+  _stop_deadline=$(( $(wd_now_s) + 15 ))
   _stop_i=0
-  while [ "$_stop_i" -lt 10 ]; do
+  while :; do
     if ! host_keel_alive; then break; fi
+    if [ "$_stop_i" -ge 15 ] && [ "$(wd_now_s)" -ge "$_stop_deadline" ]; then
+      break
+    fi
+    sleep 1
     _stop_i=$((_stop_i + 1))
-    [ "$_stop_i" -ge 10 ] || sleep 1
+    [ "$_stop_i" -lt 60 ] || break
   done
+  if host_keel_alive; then
+    log_wd "WARN: keelscaled still alive after 15s stop wait; invoking SIGKILL fallback"
+    kill_host_keel_pids
+    _kill_deadline=$(( $(wd_now_s) + 3 ))
+    _kill_i=0
+    while :; do
+      if ! host_keel_alive; then break; fi
+      if [ "$_kill_i" -ge 3 ] && [ "$(wd_now_s)" -ge "$_kill_deadline" ]; then
+        break
+      fi
+      sleep 1
+      _kill_i=$((_kill_i + 1))
+      [ "$_kill_i" -lt 15 ] || break
+    done
+  fi
   if host_keel_alive; then
     finish_rollback_failure "stop_failed"
   fi
@@ -1902,15 +2014,19 @@ do_local_rollback() {
         RESTORE_OK=0
         RB_FAIL_REASON="restart_failed"
       else
+        _rb_deadline=$(( $(wd_now_s) + 20 ))
         _rb_i=0
         _rb_up=0
-        while [ "$_rb_i" -lt 20 ]; do
+        while :; do
           if host_keel_alive && keel_status_running; then
             _rb_up=1
             break
           fi
+          if [ "$(wd_now_s)" -ge "$_rb_deadline" ] || [ "$_rb_i" -ge 80 ]; then
+            break
+          fi
+          sleep 1
           _rb_i=$((_rb_i + 1))
-          [ "$_rb_i" -ge 20 ] || sleep 1
         done
         if [ "$_rb_up" != "1" ]; then
           RESTORE_OK=0
@@ -1935,26 +2051,47 @@ do_local_rollback() {
     _final_reason="${_dlr_reason}_db_incomplete"
   fi
   rm -f "${R}/usr/local/bin/keelscaled.prev"
+  # Remove $RB BEFORE publishing ROLLED_BACK_LOCAL so any controller observing
+  # ROLLED_BACK_LOCAL is guaranteed immediate retry will not hit exit 75.
+  rm -rf "$RB"
+  if [ -e "$RB" ] || [ -L "$RB" ]; then
+    finish_rollback_failure "rb_cleanup_failed"
+  fi
   if ! write_atomic_file "$COMMIT_FILE" "ROLLED_BACK_LOCAL ${_final_reason}" 0600; then
-    log_wd "COMMIT_MARKER_WRITE_FAILED after successful local restore; preserving ${RB}"
+    log_wd "COMMIT_MARKER_WRITE_FAILED after successful local restore and cleanup"
     exit 1
   fi
-  rm -rf "$RB"
   schedule_commit_ttl "$COMMIT_FILE" "$COMMIT_TTL_SECS"
   log_wd "ROLLED_BACK_LOCAL ${_final_reason}"
   exit 0
 }
 
-OLD_PID=""
-if [ -f "${RB}/old_pid" ] && [ ! -L "${RB}/old_pid" ]; then
+OLD_PIDS=""
+if [ -f "${RB}/old_pids" ] && [ ! -L "${RB}/old_pids" ]; then
+  _op_raw=$(tr '\n' ' ' 2>/dev/null < "${RB}/old_pids" || true)
+  for _op_tok in $_op_raw; do
+    case "$_op_tok" in
+      ""|0*|*[!0-9]*) ;;
+      *) OLD_PIDS="${OLD_PIDS:+$OLD_PIDS }$_op_tok" ;;
+    esac
+  done
+elif [ -f "${RB}/old_pid" ] && [ ! -L "${RB}/old_pid" ]; then
   _op_raw=$(cat "${RB}/old_pid" 2>/dev/null || true)
   case "$_op_raw" in
-    ""|*[!0-9]*) ;;
-    *) OLD_PID="$_op_raw" ;;
+    ""|0*|*[!0-9]*) ;;
+    *) OLD_PIDS="$_op_raw" ;;
   esac
 fi
 
 if [ "${1:-}" = "--rollback-now" ]; then
+  if ! verify_rb_owner; then
+    log_wd "ROLLBACK_NOT_OWNED for --rollback-now"
+    exit 75
+  fi
+  if ! mkdir "${RB}/action.lock" 2>/dev/null; then
+    echo "ACTION_LOCK_HELD" >&2
+    exit 78
+  fi
   do_local_rollback "phase1_abort"
 fi
 
@@ -1969,45 +2106,62 @@ if ! write_atomic_file "${RB}/watchdog.pid" "$$" 0600; then
 fi
 
 # Give Phase 1 a brief chance to print WATCHDOG_ARMED and close SSH cleanly before restart.
+_go_deadline=$(( $(wd_now_s) + 5 ))
 _go_i=0
-while [ "$_go_i" -lt 5 ]; do
+while [ "$_go_i" -lt 20 ]; do
   if [ -f "${RB}/go" ] && [ ! -L "${RB}/go" ]; then
     break
   fi
+  [ "$(wd_now_s)" -lt "$_go_deadline" ] || break
   sleep 1
   _go_i=$((_go_i + 1))
 done
 
 START_S=$(wd_now_s)
-log_wd "restarting keelscaled (old_pid=${OLD_PID:-none}, watchdog_secs=${WATCHDOG_SECS})"
+log_wd "restarting keelscaled (old_pids=${OLD_PIDS:-none}, watchdog_secs=${WATCHDOG_SECS})"
 keel_svc_cmd restart >/dev/null 2>&1 || log_wd "WARN: restart command returned non-zero; continuing health watch"
 
 CONSEC=0
 PREV_OK_PID=""
 ITER=0
-MAX_ITER=$((WATCHDOG_SECS * 2 + 4))
+MAX_ITER=$((WATCHDOG_SECS * 4 + 20))
 while :; do
   _tick_ok=0
   _new_pid=""
-  if bin_sha_matches && ! old_pid_alive; then
-    _new_pid=$(find_live_keel_pid "$OLD_PID" 2>/dev/null || true)
-    if [ -n "$_new_pid" ] && { [ -z "$OLD_PID" ] || [ "$_new_pid" != "$OLD_PID" ]; } && keel_status_running; then
+  if bin_sha_matches && ! node_old_pids_alive "$OLD_PIDS"; then
+    _new_pid=$(node_find_new_keel_pid "$OLD_PIDS" "$WANT_SHA" 2>/dev/null || true)
+    if [ -n "$_new_pid" ] && keel_status_running; then
       _tick_ok=1
     fi
   fi
 
   if [ "$_tick_ok" = "1" ]; then
     if [ "$CONSEC" -ge 1 ] && [ "$_new_pid" = "$PREV_OK_PID" ]; then
+      if ! mkdir "${RB}/action.lock" 2>/dev/null; then
+        log_wd "action.lock already held; deferring to concurrent rollback"
+        exit 0
+      fi
       _elapsed=$(( $(wd_now_s) - START_S ))
       if ! verify_rb_owner; then
+        rmdir "${RB}/action.lock" 2>/dev/null || true
         log_wd "ROLLBACK_NOT_OWNED before commit; aborting"
         exit 1
       fi
       rm -f "${R}/usr/local/bin/keelscaled.prev"
       if ! write_atomic_file "$COMMIT_FILE" "COMMITTED_OK ${_elapsed} ${_new_pid}" 0600; then
+        rmdir "${RB}/action.lock" 2>/dev/null || true
         log_wd "COMMIT_MARKER_WRITE_FAILED; preserving ${RB}"
         exit 1
       fi
+      # Remove non-identity entries before unlinking watchdog.pid/owner and $RB.
+      rm -rf "${RB}/action.lock" "${RB}/applied" "${RB}/go" "${RB}/old_pids" "${RB}/old_pid" \
+        "${RB}/phase1.pid" "${RB}/keelscaled" "${RB}/keelscaled.absent" "${RB}/bin.absent" \
+        "${RB}/init" "${RB}/init.absent" "${RB}/switch" "${RB}/switch.absent" \
+        "${RB}/sysupgrade.conf" "${RB}/sysupgrade.conf.absent" \
+        "${RB}/apk.present" "${RB}/apk.absent" \
+        "${RB}/svc.enabled" "${RB}/svc.running" "${RB}/ts.enabled" "${RB}/ts.running" \
+        "${RB}/watchdog.sh" "${RB}/watchdog.log"
+      rm -f "${RB}/watchdog.pid" "${RB}/owner"
       rm -rf "$RB"
       schedule_commit_ttl "$COMMIT_FILE" "$COMMIT_TTL_SECS"
       log_wd "COMMITTED_OK elapsed=${_elapsed}s new_pid=${_new_pid}"
@@ -2032,6 +2186,10 @@ while :; do
   sleep 1
 done
 
+if ! mkdir "${RB}/action.lock" 2>/dev/null; then
+  log_wd "action.lock already held at expiry; deferring to concurrent rollback"
+  exit 0
+fi
 log_wd "watchdog expired after ${WATCHDOG_SECS}s without 2 consecutive Running checks"
 do_local_rollback "timeout_not_running"
 EOF_WD
@@ -2043,15 +2201,24 @@ wait_for_node_watchdog_commit() {
   _wnwc_token="$3"
   _wnwc_want_sha="$4"
   _wnwc_timeout="$5"
-  _wnwc_old_pid="${6:-}"
+  _wnwc_old_pids_raw="${6:-}"
 
   validate_rb_token "$_wnwc_token"
   validate_sha256_hex "$_wnwc_want_sha" || die "Invalid want_sha in wait_for_node_watchdog_commit: '$_wnwc_want_sha'"
   validate_positive_int "KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS" "$_wnwc_timeout"
-  case "$_wnwc_old_pid" in
-    ""|*[!0-9]*) _wnwc_old_pid="" ;;
-  esac
+  _wnwc_old_pids=""
+  _wnwc_old_ifs="$IFS"
+  IFS=", "
+  # shellcheck disable=SC2086
+  for _wnwc_op in $_wnwc_old_pids_raw; do
+    case "$_wnwc_op" in
+      ""|0*|*[!0-9]*) ;;
+      *) _wnwc_old_pids="${_wnwc_old_pids:+$_wnwc_old_pids }$_wnwc_op" ;;
+    esac
+  done
+  IFS="$_wnwc_old_ifs"
   _wnwc_rsnip=$(node_remote_root_snippet) || die "Invalid KEEL_DEPLOY_NODE_TEST_ROOT"
+  _wnwc_psnip=$(node_proc_helpers_snippet)
 
   _wnwc_now=$(date +%s)
   _wnwc_deadline=$((_wnwc_now + _wnwc_timeout))
@@ -2068,14 +2235,12 @@ wait_for_node_watchdog_commit() {
       SSH_OPTS="$RECONNECT_SSH_OPTS"
       run_node_root_cmd "$_wnwc_node" "$_wnwc_sudo" "
         $_wnwc_rsnip
+        $_wnwc_psnip
         RB=\"\$R/var/run/keelscale-rollback\"
         CF=\"\$R/var/run/keelscale-commit-$_wnwc_token\"
-        PR=\"\"
-        if [ -z \"\$R\" ]; then
-          [ -d /proc ] || { echo \"PROBE_NO_PROCFS\"; exit 0; }
-          PR=\"/proc\"
-        elif [ -d \"\$R/proc\" ]; then
-          PR=\"\$R/proc\"
+        if ! node_init_pr; then
+          echo \"PROBE_NO_PROCFS\"
+          exit 0
         fi
         keel_running() {
           if [ -z \"\$R\" ]; then
@@ -2086,49 +2251,6 @@ wait_for_node_watchdog_commit() {
             _kr_out=\$(\"\$R/usr/local/bin/keel\" status --json 2>/dev/null) || return 1
           fi
           printf \"%s\\n\" \"\$_kr_out\" | grep -Eq \"\\\"backend_state\\\"[[:space:]]*:[[:space:]]*\\\"Running\\\"\"
-        }
-        live_pid() {
-          _lp_raw=\"\"
-          if command -v pidof >/dev/null 2>&1; then
-            _lp_rc=0
-            _lp_raw=\$(pidof keelscaled 2>/dev/null) || _lp_rc=\$?
-            case \"\$_lp_rc\" in 0|1) ;; *) _lp_raw=\"\" ;; esac
-          fi
-          if [ -z \"\$_lp_raw\" ] && command -v pgrep >/dev/null 2>&1; then
-            _lp_rc=0
-            _lp_raw=\$(pgrep -x keelscaled 2>/dev/null) || _lp_rc=\$?
-            case \"\$_lp_rc\" in 0|1) ;; *) _lp_raw=\"\" ;; esac
-          fi
-          _lp_init_mnt=\"\"
-          [ -n \"\$PR\" ] && _lp_init_mnt=\$(readlink \"\$PR/1/ns/mnt\" 2>/dev/null || true)
-          for _lp_p in \$_lp_raw; do
-            case \"\$_lp_p\" in \"\"|0*|*[!0-9]*) continue ;; esac
-            if [ -n \"\$PR\" ]; then
-              [ -d \"\$PR/\$_lp_p\" ] || continue
-              if [ -n \"\$_lp_init_mnt\" ] && [ -L \"\$PR/\$_lp_p/ns/mnt\" ]; then
-                _lp_pmnt=\$(readlink \"\$PR/\$_lp_p/ns/mnt\" 2>/dev/null || true)
-                [ -z \"\$_lp_pmnt\" ] || [ \"\$_lp_pmnt\" = \"\$_lp_init_mnt\" ] || continue
-              fi
-              _lp_st=\"\"
-              if [ -r \"\$PR/\$_lp_p/status\" ]; then
-                while read -r _lp_k _lp_v _lp_r; do
-                  [ \"\$_lp_k\" = \"State:\" ] && _lp_st=\"\$_lp_v\"
-                done < \"\$PR/\$_lp_p/status\" 2>/dev/null || true
-              fi
-              [ \"\$_lp_st\" = \"Z\" ] && continue
-              _lp_cmd=\$(tr \"\\0\" \" \" 2>/dev/null < \"\$PR/\$_lp_p/cmdline\" || true)
-              case \"\$_lp_cmd\" in
-                \"\$R/usr/local/bin/keelscaled\"\\ --*|\"\$R/usr/local/bin/keelscaled\"\\ |\"\$R/usr/local/bin/keelscaled\"|/usr/local/bin/keelscaled\\ --*|/usr/local/bin/keelscaled\\ |/usr/local/bin/keelscaled)
-                  printf \"%s\\n\" \"\$_lp_p\"
-                  return 0
-                  ;;
-              esac
-            else
-              printf \"%s\\n\" \"\$_lp_p\"
-              return 0
-            fi
-          done
-          return 1
         }
         check_commit_file() {
           if [ -L \"\$CF\" ]; then
@@ -2150,15 +2272,14 @@ wait_for_node_watchdog_commit() {
               if [ -e \"\$RB\" ] || [ -L \"\$RB\" ]; then
                 if [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ] && [ -f \"\$RB/owner\" ] && [ ! -L \"\$RB/owner\" ] && [ \"\$(cat \"\$RB/owner\" 2>/dev/null || true)\" = \"$_wnwc_token\" ] && [ -f \"\$RB/watchdog.pid\" ] && [ ! -L \"\$RB/watchdog.pid\" ]; then
                   _rwp=\$(cat \"\$RB/watchdog.pid\" 2>/dev/null || true)
-                  case \"\$_rwp\" in
-                    \"\"|0*|*[!0-9]*) ;;
-                    *)
-                      if { [ -n \"\$PR\" ] && [ -d \"\$PR/\$_rwp\" ]; } || kill -0 \"\$_rwp\" 2>/dev/null; then
-                        echo \"COMMIT_NOT_READY rollback_cleanup_in_progress\"
-                        return 0
-                      fi
-                      ;;
-                  esac
+                  if node_pid_alive_nz \"\$_rwp\"; then
+                    echo \"COMMIT_NOT_READY rollback_cleanup_in_progress\"
+                    return 0
+                  fi
+                fi
+                if [ ! -e \"\$RB\" ] && [ ! -L \"\$RB\" ]; then
+                  echo \"COMMIT_NOT_READY rollback_cleanup_completed\"
+                  return 0
                 fi
                 echo \"COMMIT_MISMATCH rollback_still_exists\"
                 return 0
@@ -2172,17 +2293,19 @@ wait_for_node_watchdog_commit() {
                 echo \"COMMIT_MISMATCH sha_mismatch\"
                 return 0
               fi
-              if [ -n \"$_wnwc_old_pid\" ] && [ \"\$_np\" = \"$_wnwc_old_pid\" ]; then
-                echo \"COMMIT_MISMATCH old_pid_reused\"
+              case \" $_wnwc_old_pids \" in
+                *\" \$_np \"*)
+                  echo \"COMMIT_MISMATCH old_pid_reused\"
+                  return 0
+                  ;;
+              esac
+              if node_old_pids_alive \"$_wnwc_old_pids\"; then
+                echo \"COMMIT_MISMATCH live_old_pid\"
                 return 0
               fi
-              _cp=\$(live_pid || true)
+              _cp=\$(node_find_new_keel_pid \"$_wnwc_old_pids\" \"$_wnwc_want_sha\" || true)
               if [ -z \"\$_cp\" ]; then
                 echo \"COMMIT_NOT_READY no_live_pid\"
-                return 0
-              fi
-              if [ -n \"$_wnwc_old_pid\" ] && [ \"\$_cp\" = \"$_wnwc_old_pid\" ]; then
-                echo \"COMMIT_MISMATCH live_old_pid\"
                 return 0
               fi
               if ! keel_running; then
@@ -2229,20 +2352,29 @@ wait_for_node_watchdog_commit() {
           fi
           if [ -f \"\$RB/watchdog.pid\" ] && [ ! -L \"\$RB/watchdog.pid\" ]; then
             _wp=\$(cat \"\$RB/watchdog.pid\" 2>/dev/null || true)
-            case \"\$_wp\" in
-              \"\"|0*|*[!0-9]*) ;;
-              *)
-                if { [ -n \"\$PR\" ] && [ -d \"\$PR/\$_wp\" ]; } || kill -0 \"\$_wp\" 2>/dev/null; then
-                  echo \"WATCHDOG_RUNNING \$_wp\"
-                  exit 0
-                fi
-                ;;
-            esac
+            if node_pid_alive_nz \"\$_wp\"; then
+              echo \"WATCHDOG_RUNNING \$_wp\"
+              exit 0
+            fi
             if check_commit_file; then
               exit 0
             fi
             echo \"WATCHDOG_DIED\"
             exit 0
+          fi
+          if [ -f \"\$RB/phase1.pid\" ] && [ ! -L \"\$RB/phase1.pid\" ]; then
+            _p1=\$(cat \"\$RB/phase1.pid\" 2>/dev/null || true)
+            if node_pid_alive_nz \"\$_p1\"; then
+              echo \"COMMIT_NOT_READY phase1_still_running\"
+              exit 0
+            fi
+          fi
+          if [ -f \"\$RB/watchdog.pid\" ] && [ ! -L \"\$RB/watchdog.pid\" ]; then
+            _wp=\$(cat \"\$RB/watchdog.pid\" 2>/dev/null || true)
+            if node_pid_alive_nz \"\$_wp\"; then
+              echo \"WATCHDOG_RUNNING \$_wp\"
+              exit 0
+            fi
           fi
           if check_commit_file; then
             exit 0
@@ -2250,6 +2382,8 @@ wait_for_node_watchdog_commit() {
           echo \"PHASE1_ABORTED_NO_WATCHDOG\"
           exit 0
         fi
+        # Brief re-check handles the window right after rm -rf RB before ROLLED_BACK_LOCAL rename.
+        sleep 1
         if check_commit_file; then
           exit 0
         fi
@@ -2327,12 +2461,27 @@ rollback_node_if_needed() {
   _rnin_sudo="$2"
   _rnin_token="$3"
   _rnin_rsnip=$(node_remote_root_snippet) || return 1
+  _rnin_psnip=$(node_proc_helpers_snippet)
   validate_rb_token "$_rnin_token"
   run_node_root_cmd "$_rnin_node" "$_rnin_sudo" "
     $_rnin_rsnip
+    $_rnin_psnip
+    node_init_pr || true
     RB=\"\$R/var/run/keelscale-rollback\"
-    rm -rf \"\$R/var/run/keelscale-deploy\"
+    SD=\"\$R/var/run/keelscale-deploy\"
+    clean_own_stage() {
+      if [ -d \"\$SD\" ] && [ ! -L \"\$SD\" ]; then
+        if [ -f \"\$SD/owner\" ] && [ ! -L \"\$SD/owner\" ]; then
+          if [ \"\$(cat \"\$SD/owner\" 2>/dev/null || true)\" = \"$_rnin_token\" ]; then
+            rm -rf \"\$SD\"
+          fi
+        elif [ ! -e \"\$RB\" ] && [ ! -L \"\$RB\" ]; then
+          rm -rf \"\$SD\"
+        fi
+      fi
+    }
     if [ ! -e \"\$RB\" ] && [ ! -L \"\$RB\" ]; then
+      clean_own_stage
       exit 0
     fi
     if [ -L \"\$RB\" ] || [ ! -d \"\$RB\" ]; then
@@ -2343,6 +2492,44 @@ rollback_node_if_needed() {
       echo \"ROLLBACK_NOT_OWNED: foreign token\" >&2
       exit 75
     fi
+    if [ -f \"\$RB/watchdog.pid\" ] && [ ! -L \"\$RB/watchdog.pid\" ]; then
+      _wp=\$(cat \"\$RB/watchdog.pid\" 2>/dev/null || true)
+      if node_pid_alive_nz \"\$_wp\"; then
+        echo \"WATCHDOG_ALREADY_ACTIVE\" >&2
+        exit 78
+      fi
+    fi
+    if [ -f \"\$RB/phase1.pid\" ] && [ ! -L \"\$RB/phase1.pid\" ]; then
+      _p1=\$(cat \"\$RB/phase1.pid\" 2>/dev/null || true)
+      if node_pid_alive_nz \"\$_p1\"; then
+        kill \"\$_p1\" 2>/dev/null || true
+        _p1_i=0
+        while [ \"\$_p1_i\" -lt 5 ] && node_pid_alive_nz \"\$_p1\"; do
+          sleep 1
+          _p1_i=\$((\$_p1_i + 1))
+        done
+        if node_pid_alive_nz \"\$_p1\"; then
+          kill -9 \"\$_p1\" 2>/dev/null || true
+          _p1_k=0
+          while [ \"\$_p1_k\" -lt 2 ] && node_pid_alive_nz \"\$_p1\"; do
+            sleep 1
+            _p1_k=\$((\$_p1_k + 1))
+          done
+        fi
+        if node_pid_alive_nz \"\$_p1\"; then
+          echo \"PHASE1_STILL_ALIVE\" >&2
+          exit 1
+        fi
+      fi
+    fi
+    if [ -f \"\$RB/watchdog.pid\" ] && [ ! -L \"\$RB/watchdog.pid\" ]; then
+      _wp=\$(cat \"\$RB/watchdog.pid\" 2>/dev/null || true)
+      if node_pid_alive_nz \"\$_wp\"; then
+        echo \"WATCHDOG_ALREADY_ACTIVE\" >&2
+        exit 78
+      fi
+    fi
+    clean_own_stage
     if [ ! -f \"\$RB/applied\" ] || [ -L \"\$RB/applied\" ]; then
       rm -f \"\$R/usr/local/bin/keelscaled.prev\"
       rm -rf \"\$RB\"
@@ -2362,12 +2549,13 @@ check_foreign_node_rollback() {
   _cfnr_node="$2"
   _cfnr_sudo="$3"
   _cfnr_rsnip=$(node_remote_root_snippet) || die "Invalid KEEL_DEPLOY_NODE_TEST_ROOT"
+  _cfnr_psnip=$(node_proc_helpers_snippet)
   _cfnr_rc=0
   run_node_root_cmd "$_cfnr_node" "$_cfnr_sudo" "
     $_cfnr_rsnip
+    $_cfnr_psnip
+    node_init_pr || true
     RB=\"\$R/var/run/keelscale-rollback\"
-    PR=\"\"
-    if [ -z \"\$R\" ]; then PR=\"/proc\"; elif [ -d \"\$R/proc\" ]; then PR=\"\$R/proc\"; fi
     if [ -e \"\$RB\" ] || [ -L \"\$RB\" ]; then
       if [ -L \"\$RB\" ]; then
         echo \"STALE_ROLLBACK_DIR: \$RB is a symlink; remove it manually before retrying\" >&2
@@ -2379,15 +2567,10 @@ check_foreign_node_rollback() {
       fi
       if [ -f \"\$RB/watchdog.pid\" ] && [ ! -L \"\$RB/watchdog.pid\" ]; then
         _wp=\$(cat \"\$RB/watchdog.pid\" 2>/dev/null || true)
-        case \"\$_wp\" in
-          \"\"|0*|*[!0-9]*) ;;
-          *)
-            if { [ -n \"\$PR\" ] && [ -d \"\$PR/\$_wp\" ]; } || kill -0 \"\$_wp\" 2>/dev/null; then
-              echo \"ACTIVE_ROLLBACK_WATCHDOG: \$RB (owner=\$_own, pid=\$_wp) is active; wait for it to finish before retrying\" >&2
-              exit 75
-            fi
-            ;;
-        esac
+        if node_pid_alive_nz \"\$_wp\"; then
+          echo \"ACTIVE_ROLLBACK_WATCHDOG: \$RB (owner=\$_own, pid=\$_wp) is active; wait for it to finish before retrying\" >&2
+          exit 75
+        fi
       fi
       if [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
         echo \"PREVIOUS_ROLLBACK_PENDING: \$RB/applied exists (owner=\$_own); restore or remove it manually before retrying\" >&2
@@ -2430,16 +2613,28 @@ deploy_one() {
   rb_token=$(make_rb_token)
   validate_rb_token "$rb_token"
   _do_wd_secs="${KEEL_DEPLOY_NODE_WATCHDOG_SECS:-45}"
-  _do_rc_secs="${KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS:-60}"
   _do_ttl_secs="${KEEL_DEPLOY_COMMIT_MARKER_TTL_SECS:-120}"
   validate_positive_int "KEEL_DEPLOY_NODE_WATCHDOG_SECS" "$_do_wd_secs"
-  validate_positive_int "KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS" "$_do_rc_secs"
   validate_positive_int "KEEL_DEPLOY_COMMIT_MARKER_TTL_SECS" "$_do_ttl_secs"
+  if [ "$_do_wd_secs" -gt 3600 ]; then
+    die "KEEL_DEPLOY_NODE_WATCHDOG_SECS must be <= 3600: '$_do_wd_secs'"
+  fi
+  if [ -n "${KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS:-}" ]; then
+    _do_rc_secs="$KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS"
+    validate_positive_int "KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS" "$_do_rc_secs"
+  else
+    _do_rc_secs=$((_do_wd_secs + 50))
+  fi
+  if [ "$_do_rc_secs" -gt 3600 ]; then
+    die "KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS must be <= 3600: '$_do_rc_secs'"
+  fi
   _do_rsnip=$(node_remote_root_snippet) || die "Invalid KEEL_DEPLOY_NODE_TEST_ROOT: ${KEEL_DEPLOY_NODE_TEST_ROOT:-}"
+  _do_psnip=$(node_proc_helpers_snippet)
 
   local probe
   probe=$(run_node_root_cmd "$node" "$use_sudo" "
     $_do_rsnip
+    $_do_psnip
     ARCH=\$(uname -m)
     if [ -r \"\$R/usr/local/bin/keelscaled\" ]; then
       set -- \$(sha256sum \"\$R/usr/local/bin/keelscaled\")
@@ -2482,20 +2677,19 @@ deploy_one() {
         APK_VER=\"\${1:-installed}\"
       fi
     fi
-    _pr=\"\"
-    if [ -z \"\$R\" ]; then _pr=\"/proc\"; elif [ -d \"\$R/proc\" ]; then _pr=\"\$R/proc\"; fi
+    node_init_pr || PR=\"\"
     GO_TS=0
     _init_mnt=\"\"
-    [ -n \"\$_pr\" ] && _init_mnt=\$(readlink \"\$_pr/1/ns/mnt\" 2>/dev/null || true)
-    if [ -n \"\$_pr\" ]; then
+    [ -n \"\$PR\" ] && _init_mnt=\$(readlink \"\$PR/1/ns/mnt\" 2>/dev/null || true)
+    if [ -n \"\$PR\" ]; then
       for p in \$(pidof tailscaled 2>/dev/null || true); do
-        if [ -n \"\$_init_mnt\" ] && [ -L \"\$_pr/\$p/ns/mnt\" ]; then
-          _pmnt=\$(readlink \"\$_pr/\$p/ns/mnt\" 2>/dev/null || true)
+        if [ -n \"\$_init_mnt\" ] && [ -L \"\$PR/\$p/ns/mnt\" ]; then
+          _pmnt=\$(readlink \"\$PR/\$p/ns/mnt\" 2>/dev/null || true)
           [ -z \"\$_pmnt\" ] || [ \"\$_pmnt\" = \"\$_init_mnt\" ] || continue
         fi
         _uid=\"\"
-        if [ ! -r \"\$_pr/\$p/status\" ]; then
-          [ -d \"\$_pr/\$p\" ] && _uid=\"0\" || true
+        if [ ! -r \"\$PR/\$p/status\" ]; then
+          [ -d \"\$PR/\$p\" ] && _uid=\"0\" || true
           [ -n \"\$_uid\" ] || continue
         else
           while read -r _k _v _rest; do
@@ -2503,9 +2697,9 @@ deploy_one() {
               _uid=\"\$_v\"
               break
             fi
-          done < \"\$_pr/\$p/status\" 2>/dev/null || true
+          done < \"\$PR/\$p/status\" 2>/dev/null || true
           if [ -z \"\$_uid\" ]; then
-            [ -d \"\$_pr/\$p\" ] && _uid=\"0\" || true
+            [ -d \"\$PR/\$p\" ] && _uid=\"0\" || true
             [ -n \"\$_uid\" ] || continue
           fi
         fi
@@ -2515,46 +2709,21 @@ deploy_one() {
         fi
       done
     fi
-    OLD_PID=\"none\"
-    for p in \$(pidof keelscaled 2>/dev/null || true); do
-      if [ -n \"\$_pr\" ]; then
-        [ -d \"\$_pr/\$p\" ] || continue
-        if [ -n \"\$_init_mnt\" ] && [ -L \"\$_pr/\$p/ns/mnt\" ]; then
-          _pmnt=\$(readlink \"\$_pr/\$p/ns/mnt\" 2>/dev/null || true)
-          [ -z \"\$_pmnt\" ] || [ \"\$_pmnt\" = \"\$_init_mnt\" ] || continue
-        fi
-        _uid=\"\"
-        _st=\"\"
-        if [ -r \"\$_pr/\$p/status\" ]; then
-          while read -r _k _v _rest; do
-            case \"\$_k\" in
-              Uid:) _uid=\"\$_v\" ;;
-              State:) _st=\"\$_v\" ;;
-            esac
-          done < \"\$_pr/\$p/status\" 2>/dev/null || true
-        fi
-        [ \"\$_st\" = \"Z\" ] && continue
-        if [ -z \"\$R\" ]; then
-          if [ -z \"\$_uid\" ]; then
-            [ -d \"\$_pr/\$p\" ] && _uid=\"0\" || continue
-          fi
-          [ \"\$_uid\" = \"0\" ] || continue
-        fi
-        cmdline=\$(tr \"\\0\" \" \" 2>/dev/null < \"\$_pr/\$p/cmdline\" || true)
-        case \"\$cmdline\" in
-          \"\$R/usr/local/bin/keelscaled\"\\ --*|\"\$R/usr/local/bin/keelscaled\"\\ |\"\$R/usr/local/bin/keelscaled\"|/usr/local/bin/keelscaled\\ --*|/usr/local/bin/keelscaled\\ |/usr/local/bin/keelscaled) OLD_PID=\"\$p\"; break ;;
-        esac
-      elif [ -n \"\$R\" ]; then
-        OLD_PID=\"\$p\"; break
-      fi
-    done
+    OLD_PIDS_CSV=\"none\"
+    _op_sp=\$(node_list_host_keel_pids 2>/dev/null || true)
+    if [ -n \"\$_op_sp\" ]; then
+      OLD_PIDS_CSV=\"\"
+      for _op_i in \$_op_sp; do
+        OLD_PIDS_CSV=\"\${OLD_PIDS_CSV:+\$OLD_PIDS_CSV,}\$_op_i\"
+      done
+    fi
     USR_KEEL=1
     if [ -f \"\$R/etc/openwrt_release\" ]; then
       if [ ! -L \"\$R/usr/bin/keel\" ] || [ ! -f \"\$R/usr/bin/keel\" ] || [ ! -x \"\$R/usr/bin/keel\" ]; then
         USR_KEEL=0
       fi
     fi
-    echo \"\$ARCH \$SHA \$STATE \$ISHA \$SWSHA \$HAS_APK \$APK_VER \$GO_TS \$USR_KEEL \$OLD_PID\"
+    echo \"\$ARCH \$SHA \$STATE \$ISHA \$SWSHA \$HAS_APK \$APK_VER \$GO_TS \$USR_KEEL \$OLD_PIDS_CSV\"
   ") || die "[$stage] $node: remote probe failed"
 
   set -f
@@ -2564,8 +2733,8 @@ deploy_one() {
   [ "$#" -eq 10 ] || die "[$stage] $node: unexpected remote probe output ($# fields)"
   local r_arch="$1" r_sha="$2" r_state="$3" r_init_sha="$4" r_sw_sha="$5" r_has_apk="$6" r_apk_ver="$7" r_go_ts="$8" r_usr_keel="$9"
   shift 9
-  _do_old_pid="$1"
-  [ "$_do_old_pid" = "none" ] && _do_old_pid=""
+  _do_old_pids="$1"
+  [ "$_do_old_pids" = "none" ] && _do_old_pids=""
   [ "$r_arch" = "$arch" ] || die "[$stage] $node: remote arch '$r_arch' != expected '$arch'"
 
   if [ "$r_go_ts" = "1" ]; then
@@ -2650,11 +2819,25 @@ deploy_one() {
   local up_rc=0
   if [ "$use_apk" = "1" ]; then
     printf '  [%-7s] %-7s: UPDATING via apk (%s -> %s, %s -> %s, init=%s, sw=%s)...\n' "$stage" "$node" "$r_short" "$want_short" "$r_apk_ver" "$ROUTER_APK_PKG" "$init_sync" "$sw_sync"
-    if ! stream_apk_to_node_stage "$node" "$use_sudo" "$ROUTER_APK_PATH"; then
+    _do_st_rc=0
+    stream_apk_to_node_stage "$node" "$use_sudo" "$ROUTER_APK_PATH" "$rb_token" || _do_st_rc=$?
+    if [ "$_do_st_rc" -eq 75 ]; then
+      rm -f "$_do_tmp_wd"
+      printf '[deploy-fleet] ERROR: [%s] %s: foreign rollback/deploy dir blocks staging (exit 75)\n' "$stage" "$node" >&2
+      exit 75
+    fi
+    if [ "$_do_st_rc" -ne 0 ]; then
       rm -f "$_do_tmp_wd"
       die "[$stage] $node: apk stage stream failed"
     fi
-    if ! stream_watchdog_to_node_stage "$node" "$use_sudo" "$_do_tmp_wd"; then
+    _do_st_rc=0
+    stream_watchdog_to_node_stage "$node" "$use_sudo" "$_do_tmp_wd" "$rb_token" || _do_st_rc=$?
+    if [ "$_do_st_rc" -eq 75 ]; then
+      rm -f "$_do_tmp_wd"
+      printf '[deploy-fleet] ERROR: [%s] %s: foreign deploy dir blocks watchdog staging (exit 75)\n' "$stage" "$node" >&2
+      exit 75
+    fi
+    if [ "$_do_st_rc" -ne 0 ]; then
       rm -f "$_do_tmp_wd"
       die "[$stage] $node: watchdog stage stream failed"
     fi
@@ -2663,16 +2846,25 @@ deploy_one() {
 
     _do_p1_out=$(run_node_root_cmd "$node" "$use_sudo" "
       $_do_rsnip
+      $_do_psnip
       RB=\"\$R/var/run/keelscale-rollback\"
+      SD=\"\$R/var/run/keelscale-deploy\"
       SKIP_DEPLOY_CLEANUP=0
       WATCHDOG_LAUNCHED=0
       cleanup_deploy() {
-        if [ \"\$SKIP_DEPLOY_CLEANUP\" = \"0\" ]; then
-          rm -rf \"\$R/var/run/keelscale-deploy\"
+        if [ \"\$SKIP_DEPLOY_CLEANUP\" = \"0\" ] && [ -d \"\$SD\" ] && [ ! -L \"\$SD\" ]; then
+          if [ -f \"\$SD/owner\" ] && [ ! -L \"\$SD/owner\" ]; then
+            [ \"\$(cat \"\$SD/owner\" 2>/dev/null || true)\" = \"$rb_token\" ] && rm -rf \"\$SD\"
+          elif [ ! -e \"\$RB\" ] && [ ! -L \"\$RB\" ]; then
+            rm -rf \"\$SD\"
+          fi
         fi
-        if [ \"\$WATCHDOG_LAUNCHED\" = \"0\" ] && [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ] && [ ! -e \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
+        if [ \"\$WATCHDOG_LAUNCHED\" = \"0\" ] && [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ]; then
           if [ -f \"\$RB/owner\" ] && [ ! -L \"\$RB/owner\" ] && [ \"\$(cat \"\$RB/owner\" 2>/dev/null || true)\" = \"$rb_token\" ]; then
-            rm -rf \"\$RB\"
+            rm -f \"\$RB/phase1.pid\"
+            if [ ! -e \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
+              rm -rf \"\$RB\"
+            fi
           fi
         fi
       }
@@ -2680,8 +2872,7 @@ deploy_one() {
       trap \"exit 129\" HUP
       trap \"exit 130\" INT
       trap \"exit 143\" TERM
-      _pr=\"\"
-      if [ -z \"\$R\" ]; then _pr=\"/proc\"; elif [ -d \"\$R/proc\" ]; then _pr=\"\$R/proc\"; fi
+      node_init_pr || PR=\"\"
       procd_cmd() {
         _pc_svc=\"\$1\"; _pc_op=\"\$2\"
         if [ -n \"\$R\" ] && [ -x \"\$R/etc/rc.common\" ]; then
@@ -2690,12 +2881,12 @@ deploy_one() {
           \"\$R/etc/init.d/\$_pc_svc\" \"\$_pc_op\"
         fi
       }
-      [ -d \"\$R/var/run/keelscale-deploy\" ] && [ ! -L \"\$R/var/run/keelscale-deploy\" ]
-      [ -f \"\$R/var/run/keelscale-deploy/keelscale.apk\" ] && [ ! -L \"\$R/var/run/keelscale-deploy/keelscale.apk\" ]
-      [ -f \"\$R/var/run/keelscale-deploy/watchdog.sh\" ] && [ ! -L \"\$R/var/run/keelscale-deploy/watchdog.sh\" ]
-      set -- \$(sha256sum \"\$R/var/run/keelscale-deploy/keelscale.apk\")
+      [ -d \"\$SD\" ] && [ ! -L \"\$SD\" ]
+      [ -f \"\$SD/keelscale.apk\" ] && [ ! -L \"\$SD/keelscale.apk\" ]
+      [ -f \"\$SD/watchdog.sh\" ] && [ ! -L \"\$SD/watchdog.sh\" ]
+      set -- \$(sha256sum \"\$SD/keelscale.apk\")
       [ \"\$1\" = \"$ROUTER_APK_SHA\" ]
-      set -- \$(sha256sum \"\$R/var/run/keelscale-deploy/watchdog.sh\")
+      set -- \$(sha256sum \"\$SD/watchdog.sh\")
       [ \"\$1\" = \"$_do_wd_sha\" ]
       if ! mkdir -m 0700 \"\$RB\" 2>/dev/null; then
         SKIP_DEPLOY_CLEANUP=1
@@ -2703,15 +2894,10 @@ deploy_one() {
           echo \"STALE_ROLLBACK_DIR: \$RB is a symlink; remove it manually before retrying\" >&2
         elif [ -f \"\$RB/watchdog.pid\" ] && [ ! -L \"\$RB/watchdog.pid\" ]; then
           _wp=\$(cat \"\$RB/watchdog.pid\" 2>/dev/null || true)
-          case \"\$_wp\" in
-            \"\"|0*|*[!0-9]*) ;;
-            *)
-              if { [ -n \"\$_pr\" ] && [ -d \"\$_pr/\$_wp\" ]; } || kill -0 \"\$_wp\" 2>/dev/null; then
-                echo \"ACTIVE_ROLLBACK_WATCHDOG: \$RB (pid=\$_wp) is active; wait for it to finish before retrying\" >&2
-                exit 75
-              fi
-              ;;
-          esac
+          if node_pid_alive_nz \"\$_wp\"; then
+            echo \"ACTIVE_ROLLBACK_WATCHDOG: \$RB (pid=\$_wp) is active; wait for it to finish before retrying\" >&2
+            exit 75
+          fi
           if [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
             echo \"PREVIOUS_ROLLBACK_PENDING: \$RB/applied exists from an interrupted deployment; restore or remove it manually before retrying\" >&2
           else
@@ -2725,7 +2911,8 @@ deploy_one() {
         exit 75
       fi
       printf \"%s\\n\" \"$rb_token\" > \"\$RB/owner\" || exit 1
-      mv -f \"\$R/var/run/keelscale-deploy/watchdog.sh\" \"\$RB/watchdog.sh\" || exit 1
+      printf \"%s\\n\" \"\$\$\" > \"\$RB/phase1.pid\" || exit 1
+      mv -f \"\$SD/watchdog.sh\" \"\$RB/watchdog.sh\" || exit 1
       chmod 0700 \"\$RB/watchdog.sh\" || exit 1
       sh -n \"\$RB/watchdog.sh\" || exit 1
       if [ -f \"\$R/usr/local/bin/keelscaled\" ] && [ ! -L \"\$R/usr/local/bin/keelscaled\" ]; then cp -fp \"\$R/usr/local/bin/keelscaled\" \"\$RB/keelscaled\" || exit 1; else : > \"\$RB/keelscaled.absent\" || exit 1; fi
@@ -2744,13 +2931,13 @@ deploy_one() {
       if [ -x \"\$R/etc/init.d/tailscale\" ] && procd_cmd tailscale running 2>/dev/null; then TS_WAS_RUNNING=1; fi
       printf \"%s\\n\" \"\$TS_WAS_ENABLED\" > \"\$RB/ts.enabled\" || exit 1
       printf \"%s\\n\" \"\$TS_WAS_RUNNING\" > \"\$RB/ts.running\" || exit 1
-      : > \"\$R/var/run/keelscale-deploy/no-restart\"
+      : > \"\$SD/no-restart\"
       if [ -f \"\$R/etc/init.d/keelscaled.apk-new\" ] && [ ! -L \"\$R/etc/init.d/keelscaled.apk-new\" ]; then rm -f \"\$R/etc/init.d/keelscaled.apk-new\"; fi
       : > \"\$RB/applied\"
-      if ! apk add --no-network --allow-untrusted --force-overwrite \"\$R/var/run/keelscale-deploy/keelscale.apk\"; then
+      if ! apk add --no-network --allow-untrusted --force-overwrite \"\$SD/keelscale.apk\"; then
         if apk info -e keelscale >/dev/null 2>&1; then
           apk del --no-network --no-scripts keelscale
-          apk add --no-network --allow-untrusted --force-overwrite \"\$R/var/run/keelscale-deploy/keelscale.apk\"
+          apk add --no-network --allow-untrusted --force-overwrite \"\$SD/keelscale.apk\"
         else
           exit 1
         fi
@@ -2772,7 +2959,7 @@ deploy_one() {
       if [ \"\$CUR_BIN_SHA\" != \"$want_sha\" ] || [ \"\$CUR_INIT_SHA\" != \"$want_init_sha\" ] || [ \"\$CUR_SW_SHA\" != \"$want_sw_sha\" ] || [ \"\$CUR_APK_VER\" != \"$ROUTER_APK_PKG\" ] || [ ! -L \"\$R/usr/local/bin/keel\" ]; then
         if apk info -e keelscale >/dev/null 2>&1; then
           apk del --no-network --no-scripts keelscale
-          apk add --no-network --allow-untrusted --force-overwrite \"\$R/var/run/keelscale-deploy/keelscale.apk\"
+          apk add --no-network --allow-untrusted --force-overwrite \"\$SD/keelscale.apk\"
           if [ -f \"\$R/etc/init.d/keelscaled.apk-new\" ] && [ ! -L \"\$R/etc/init.d/keelscaled.apk-new\" ] && [ ! -L \"\$R/etc/init.d/keelscaled\" ] && [ ! -d \"\$R/etc/init.d/keelscaled\" ]; then
             mv -f \"\$R/etc/init.d/keelscaled.apk-new\" \"\$R/etc/init.d/keelscaled\"
             chmod 0755 \"\$R/etc/init.d/keelscaled\"
@@ -2794,52 +2981,36 @@ deploy_one() {
       [ \"\$1\" = \"$want_init_sha\" ]
       set -- \$(sha256sum \"\$R/usr/local/sbin/keelscale-switch.sh\")
       [ \"\$1\" = \"$want_sw_sha\" ]
-      rm -rf \"\$R/var/run/keelscale-deploy\"
+      rm -rf \"\$SD\"
       if [ -x \"\$R/etc/init.d/tailscale\" ]; then procd_cmd tailscale disable 2>/dev/null || true; fi
       procd_cmd keelscaled enable
-      OLD_PID=\"\"
-      _init_mnt=\"\"
-      [ -n \"\$_pr\" ] && _init_mnt=\$(readlink \"\$_pr/1/ns/mnt\" 2>/dev/null || true)
-      for p in \$(pidof keelscaled 2>/dev/null || true); do
-        if [ -n \"\$_pr\" ]; then
-          [ -d \"\$_pr/\$p\" ] || continue
-          if [ -n \"\$_init_mnt\" ] && [ -L \"\$_pr/\$p/ns/mnt\" ]; then
-            _pmnt=\$(readlink \"\$_pr/\$p/ns/mnt\" 2>/dev/null || true)
-            [ -z \"\$_pmnt\" ] || [ \"\$_pmnt\" = \"\$_init_mnt\" ] || continue
-          fi
-          _uid=\"\"
-          if [ -r \"\$_pr/\$p/status\" ]; then
-            while read -r _k _v _rest; do
-              if [ \"\$_k\" = \"Uid:\" ]; then _uid=\"\$_v\"; break; fi
-            done < \"\$_pr/\$p/status\" 2>/dev/null || true
-          fi
-          if [ -z \"\$R\" ]; then
-            if [ -z \"\$_uid\" ]; then [ -d \"\$_pr/\$p\" ] && _uid=\"0\" || continue; fi
-            [ \"\$_uid\" = \"0\" ] || continue
-          fi
-          cmdline=\$(tr \"\\0\" \" \" 2>/dev/null < \"\$_pr/\$p/cmdline\" || true)
-          case \"\$cmdline\" in
-            \"\$R/usr/local/bin/keelscaled\"\\ --*|\"\$R/usr/local/bin/keelscaled\"\\ |\"\$R/usr/local/bin/keelscaled\"|/usr/local/bin/keelscaled\\ --*|/usr/local/bin/keelscaled\\ |/usr/local/bin/keelscaled) OLD_PID=\"\$p\"; break ;;
-          esac
-        elif [ -n \"\$R\" ]; then
-          OLD_PID=\"\$p\"; break
-        fi
-      done
-      printf \"%s\\n\" \"\$OLD_PID\" > \"\$RB/old_pid\" || exit 1
+      OLD_PIDS=\$(node_list_host_keel_pids 2>/dev/null || true)
+      printf \"%s\\n\" \"\$OLD_PIDS\" > \"\$RB/old_pids\" || exit 1
       [ ! -L \"\$RB/watchdog.log\" ] || exit 1
       : > \"\$RB/watchdog.log\"
       chmod 0600 \"\$RB/watchdog.log\"
       (
-        trap \"\" HUP INT TERM
+        trap \":\" HUP INT TERM
         cd /
         exec </dev/null >\"\$RB/watchdog.log\" 2>&1
-        exec sh \"\$RB/watchdog.sh\"
+        if command -v setsid >/dev/null 2>&1; then
+          exec setsid sh \"\$RB/watchdog.sh\"
+        else
+          exec sh \"\$RB/watchdog.sh\"
+        fi
       ) &
+      _wd_child=\$!
       _wi=0
-      while [ ! -s \"\$RB/watchdog.pid\" ] && [ \"\$_wi\" -lt 5 ]; do
+      while [ ! -s \"\$RB/watchdog.pid\" ] && [ \"\$_wi\" -lt 10 ]; do
         sleep 1
         _wi=\$((\$_wi + 1))
       done
+      if [ ! -s \"\$RB/watchdog.pid\" ] || [ -L \"\$RB/watchdog.pid\" ]; then
+        kill \"\$_wd_child\" 2>/dev/null || true
+        sleep 1
+        kill -9 \"\$_wd_child\" 2>/dev/null || true
+        wait \"\$_wd_child\" 2>/dev/null || true
+      fi
       if [ ! -s \"\$RB/watchdog.pid\" ] || [ -L \"\$RB/watchdog.pid\" ]; then
         echo \"WATCHDOG_LAUNCH_FAILED\" >&2
         exit 1
@@ -2847,16 +3018,31 @@ deploy_one() {
       WATCHDOG_LAUNCHED=1
       _wd_pid=\$(cat \"\$RB/watchdog.pid\")
       : > \"\$RB/go\"
-      echo \"WATCHDOG_ARMED \$_wd_pid\"
+      rm -f \"\$RB/phase1.pid\"
+      echo \"WATCHDOG_ARMED \$_wd_pid\" || true
       exit 0
     ") || up_rc=$?
   else
     printf '  [%-7s] %-7s: UPDATING (%s -> %s, %s, init=%s, sw=%s)...\n' "$stage" "$node" "$r_short" "$want_short" "$init_sys" "$init_sync" "$sw_sync"
-    if ! stream_to_node_stage "$node" "$use_sudo" "$local_bin" "$init_src" "$SWITCH_SCRIPT"; then
+    _do_st_rc=0
+    stream_to_node_stage "$node" "$use_sudo" "$local_bin" "$init_src" "$SWITCH_SCRIPT" "$rb_token" || _do_st_rc=$?
+    if [ "$_do_st_rc" -eq 75 ]; then
+      rm -f "$_do_tmp_wd"
+      printf '[deploy-fleet] ERROR: [%s] %s: foreign rollback/deploy dir blocks staging (exit 75)\n' "$stage" "$node" >&2
+      exit 75
+    fi
+    if [ "$_do_st_rc" -ne 0 ]; then
       rm -f "$_do_tmp_wd"
       die "[$stage] $node: stage stream failed"
     fi
-    if ! stream_watchdog_to_node_stage "$node" "$use_sudo" "$_do_tmp_wd"; then
+    _do_st_rc=0
+    stream_watchdog_to_node_stage "$node" "$use_sudo" "$_do_tmp_wd" "$rb_token" || _do_st_rc=$?
+    if [ "$_do_st_rc" -eq 75 ]; then
+      rm -f "$_do_tmp_wd"
+      printf '[deploy-fleet] ERROR: [%s] %s: foreign deploy dir blocks watchdog staging (exit 75)\n' "$stage" "$node" >&2
+      exit 75
+    fi
+    if [ "$_do_st_rc" -ne 0 ]; then
       rm -f "$_do_tmp_wd"
       die "[$stage] $node: watchdog stage stream failed"
     fi
@@ -2885,22 +3071,31 @@ deploy_one() {
 
     _do_p1_out=$(run_node_root_cmd "$node" "$use_sudo" "
       $_do_rsnip
+      $_do_psnip
       RB=\"\$R/var/run/keelscale-rollback\"
+      SD=\"\$R/var/run/keelscale-deploy\"
       TMP_BIN=\"\"
       TMP_INIT=\"\"
       TMP_SW=\"\"
       SKIP_DEPLOY_CLEANUP=0
       WATCHDOG_LAUNCHED=0
       cleanup_deploy() {
-        if [ \"\$SKIP_DEPLOY_CLEANUP\" = \"0\" ]; then
-          rm -rf \"\$R/var/run/keelscale-deploy\"
+        if [ \"\$SKIP_DEPLOY_CLEANUP\" = \"0\" ] && [ -d \"\$SD\" ] && [ ! -L \"\$SD\" ]; then
+          if [ -f \"\$SD/owner\" ] && [ ! -L \"\$SD/owner\" ]; then
+            [ \"\$(cat \"\$SD/owner\" 2>/dev/null || true)\" = \"$rb_token\" ] && rm -rf \"\$SD\"
+          elif [ ! -e \"\$RB\" ] && [ ! -L \"\$RB\" ]; then
+            rm -rf \"\$SD\"
+          fi
         fi
         [ -z \"\$TMP_BIN\" ] || rm -f \"\$TMP_BIN\"
         [ -z \"\$TMP_INIT\" ] || rm -f \"\$TMP_INIT\"
         [ -z \"\$TMP_SW\" ] || rm -f \"\$TMP_SW\"
-        if [ \"\$WATCHDOG_LAUNCHED\" = \"0\" ] && [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ] && [ ! -e \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
+        if [ \"\$WATCHDOG_LAUNCHED\" = \"0\" ] && [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ]; then
           if [ -f \"\$RB/owner\" ] && [ ! -L \"\$RB/owner\" ] && [ \"\$(cat \"\$RB/owner\" 2>/dev/null || true)\" = \"$rb_token\" ]; then
-            rm -rf \"\$RB\"
+            rm -f \"\$RB/phase1.pid\"
+            if [ ! -e \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
+              rm -rf \"\$RB\"
+            fi
           fi
         fi
       }
@@ -2908,8 +3103,7 @@ deploy_one() {
       trap \"exit 129\" HUP
       trap \"exit 130\" INT
       trap \"exit 143\" TERM
-      _pr=\"\"
-      if [ -z \"\$R\" ]; then _pr=\"/proc\"; elif [ -d \"\$R/proc\" ]; then _pr=\"\$R/proc\"; fi
+      node_init_pr || PR=\"\"
       procd_cmd() {
         _pc_svc=\"\$1\"; _pc_op=\"\$2\"
         if [ -n \"\$R\" ] && [ -x \"\$R/etc/rc.common\" ]; then
@@ -2918,17 +3112,17 @@ deploy_one() {
           \"\$R/etc/init.d/\$_pc_svc\" \"\$_pc_op\"
         fi
       }
-      [ -d \"\$R/var/run/keelscale-deploy\" ] && [ ! -L \"\$R/var/run/keelscale-deploy\" ]
-      for sf in \"\$R/var/run/keelscale-deploy/keelscaled.new\" \"\$R/var/run/keelscale-deploy/init.new\" \"\$R/var/run/keelscale-deploy/switch.new\" \"\$R/var/run/keelscale-deploy/watchdog.sh\"; do
+      [ -d \"\$SD\" ] && [ ! -L \"\$SD\" ]
+      for sf in \"\$SD/keelscaled.new\" \"\$SD/init.new\" \"\$SD/switch.new\" \"\$SD/watchdog.sh\"; do
         [ -f \"\$sf\" ] && [ ! -L \"\$sf\" ]
       done
-      set -- \$(sha256sum \"\$R/var/run/keelscale-deploy/keelscaled.new\")
+      set -- \$(sha256sum \"\$SD/keelscaled.new\")
       [ \"\$1\" = \"$want_sha\" ]
-      set -- \$(sha256sum \"\$R/var/run/keelscale-deploy/init.new\")
+      set -- \$(sha256sum \"\$SD/init.new\")
       [ \"\$1\" = \"$want_init_sha\" ]
-      set -- \$(sha256sum \"\$R/var/run/keelscale-deploy/switch.new\")
+      set -- \$(sha256sum \"\$SD/switch.new\")
       [ \"\$1\" = \"$want_sw_sha\" ]
-      set -- \$(sha256sum \"\$R/var/run/keelscale-deploy/watchdog.sh\")
+      set -- \$(sha256sum \"\$SD/watchdog.sh\")
       [ \"\$1\" = \"$_do_wd_sha\" ]
       mkdir -p \"\$R/usr/local/bin\"
       if ! mkdir -m 0700 \"\$RB\" 2>/dev/null; then
@@ -2937,15 +3131,10 @@ deploy_one() {
           echo \"STALE_ROLLBACK_DIR: \$RB is a symlink; remove it manually before retrying\" >&2
         elif [ -f \"\$RB/watchdog.pid\" ] && [ ! -L \"\$RB/watchdog.pid\" ]; then
           _wp=\$(cat \"\$RB/watchdog.pid\" 2>/dev/null || true)
-          case \"\$_wp\" in
-            \"\"|0*|*[!0-9]*) ;;
-            *)
-              if { [ -n \"\$_pr\" ] && [ -d \"\$_pr/\$_wp\" ]; } || kill -0 \"\$_wp\" 2>/dev/null; then
-                echo \"ACTIVE_ROLLBACK_WATCHDOG: \$RB (pid=\$_wp) is active; wait for it to finish before retrying\" >&2
-                exit 75
-              fi
-              ;;
-          esac
+          if node_pid_alive_nz \"\$_wp\"; then
+            echo \"ACTIVE_ROLLBACK_WATCHDOG: \$RB (pid=\$_wp) is active; wait for it to finish before retrying\" >&2
+            exit 75
+          fi
           if [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
             echo \"PREVIOUS_ROLLBACK_PENDING: \$RB/applied exists from an interrupted deployment; restore or remove it manually before retrying\" >&2
           else
@@ -2959,7 +3148,8 @@ deploy_one() {
         exit 75
       fi
       printf \"%s\\n\" \"$rb_token\" > \"\$RB/owner\" || exit 1
-      mv -f \"\$R/var/run/keelscale-deploy/watchdog.sh\" \"\$RB/watchdog.sh\" || exit 1
+      printf \"%s\\n\" \"\$\$\" > \"\$RB/phase1.pid\" || exit 1
+      mv -f \"\$SD/watchdog.sh\" \"\$RB/watchdog.sh\" || exit 1
       chmod 0700 \"\$RB/watchdog.sh\" || exit 1
       sh -n \"\$RB/watchdog.sh\" || exit 1
       if [ -f \"\$R$init_dst\" ] && [ ! -L \"\$R$init_dst\" ]; then cp -fp \"\$R$init_dst\" \"\$RB/init\"; else : > \"\$RB/init.absent\"; fi
@@ -3013,20 +3203,20 @@ deploy_one() {
         : > \"\$RB/sysupgrade.conf.absent\" || exit 1
       fi
       TMP_BIN=\$(mktemp \"\$R/usr/local/bin/.keelscaled.tmp.XXXXXX\")
-      cp -f \"\$R/var/run/keelscale-deploy/keelscaled.new\" \"\$TMP_BIN\"
+      cp -f \"\$SD/keelscaled.new\" \"\$TMP_BIN\"
       chown -h 0:0 \"\$TMP_BIN\" 2>/dev/null || true
       chmod 0755 \"\$TMP_BIN\"
       [ -d \"\$(dirname \"\$R$init_dst\")\" ]
       TMP_INIT=\$(mktemp \"\$R${init_dst}.tmp.XXXXXX\")
-      cp -f \"\$R/var/run/keelscale-deploy/init.new\" \"\$TMP_INIT\"
+      cp -f \"\$SD/init.new\" \"\$TMP_INIT\"
       chown -h 0:0 \"\$TMP_INIT\" 2>/dev/null || true
       chmod $init_mode \"\$TMP_INIT\"
       mkdir -p \"\$R/usr/local/sbin\"
       TMP_SW=\$(mktemp \"\$R/usr/local/sbin/.keelscale-switch.tmp.XXXXXX\")
-      cp -f \"\$R/var/run/keelscale-deploy/switch.new\" \"\$TMP_SW\"
+      cp -f \"\$SD/switch.new\" \"\$TMP_SW\"
       chown -h 0:0 \"\$TMP_SW\" 2>/dev/null || true
       chmod 0755 \"\$TMP_SW\"
-      rm -rf \"\$R/var/run/keelscale-deploy\"
+      rm -rf \"\$SD\"
       [ ! -L \"\$R$init_dst\" ] && [ ! -d \"\$R$init_dst\" ]
       [ ! -L \"\$R/usr/local/sbin/keelscale-switch.sh\" ] && [ ! -d \"\$R/usr/local/sbin/keelscale-switch.sh\" ]
       [ ! -L \"\$R/usr/local/bin/keelscaled\" ] && [ ! -d \"\$R/usr/local/bin/keelscaled\" ]
@@ -3041,49 +3231,33 @@ deploy_one() {
       TMP_BIN=\"\"
       $reload_cmd
       $procd_extra
-      OLD_PID=\"\"
-      _init_mnt=\"\"
-      [ -n \"\$_pr\" ] && _init_mnt=\$(readlink \"\$_pr/1/ns/mnt\" 2>/dev/null || true)
-      for p in \$(pidof keelscaled 2>/dev/null || true); do
-        if [ -n \"\$_pr\" ]; then
-          [ -d \"\$_pr/\$p\" ] || continue
-          if [ -n \"\$_init_mnt\" ] && [ -L \"\$_pr/\$p/ns/mnt\" ]; then
-            _pmnt=\$(readlink \"\$_pr/\$p/ns/mnt\" 2>/dev/null || true)
-            [ -z \"\$_pmnt\" ] || [ \"\$_pmnt\" = \"\$_init_mnt\" ] || continue
-          fi
-          _uid=\"\"
-          if [ -r \"\$_pr/\$p/status\" ]; then
-            while read -r _k _v _rest; do
-              if [ \"\$_k\" = \"Uid:\" ]; then _uid=\"\$_v\"; break; fi
-            done < \"\$_pr/\$p/status\" 2>/dev/null || true
-          fi
-          if [ -z \"\$R\" ]; then
-            if [ -z \"\$_uid\" ]; then [ -d \"\$_pr/\$p\" ] && _uid=\"0\" || continue; fi
-            [ \"\$_uid\" = \"0\" ] || continue
-          fi
-          cmdline=\$(tr \"\\0\" \" \" 2>/dev/null < \"\$_pr/\$p/cmdline\" || true)
-          case \"\$cmdline\" in
-            \"\$R/usr/local/bin/keelscaled\"\\ --*|\"\$R/usr/local/bin/keelscaled\"\\ |\"\$R/usr/local/bin/keelscaled\"|/usr/local/bin/keelscaled\\ --*|/usr/local/bin/keelscaled\\ |/usr/local/bin/keelscaled) OLD_PID=\"\$p\"; break ;;
-          esac
-        elif [ -n \"\$R\" ]; then
-          OLD_PID=\"\$p\"; break
-        fi
-      done
-      printf \"%s\\n\" \"\$OLD_PID\" > \"\$RB/old_pid\" || exit 1
+      OLD_PIDS=\$(node_list_host_keel_pids 2>/dev/null || true)
+      printf \"%s\\n\" \"\$OLD_PIDS\" > \"\$RB/old_pids\" || exit 1
       [ ! -L \"\$RB/watchdog.log\" ] || exit 1
       : > \"\$RB/watchdog.log\"
       chmod 0600 \"\$RB/watchdog.log\"
       (
-        trap \"\" HUP INT TERM
+        trap \":\" HUP INT TERM
         cd /
         exec </dev/null >\"\$RB/watchdog.log\" 2>&1
-        exec sh \"\$RB/watchdog.sh\"
+        if command -v setsid >/dev/null 2>&1; then
+          exec setsid sh \"\$RB/watchdog.sh\"
+        else
+          exec sh \"\$RB/watchdog.sh\"
+        fi
       ) &
+      _wd_child=\$!
       _wi=0
-      while [ ! -s \"\$RB/watchdog.pid\" ] && [ \"\$_wi\" -lt 5 ]; do
+      while [ ! -s \"\$RB/watchdog.pid\" ] && [ \"\$_wi\" -lt 10 ]; do
         sleep 1
         _wi=\$((\$_wi + 1))
       done
+      if [ ! -s \"\$RB/watchdog.pid\" ] || [ -L \"\$RB/watchdog.pid\" ]; then
+        kill \"\$_wd_child\" 2>/dev/null || true
+        sleep 1
+        kill -9 \"\$_wd_child\" 2>/dev/null || true
+        wait \"\$_wd_child\" 2>/dev/null || true
+      fi
       if [ ! -s \"\$RB/watchdog.pid\" ] || [ -L \"\$RB/watchdog.pid\" ]; then
         echo \"WATCHDOG_LAUNCH_FAILED\" >&2
         exit 1
@@ -3091,7 +3265,8 @@ deploy_one() {
       WATCHDOG_LAUNCHED=1
       _wd_pid=\$(cat \"\$RB/watchdog.pid\")
       : > \"\$RB/go\"
-      echo \"WATCHDOG_ARMED \$_wd_pid\"
+      rm -f \"\$RB/phase1.pid\"
+      echo \"WATCHDOG_ARMED \$_wd_pid\" || true
       exit 0
     ") || up_rc=$?
   fi
@@ -3102,8 +3277,25 @@ deploy_one() {
   fi
 
   _do_wait_rc=0
-  if [ "$up_rc" -eq 255 ] || { [ "$up_rc" -eq 0 ] && printf '%s\n' "$_do_p1_out" | grep -q '^WATCHDOG_ARMED '; }; then
-    wait_for_node_watchdog_commit "$node" "$use_sudo" "$rb_token" "$want_sha" "$_do_rc_secs" "$_do_old_pid" || _do_wait_rc=$?
+  _do_enter_wait=0
+  case "$up_rc" in
+    0)
+      if printf '%s\n' "$_do_p1_out" | grep -q '^WATCHDOG_ARMED '; then
+        _do_enter_wait=1
+      fi
+      ;;
+    129|130|141|143|255)
+      _do_enter_wait=1
+      ;;
+    *)
+      if printf '%s\n' "$_do_p1_out" | grep -q '^WATCHDOG_ARMED '; then
+        _do_enter_wait=1
+      fi
+      ;;
+  esac
+
+  if [ "$_do_enter_wait" = "1" ]; then
+    wait_for_node_watchdog_commit "$node" "$use_sudo" "$rb_token" "$want_sha" "$_do_rc_secs" "$_do_old_pids" || _do_wait_rc=$?
     if [ "$_do_wait_rc" -eq 0 ]; then
       if [ "$use_apk" = "1" ]; then
         printf '  [%-7s] %-7s: UPDATED OK via apk (%s, %s, Running)\n' "$stage" "$node" "$want_short" "$ROUTER_APK_PKG"
@@ -3119,6 +3311,23 @@ deploy_one() {
     if [ "$_do_wait_rc" -eq 76 ]; then
       _do_fb_rc=0
       rollback_node_if_needed "$node" "$use_sudo" "$rb_token" || _do_fb_rc=$?
+      if [ "$_do_fb_rc" -eq 75 ]; then
+        printf '[deploy-fleet] ERROR: [%s] %s: foreign rollback exists at /var/run/keelscale-rollback (exit 75)\n' "$stage" "$node" >&2
+        exit 75
+      fi
+      if [ "$_do_fb_rc" -eq 78 ]; then
+        _do_wait_rc=0
+        wait_for_node_watchdog_commit "$node" "$use_sudo" "$rb_token" "$want_sha" "$_do_rc_secs" "$_do_old_pids" || _do_wait_rc=$?
+        if [ "$_do_wait_rc" -eq 0 ]; then
+          if [ "$use_apk" = "1" ]; then
+            printf '  [%-7s] %-7s: UPDATED OK via apk (%s, %s, Running)\n' "$stage" "$node" "$want_short" "$ROUTER_APK_PKG"
+          else
+            printf '  [%-7s] %-7s: UPDATED OK (%s, Running)\n' "$stage" "$node" "$want_short"
+          fi
+          return 0
+        fi
+        die "[$stage] $node: deployment did not commit after handing off to active watchdog (rc=$_do_wait_rc)"
+      fi
       if [ "$_do_fb_rc" -ne 0 ]; then
         die "[$stage] $node: deployment failed before watchdog completed AND fallback rollback FAILED (rc=$_do_fb_rc); manual recovery required"
       fi
@@ -3127,18 +3336,35 @@ deploy_one() {
     if [ "$_do_wait_rc" -eq 77 ]; then
       _do_fb_rc=0
       rollback_node_if_needed "$node" "$use_sudo" "$rb_token" || _do_fb_rc=$?
+      if [ "$_do_fb_rc" -eq 75 ]; then
+        printf '[deploy-fleet] ERROR: [%s] %s: foreign rollback exists at /var/run/keelscale-rollback (exit 75)\n' "$stage" "$node" >&2
+        exit 75
+      fi
       die "[$stage] $node: Phase 1 did not arm watchdog (or commit marker expired); fail-closed abort"
     fi
     die "[$stage] $node: deployment did not commit (stopped before continuing)"
   fi
 
-  # Non-0, non-255 Phase 1 failure (or missing WATCHDOG_ARMED output): run fallback rollback strictly for our token.
+  # Non-0 Phase 1 failure without WATCHDOG_ARMED: run fallback rollback strictly for our token.
   warn "[$stage] $node: Phase 1 failed (rc=$up_rc); checking whether fallback rollback is needed..."
   _do_fb_rc=0
   rollback_node_if_needed "$node" "$use_sudo" "$rb_token" || _do_fb_rc=$?
   if [ "$_do_fb_rc" -eq 75 ]; then
     printf '[deploy-fleet] ERROR: [%s] %s: foreign rollback exists at /var/run/keelscale-rollback (exit 75)\n' "$stage" "$node" >&2
     exit 75
+  fi
+  if [ "$_do_fb_rc" -eq 78 ]; then
+    _do_wait_rc=0
+    wait_for_node_watchdog_commit "$node" "$use_sudo" "$rb_token" "$want_sha" "$_do_rc_secs" "$_do_old_pids" || _do_wait_rc=$?
+    if [ "$_do_wait_rc" -eq 0 ]; then
+      if [ "$use_apk" = "1" ]; then
+        printf '  [%-7s] %-7s: UPDATED OK via apk (%s, %s, Running)\n' "$stage" "$node" "$want_short" "$ROUTER_APK_PKG"
+      else
+        printf '  [%-7s] %-7s: UPDATED OK (%s, Running)\n' "$stage" "$node" "$want_short"
+      fi
+      return 0
+    fi
+    die "[$stage] $node: deployment did not commit after handing off to active watchdog (rc=$_do_wait_rc)"
   fi
   if [ "$_do_fb_rc" -ne 0 ]; then
     die "[$stage] $node: Phase 1 failed AND fallback rollback FAILED (rc=$_do_fb_rc); inspect /var/run/keelscale-rollback on node"
