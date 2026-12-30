@@ -1132,6 +1132,14 @@ impl MagicSock {
         }
 
         let t_probe_start = Self::clock_now();
+        let mint_unique_tx_id = |waiters: &RelayPingWaiterMap| -> disco::TxId {
+            loop {
+                let id = disco::random_tx_id();
+                if !waiters.contains_key(&id) {
+                    break id;
+                }
+            }
+        };
         // Mint `tx_id`s and register waiters under an RAII Drop guard BEFORE putting any Geneve
         // UDP packet on the wire so fast localhost/LAN 2-hop pongs never race waiter registration,
         // keeping `relay_ping_waiters` strictly disjoint from `paths` and `relay_paths`.
@@ -1144,7 +1152,7 @@ impl MagicSock {
                 if waiters.len() >= MAX_RELAY_PING_WAITERS {
                     break;
                 }
-                let tx_id = disco::random_tx_id();
+                let tx_id = mint_unique_tx_id(&waiters);
                 waiters.insert(
                     tx_id,
                     RelayPingWaiter {
@@ -1236,21 +1244,19 @@ impl MagicSock {
             if let Ok(hit) = rx.try_recv() {
                 return (!self.only_tcp_443()).then(|| make_pong(hit));
             }
-            let any_pending = {
-                let waiters = lock(&self.relay_ping_waiters);
-                ids.iter().any(|id| waiters.contains_key(id))
-            };
-            if !any_pending {
-                rx.recv()
-                    .await
-                    .filter(|_| !self.only_tcp_443())
-                    .map(make_pong)
-            } else {
-                rx.try_recv()
-                    .ok()
-                    .filter(|_| !self.only_tcp_443())
-                    .map(make_pong)
+            {
+                let mut waiters = lock(&self.relay_ping_waiters);
+                for id in ids {
+                    waiters.remove(id);
+                }
             }
+            if self.only_tcp_443() {
+                return None;
+            }
+            rx.recv()
+                .await
+                .filter(|_| !self.only_tcp_443())
+                .map(make_pong)
         };
 
         let retry_after = (max_slot_rtt
@@ -1308,7 +1314,7 @@ impl MagicSock {
         enum RetryPrep {
             Hit((DiscoPublicKey, SocketAddr, u32, Duration)),
             Cancelled,
-            AllPopped,
+            DrainPopped,
             Planned(Vec<(RelayProbeTarget, disco::TxId)>),
         }
         let prep = {
@@ -1317,16 +1323,21 @@ impl MagicSock {
                 RetryPrep::Cancelled
             } else if let Ok(hit) = rx.try_recv() {
                 RetryPrep::Hit(hit)
+            } else if sent_tx_ids.iter().any(|id| !waiters.contains_key(id)) {
+                for id in &sent_tx_ids {
+                    waiters.remove(id);
+                }
+                RetryPrep::DrainPopped
             } else if let Some(retry_tx) = sent_tx_ids
-                .iter()
-                .find_map(|id| waiters.get(id).map(|w| w.tx.clone()))
+                .first()
+                .and_then(|id| waiters.get(id).map(|w| w.tx.clone()))
             {
                 let mut retry_planned = Vec::with_capacity(sent_targets.len());
                 for tgt in sent_targets {
                     if waiters.len() >= MAX_RELAY_PING_WAITERS {
                         break;
                     }
-                    let retry_tx_id = disco::random_tx_id();
+                    let retry_tx_id = mint_unique_tx_id(&waiters);
                     waiters.insert(
                         retry_tx_id,
                         RelayPingWaiter {
@@ -1341,13 +1352,13 @@ impl MagicSock {
                 drop(retry_tx);
                 RetryPrep::Planned(retry_planned)
             } else {
-                RetryPrep::AllPopped
+                RetryPrep::DrainPopped
             }
         };
         let retry_planned = match prep {
             RetryPrep::Cancelled => return Ok(None),
             RetryPrep::Hit(hit) => return Ok((!self.only_tcp_443()).then(|| make_pong(hit))),
-            RetryPrep::AllPopped => {
+            RetryPrep::DrainPopped => {
                 if self.only_tcp_443() {
                     return Ok(None);
                 }

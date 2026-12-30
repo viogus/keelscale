@@ -14705,15 +14705,18 @@ async fn probe_relay_targets_now_preserves_first_pong_across_first_wait_to_retry
     tokio::task::spawn_blocking(move || {
         let mut waiters = lock(&a_two.relay_ping_waiters);
         std::thread::sleep(Duration::from_millis(65));
-        // Pop and answer ONLY target 1 (`tx_t1`) while leaving target 2 in `waiters`.
+        // Pop ONLY target 1 (`tx_t1`) while leaving target 2 in `waiters`, then unlock BEFORE
+        // sending so `RetryPrep` observes `rx.try_recv() == Err(Empty)` alongside surviving `tx_t2`.
         let w1 = waiters.remove(&tx_t1).expect("tx_t1 registered");
         assert!(
             !waiters.is_empty(),
             "target 2 must still remain in relay_ping_waiters"
         );
-        w1.tx
-            .send((srv_pub_1, addr_1, vni_1, Duration::from_millis(147)))
-            .unwrap();
+        drop(waiters);
+        std::thread::sleep(Duration::from_millis(5));
+        let _ = w1
+            .tx
+            .send((srv_pub_1, addr_1, vni_1, Duration::from_millis(147)));
     })
     .await
     .unwrap();
@@ -14726,8 +14729,78 @@ async fn probe_relay_targets_now_preserves_first_pong_across_first_wait_to_retry
     assert_eq!(got_two.rtt, Duration::from_millis(147));
     assert!(
         sends.try_recv().is_err(),
-        "Sub-case A: already-answered Target 1 must prevent unnecessary retry Pings"
+        "Sub-case A: out-of-lock Target 1 Pong after first_wait must prevent unnecessary retry Pings"
     );
+    assert!(a.relay_ping_waiters_is_empty());
+
+    // 4. Post-retry multi-TxId (`[tx_1, retry_tx_1]`) final budget expiry: when `retry_tx_1`
+    // is popped across final `rem` expiry and `w.tx.send(...)` runs out-of-lock while unanswered
+    // `tx_1` still sits in `relay_ping_waiters`, `drain_at_expiry` must evict remaining `ids`
+    // and await the in-flight `w.tx.send(...)` rather than returning `Ok(None)`.
+    while sends.try_recv().is_ok() {}
+    let single_target = vec![super::ping_ops::RelayProbeTarget {
+        server_disco: srv_pub_1,
+        addr: addr_1,
+        vni: vni_1,
+        cached_answer: None,
+        ewma_rtt: Some(Duration::from_millis(50)),
+    }];
+    let probe_post_retry = tokio::spawn({
+        let a2 = a.clone();
+        // `budget = 330 ms >= 150 ms + 150 ms`: `first_wait = 150 ms`, `rem ≈ 180 ms`.
+        async move {
+            a2.probe_relay_targets_now(&peer, single_target, Duration::from_millis(330))
+                .await
+        }
+    });
+    let (_, w_init) = tokio::time::timeout(Duration::from_secs(1), sends.recv())
+        .await
+        .expect("initial Ping before retry")
+        .unwrap();
+    let mut in_init = expect_relay_frame(&w_init, vni_1, false);
+    let tx_init = match disco::open(&fx1.peer, &mut in_init).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected initial Ping, got {other:?}"),
+    };
+    let (_, w_retry) = tokio::time::timeout(Duration::from_secs(1), sends.recv())
+        .await
+        .expect("retry Ping after first_wait")
+        .unwrap();
+    let mut in_retry = expect_relay_frame(&w_retry, vni_1, false);
+    let tx_retry = match disco::open(&fx1.peer, &mut in_retry).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected retry Ping, got {other:?}"),
+    };
+    assert_ne!(tx_retry, tx_init);
+
+    // Wait until ~35 ms before final `rem` (~180 ms) expires, then hold `relay_ping_waiters`
+    // across final budget expiry, pop `tx_retry` while `tx_init` remains in `waiters`, drop lock,
+    // and deliver `w.tx.send(...)` 5 ms later.
+    tokio::time::sleep(Duration::from_millis(145)).await;
+    let a_post = a.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut waiters = lock(&a_post.relay_ping_waiters);
+        std::thread::sleep(Duration::from_millis(70));
+        let w_r = waiters.remove(&tx_retry).expect("tx_retry registered");
+        assert!(
+            waiters.contains_key(&tx_init),
+            "unanswered initial tx_init must still be in relay_ping_waiters at final rem expiry"
+        );
+        drop(waiters);
+        std::thread::sleep(Duration::from_millis(5));
+        let _ = w_r
+            .tx
+            .send((srv_pub_1, addr_1, vni_1, Duration::from_millis(175)));
+    })
+    .await
+    .unwrap();
+
+    let got_post_retry = probe_post_retry
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("post-retry multi-TxId popped Pong at final rem expiry must not be dropped");
+    assert_eq!(got_post_retry.rtt, Duration::from_millis(175));
     assert!(a.relay_ping_waiters_is_empty());
 }
 
