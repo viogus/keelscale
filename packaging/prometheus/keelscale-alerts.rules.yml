@@ -1,0 +1,245 @@
+# Zero-PII Prometheus / VictoriaMetrics (`vmalert`) alerting rules for Keelscale:
+#   - Group 1 (`keelscale_control`): `keel-control` coordination plane (:9091)
+#   - Group 2 (`keelscale_node`):    `keelscaled` edge/router daemon (IPC textfile or :9092)
+#   - Group 3 (`keelscale_derper`):  `keel-derper` DERP v2 + STUN relay (:9093)
+#
+# Every Keelscale metric identifier below is verified in CI (`scripts/test-prometheus-packaging.sh`)
+# against the exported Rust metric definitions across `keel-control`, `keelscaled`, `ts_magicsock`,
+# `ts_dataplane`, and `keel-derper`.
+
+groups:
+  - name: keelscale_control
+    rules:
+      - alert: KeelControlTargetDown
+        expr: 'up{job=~"keel-control.*"} == 0'
+        for: 2m
+        labels:
+          severity: critical
+          component: keel-control
+        annotations:
+          summary: "keel-control metrics endpoint unreachable ({{ $labels.instance }})"
+          description: "Prometheus failed to scrape keel-control on {{ $labels.instance }} for 2m. Verify keel-control / keel-control-ha quorum status and --metrics-listen."
+
+      - alert: KeelControlStatePersistenceUnhealthy
+        expr: "keel_control_state_persistence_healthy == 0"
+        for: 2m
+        labels:
+          severity: critical
+          component: keel-control
+        annotations:
+          summary: "keel-control state persistence failure ({{ $labels.instance }})"
+          description: "The most recent atomic write to control-state.json failed on {{ $labels.instance }}. Dynamic node registrations or key rotations are at risk across restarts."
+
+      - alert: KeelControlAuthorizedKeysSyncUnhealthy
+        expr: "keel_control_authorized_keys_sync_healthy == 0"
+        for: 2m
+        labels:
+          severity: critical
+          component: keel-control
+        annotations:
+          summary: "keel-control DERP authorized_keys sync failure ({{ $labels.instance }})"
+          description: "keel-control failed to write --authorized-keys-out or signal co-located keel-derper on {{ $labels.instance }}. Newly onboarded or revoked nodes may be out of sync with DERP admission."
+
+      - alert: KeelControlTlsDisabled
+        expr: "keel_control_tls_enabled == 0"
+        for: 5m
+        labels:
+          severity: warning
+          component: keel-control
+        annotations:
+          summary: "keel-control running with --allow-insecure-http ({{ $labels.instance }})"
+          description: "Outer TLS termination is disabled on {{ $labels.instance }} (keel_control_tls_enabled == 0). Ensure a trusted TLS reverse proxy fronts public traffic or configure --cert-path/--key-path."
+
+      - alert: KeelControlTlsCertExpiringSoon
+        expr: "keel_control_tls_cert_remaining_seconds < 1209600 and keel_control_tls_cert_remaining_seconds >= 604800"
+        for: 10m
+        labels:
+          severity: warning
+          component: keel-control
+        annotations:
+          summary: "keel-control TLS certificate expires in < 14 days ({{ $labels.instance }})"
+          description: "Active leaf X.509 certificate on {{ $labels.instance }} has {{ $value }}s remaining (< 14d). Renew certificate files and verify SIGHUP / mtime hot-reload."
+
+      - alert: KeelControlTlsCertExpiryCritical
+        expr: "keel_control_tls_cert_remaining_seconds < 604800"
+        for: 5m
+        labels:
+          severity: critical
+          component: keel-control
+        annotations:
+          summary: "keel-control TLS certificate expires in < 7 days ({{ $labels.instance }})"
+          description: "Active leaf X.509 certificate on {{ $labels.instance }} has {{ $value }}s remaining (< 7d). Immediate certificate renewal is required before clients refuse control TLS handshakes."
+
+      - alert: KeelControlHaRouterUnhealthy
+        expr: "keel_control_ha_unhealthy_routers > 0"
+        for: 3m
+        labels:
+          severity: warning
+          component: keel-control
+        annotations:
+          summary: "keel-control HA subnet/exit router probe unhealthy ({{ $labels.instance }})"
+          description: "{{ $value }} HA subnet or exit router(s) failed control PingRequest health probes on {{ $labels.instance }} for >= 3m, triggering PrimaryRoutes failover."
+
+      - alert: KeelControlReloadFailed
+        expr: 'increase(keel_control_reloads_total{result="err"}[5m]) > 0'
+        for: 1m
+        labels:
+          severity: warning
+          component: keel-control
+        annotations:
+          summary: "keel-control live reload error ({{ $labels.instance }}, target={{ $labels.target }})"
+          description: "keel-control rejected a SIGHUP or mtime-triggered {{ $labels.target }} reload on {{ $labels.instance }} (previous valid configuration retained fail-closed). Run `keel-control check` and inspect cert/key permissions."
+
+      - alert: KeelControlNoiseHandshakeFailureSpike
+        expr: 'rate(keel_control_noise_handshakes_total{result="err"}[5m]) > 1'
+        for: 5m
+        labels:
+          severity: warning
+          component: keel-control
+        annotations:
+          summary: "Elevated TS2021 Noise_IK handshake failures on keel-control ({{ $labels.instance }})"
+          description: "Outer /ts2021 Noise_IK handshakes are failing at {{ $value }}/s on {{ $labels.instance }}. Check for rotated control-noise.key mismatches or abusive pre-auth traffic."
+
+  - name: keelscale_node
+    rules:
+      - alert: KeelscaledTargetDown
+        expr: 'up{job=~"keelscaled.*|node-exporter-keelscale"} == 0'
+        for: 2m
+        labels:
+          severity: critical
+          component: keelscaled
+        annotations:
+          summary: "keelscaled metrics listener unreachable ({{ $labels.instance }})"
+          description: "Prometheus failed to scrape keelscaled --metrics-listen on {{ $labels.instance }} for 2m."
+
+      - alert: KeelscaledTextfileMetricsStale
+        expr: '(time() - node_textfile_mtime_seconds{file="keelscale.prom"}) > 300'
+        for: 2m
+        labels:
+          severity: warning
+          component: keelscaled
+        annotations:
+          summary: "keelscaled textfile collector snapshot stale > 5m ({{ $labels.instance }})"
+          description: "keelscale.prom on {{ $labels.instance }} has not been refreshed for {{ $value }}s. export-node-metrics.sh preserves the previous snapshot when keelscaled IPC is offline; verify keelscaled service and cron/systemd timer."
+
+      - alert: KeelscaledEngineDown
+        expr: "keelscaled_up == 0"
+        for: 2m
+        labels:
+          severity: critical
+          component: keelscaled
+        annotations:
+          summary: "keelscaled tailnet engine is not Running ({{ $labels.instance }})"
+          description: "keelscaled daemon is reachable on {{ $labels.instance }} but keelscaled_up == 0 (Stopped or Starting) for >= 2m. Run `keel status` to inspect session or authentication state."
+
+      - alert: KeelscaledNoPeersOnline
+        expr: "keelscaled_up == 1 and keelscaled_peers_total > 0 and keelscaled_peers_online == 0"
+        for: 5m
+        labels:
+          severity: warning
+          component: keelscaled
+        annotations:
+          summary: "keelscaled sees 0 online peers in netmap ({{ $labels.instance }})"
+          description: "keelscaled on {{ $labels.instance }} is Running with configured peers (keelscaled_peers_total > 0) but 0 peers report online for >= 5m. Check control-plane stream connectivity."
+
+      - alert: KeelscaledPersistentMtuBlackhole
+        expr: "(magicsock_mtu_blackhole_detected - magicsock_mtu_blackhole_cleared) > 0"
+        for: 15m
+        labels:
+          severity: warning
+          component: keelscaled
+        annotations:
+          summary: "Persistent direct UDP 1200B MTU blackhole active ({{ $labels.instance }})"
+          description: "At least one direct UDP candidate on {{ $labels.instance }} has remained flagged for differential 1200B padded-Disco blackhole for >= 15m (traffic failed over to alternate direct or PeerRelay). Inspect underlay WAN/PPPoE PMTU or ISP QoS."
+
+      - alert: KeelscaledDirectUdpSendErrors
+        expr: "rate(magicsock_send_udp_error[5m]) > 1"
+        for: 5m
+        labels:
+          severity: warning
+          component: keelscaled
+        annotations:
+          summary: "Sustained direct UDP socket send errors ({{ $labels.instance }})"
+          description: "magicsock_send_udp_error is increasing at {{ $value }}/s on {{ $labels.instance }}. Check host firewall rules, underlay routes, or fwmark 0x90000 exemptions."
+
+      - alert: KeelscaledPeerRelayAllAddrsRefused
+        expr: "increase(magicsock_peer_relay_endpoint_all_addrs_refused[10m]) > 0"
+        for: 2m
+        labels:
+          severity: warning
+          component: keelscaled
+        annotations:
+          summary: "PeerRelay allocation unusable because all advertised relay addresses were refused ({{ $labels.instance }})"
+          description: "Every address in a CallMeMaybeVia relay endpoint was rejected by the private/loopback/link-local address filter on {{ $labels.instance }}. Configure public --relay-server-static-endpoints on the relay hub or opt into --allow-private-relay-addrs on private LANs."
+
+  - name: keelscale_derper
+    rules:
+      - alert: KeelDerperTargetDown
+        expr: 'up{job=~"keel-derper.*"} == 0'
+        for: 2m
+        labels:
+          severity: critical
+          component: keel-derper
+        annotations:
+          summary: "keel-derper metrics endpoint unreachable ({{ $labels.instance }})"
+          description: "Prometheus failed to scrape keel-derper on {{ $labels.instance }} for 2m. Check keel-derper service and --metrics-listen."
+
+      - alert: KeelDerperClientVerificationDisabled
+        expr: "keel_derper_client_verification_enabled == 0"
+        for: 2m
+        labels:
+          severity: critical
+          component: keel-derper
+        annotations:
+          summary: "keel-derper running as an unauthenticated open relay ({{ $labels.instance }})"
+          description: "Neither --authorized-keys-file nor --verify-socket is active on {{ $labels.instance }} (keel_derper_client_verification_enabled == 0). Configure node-key admission control immediately."
+
+      - alert: KeelDerperAuthorizedKeysWiped
+        expr: "keel_derper_authorized_keys == 0 and max_over_time(keel_derper_authorized_keys[24h]) > 0"
+        for: 3m
+        labels:
+          severity: critical
+          component: keel-derper
+        annotations:
+          summary: "keel-derper authorized_keys allowlist dropped to 0 keys ({{ $labels.instance }})"
+          description: "keel-derper on {{ $labels.instance }} previously loaded authorized node keys in the last 24h but now reports 0 keys. Inspect sync-derp-keys.sh and /etc/derper/authorized_keys."
+
+      - alert: KeelDerperTlsCertExpiringSoon
+        expr: "keel_derper_tls_cert_remaining_seconds < 1209600 and keel_derper_tls_cert_remaining_seconds >= 604800"
+        for: 10m
+        labels:
+          severity: warning
+          component: keel-derper
+        annotations:
+          summary: "keel-derper TLS certificate expires in < 14 days ({{ $labels.instance }})"
+          description: "Active leaf X.509 certificate on {{ $labels.instance }} has {{ $value }}s remaining (< 14d). Distribute renewed cert/key via derp-recv-cert and verify SIGHUP reload."
+
+      - alert: KeelDerperTlsCertExpiryCritical
+        expr: "keel_derper_tls_cert_remaining_seconds < 604800"
+        for: 5m
+        labels:
+          severity: critical
+          component: keel-derper
+        annotations:
+          summary: "keel-derper TLS certificate expires in < 7 days ({{ $labels.instance }})"
+          description: "Active leaf X.509 certificate on {{ $labels.instance }} has {{ $value }}s remaining (< 7d). Immediate renewal is required before nodes fail DERP TLS verification."
+
+      - alert: KeelDerperReloadFailed
+        expr: 'increase(keel_derper_reloads_total{result="err"}[5m]) > 0'
+        for: 1m
+        labels:
+          severity: warning
+          component: keel-derper
+        annotations:
+          summary: "keel-derper live reload error ({{ $labels.instance }}, target={{ $labels.target }})"
+          description: "keel-derper failed to reload {{ $labels.target }} on {{ $labels.instance }} (previous valid TLS cert or authorized_keys retained fail-closed)."
+
+      - alert: KeelDerperHighPacketDropRatio
+        expr: "rate(keel_derper_packets_dropped_total[5m]) > 5 and (rate(keel_derper_packets_dropped_total[5m]) / clamp_min(rate(keel_derper_packets_relayed_total[5m]) + rate(keel_derper_packets_dropped_total[5m]), 1)) > 0.05"
+        for: 5m
+        labels:
+          severity: warning
+          component: keel-derper
+        annotations:
+          summary: "Elevated DERP packet drop ratio > 5% ({{ $labels.instance }})"
+          description: "keel-derper on {{ $labels.instance }} is dropping > 5% of relay packets (> 5 pkt/s) due to absent targets, full client queues, or per-sender rate limits."

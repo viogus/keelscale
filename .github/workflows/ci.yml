@@ -62,7 +62,8 @@ jobs:
             packaging/freebsd/keel_control_ha \
             packaging/freebsd/keelscaled \
             packaging/freebsd/keel_control \
-            packaging/openwrt/keelscale/files/99-keelscale.uci-defaults; do
+            packaging/openwrt/keelscale/files/99-keelscale.uci-defaults \
+            packaging/prometheus/export-node-metrics.sh; do
             [ -f "$f" ] || { echo "Missing expected shell script: $f" >&2; exit 1; }
             sh -n "$f"
           done
@@ -78,6 +79,7 @@ jobs:
           sh scripts/test-openwrt-wan-rps.sh
           sh scripts/test-ci-bench.sh
           sh scripts/test-check-rs-line-limit.sh
+          sh scripts/test-prometheus-packaging.sh
           python3 -c '
           import glob, json, pathlib, re
           comment_re = re.compile(r"(\"(?:\\.|[^\"\\])*\")|//[^\n]*|/\*[\s\S]*?\*/")

@@ -1,0 +1,96 @@
+# Zero-PII 3-tier Prometheus / VictoriaMetrics (`vmagent`) scrape configuration for Keelscale:
+#   1. keel-control (:9091) — standalone or 3-node HA TS2021 coordination server
+#   2. keelscaled   (IPC textfile via node_exporter :9100, or optional :9092) — edge/router daemon
+#   3. keel-derper  (:9093) — built-in DERP v2 + STUN relay server
+#
+# All IP addresses and hostnames below use RFC 5737 / RFC 6598 / RFC 2606 / loopback placeholders.
+# Public TS2021 (:443/:8443) and DERP (:8443) listeners never expose `/metrics` (always HTTP 404).
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/rules/keelscale-alerts.rules.yml
+
+scrape_configs:
+  # Tier 1a: Co-located `keel-control --metrics-listen 127.0.0.1:9091` (loopback HTTP/1.1).
+  - job_name: keel-control
+    scheme: http
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - "127.0.0.1:9091"
+
+  # Tier 1b: Remote 3-node HA `keel-control` scraped over non-loopback `--metrics-listen`.
+  # Non-loopback binds automatically terminate TLS via `--cert-path`/`--key-path` and require a
+  # mode-0600 `>= 16`-byte Bearer token (`--metrics-token-file /etc/keelscale/metrics.token`).
+  - job_name: keel-control-remote
+    scheme: https
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/keel-control-metrics.token
+    tls_config:
+      ca_file: /etc/prometheus/certs/keelscale-ca.pem
+      server_name: control.example.com
+    static_configs:
+      - targets:
+          - "192.0.2.10:9091"
+          - "192.0.2.11:9091"
+          - "192.0.2.12:9091"
+
+  # Tier 2a (Recommended, 0 extra listening ports on nodes): `keelscaled` exported via local
+  # `SO_PEERCRED`-verified Unix IPC (`packaging/prometheus/export-node-metrics.sh`) into
+  # Prometheus `node_exporter --collector.textfile.directory=/var/lib/node_exporter/textfile_collector`.
+  - job_name: node-exporter-keelscale
+    scheme: http
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - "127.0.0.1:9100"
+          - "198.51.100.20:9100"
+
+  # Tier 2b (Optional): Co-located `keelscaled --metrics-listen 127.0.0.1:9092`.
+  - job_name: keelscaled
+    scheme: http
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - "127.0.0.1:9092"
+
+  # Tier 2c (Optional): Remote `keelscaled` bound to its encrypted Keelscale overlay IP
+  # (`--metrics-listen 100.64.0.20:9092 --metrics-token-file /etc/keelscale/metrics.token
+  # --allow-insecure-metrics-http`; cold-boot safe via Linux `IP_FREEBIND` / deferred bind).
+  - job_name: keelscaled-overlay
+    scheme: http
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/keelscaled-metrics.token
+    static_configs:
+      - targets:
+          - "100.64.0.20:9092"
+
+  # Tier 3a: Co-located `keel-derper --metrics-listen 127.0.0.1:9093` (default in service units).
+  - job_name: keel-derper
+    scheme: http
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - "127.0.0.1:9093"
+
+  # Tier 3b: Remote `keel-derper` scraped over non-loopback `--metrics-listen 198.51.100.30:9093`
+  # (automatic `ReloadableCertResolver` TLS + constant-time HMAC-SHA256 Bearer token verification).
+  - job_name: keel-derper-remote
+    scheme: https
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/keel-derper-metrics.token
+    tls_config:
+      ca_file: /etc/prometheus/certs/keelscale-ca.pem
+      server_name: derp1.example.com
+    static_configs:
+      - targets:
+          - "198.51.100.30:9093"
