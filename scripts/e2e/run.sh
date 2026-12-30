@@ -1402,11 +1402,13 @@ wait_for "kernel ICMP b -> a over Geneve UDP Peer Relay (direct blackholed)" 15 
 
 PING_PR_OUT=$(docker exec e2e-a keel ping "$B_IP" -c 1 --timeout 5 2>&1 || true)
 case "$PING_PR_OUT" in
+  *"via peer-relay e2e-derp in "*"(disco-relay)"* | \
+  *"via peer-relay $DERP_IP:40000#vni="*"(disco-relay)"* | \
   *"via peer-relay $DERP_IP:40000:vni:"*)
     say "ok: keel ping reports Geneve peer-relay leg ($PING_PR_OUT)"
     ;;
   *)
-    bad "keel ping did not report via peer-relay $DERP_IP:40000:vni:* (got: $PING_PR_OUT)"
+    bad "keel ping did not report via peer-relay e2e-derp / $DERP_IP:40000 (got: $PING_PR_OUT)"
     ;;
 esac
 
