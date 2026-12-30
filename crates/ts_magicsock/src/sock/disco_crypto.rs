@@ -310,9 +310,10 @@ impl MagicSock {
 
     pub(super) fn clear_udp_state_for_only_tcp_443(&self) {
         let notify_idle = {
-            let _paths = lock(&self.paths);
+            let mut paths = lock(&self.paths);
             if self.only_tcp_443() {
                 let had = self.has_fast_work();
+                paths.disarm_all_transient_probe_state();
                 self.has_unanswered_direct_tx
                     .store(false, Ordering::Release);
                 self.has_probe_maintenance.store(false, Ordering::Release);

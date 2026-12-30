@@ -1918,9 +1918,13 @@ impl MagicSock {
                     // attribution until a pong proves the path.
                     let (armed, contested_mtu_changed) = {
                         let mut paths = lock(&self.paths);
-                        let pp = self.peer_paths_entry(&mut paths, path_owner);
-                        pp.note_ping_sent_tracked(probe_tx, canon_from, probe_now, false);
-                        (true, pp.take_mtu_state_changed())
+                        if self.only_tcp_443() || !self.path_policy().allows_direct() {
+                            (false, false)
+                        } else {
+                            let pp = self.peer_paths_entry(&mut paths, path_owner);
+                            pp.note_ping_sent_tracked(probe_tx, canon_from, probe_now, false);
+                            (true, pp.take_mtu_state_changed())
+                        }
                     };
                     if contested_mtu_changed {
                         self.path_confirmed_notify.notify_one();
@@ -2002,6 +2006,9 @@ impl MagicSock {
                     confirmed_target,
                 ) = {
                     let mut paths = lock(&self.paths);
+                    if self.only_tcp_443() || !self.path_policy().allows_direct() {
+                        return Ok(());
+                    }
                     let try_pong = |owner: DiscoPublicKey, pp: &mut PeerPaths| {
                         let target = pp.in_flight_target(&tx_id);
                         let had_best = pp.best_addr(now).is_some();

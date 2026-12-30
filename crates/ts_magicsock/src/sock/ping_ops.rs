@@ -105,6 +105,9 @@ impl MagicSock {
                 self.path_policy() == crate::quality::PathPolicy::Auto;
             {
                 let mut paths = lock(&self.paths);
+                if self.only_tcp_443() || !self.path_policy().allows_direct() {
+                    return Ok(0);
+                }
                 let mut expired_pending = false;
                 for (&peer, pp) in paths.iter_mut() {
                     if pp.expire_pending_udp_rx(now) {
@@ -207,9 +210,10 @@ impl MagicSock {
         }
         if self.only_tcp_443() || !self.path_policy().allows_direct() {
             let cleared = {
-                let _paths = lock(&self.paths);
+                let mut paths = lock(&self.paths);
                 if self.only_tcp_443() || !self.path_policy().allows_direct() {
                     let had = self.has_fast_work();
+                    paths.disarm_all_transient_probe_state();
                     self.has_unanswered_direct_tx
                         .store(false, Ordering::Release);
                     self.has_probe_maintenance.store(false, Ordering::Release);
@@ -440,6 +444,9 @@ impl MagicSock {
             Vec::new();
         let (mtu_changed, quality_degraded) = {
             let mut paths = lock(&self.paths);
+            if self.only_tcp_443() || !self.path_policy().allows_direct() {
+                return Ok(0);
+            }
             let Some(pp) = paths.get_mut(peer) else {
                 return Ok(0);
             };
@@ -491,6 +498,9 @@ impl MagicSock {
             Vec::new();
         let (mtu_changed, quality_degraded, wake_probe_maint) = {
             let mut paths = lock(&self.paths);
+            if self.only_tcp_443() || !self.path_policy().allows_direct() {
+                return Ok(0);
+            }
             let Some(pp) = paths.get_mut(path_owner) else {
                 return Ok(0);
             };
@@ -800,6 +810,9 @@ impl MagicSock {
             // alive for the next `SESSION_ACTIVE_TIMEOUT` (Go `startDiscoPingLocked` calls
             // `noteTxActivityExtTriggerLocked` for a `pingCLI`).
             pp.note_active(now);
+            if self.only_tcp_443() || !self.path_policy().allows_direct() {
+                return Ok(None);
+            }
             let best = pp.best_addr(now);
             let inactive = pp.inactive_disco();
             let cands = pp.candidate_addrs();
@@ -874,6 +887,9 @@ impl MagicSock {
                 let now_fb = Self::clock_now();
                 let (fallback, fb_mtu_changed) = {
                     let mut paths = lock(&self.paths);
+                    if self.only_tcp_443() || !self.path_policy().allows_direct() {
+                        return Ok(None);
+                    }
                     let Some(pp) = paths.get_mut(peer) else {
                         return Ok(None);
                     };

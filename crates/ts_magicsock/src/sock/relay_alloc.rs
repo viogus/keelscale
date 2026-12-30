@@ -651,13 +651,16 @@ impl MagicSock {
 
         match chosen? {
             ActiveUdpLeg::Direct => {
-                if !self.path_policy().allows_direct() {
+                if self.only_tcp_443() || !self.path_policy().allows_direct() {
                     return None;
                 }
                 let (addr, local_ip, allow_gso, _, _) = direct_snap?;
                 if needs_tx_arm {
                     let armed = {
                         let mut paths = lock(&self.paths);
+                        if self.only_tcp_443() || !self.path_policy().allows_direct() {
+                            return None;
+                        }
                         let armed = paths.get_mut(peer).is_some_and(|pp| pp.note_direct_tx(now));
                         if armed {
                             self.has_unanswered_direct_tx.store(true, Ordering::Release);

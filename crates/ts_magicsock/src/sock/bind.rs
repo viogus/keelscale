@@ -301,6 +301,12 @@ impl PathTable {
         had_any
     }
 
+    pub(super) fn disarm_all_transient_probe_state(&mut self) {
+        for pp in self.by_active.values_mut() {
+            pp.disarm_transient_probe_state();
+        }
+    }
+
     pub(super) fn set_all_heartbeat_disabled(&mut self, disabled: bool) {
         for pp in self.by_active.values_mut() {
             pp.set_heartbeat_disabled(disabled);

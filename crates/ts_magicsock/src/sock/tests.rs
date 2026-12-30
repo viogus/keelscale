@@ -14016,5 +14016,129 @@ async fn v0910_unanswered_direct_tx_and_probe_maintenance_linearizable_across_tx
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn v0910_only_tcp_443_toggle_disarms_transient_fast_and_inflight_probes_while_keeping_best_trust()
+{
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(1106);
+    let peer = fx.peer.public_key();
+    let (a, _sends) = relay_client(&our_disco).await;
+
+    let peer_sock = std::net::UdpSocket::bind(localhost()).unwrap();
+    peer_sock.set_nonblocking(true).unwrap();
+    let direct_ep = peer_sock.local_addr().unwrap();
+    a.add_peer_endpoints_unfiltered(peer, [direct_ep]);
+
+    // Confirm healthy 30 ms 0%-loss direct path (4 samples).
+    for round in 0..4u8 {
+        let now = MagicSock::clock_now();
+        let tx_id = [round + 0x51; 12];
+        {
+            let mut paths = lock(&a.paths);
+            let pp = a.peer_paths_entry(&mut paths, peer);
+            pp.note_active(now);
+            pp.note_ping_sent(tx_id, direct_ep, now);
+        }
+        tokio::time::advance(Duration::from_millis(30)).await;
+        let pong = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, direct_ep).unwrap();
+        a.demux_datagram(crate::receive_batch::Datagram::plain(
+            PacketMut::from(pong.as_slice()),
+            direct_ep,
+        ))
+        .await
+        .unwrap();
+    }
+    assert_eq!(a.best_addr(&peer), Some(direct_ep));
+    assert_eq!(a.peer_path_diagnostic(&peer).direct_candidates[0].loss_pct, 0);
+
+    // Advance past `DIRECT_RX_FRESH_WINDOW` (100 ms), then arm BOTH `unanswered_direct_tx` and an
+    // in-flight tracked small probe before toggling `only_tcp_443`.
+    tokio::time::advance(Duration::from_millis(150)).await;
+    assert!(
+        a.select_udp_leg_for_send(&peer, MagicSock::clock_now())
+            .is_some()
+    );
+    assert_eq!(a.send_pings_to_peer_now(&peer).await.unwrap(), 1);
+    assert!(a.has_unanswered_direct_tx.load(Ordering::Acquire));
+    assert!(a.has_probe_maintenance());
+
+    // Engage `only_tcp_443(true)` while both `unanswered_direct_tx` and `in_flight` are armed.
+    a.set_only_tcp_443(true);
+    let t_toggle = MagicSock::clock_now();
+    {
+        let paths = lock(&a.paths);
+        let pp = paths.get(&peer).unwrap();
+        // (a) Underlying `PeerPaths` preserves `best` and its natural `TRUST_DURATION` lapse.
+        assert_eq!(pp.best_addr(t_toggle), Some(direct_ep));
+        assert_eq!(
+            pp.best_addr(t_toggle + crate::path::TRUST_DURATION + Duration::from_millis(1)),
+            None
+        );
+        // Transient fast-failover & in-flight state must be disarmed in lockstep with atomic flags.
+        assert!(
+            !pp.has_unanswered_direct_tx(),
+            "set_only_tcp_443(true) must disarm PeerPaths::unanswered_direct_tx alongside atomic flag"
+        );
+        assert!(
+            !pp.has_tracked_small_inflight(),
+            "set_only_tcp_443(true) must purge in_flight probes whose pongs only_tcp_443 drops"
+        );
+    }
+    assert!(!a.has_unanswered_direct_tx.load(Ordering::Acquire));
+    assert!(!a.has_probe_maintenance());
+
+    // Advance 1,000 ms (past the 600 ms small-probe timeout, still well inside 6.5 s TRUST_DURATION)
+    // and withdraw `only_tcp_443(false)`.
+    tokio::time::advance(Duration::from_millis(1000)).await;
+    a.set_only_tcp_443(false);
+    assert_eq!(
+        a.best_addr(&peer),
+        Some(direct_ep),
+        "best_addr must survive brief only_tcp_443 toggle within TRUST_DURATION"
+    );
+
+    // (c) Pre-toggle in-flight probe must record 0 synthetic ProbeQuality losses.
+    lock(&a.paths)
+        .get_mut(&peer)
+        .unwrap()
+        .prune_expired_pings(MagicSock::clock_now());
+    assert_eq!(
+        a.peer_path_diagnostic(&peer).direct_candidates[0].loss_pct,
+        0,
+        "pre-toggle in_flight small probe must not record synthetic packet loss after only_tcp_443"
+    );
+
+    // (b) Next outbound send on the now-blackholed direct path must immediately re-arm
+    // `has_unanswered_direct_tx` and drive 150 ms + 3*130 ms = 540 ms rapid blackhole expiry (<< 5.5 s trust).
+    let t_failover_start = MagicSock::clock_now();
+    a.send_wireguard(&peer, &[7u8; 64]).await.unwrap();
+    assert!(
+        a.has_unanswered_direct_tx.load(Ordering::Acquire),
+        "outbound send after only_tcp_443(false) must immediately re-arm has_unanswered_direct_tx"
+    );
+    let mut wait = a
+        .drive_fast_failover_at(MagicSock::clock_now())
+        .await
+        .unwrap();
+    assert_eq!(wait, Some(Duration::from_millis(150)));
+    while let Some(step) = wait {
+        tokio::time::advance(step).await;
+        wait = a
+            .drive_fast_failover_at(MagicSock::clock_now())
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        MagicSock::clock_now().saturating_duration_since(t_failover_start),
+        Duration::from_millis(540)
+    );
+    assert_eq!(
+        a.best_addr(&peer),
+        None,
+        "rapid blackhole failover must expire dead direct path in 540 ms after only_tcp_443(false)"
+    );
+}
+
+
 
 

@@ -869,6 +869,18 @@ impl PeerPaths {
         }
     }
 
+    /// Disarm transient rapid-blackhole, degraded-verify, and in-flight probe tracking while
+    /// preserving `best`, `trust_until`, and confirmed candidate measurements (used when
+    /// `only-tcp-443` gates UDP sends/pongs until `trust_until` naturally lapses).
+    pub(crate) fn disarm_transient_probe_state(&mut self) {
+        self.clear_fast_failover_state();
+        self.clear_degraded_verify_state();
+        self.in_flight.clear();
+        for cand in self.candidates.values_mut() {
+            cand.mtu.clear_transient();
+        }
+    }
+
     /// Record an inbound packet from `src` for this peer — Go magicsock `endpoint.noteRecvActivity`,
     /// of which this is the `heartbeatDisabled` arm and nothing else.
     ///
