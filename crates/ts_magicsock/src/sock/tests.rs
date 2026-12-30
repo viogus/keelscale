@@ -13721,4 +13721,300 @@ async fn v0910_unsent_small_probe_ok_false_or_err_does_not_record_false_quality_
     );
 }
 
+#[tokio::test]
+async fn v0910_unanswered_direct_tx_and_probe_maintenance_linearizable_across_tx_rx_ping_pong() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let a = Arc::new(
+        MagicSock::bind(localhost(), our_disco.clone(), our_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true)),
+    );
+
+    let peer_a_sk = DiscoPrivateKey::random();
+    let peer_a = peer_a_sk.public_key();
+    let peer_a_node = ts_keys::NodePrivateKey::random().public_key();
+    let peer_b_sk = DiscoPrivateKey::random();
+    let peer_b = peer_b_sk.public_key();
+    let peer_c_sk = DiscoPrivateKey::random();
+    let peer_c = peer_c_sk.public_key();
+
+    let sock_pa = std::net::UdpSocket::bind(localhost()).unwrap();
+    sock_pa.set_nonblocking(true).unwrap();
+    let ep_a = sock_pa.local_addr().unwrap();
+    let sock_pb = std::net::UdpSocket::bind(localhost()).unwrap();
+    sock_pb.set_nonblocking(true).unwrap();
+    let ep_b = sock_pb.local_addr().unwrap();
+    let sock_pc = tokio::net::UdpSocket::bind(localhost()).await.unwrap();
+    let ep_c = sock_pc.local_addr().unwrap();
+
+    a.add_peer_endpoints_unfiltered(peer_a, [ep_a]);
+    a.add_peer_endpoints_unfiltered(peer_b, [ep_b]);
+    a.add_peer_endpoints_unfiltered(peer_c, [ep_c]);
+
+    let base = MagicSock::clock_now();
+    for (idx, (p, sk, ep)) in [
+        (peer_a, &peer_a_sk, ep_a),
+        (peer_b, &peer_b_sk, ep_b),
+        (peer_c, &peer_c_sk, ep_c),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tx_id = [idx as u8 + 0x91; 12];
+        {
+            let mut paths = lock(&a.paths);
+            let pp = a.peer_paths_entry(&mut paths, p);
+            pp.note_active(base);
+            pp.note_ping_sent(tx_id, ep, base);
+        }
+        let pong = disco::seal_pong(sk, &our_disco.public_key(), tx_id, ep).unwrap();
+        a.demux_datagram(crate::receive_batch::Datagram::plain(
+            PacketMut::from(pong.as_slice()),
+            ep,
+        ))
+        .await
+        .unwrap();
+    }
+
+    // Wait past `DIRECT_RX_FRESH_WINDOW` (100 ms) so `select_udp_leg_for_send` arms `unanswered_direct_tx`.
+    tokio::time::sleep(Duration::from_millis(130)).await;
+
+    // 1. Arm Peer A via `select_udp_leg_for_send`, then disarm via `confirm_authenticated_udp_rx`
+    // (`note_authenticated_direct_rx`): `has_unanswered_direct_tx` clears under `self.paths` and
+    // signals `fast_idle_notify` when no probe maintenance is active.
+    let idle_notify = a.fast_idle_notify();
+    let _ = tokio::time::timeout(Duration::ZERO, idle_notify.notified()).await;
+    assert!(
+        a.select_udp_leg_for_send(&peer_a, MagicSock::clock_now())
+            .is_some()
+    );
+    assert!(a.has_unanswered_direct_tx.load(Ordering::Acquire));
+    assert!(a.has_fast_work());
+
+    let idle_w1 = idle_notify.notified();
+    tokio::pin!(idle_w1);
+    assert_eq!(
+        std::future::Future::poll(
+            idle_w1.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        ),
+        std::task::Poll::Pending
+    );
+    a.confirm_authenticated_udp_rx(&peer_a, ep_a, None);
+    assert!(!a.has_unanswered_direct_tx.load(Ordering::Acquire));
+    assert!(!a.has_fast_work());
+    assert_eq!(
+        std::future::Future::poll(
+            idle_w1.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        ),
+        std::task::Poll::Ready(()),
+        "disarming final unanswered_direct_tx via authenticated RX must notify fast_idle_notify"
+    );
+
+    // 2. Multi-peer partial disarm via `Inbound::Ping` + `Inbound::Pong`:
+    // Arm Peer A and Peer B via `select_udp_leg_for_send`, and arm Peer C's `has_probe_maintenance`
+    // via `send_pings_to_peer_now`. Disarming Peer A via `Inbound::Ping` and draining Peer C via
+    // `Inbound::Pong` must NOT clear `has_unanswered_direct_tx` or fire `fast_idle_notify` while
+    // Peer B remains armed!
+    tokio::time::sleep(Duration::from_millis(130)).await;
+    assert!(
+        a.select_udp_leg_for_send(&peer_a, MagicSock::clock_now())
+            .is_some()
+    );
+    assert!(
+        a.select_udp_leg_for_send(&peer_b, MagicSock::clock_now())
+            .is_some()
+    );
+    assert_eq!(a.send_pings_to_peer_now(&peer_c).await.unwrap(), 1);
+    let mut frame_c_buf = [0u8; 512];
+    let (n_c, _) = tokio::time::timeout(Duration::from_secs(1), sock_pc.recv_from(&mut frame_c_buf))
+        .await
+        .expect("recv Peer C Ping")
+        .unwrap();
+    let tx_c = match disco::open(&peer_c_sk, &mut frame_c_buf[..n_c]).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected Ping for Peer C, got {other:?}"),
+    };
+    assert!(a.has_unanswered_direct_tx.load(Ordering::Acquire));
+    assert!(a.has_probe_maintenance());
+
+    let _ = tokio::time::timeout(Duration::ZERO, idle_notify.notified()).await;
+    let idle_w2 = idle_notify.notified();
+    tokio::pin!(idle_w2);
+    assert_eq!(
+        std::future::Future::poll(
+            idle_w2.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        ),
+        std::task::Poll::Pending
+    );
+
+    // Authenticated `Inbound::Ping` from Peer A's `ep_a` disarms Peer A only (Peer B stays armed).
+    let inbound_ping_a = disco::seal_ping(
+        &peer_a_sk,
+        peer_a_node,
+        &our_disco.public_key(),
+        [0xA5; 12],
+    )
+    .unwrap();
+    a.demux_datagram(crate::receive_batch::Datagram::plain(
+        PacketMut::from(inbound_ping_a.as_slice()),
+        ep_a,
+    ))
+    .await
+    .unwrap();
+    assert!(
+        a.has_unanswered_direct_tx.load(Ordering::Acquire),
+        "Peer B is still armed after Peer A Inbound::Ping"
+    );
+
+    // `Inbound::Pong` from Peer C drains the last probe maintenance item while Peer B is still armed.
+    let pong_c = disco::seal_pong(&peer_c_sk, &our_disco.public_key(), tx_c, ep_c).unwrap();
+    a.demux_datagram(crate::receive_batch::Datagram::plain(
+        PacketMut::from(pong_c.as_slice()),
+        ep_c,
+    ))
+    .await
+    .unwrap();
+    assert!(!a.has_probe_maintenance());
+    assert!(a.has_unanswered_direct_tx.load(Ordering::Acquire));
+    assert!(a.has_fast_work());
+    assert_eq!(
+        std::future::Future::poll(
+            idle_w2.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        ),
+        std::task::Poll::Pending,
+        "Peer C Pong must not fire fast_idle_notify while Peer B has unanswered_direct_tx"
+    );
+
+    // Disarm Peer B via `Inbound::Ping` -> now all fast work is idle and `fast_idle_notify` fires!
+    let peer_b_node = ts_keys::NodePrivateKey::random().public_key();
+    let inbound_ping_b = disco::seal_ping(
+        &peer_b_sk,
+        peer_b_node,
+        &our_disco.public_key(),
+        [0xB6; 12],
+    )
+    .unwrap();
+    a.demux_datagram(crate::receive_batch::Datagram::plain(
+        PacketMut::from(inbound_ping_b.as_slice()),
+        ep_b,
+    ))
+    .await
+    .unwrap();
+    assert!(!a.has_unanswered_direct_tx.load(Ordering::Acquire));
+    assert!(!a.has_fast_work());
+    assert_eq!(
+        std::future::Future::poll(
+            idle_w2.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        ),
+        std::task::Poll::Ready(())
+    );
+
+    // 3. Multi-threaded race linearizability check across real OS threads: concurrent
+    // `confirm_authenticated_udp_rx(&peer_a)` (disarming Peer A) vs `select_udp_leg_for_send(&peer_b)`
+    // (arming Peer B) + `cancel_inflight_for_peer(peer_c)` must NEVER leave
+    // `has_unanswered_direct_tx == false` when Peer B is armed in `self.paths`.
+    tokio::time::sleep(Duration::from_millis(130)).await;
+    let barrier = std::sync::Barrier::new(3);
+    let failed_round = std::sync::atomic::AtomicI64::new(-1);
+    std::thread::scope(|s| {
+        let a1 = &a;
+        let b1 = &barrier;
+        let f1 = &failed_round;
+        s.spawn(move || {
+            for round in 0..400u32 {
+                if f1.load(Ordering::Acquire) >= 0 {
+                    break;
+                }
+                let t = base
+                    + Duration::from_secs(2)
+                    + Duration::from_millis(u64::from(round + 1) * 250);
+                {
+                    let mut paths = lock(&a1.paths);
+                    // Re-trust both candidates at `t - 200ms` (past `DIRECT_RX_FRESH_WINDOW`)
+                    // and pre-arm Peer A while leaving Peer B disarmed ready for Thread 2.
+                    let tx_ra = [(round & 0xFF) as u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+                    let pp_a = paths.get_mut(&peer_a).unwrap();
+                    pp_a.note_ping_sent(tx_ra, ep_a, t - Duration::from_millis(210));
+                    pp_a.note_pong(tx_ra, ep_a, t - Duration::from_millis(200));
+                    let _ = pp_a.note_direct_tx(t);
+                    a1.has_unanswered_direct_tx.store(true, Ordering::Release);
+                    let tx_rb = [(round & 0xFF) as u8, 9, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+                    let pp_b = paths.get_mut(&peer_b).unwrap();
+                    pp_b.note_ping_sent(tx_rb, ep_b, t - Duration::from_millis(210));
+                    pp_b.note_pong(tx_rb, ep_b, t - Duration::from_millis(200));
+                }
+                b1.wait();
+                a1.note_authenticated_direct_rx(&peer_a, ep_a, None, t);
+                b1.wait();
+                b1.wait();
+            }
+        });
+        let a2 = &a;
+        let b2 = &barrier;
+        let f2 = &failed_round;
+        s.spawn(move || {
+            for round in 0..400u32 {
+                if f2.load(Ordering::Acquire) >= 0 {
+                    break;
+                }
+                let t = base
+                    + Duration::from_secs(2)
+                    + Duration::from_millis(u64::from(round + 1) * 250);
+                b2.wait();
+                let selected = a2.select_udp_leg_for_send(&peer_b, t).is_some();
+                b2.wait();
+                let b_armed = lock(&a2.paths)
+                    .get(&peer_b)
+                    .unwrap()
+                    .has_unanswered_direct_tx();
+                let flag_armed = a2.has_unanswered_direct_tx.load(Ordering::Acquire);
+                if !selected || !b_armed || !flag_armed {
+                    f2.store(i64::from(round), Ordering::Release);
+                }
+                b2.wait();
+            }
+        });
+        let a3 = &a;
+        let b3 = &barrier;
+        let f3 = &failed_round;
+        s.spawn(move || {
+            for round in 0..400u32 {
+                if f3.load(Ordering::Acquire) >= 0 {
+                    break;
+                }
+                let t = base
+                    + Duration::from_secs(2)
+                    + Duration::from_millis(u64::from(round + 1) * 250);
+                let tx_rc = [(round & 0xFF) as u8, 5, 5, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+                {
+                    let mut paths = lock(&a3.paths);
+                    paths
+                        .get_mut(&peer_c)
+                        .unwrap()
+                        .note_ping_sent(tx_rc, ep_c, t);
+                    a3.has_probe_maintenance.store(true, Ordering::Release);
+                }
+                b3.wait();
+                a3.cancel_inflight_for_peer(peer_c, tx_rc, true);
+                b3.wait();
+                b3.wait();
+            }
+        });
+    });
+    assert_eq!(
+        failed_round.load(Ordering::Acquire),
+        -1,
+        "out-of-lock store clobbered has_unanswered_direct_tx while Peer B was armed"
+    );
+}
+
+
 

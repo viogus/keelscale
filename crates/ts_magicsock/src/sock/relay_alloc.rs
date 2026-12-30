@@ -385,20 +385,31 @@ impl MagicSock {
     /// Set the UDP path selection policy (`Auto`, `DirectFirst`, `RelayPreferred`, `RelayOnly`).
     pub fn set_path_policy(&self, policy: PathPolicy) {
         let prev = PathPolicy::from_u8(self.path_policy.swap(policy.to_u8(), Ordering::AcqRel));
+        let mut notify_idle = false;
         if !policy.allows_direct() {
             // Clear in-flight direct pings and untrust `best` so pongs dropped by `RelayOnly`'s
             // own inbound gate are never misattributed as network packet loss.
             let mut paths = lock(&self.paths);
             paths.invalidate_all_best();
+            notify_idle = self.has_fast_work();
             self.has_pending_udp_rx.store(false, Ordering::Release);
             self.has_unanswered_direct_tx
                 .store(false, Ordering::Release);
             self.has_probe_maintenance.store(false, Ordering::Release);
-        } else if !prev.allows_direct() {
-            let mut paths = lock(&self.paths);
-            for pp in paths.values_mut() {
-                pp.reset_ping_floors();
+        } else {
+            if !prev.allows_direct() {
+                let mut paths = lock(&self.paths);
+                for pp in paths.values_mut() {
+                    pp.reset_ping_floors();
+                }
+                notify_idle = self.sync_fast_flags_locked(&paths, Self::clock_now());
+            } else if prev != policy && self.has_probe_maintenance.load(Ordering::Acquire) {
+                let paths = lock(&self.paths);
+                notify_idle = self.sync_fast_flags_locked(&paths, Self::clock_now());
             }
+        }
+        if notify_idle {
+            self.fast_idle_notify.notify_one();
         }
         if prev != policy {
             self.leg_memory_epoch.fetch_add(1, Ordering::AcqRel);
@@ -645,11 +656,15 @@ impl MagicSock {
                 }
                 let (addr, local_ip, allow_gso, _, _) = direct_snap?;
                 if needs_tx_arm {
-                    let armed = lock(&self.paths)
-                        .get_mut(peer)
-                        .is_some_and(|pp| pp.note_direct_tx(now));
+                    let armed = {
+                        let mut paths = lock(&self.paths);
+                        let armed = paths.get_mut(peer).is_some_and(|pp| pp.note_direct_tx(now));
+                        if armed {
+                            self.has_unanswered_direct_tx.store(true, Ordering::Release);
+                        }
+                        armed
+                    };
                     if armed {
-                        self.has_unanswered_direct_tx.store(true, Ordering::Release);
                         self.fast_failover_notify.notify_one();
                     }
                 }

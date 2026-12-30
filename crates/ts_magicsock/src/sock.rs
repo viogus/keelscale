@@ -1796,13 +1796,21 @@ impl MagicSock {
     /// Nothing is torn down here — an existing confirmed path keeps its best address, its trust and
     /// its candidates either way.
     pub fn set_silent_disco(&self, silent: bool) {
-        let mut paths = lock(&self.paths);
-        if self.silent_disco.swap(silent, Ordering::AcqRel) == silent {
-            return;
-        }
-        paths.set_all_heartbeat_disabled(silent);
-        if !silent {
-            self.has_pending_udp_rx.store(false, Ordering::Release);
+        let notify_idle = {
+            let mut paths = lock(&self.paths);
+            if self.silent_disco.swap(silent, Ordering::AcqRel) == silent {
+                return;
+            }
+            paths.set_all_heartbeat_disabled(silent);
+            if !silent {
+                self.has_pending_udp_rx.store(false, Ordering::Release);
+                false
+            } else {
+                self.sync_fast_flags_locked(&paths, Self::clock_now())
+            }
+        };
+        if notify_idle {
+            self.fast_idle_notify.notify_one();
         }
     }
 
@@ -1852,7 +1860,7 @@ impl MagicSock {
 
         let canon_clip = confirmed_local_ip.map(|ip| ip.to_canonical());
         let mut stamped = false;
-        let mut clear_urgent = false;
+        let mut notify_idle = false;
         {
             let mut paths = lock(&self.paths);
             if let Some(pp) = paths.get_mut(peer)
@@ -1867,15 +1875,14 @@ impl MagicSock {
                     let was_armed = pp.has_unanswered_direct_tx();
                     pp.note_direct_rx(now);
                     stamped = true;
-                    if was_armed && !paths.has_any_unanswered_direct_tx() {
-                        clear_urgent = true;
+                    if was_armed {
+                        notify_idle = self.sync_fast_flags_locked(&paths, now);
                     }
                 }
             }
         }
-        if clear_urgent {
-            self.has_unanswered_direct_tx
-                .store(false, Ordering::Release);
+        if notify_idle {
+            self.fast_idle_notify.notify_one();
         }
         if stamped {
             let packed = (tag24 << 40) | now_ms40;

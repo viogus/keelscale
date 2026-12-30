@@ -1882,7 +1882,7 @@ impl MagicSock {
                 };
                 {
                     let ping_now = Self::clock_now();
-                    let mut clear_urgent = false;
+                    let mut notify_idle = false;
                     let mut paths = lock(&self.paths);
                     if let Some(pp) = paths.get_mut(&path_owner) {
                         if let Some(ip) = local_ip {
@@ -1899,15 +1899,14 @@ impl MagicSock {
                         if pp.stored_best() == Some(canon_from) {
                             let was_armed = pp.has_unanswered_direct_tx();
                             pp.note_direct_rx(ping_now);
-                            if was_armed && !paths.has_any_unanswered_direct_tx() {
-                                clear_urgent = true;
+                            if was_armed {
+                                notify_idle = self.sync_fast_flags_locked(&paths, ping_now);
                             }
                         }
                     }
                     drop(paths);
-                    if clear_urgent {
-                        self.has_unanswered_direct_tx
-                            .store(false, Ordering::Release);
+                    if notify_idle {
+                        self.fast_idle_notify.notify_one();
                     }
                 }
                 if contested && self.allow_derp_peer_signal(path_owner, 5) {

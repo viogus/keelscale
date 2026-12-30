@@ -202,16 +202,28 @@ impl MagicSock {
     /// next wake deadline (`None` when all peers are idle or healthy so the pinger sleeps with
     /// zero extra timer wakeups).
     pub async fn drive_fast_failover_at(&self, now: Instant) -> Result<Option<Duration>, Error> {
-        if self.only_tcp_443() || !self.path_policy().allows_direct() {
-            self.has_unanswered_direct_tx
-                .store(false, Ordering::Release);
-            self.has_probe_maintenance.store(false, Ordering::Release);
+        if !self.has_fast_work() {
             return Ok(None);
         }
-        if !self.has_unanswered_direct_tx.load(Ordering::Acquire)
-            && !self.has_probe_maintenance.load(Ordering::Acquire)
-        {
-            return Ok(None);
+        if self.only_tcp_443() || !self.path_policy().allows_direct() {
+            let cleared = {
+                let _paths = lock(&self.paths);
+                if self.only_tcp_443() || !self.path_policy().allows_direct() {
+                    let had = self.has_fast_work();
+                    self.has_unanswered_direct_tx
+                        .store(false, Ordering::Release);
+                    self.has_probe_maintenance.store(false, Ordering::Release);
+                    Some(had)
+                } else {
+                    None
+                }
+            };
+            if let Some(had) = cleared {
+                if had {
+                    self.fast_idle_notify.notify_one();
+                }
+                return Ok(None);
+            }
         }
 
         let allow_degraded_verify = self.path_policy() == crate::quality::PathPolicy::Auto;
@@ -549,31 +561,46 @@ impl MagicSock {
         }
     }
 
-    fn cancel_inflight_for_peer(
+    /// Reconcile `has_unanswered_direct_tx` and `has_probe_maintenance` while holding
+    /// `self.paths`, returning `true` when active fast work transitions to completely idle so the
+    /// caller can signal `self.fast_idle_notify.notify_one()` after releasing `self.paths`.
+    #[inline]
+    pub(super) fn sync_fast_flags_locked(&self, paths: &PathTable, now: Instant) -> bool {
+        let mut drained_any = false;
+        let mut any_urgent = self.has_unanswered_direct_tx.load(Ordering::Acquire);
+        if any_urgent && !paths.has_any_unanswered_direct_tx() {
+            self.has_unanswered_direct_tx.store(false, Ordering::Release);
+            any_urgent = false;
+            drained_any = true;
+        }
+        let mut any_maint = self.has_probe_maintenance.load(Ordering::Acquire);
+        if any_maint {
+            let allow_verify = self.path_policy() == crate::quality::PathPolicy::Auto;
+            if !paths.has_any_probe_maintenance(now, allow_verify) {
+                self.has_probe_maintenance.store(false, Ordering::Release);
+                any_maint = false;
+                drained_any = true;
+            }
+        }
+        drained_any && !any_urgent && !any_maint
+    }
+
+    pub(super) fn cancel_inflight_for_peer(
         &self,
         peer: DiscoPublicKey,
         tx_id: disco::TxId,
         keep_cand_cooldown_on_err: bool,
     ) {
         let now = Self::clock_now();
-        let allow_degraded_verify = self.path_policy() == crate::quality::PathPolicy::Auto;
-        let mut notify_idle = false;
-        {
+        let notify_idle = {
             let mut paths = lock(&self.paths);
             if let Some(pp) = paths.get_mut(&peer) {
                 pp.cancel_inflight_ping(&tx_id, keep_cand_cooldown_on_err);
             } else if let Some((_, pp)) = paths.inactive_owner_mut_with_key(&peer) {
                 pp.cancel_inflight_ping(&tx_id, keep_cand_cooldown_on_err);
             }
-            if self.has_probe_maintenance.load(Ordering::Acquire)
-                && !paths.has_any_probe_maintenance(now, allow_degraded_verify)
-            {
-                self.has_probe_maintenance.store(false, Ordering::Release);
-                if !self.has_unanswered_direct_tx.load(Ordering::Acquire) {
-                    notify_idle = true;
-                }
-            }
-        }
+            self.sync_fast_flags_locked(&paths, now)
+        };
         if notify_idle {
             self.fast_idle_notify.notify_one();
         }

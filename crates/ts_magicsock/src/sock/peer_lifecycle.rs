@@ -102,7 +102,11 @@ impl MagicSock {
         if !paths.has_any_pending_udp_rx() {
             self.has_pending_udp_rx.store(false, Ordering::Release);
         }
+        let notify_idle = self.sync_fast_flags_locked(&paths, Self::clock_now());
         drop(paths);
+        if notify_idle {
+            self.fast_idle_notify.notify_one();
+        }
 
         let dead_addrs: Vec<SocketAddr> = {
             let a2d = lock(&self.addr_to_disco);
@@ -316,6 +320,7 @@ impl MagicSock {
         let _owners = lock(&self.endpoint_owners);
         // Locked disjointly, never nested (as in `rebind`).
         let mut dropped_trusted = false;
+        let notify_idle;
         let (moved, needs_probe, evicted_from_target) = {
             let now = Self::clock_now();
             let mut paths = lock(&self.paths);
@@ -369,12 +374,12 @@ impl MagicSock {
                 }
                 None => (false, false, Vec::new()),
             };
-            if !paths.has_any_unanswered_direct_tx() {
-                self.has_unanswered_direct_tx
-                    .store(false, Ordering::Release);
-            }
+            notify_idle = self.sync_fast_flags_locked(&paths, now);
             res
         };
+        if notify_idle {
+            self.fast_idle_notify.notify_one();
+        }
         if dropped_trusted {
             self.path_confirmed_notify.notify_one();
         }
@@ -567,6 +572,7 @@ impl MagicSock {
             let _owners = lock(&self.endpoint_owners);
             let now = Self::clock_now();
             let mut dropped_trusted = false;
+            let mut notify_idle = false;
             let (removed, inserted_path) = {
                 let mut paths = lock(&self.paths);
                 let removed = if !paths.contains_key(&peer) {
@@ -582,16 +588,16 @@ impl MagicSock {
                     if had_before && !has_after && !paths.has_any_pending_udp_rx() {
                         self.has_pending_udp_rx.store(false, Ordering::Release);
                     }
-                    if !paths.has_any_unanswered_direct_tx() {
-                        self.has_unanswered_direct_tx
-                            .store(false, Ordering::Release);
-                    }
+                    notify_idle = self.sync_fast_flags_locked(&paths, now);
                     rem
                 };
                 paths.sync_peer_candidates(peer);
                 let inserted = paths.contains_key(&peer);
                 (removed, inserted)
             };
+            if notify_idle {
+                self.fast_idle_notify.notify_one();
+            }
             if dropped_trusted {
                 self.path_confirmed_notify.notify_one();
             }
@@ -623,6 +629,7 @@ impl MagicSock {
         }
 
         let _owners = lock(&self.endpoint_owners);
+        let notify_idle;
         let (removed, inserted_path, verified_other_claims, dropped_trusted) = {
             let now = Self::clock_now();
             let mut paths = lock(&self.paths);
@@ -636,10 +643,7 @@ impl MagicSock {
             if had_before && !has_after && !paths.has_any_pending_udp_rx() {
                 self.has_pending_udp_rx.store(false, Ordering::Release);
             }
-            if !paths.has_any_unanswered_direct_tx() {
-                self.has_unanswered_direct_tx
-                    .store(false, Ordering::Release);
-            }
+            notify_idle = self.sync_fast_flags_locked(&paths, now);
             paths.sync_peer_candidates(peer);
             // Only block an unclaimed `set_netmap_endpoints` claim if another peer has a
             // Pong-verified `best_addr` or return-verified entry (never an unverified
@@ -662,6 +666,9 @@ impl MagicSock {
             let inserted = paths.contains_key(&peer);
             (rem, inserted, verified_claims, dropped)
         };
+        if notify_idle {
+            self.fast_idle_notify.notify_one();
+        }
         if dropped_trusted {
             self.path_confirmed_notify.notify_one();
         }
