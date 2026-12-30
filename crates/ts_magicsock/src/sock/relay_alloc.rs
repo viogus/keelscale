@@ -137,6 +137,7 @@ pub struct PeerUdpPathSummary {
     pub leg: ActiveUdpLeg,
     pub addr: SocketAddr,
     pub vni: Option<u32>,
+    pub relay_server_disco: Option<DiscoPublicKey>,
     pub ewma_rtt: Duration,
     pub loss_pct: u8,
     pub effective_score_ms: u64,
@@ -788,20 +789,27 @@ impl MagicSock {
                     leg: ActiveUdpLeg::Direct,
                     addr,
                     vni: None,
+                    relay_server_disco: None,
                     ewma_rtt,
                     loss_pct: q.loss_pct(),
                     effective_score_ms: score,
                 })
             }
             SelectedUdpLeg::PeerRelay { addr, vni } => {
-                let q = {
+                let (server_disco, (u_addr, u_vni), q) = {
                     let relay = lock(&self.relay_paths);
                     relay
                         .slots(peer)
                         .iter()
                         .find(|rp| rp.usable(now) == Some((addr, vni)))
                         .or_else(|| relay.best_usable(peer, now))
-                        .and_then(|rp| rp.usable_quality(now))?
+                        .and_then(|rp| {
+                            Some((
+                                rp.endpoint.server_disco,
+                                rp.usable(now)?,
+                                rp.usable_quality(now)?,
+                            ))
+                        })?
                 };
                 let ewma_rtt = q.ewma_rtt().unwrap_or(Duration::ZERO);
                 let (def_cost, hop) = match policy {
@@ -813,8 +821,9 @@ impl MagicSock {
                     .unwrap_or(0);
                 Some(PeerUdpPathSummary {
                     leg: ActiveUdpLeg::PeerRelay,
-                    addr,
-                    vni: Some(vni),
+                    addr: u_addr,
+                    vni: Some(u_vni),
+                    relay_server_disco: Some(server_disco),
                     ewma_rtt,
                     loss_pct: q.loss_pct(),
                     effective_score_ms: score,

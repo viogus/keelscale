@@ -900,6 +900,86 @@ fn actor_gone_err() -> Error {
     }
 }
 
+pub(crate) async fn status_peers_with_paths(
+    peer_tracker: &WeakActorRef<PeerTracker>,
+    direct: &WeakActorRef<DirectManager>,
+    multiderp: &WeakActorRef<Multiderp>,
+) -> Result<Vec<StatusNode>, Error> {
+    let pt = peer_tracker.upgrade().ok_or_else(actor_gone_err)?;
+    let peers_with_ids = pt.ask(peer_tracker::GetStatus).await?;
+
+    let ids: Vec<ts_transport::PeerId> = peers_with_ids.iter().map(|(id, _)| *id).collect();
+    let udp_paths = match direct.upgrade() {
+        Some(direct) => direct
+            .ask(direct::PeerUdpPaths { ids: ids.clone() })
+            .await
+            .unwrap_or_default(),
+        None => Default::default(),
+    };
+
+    let relay_ids: Vec<ts_transport::PeerId> = ids
+        .into_iter()
+        .filter(|id| !udp_paths.contains_key(id))
+        .collect();
+    let relay_codes = if relay_ids.is_empty() {
+        Default::default()
+    } else {
+        match multiderp.upgrade() {
+            Some(multiderp) => multiderp
+                .ask(multiderp::RelayCodesForPeers { ids: relay_ids })
+                .await
+                .unwrap_or_default(),
+            None => Default::default(),
+        }
+    };
+
+    let mut relay_names: std::collections::HashMap<ts_keys::DiscoPublicKey, Option<String>> =
+        std::collections::HashMap::new();
+    let mut peers = Vec::with_capacity(peers_with_ids.len());
+    for (id, mut node) in peers_with_ids {
+        match udp_paths.get(&id).copied() {
+            Some(summary) => {
+                node.path_rtt_ms =
+                    Some(u64::try_from(summary.ewma_rtt.as_millis()).unwrap_or(u64::MAX));
+                node.path_loss_pct = Some(summary.loss_pct);
+                match summary.leg {
+                    ts_magicsock::ActiveUdpLeg::Direct => {
+                        node.cur_addr = Some(summary.addr);
+                    }
+                    ts_magicsock::ActiveUdpLeg::PeerRelay => {
+                        node.peer_relay = Some(match summary.vni {
+                            Some(vni) => format!("{}:vni:{vni}", summary.addr),
+                            None => summary.addr.to_string(),
+                        });
+                        if let Some(srv_disco) = summary.relay_server_disco {
+                            let resolved = if let Some(cached) = relay_names.get(&srv_disco) {
+                                cached.clone()
+                            } else {
+                                let name = pt
+                                    .ask(peer_tracker::PeerByDiscoKey { key: srv_disco })
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .filter(|n| !n.expired && !n.unsigned_peer_api_only)
+                                    .and_then(|n| direct::relay_node_short_hostname(&n));
+                                relay_names.insert(srv_disco, name.clone());
+                                name
+                            };
+                            node.peer_relay_name = resolved;
+                        }
+                    }
+                }
+                peers.push(node);
+            }
+            None => {
+                node.relay = relay_codes.get(&id).cloned();
+                peers.push(node);
+            }
+        }
+    }
+    Ok(peers)
+}
+
 /// Lightweight, lock-free query handle backed by weak actor references and watch cells so callers
 /// (such as daemon IPC probes) can release outer locks before awaiting network-bound queries
 /// without keeping the runtime's actor supervisor alive across shutdown.
@@ -997,64 +1077,8 @@ impl RuntimeQueryHandle {
         let magic_dns_suffix = self_node_domain.as_ref().and_then(|n| n.tailnet.clone());
         let self_node = self_node_domain.as_ref().map(StatusNode::from_node);
 
-        let peers_with_ids = self
-            .peer_tracker
-            .upgrade()
-            .ok_or_else(actor_gone_err)?
-            .ask(peer_tracker::GetStatus)
-            .await?;
-
-        let ids: Vec<ts_transport::PeerId> = peers_with_ids.iter().map(|(id, _)| *id).collect();
-        let udp_paths = match self.direct.upgrade() {
-            Some(direct) => direct
-                .ask(direct::PeerUdpPaths { ids: ids.clone() })
-                .await
-                .unwrap_or_default(),
-            None => Default::default(),
-        };
-
-        let relay_ids: Vec<ts_transport::PeerId> = ids
-            .into_iter()
-            .filter(|id| !udp_paths.contains_key(id))
-            .collect();
-        let relay_codes = if relay_ids.is_empty() {
-            Default::default()
-        } else {
-            match self.multiderp.upgrade() {
-                Some(multiderp) => multiderp
-                    .ask(multiderp::RelayCodesForPeers { ids: relay_ids })
-                    .await
-                    .unwrap_or_default(),
-                None => Default::default(),
-            }
-        };
-
-        let peers = peers_with_ids
-            .into_iter()
-            .map(|(id, mut node)| match udp_paths.get(&id).copied() {
-                Some(summary) => {
-                    node.path_rtt_ms =
-                        Some(u64::try_from(summary.ewma_rtt.as_millis()).unwrap_or(u64::MAX));
-                    node.path_loss_pct = Some(summary.loss_pct);
-                    match summary.leg {
-                        ts_magicsock::ActiveUdpLeg::Direct => {
-                            node.cur_addr = Some(summary.addr);
-                        }
-                        ts_magicsock::ActiveUdpLeg::PeerRelay => {
-                            node.peer_relay = Some(match summary.vni {
-                                Some(vni) => format!("{}:vni:{vni}", summary.addr),
-                                None => summary.addr.to_string(),
-                            });
-                        }
-                    }
-                    node
-                }
-                None => {
-                    node.relay = relay_codes.get(&id).cloned();
-                    node
-                }
-            })
-            .collect();
+        let peers =
+            status_peers_with_paths(&self.peer_tracker, &self.direct, &self.multiderp).await?;
 
         let (control_connected, control_warnings) = self
             .control

@@ -46,7 +46,7 @@ mod relay_driver;
 #[cfg(test)]
 use self::disco_observer::DiscoKeyObservedRx;
 use self::disco_observer::{DiscoKeyObserver, disco_key_observer_channel, run_disco_key_observer};
-pub(crate) use self::path_diag::ping_active_disco_with;
+pub(crate) use self::path_diag::{ping_active_disco_with, relay_node_short_hostname};
 pub use self::{
     disco_observer::DiscoKeyObserved,
     path_diag::{

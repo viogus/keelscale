@@ -649,7 +649,11 @@ mod msg_impl {
             }
             self.peer_db
                 .peer_by_known_disco_key(&key)
-                .filter(|(id, _, _)| self.peer_db.is_tunnel_peer_owner(*id))
+                .filter(|(id, node, _)| {
+                    !node.expired
+                        && !node.unsigned_peer_api_only
+                        && self.peer_db.is_tunnel_peer_owner(*id)
+                })
                 .map(|(_, node, _)| node.clone())
         }
 

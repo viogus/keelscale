@@ -116,6 +116,10 @@ pub struct StatusNode {
     /// `ipnstate.PeerStatus.PeerRelay`) when traffic to this peer currently flows over a confirmed
     /// Peer Relay UDP leg instead of naked direct UDP or DERP.
     pub peer_relay: Option<String>,
+    /// Resolved short hostname of the active Geneve UDP Peer Relay hub (e.g. `"hub-tw"`), when
+    /// [`peer_relay`](Self::peer_relay) is active and the relay server is an active non-expired
+    /// netmap peer with a terminal-safe DNS label.
+    pub peer_relay_name: Option<String>,
     /// Smoothed round-trip time in milliseconds on the active UDP path (`Direct` or `PeerRelay`), if any.
     pub path_rtt_ms: Option<u64>,
     /// Rolling Disco probe packet-loss percentage (`0..=100`) on the active UDP path, if any.
@@ -204,6 +208,7 @@ impl StatusNode {
             cur_addr: None,
             relay: None,
             peer_relay: None,
+            peer_relay_name: None,
             path_rtt_ms: None,
             path_loss_pct: None,
             ssh_host_keys: node.ssh_host_keys.clone(),

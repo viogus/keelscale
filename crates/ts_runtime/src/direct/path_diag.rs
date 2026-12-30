@@ -35,15 +35,17 @@ pub enum ActiveDiscoPingResult {
     },
 }
 
-fn relay_node_short_hostname(node: &ts_control::Node) -> Option<String> {
+pub(crate) fn relay_node_short_hostname(node: &ts_control::Node) -> Option<String> {
+    if node.expired || node.unsigned_peer_api_only {
+        return None;
+    }
     let first_label = |s: &str| {
-        s.trim()
-            .trim_end_matches('.')
-            .split('.')
-            .next()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_owned)
+        let label = s.trim_end_matches('.').split('.').next()?;
+        (!label.is_empty()
+            && !label.chars().any(|c| {
+                ts_control::is_terminal_unsafe_char(c) || c.is_control() || c.is_whitespace()
+            }))
+        .then(|| label.to_owned())
     };
     first_label(&node.hostname).or_else(|| node.fqdn_opt(false).and_then(|f| first_label(&f)))
 }
@@ -101,6 +103,7 @@ pub(crate) async fn ping_active_disco_with(
                     .await
                     .ok()
                     .flatten()
+                    .filter(|n| !n.expired && !n.unsigned_peer_api_only)
                     .and_then(|n| relay_node_short_hostname(&n))
                     .unwrap_or_else(|| format!("{addr}#vni={vni}")),
                 None => format!("{addr}#vni={vni}"),

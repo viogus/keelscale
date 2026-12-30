@@ -2190,8 +2190,12 @@ pub(crate) fn clean_term_multiline(s: &str) -> String {
         .collect()
 }
 
-fn print_status_table(s: &crate::ipc::StatusPayload) {
-    println!(
+pub(crate) fn format_status_table(s: &crate::ipc::StatusPayload) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
         "BackendState: {} | TUN: {} (MTU {}) | Control: {}",
         clean_term(&s.backend_state),
         clean_term(&s.tun_name),
@@ -2201,14 +2205,16 @@ fn print_status_table(s: &crate::ipc::StatusPayload) {
     if let Some(ref me) = s.self_node {
         let ips: Vec<String> = me.tailscale_ips.iter().map(|v| clean_term(v)).collect();
         let routes: Vec<String> = me.allowed_routes.iter().map(|r| clean_term(r)).collect();
-        println!(
+        let _ = writeln!(
+            out,
             "Self: {} [{}] | Routes: [{}]",
             clean_term(&me.dns_name),
             ips.join(", "),
             routes.join(", ")
         );
     }
-    println!(
+    let _ = writeln!(
+        out,
         "Flags: accept-routes={} accept-dns={} snat-subnet-routes={} advertise-exit-node={} | PreferredDERP: {} | ACLDrops: {}",
         s.accept_routes,
         s.accept_dns,
@@ -2224,7 +2230,8 @@ fn print_status_table(s: &crate::ipc::StatusPayload) {
         || s.relay_cost_permille.is_some()
         || s.allow_private_relay_addrs
     {
-        println!(
+        let _ = writeln!(
+            out,
             "SmartPath: policy={} relay-server-port={} relay-cost={} allow-private-relay-addrs={}",
             if s.path_policy.is_empty() {
                 "auto".to_string()
@@ -2241,7 +2248,8 @@ fn print_status_table(s: &crate::ipc::StatusPayload) {
         );
     }
     if s.exit_node.is_some() || s.active_exit_node_id.is_some() {
-        println!(
+        let _ = writeln!(
+            out,
             "ExitNode: selected={} active_id={} allow-lan-access={}",
             s.exit_node
                 .as_deref()
@@ -2256,16 +2264,16 @@ fn print_status_table(s: &crate::ipc::StatusPayload) {
     }
     if !s.reflexive_addrs.is_empty() {
         let reflexive: Vec<String> = s.reflexive_addrs.iter().map(|a| clean_term(a)).collect();
-        println!("ReflexiveAddrs: {}", reflexive.join(", "));
+        let _ = writeln!(out, "ReflexiveAddrs: {}", reflexive.join(", "));
     }
     if let Some(ref suffix) = s.magic_dns_suffix {
-        println!("MagicDNS: enabled (suffix={})", clean_term(suffix));
+        let _ = writeln!(out, "MagicDNS: enabled (suffix={})", clean_term(suffix));
     }
     for warning in &s.health {
-        println!("Health: {}", clean_term(warning));
+        let _ = writeln!(out, "Health: {}", clean_term(warning));
     }
-    println!();
-    println!("{:<16} {:<30} {:<10} PATH", "TAILNET IP", "NAME", "STATE");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{:<16} {:<30} {:<10} PATH", "TAILNET IP", "NAME", "STATE");
     for p in &s.peers {
         let ip = clean_term(p.tailscale_ips.first().map(String::as_str).unwrap_or("-"));
         let online = match p.online {
@@ -2275,25 +2283,44 @@ fn print_status_table(s: &crate::ipc::StatusPayload) {
         };
         let mut path = match (&p.cur_addr, &p.peer_relay, &p.relay) {
             (Some(addr), _, _) => format!("direct {}", clean_term(addr)),
-            (None, Some(pr), _) => format!("peer-relay {}", clean_term(pr)),
+            (None, Some(pr), _) => {
+                let pr_clean = clean_term(pr);
+                let name_clean = p
+                    .peer_relay_name
+                    .as_deref()
+                    .map(clean_term)
+                    .unwrap_or_default();
+                let name_trimmed = name_clean.trim();
+                if name_trimmed.is_empty() {
+                    format!("peer-relay {pr_clean}")
+                } else {
+                    format!("peer-relay {name_trimmed} ({pr_clean})")
+                }
+            }
             (None, None, Some(code)) => format!("relay \"{}\"", clean_term(code)),
             (None, None, None) => "-".to_string(),
         };
         if let (Some(rtt), Some(loss)) = (p.path_rtt_ms, p.path_loss_pct)
             && (p.peer_relay.is_some() || loss > 0)
         {
-            path.push_str(&format!(" ({rtt}ms, {loss}% loss)"));
+            let _ = write!(path, " ({rtt}ms, {loss}% loss)");
         }
         if s.active_exit_node_id.as_deref() == Some(p.id.as_str()) {
             path.push_str(" [exit-node ACTIVE]");
         } else if p.is_exit_node {
             path.push_str(" [exit-node]");
         }
-        println!(
+        let _ = writeln!(
+            out,
             "{ip:<16} {:<30} {online:<10} {path}",
             clean_term(&p.dns_name)
         );
     }
+    out
+}
+
+fn print_status_table(s: &crate::ipc::StatusPayload) {
+    print!("{}", format_status_table(s));
 }
 
 fn print_netcheck(nc: &crate::ipc::NetcheckPayload) {

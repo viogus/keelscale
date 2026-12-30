@@ -409,6 +409,7 @@ async fn run_cli_executes_set_ip_whois_and_debug_drops_over_socket() {
                             cur_addr: None,
                             relay: None,
                             peer_relay: None,
+                            peer_relay_name: None,
                             path_rtt_ms: None,
                             path_loss_pct: None,
                             allowed_routes: vec![],
@@ -448,6 +449,7 @@ async fn run_cli_executes_set_ip_whois_and_debug_drops_over_socket() {
                         cur_addr: None,
                         relay: None,
                         peer_relay: None,
+                        peer_relay_name: None,
                         path_rtt_ms: None,
                         path_loss_pct: None,
                         allowed_routes: vec![],
@@ -462,6 +464,7 @@ async fn run_cli_executes_set_ip_whois_and_debug_drops_over_socket() {
                         cur_addr: None,
                         relay: Some("sin".into()),
                         peer_relay: None,
+                        peer_relay_name: None,
                         path_rtt_ms: None,
                         path_loss_pct: None,
                         allowed_routes: vec![],
@@ -985,4 +988,110 @@ async fn v0910_cli_parse_ping_direct_only_and_ipc_serde_default() {
     .unwrap();
     srv.await.unwrap();
     drop(std::fs::remove_file(&sock_path));
+}
+
+#[test]
+fn print_status_formats_peer_relay_hub_name_with_raw_vni_and_legacy_fallback() {
+    use crate::ipc::{StatusNodePayload, StatusPayload};
+
+    let status = StatusPayload {
+        backend_state: "Running".into(),
+        control_url: "https://hs.example.com".into(),
+        tun_name: "keel0".into(),
+        tun_mtu: 1280,
+        self_node: None,
+        peers: vec![
+            StatusNodePayload {
+                id: "n2".into(),
+                dns_name: "named-peer.e2e.test".into(),
+                tailscale_ips: vec!["100.64.0.2".into()],
+                online: Some(true),
+                cur_addr: None,
+                relay: None,
+                peer_relay: Some("198.51.100.10:40000:vni:77".into()),
+                peer_relay_name: Some("hub-tw".into()),
+                path_rtt_ms: Some(48),
+                path_loss_pct: Some(0),
+                allowed_routes: vec![],
+                is_exit_node: false,
+                expired: false,
+            },
+            StatusNodePayload {
+                id: "n3".into(),
+                dns_name: "legacy-peer.e2e.test".into(),
+                tailscale_ips: vec!["100.64.0.3".into()],
+                online: Some(true),
+                cur_addr: None,
+                relay: None,
+                peer_relay: Some("198.51.100.10:40000:vni:77".into()),
+                peer_relay_name: None,
+                path_rtt_ms: Some(48),
+                path_loss_pct: Some(0),
+                allowed_routes: vec![],
+                is_exit_node: false,
+                expired: false,
+            },
+        ],
+        magic_dns_suffix: Some("e2e.test".into()),
+        preferred_derp: None,
+        reflexive_addrs: vec![],
+        acl_drops: 0,
+        health: vec![],
+        accept_routes: false,
+        accept_dns: true,
+        snat_subnet_routes: true,
+        advertise_routes: vec![],
+        advertise_exit_node: false,
+        exit_node: None,
+        active_exit_node_id: None,
+        exit_node_allow_lan_access: false,
+        relay_server_port: None,
+        path_policy: "auto".into(),
+        relay_cost_permille: None,
+        allow_private_relay_addrs: false,
+    };
+
+    let rendered = super::format_status_table(&status);
+    let named_line = rendered
+        .lines()
+        .find(|l| l.contains("named-peer.e2e.test"))
+        .expect("named peer line");
+    assert!(
+        named_line.ends_with("peer-relay hub-tw (198.51.100.10:40000:vni:77) (48ms, 0% loss)"),
+        "unexpected named peer status line: {named_line}"
+    );
+
+    let legacy_line = rendered
+        .lines()
+        .find(|l| l.contains("legacy-peer.e2e.test"))
+        .expect("legacy peer line");
+    assert!(
+        legacy_line.ends_with("peer-relay 198.51.100.10:40000:vni:77 (48ms, 0% loss)"),
+        "unexpected legacy peer status line: {legacy_line}"
+    );
+
+    // Legacy IPC JSON omitting `peer_relay_name` deserializes cleanly with `peer_relay_name == None`,
+    // and serializing `None` omits `"peer_relay_name"` from the wire JSON.
+    let legacy_node_json = r#"{
+        "id": "n9",
+        "dns_name": "old.e2e.test",
+        "tailscale_ips": ["100.64.0.9"],
+        "online": true,
+        "cur_addr": null,
+        "relay": null,
+        "peer_relay": "198.51.100.10:40000:vni:77",
+        "path_rtt_ms": 48,
+        "path_loss_pct": 0,
+        "allowed_routes": [],
+        "is_exit_node": false,
+        "expired": false
+    }"#;
+    let decoded: StatusNodePayload = serde_json::from_str(legacy_node_json).unwrap();
+    assert_eq!(
+        decoded.peer_relay.as_deref(),
+        Some("198.51.100.10:40000:vni:77")
+    );
+    assert_eq!(decoded.peer_relay_name, None);
+    let reencoded = serde_json::to_string(&decoded).unwrap();
+    assert!(!reencoded.contains("peer_relay_name"));
 }

@@ -14139,6 +14139,361 @@ async fn v0910_only_tcp_443_toggle_disarms_transient_fast_and_inflight_probes_wh
     );
 }
 
+#[tokio::test]
+async fn ping_active_now_retries_lost_first_relay_ping_and_accepts_delayed_first_pong() {
+    use crate::{ActiveDiscoPong, DiscoPingLeg};
+
+    let our_disco = DiscoPrivateKey::random();
+    let hub_sock = Arc::new(tokio::net::UdpSocket::bind(localhost()).await.unwrap());
+    let mut fx = RelayFixture::new(1111);
+    fx.addr = hub_sock.local_addr().unwrap();
+    let peer = fx.peer.public_key();
+
+    let (a, mut sends) = relay_client(&our_disco).await;
+    let pump_a = tokio::spawn({
+        let s = a.clone();
+        async move { while let Ok(Some(_)) = s.recv_data().await {} }
+    });
+
+    let peer_sock = std::net::UdpSocket::bind(localhost()).unwrap();
+    peer_sock.set_nonblocking(true).unwrap();
+    let direct_ep = peer_sock.local_addr().unwrap();
+    a.add_peer_endpoints_unfiltered(peer, [direct_ep]);
+
+    // Seed degraded 350 ms direct path vs healthy 50 ms PeerRelay so PeerRelay wins `select_udp_leg`
+    // and `retry_after = clamp(2 * 50ms + 50ms, 150ms, 350ms) = 150ms`.
+    a.inject_direct_sample_for_test(peer, direct_ep, Duration::from_millis(350), 0);
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    while sends.try_recv().is_ok() {}
+    {
+        let mut drain = [0u8; 512];
+        while hub_sock.try_recv_from(&mut drain).is_ok() {}
+    }
+    async fn recv_hub_ping(
+        hub: &tokio::net::UdpSocket,
+        fx_peer: &DiscoPrivateKey,
+        fx_vni: u32,
+        wait: Duration,
+    ) -> (disco::TxId, SocketAddr) {
+        let mut buf = [0u8; 512];
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let (n, from) = tokio::time::timeout(rem, hub.recv_from(&mut buf))
+                .await
+                .expect("expected Geneve Disco Ping within wait window")
+                .unwrap();
+            let (got_vni, kind, offset) = disco::geneve_prefix(&buf[..n]).unwrap();
+            assert_eq!(got_vni, fx_vni);
+            if kind == (GeneveKind::Disco { control: true }) {
+                continue;
+            }
+            assert_eq!(kind, GeneveKind::Disco { control: false });
+            let mut inner = buf[offset..n].to_vec();
+            let tx_id = match disco::open(fx_peer, &mut inner).unwrap() {
+                Inbound::Ping { tx_id, .. } => tx_id,
+                other => panic!("expected relayed Ping, got {other:?}"),
+            };
+            return (tx_id, from);
+        }
+    }
+    for _ in 0..3 {
+        let now = MagicSock::clock_now();
+        a.note_peer_activity(&peer, now);
+        assert!(a.send_relay_ping(peer, fx.addr, fx.vni).await.unwrap());
+        let (tx_sample, from) =
+            recv_hub_ping(&hub_sock, &fx.peer, fx.vni, Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let pong = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_sample, fx.addr).unwrap();
+        let wire_pong = disco::geneve_encap_disco(fx.vni, false, &pong);
+        hub_sock.send_to(&wire_pong, from).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        a.select_udp_leg(&peer, MagicSock::clock_now()),
+        Some(SelectedUdpLeg::PeerRelay {
+            addr: fx.addr,
+            vni: fx.vni,
+        })
+    );
+
+    // 1. Drop the 1st Geneve Disco Ping and answer the 2nd (retry) Ping -> resolves on PeerRelay
+    // in < 600 ms without ever falling back to the 350 ms direct socket.
+    let hub_retry = tokio::spawn({
+        let hub = hub_sock.clone();
+        let fx_peer = fx.peer.clone();
+        let fx_addr = fx.addr;
+        let fx_vni = fx.vni;
+        let our_pub = our_disco.public_key();
+        async move {
+            let (tx_1, _from1) = recv_hub_ping(&hub, &fx_peer, fx_vni, Duration::from_secs(1)).await;
+            let (tx_2, from2) =
+                recv_hub_ping(&hub, &fx_peer, fx_vni, Duration::from_millis(450)).await;
+            assert_ne!(tx_2, tx_1, "retry Ping must mint a distinct tx_id");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let pong = disco::seal_pong(&fx_peer, &our_pub, tx_2, fx_addr).unwrap();
+            let wire_pong = disco::geneve_encap_disco(fx_vni, false, &pong);
+            hub.send_to(&wire_pong, from2).await.unwrap();
+        }
+    });
+
+    let t0 = Instant::now();
+    let got_retry = a
+        .ping_active_now(&peer, Duration::from_millis(1000))
+        .await
+        .unwrap()
+        .expect("ping_active_now must recover via 1-retry 2-hop PeerRelay Ping");
+    let elapsed_retry = t0.elapsed();
+    hub_retry.await.unwrap();
+    assert!(
+        elapsed_retry < Duration::from_millis(600),
+        "1-retry 2-hop Ping must resolve in < 600 ms, took {elapsed_retry:?}"
+    );
+    assert!(matches!(
+        got_retry,
+        ActiveDiscoPong {
+            leg: DiscoPingLeg::PeerRelay {
+                server_disco,
+                addr,
+                vni,
+            },
+            rtt,
+        } if server_disco == fx.server.public_key()
+            && addr == fx.addr
+            && vni == fx.vni
+            && rtt < Duration::from_millis(150)
+    ));
+    let mut direct_buf = [0u8; 64];
+    assert!(
+        peer_sock.recv_from(&mut direct_buf).is_err(),
+        "successful 2-hop retry must not touch degraded 350 ms direct socket"
+    );
+    assert!(a.relay_ping_waiters_is_empty());
+
+    // 2. Delayed 1st-attempt Pong arriving 20 ms *after* retry Ping is emitted must still resolve
+    // immediately on the 1st `tx_id` with its true end-to-end RTT (>= 150 ms).
+    let hub_delayed_first = tokio::spawn({
+        let hub = hub_sock.clone();
+        let fx_peer = fx.peer.clone();
+        let fx_addr = fx.addr;
+        let fx_vni = fx.vni;
+        let our_pub = our_disco.public_key();
+        async move {
+            let mut buf = [0u8; 512];
+            let (n1, from1) = tokio::time::timeout(Duration::from_secs(1), hub.recv_from(&mut buf))
+                .await
+                .expect("1st Geneve Ping")
+                .unwrap();
+            let mut inner1 = expect_relay_frame(&buf[..n1], fx_vni, false);
+            let tx_1 = match disco::open(&fx_peer, &mut inner1).unwrap() {
+                Inbound::Ping { tx_id, .. } => tx_id,
+                other => panic!("expected 1st relayed Ping, got {other:?}"),
+            };
+
+            let (n2, _from2) = tokio::time::timeout(Duration::from_millis(450), hub.recv_from(&mut buf))
+                .await
+                .expect("retry Geneve Ping")
+                .unwrap();
+            let mut inner2 = expect_relay_frame(&buf[..n2], fx_vni, false);
+            let tx_2 = match disco::open(&fx_peer, &mut inner2).unwrap() {
+                Inbound::Ping { tx_id, .. } => tx_id,
+                other => panic!("expected retry relayed Ping, got {other:?}"),
+            };
+            assert_ne!(tx_2, tx_1);
+
+            // Drop retry `tx_2` and answer delayed `tx_1` 20 ms after retry emission.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let pong1 = disco::seal_pong(&fx_peer, &our_pub, tx_1, fx_addr).unwrap();
+            let wire_pong1 = disco::geneve_encap_disco(fx_vni, false, &pong1);
+            hub.send_to(&wire_pong1, from1).await.unwrap();
+        }
+    });
+
+    let t1 = Instant::now();
+    let got_delayed = a
+        .ping_active_now(&peer, Duration::from_millis(1000))
+        .await
+        .unwrap()
+        .expect("delayed 1st-attempt Pong after retry emission must still resolve immediately");
+    let elapsed_delayed = t1.elapsed();
+    hub_delayed_first.await.unwrap();
+    assert!(
+        elapsed_delayed < Duration::from_millis(450),
+        "delayed 1st Pong must resolve immediately without waiting out retry timeout, took {elapsed_delayed:?}"
+    );
+    assert!(
+        got_delayed.rtt >= Duration::from_millis(150),
+        "delayed 1st Pong must report true RTT from 1st tx_id (>= 150 ms), got {:?}",
+        got_delayed.rtt
+    );
+    assert!(peer_sock.recv_from(&mut direct_buf).is_err());
+    assert!(a.relay_ping_waiters_is_empty());
+
+    // 3. `set_only_tcp_443(true)` during the initial `retry_after` wait must unblock `rx.recv()`
+    // immediately without holding a stack sender or emitting a retry Ping.
+    let toggler = tokio::spawn({
+        let a2 = a.clone();
+        let hub = hub_sock.clone();
+        async move {
+            let mut buf = [0u8; 512];
+            drop(
+                tokio::time::timeout(Duration::from_secs(1), hub.recv_from(&mut buf))
+                    .await
+                    .expect("initial Ping before only_tcp_443"),
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            a2.set_only_tcp_443(true);
+        }
+    });
+    let t_cancel = Instant::now();
+    let cancelled = a
+        .ping_active_now(&peer, Duration::from_secs(2))
+        .await
+        .unwrap();
+    toggler.await.unwrap();
+    assert!(cancelled.is_none());
+    assert!(
+        t_cancel.elapsed() < Duration::from_millis(130),
+        "set_only_tcp_443(true) must immediately close relay_ping_waiters channel without retrying"
+    );
+    let mut extra_buf = [0u8; 512];
+    assert!(hub_sock.try_recv_from(&mut extra_buf).is_err());
+    assert!(a.relay_ping_waiters_is_empty());
+
+    pump_a.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn ping_active_now_skips_relay_retry_under_tight_budget() {
+    use crate::quality::PathPolicy;
+
+    let our_disco = DiscoPrivateKey::random();
+    let hub_sock = tokio::net::UdpSocket::bind(localhost()).await.unwrap();
+    let mut fx = RelayFixture::new(1112);
+    fx.addr = hub_sock.local_addr().unwrap();
+    let peer = fx.peer.public_key();
+
+    let (a, mut sends) = relay_client(&our_disco).await;
+    a.set_path_policy(PathPolicy::RelayOnly);
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+    assert_eq!(
+        a.peer_udp_path_summary(&peer).unwrap().relay_server_disco,
+        Some(fx.server.public_key()),
+        "PeerUdpPathSummary on PeerRelay must carry winning slot's server_disco"
+    );
+
+    // Seed 100 ms EWMA RTT (`retry_after = 250 ms`, so `retry_after + 150 ms = 400 ms`).
+    while sends.try_recv().is_ok() {}
+    let now = MagicSock::clock_now();
+    a.note_peer_activity(&peer, now);
+    assert!(a.send_relay_ping(peer, fx.addr, fx.vni).await.unwrap());
+    let (_, sample_wire) = sends.try_recv().expect("100 ms relay sample");
+    let mut sample_inner = expect_relay_frame(&sample_wire, fx.vni, false);
+    let tx_sample = match disco::open(&fx.peer, &mut sample_inner).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected relayed Ping, got {other:?}"),
+    };
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let mut sample_pong =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_sample, fx.addr).unwrap();
+    a.handle_relay_disco(&mut sample_pong, fx.addr, fx.vni, false)
+        .await;
+
+    while sends.try_recv().is_ok() {}
+    {
+        let mut drain = [0u8; 512];
+        while hub_sock.try_recv_from(&mut drain).is_ok() {}
+    }
+
+    // Under `timeout = 250 ms` (`< retry_after + 150 ms`), drop the 1st Geneve Ping and verify
+    // `probe_relay_targets_now` transmits strictly 1 Geneve Ping before budget expiry.
+    let t_start = MagicSock::clock_now();
+    let res = a
+        .ping_active_now(&peer, Duration::from_millis(250))
+        .await
+        .unwrap();
+    assert!(res.is_none());
+    assert_eq!(
+        MagicSock::clock_now().saturating_duration_since(t_start),
+        Duration::from_millis(250)
+    );
+
+    let mut ping_datagrams = 0usize;
+    let mut buf = [0u8; 512];
+    while let Ok((n, _)) = hub_sock.try_recv_from(&mut buf) {
+        let (got_vni, kind, _) = disco::geneve_prefix(&buf[..n]).unwrap();
+        if got_vni == fx.vni && kind == (GeneveKind::Disco { control: false }) {
+            ping_datagrams += 1;
+        }
+    }
+    assert_eq!(
+        ping_datagrams, 1,
+        "tight budget (250 ms < retry_after + 150 ms) must transmit exactly 1 Geneve Ping"
+    );
+    assert!(a.relay_ping_waiters_is_empty());
+}
+
+#[tokio::test]
+async fn cold_discovery_pong_does_not_emit_spurious_fast_idle_permit() {
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let a = Arc::new(
+        MagicSock::bind(localhost(), our_disco.clone(), our_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(allow_all())
+            .with_member_verifier(Arc::new(|_| true)),
+    );
+
+    let peer_sk = DiscoPrivateKey::random();
+    let peer = peer_sk.public_key();
+    let peer_sock = std::net::UdpSocket::bind(localhost()).unwrap();
+    peer_sock.set_nonblocking(true).unwrap();
+    let direct_ep = peer_sock.local_addr().unwrap();
+    a.add_peer_endpoints_unfiltered(peer, [direct_ep]);
+
+    let idle_notify = a.fast_idle_notify();
+    let _ = tokio::time::timeout(Duration::ZERO, idle_notify.notified()).await;
+
+    // Emit a cold discovery Ping on an unconfirmed peer: neither `has_unanswered_direct_tx` nor
+    // `has_probe_maintenance` is armed.
+    assert_eq!(
+        a.send_discovery_pings(&peer, MagicSock::clock_now())
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(!a.has_unanswered_direct_tx.load(Ordering::Acquire));
+    assert!(!a.has_probe_maintenance());
+    assert!(!a.has_fast_work());
+
+    let mut frames = Vec::new();
+    recv_nonblock_async(&peer_sock, &mut frames).await;
+    assert_eq!(frames.len(), 1);
+    let tx_id = match disco::open(&peer_sk, &mut frames[0]).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected cold discovery Ping, got {other:?}"),
+    };
+
+    let pong = disco::seal_pong(&peer_sk, &our_disco.public_key(), tx_id, direct_ep).unwrap();
+    a.demux_datagram(crate::receive_batch::Datagram::plain(
+        PacketMut::from(pong.as_slice()),
+        direct_ep,
+    ))
+    .await
+    .unwrap();
+
+    assert_eq!(a.best_addr(&peer), Some(direct_ep));
+    assert!(!a.has_fast_work());
+    assert!(
+        tokio::time::timeout(Duration::ZERO, idle_notify.notified())
+            .await
+            .is_err(),
+        "cold discovery Inbound::Pong when fast flags were already false must not buffer a fast_idle_notify permit"
+    );
+}
+
 
 
 

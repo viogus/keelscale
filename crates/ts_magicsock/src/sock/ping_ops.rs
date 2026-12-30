@@ -27,6 +27,7 @@ struct RelayProbeTarget {
     addr: SocketAddr,
     vni: u32,
     cached_answer: Option<Vec<u8>>,
+    ewma_rtt: Option<Duration>,
 }
 
 impl MagicSock {
@@ -1046,6 +1047,10 @@ impl MagicSock {
                 addr: pref_addr,
                 vni: pref_vni,
                 cached_answer: None,
+                ewma_rtt: rp
+                    .usable_quality(now)
+                    .and_then(|q| q.ewma_rtt())
+                    .or_else(|| rp.raw_quality().ewma_rtt()),
             }];
         }
         if let Some(best) = relay.select_best_usable(peer, now)
@@ -1056,6 +1061,10 @@ impl MagicSock {
                 addr: u_addr,
                 vni: u_vni,
                 cached_answer: None,
+                ewma_rtt: best
+                    .usable_quality(now)
+                    .and_then(|q| q.ewma_rtt())
+                    .or_else(|| best.raw_quality().ewma_rtt()),
             }];
         }
         let mut wakeable: Vec<(u64, RelayProbeTarget)> = relay
@@ -1075,6 +1084,7 @@ impl MagicSock {
                             addr,
                             vni: rp.endpoint.vni,
                             cached_answer: None,
+                            ewma_rtt: rp.raw_quality().ewma_rtt(),
                         },
                     ))
                 } else if !rp.has_confirmed_record() && rp.state == HandshakeState::AnswerSent {
@@ -1087,6 +1097,7 @@ impl MagicSock {
                             addr,
                             vni: rp.endpoint.vni,
                             cached_answer,
+                            ewma_rtt: rp.raw_quality().ewma_rtt(),
                         },
                     ))
                 } else {
@@ -1120,12 +1131,13 @@ impl MagicSock {
             }
         }
 
+        let t_probe_start = Self::clock_now();
         // Mint `tx_id`s and register waiters under an RAII Drop guard BEFORE putting any Geneve
         // UDP packet on the wire so fast localhost/LAN 2-hop pongs never race waiter registration,
         // keeping `relay_ping_waiters` strictly disjoint from `paths` and `relay_paths`.
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut planned = Vec::with_capacity(targets.len());
-        let mut tx_ids = Vec::with_capacity(targets.len());
+        let mut tx_ids = Vec::with_capacity(targets.len().saturating_mul(2));
         {
             let mut waiters = lock(&self.relay_ping_waiters);
             for tgt in targets {
@@ -1149,12 +1161,14 @@ impl MagicSock {
         if planned.is_empty() {
             return Ok(None);
         }
-        let _waiter_guard = RelayPingWaiterGuard {
+        let mut waiter_guard = RelayPingWaiterGuard {
             waiters: &self.relay_ping_waiters,
             tx_ids,
         };
 
-        let mut sent_any = false;
+        let mut sent_targets = Vec::with_capacity(planned.len());
+        let mut sent_tx_ids = Vec::with_capacity(planned.len());
+        let mut max_slot_rtt: Option<Duration> = None;
         let mut last_error = None;
         for (tgt, tx_id) in planned {
             match self
@@ -1170,9 +1184,18 @@ impl MagicSock {
                 )
                 .await
             {
-                Ok(true) => sent_any = true,
-                Ok(false) => {}
+                Ok(true) => {
+                    if let Some(rtt) = tgt.ewma_rtt {
+                        max_slot_rtt = Some(max_slot_rtt.map_or(rtt, |cur| cur.max(rtt)));
+                    }
+                    sent_targets.push(tgt);
+                    sent_tx_ids.push(tx_id);
+                }
+                Ok(false) => {
+                    lock(&self.relay_ping_waiters).remove(&tx_id);
+                }
                 Err(e) => {
+                    lock(&self.relay_ping_waiters).remove(&tx_id);
                     tracing::debug!(
                         error = %e,
                         %peer,
@@ -1185,14 +1208,131 @@ impl MagicSock {
             }
         }
 
-        if !sent_any {
+        if sent_targets.is_empty() {
             return match last_error {
                 Some(e) => Err(e),
                 None => Ok(None),
             };
         }
 
-        match tokio::time::timeout(budget, rx.recv()).await {
+        let retry_after = (max_slot_rtt
+            .unwrap_or(Duration::from_millis(100))
+            .saturating_mul(2)
+            + Duration::from_millis(50))
+        .clamp(Duration::from_millis(150), Duration::from_millis(350));
+
+        if budget < retry_after + Duration::from_millis(150) {
+            let rem = budget
+                .checked_sub(Self::clock_now().saturating_duration_since(t_probe_start))
+                .unwrap_or(Duration::ZERO);
+            return match tokio::time::timeout(rem, rx.recv()).await {
+                Ok(Some((server_disco, addr, vni, rtt))) => Ok(Some(ActiveDiscoPong {
+                    leg: DiscoPingLeg::PeerRelay {
+                        server_disco,
+                        addr,
+                        vni,
+                    },
+                    rtt,
+                })),
+                _ => Ok(None),
+            };
+        }
+
+        let first_wait = retry_after.min(
+            budget
+                .checked_sub(Self::clock_now().saturating_duration_since(t_probe_start))
+                .unwrap_or(Duration::ZERO),
+        );
+        match tokio::time::timeout(first_wait, rx.recv()).await {
+            Ok(Some((server_disco, addr, vni, rtt))) => {
+                return Ok(Some(ActiveDiscoPong {
+                    leg: DiscoPingLeg::PeerRelay {
+                        server_disco,
+                        addr,
+                        vni,
+                    },
+                    rtt,
+                }));
+            }
+            // Channel closed because `set_only_tcp_443(true)` or `rebind()` cleared waiters.
+            Ok(None) => return Ok(None),
+            Err(_elapsed) => {}
+        }
+
+        if self.only_tcp_443()
+            || budget
+                .checked_sub(Self::clock_now().saturating_duration_since(t_probe_start))
+                .is_none_or(|d| d.is_zero())
+        {
+            return Ok(None);
+        }
+
+        let mut retry_planned = Vec::with_capacity(sent_targets.len());
+        {
+            let mut waiters = lock(&self.relay_ping_waiters);
+            let Some(retry_tx) = sent_tx_ids
+                .iter()
+                .find_map(|id| waiters.get(id).map(|w| w.tx.clone()))
+            else {
+                return Ok(None);
+            };
+            for tgt in sent_targets {
+                if waiters.len() >= MAX_RELAY_PING_WAITERS {
+                    break;
+                }
+                let retry_tx_id = disco::random_tx_id();
+                waiters.insert(
+                    retry_tx_id,
+                    RelayPingWaiter {
+                        server_disco: tgt.server_disco,
+                        vni: tgt.vni,
+                        tx: retry_tx.clone(),
+                    },
+                );
+                waiter_guard.tx_ids.push(retry_tx_id);
+                retry_planned.push((tgt, retry_tx_id));
+            }
+            drop(retry_tx);
+        }
+
+        for (tgt, retry_tx_id) in retry_planned {
+            match self
+                .send_relay_ping_for_slot_with_answer_at(
+                    *peer,
+                    tgt.server_disco,
+                    tgt.addr,
+                    tgt.vni,
+                    tgt.cached_answer.as_deref(),
+                    Some(retry_tx_id),
+                    Self::clock_now(),
+                    true,
+                )
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    lock(&self.relay_ping_waiters).remove(&retry_tx_id);
+                }
+                Err(e) => {
+                    lock(&self.relay_ping_waiters).remove(&retry_tx_id);
+                    tracing::debug!(
+                        error = %e,
+                        %peer,
+                        addr = %tgt.addr,
+                        vni = tgt.vni,
+                        "sending retry on-demand relay disco ping"
+                    );
+                }
+            }
+        }
+
+        let Some(rem) = budget
+            .checked_sub(Self::clock_now().saturating_duration_since(t_probe_start))
+            .filter(|d| !d.is_zero())
+        else {
+            return Ok(None);
+        };
+        match tokio::time::timeout(rem, rx.recv()).await {
             Ok(Some((server_disco, addr, vni, rtt))) => Ok(Some(ActiveDiscoPong {
                 leg: DiscoPingLeg::PeerRelay {
                     server_disco,
@@ -1265,7 +1405,7 @@ impl MagicSock {
             }
             selected @ (Some(SelectedUdpLeg::Direct { .. }) | None) => {
                 if self.path_policy().allows_direct() {
-                    if selected.is_none() {
+                    if selected.is_none() && self.has_direct_candidates_for_ping(peer, t_start) {
                         drop(self.wake_dormant_relay_paths(peer, t_start).await);
                     }
                     let now_pre = Self::clock_now();

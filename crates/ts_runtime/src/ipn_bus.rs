@@ -471,6 +471,7 @@ mod tests {
             cur_addr: None,
             relay: None,
             peer_relay: None,
+            peer_relay_name: None,
             path_rtt_ms: None,
             path_loss_pct: None,
             ssh_host_keys: Vec::new(),

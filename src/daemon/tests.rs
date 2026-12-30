@@ -19,6 +19,7 @@ fn test_peer(name: &str, ip: IpAddr, subnet: Option<ipnet::IpNet>) -> keelscale_
         cur_addr: None,
         relay: Some("sin".to_string()),
         peer_relay: None,
+        peer_relay_name: None,
         path_rtt_ms: None,
         path_loss_pct: None,
         allowed_routes: allowed,
@@ -1004,7 +1005,7 @@ nameserver 2001:4860:4860::8888
 fn classify_icmp_ping_path_reports_direct_icmp_without_unknown_derp() {
     let ep: SocketAddr = "[2001:db8:10::1]:41641".parse().unwrap();
     assert_eq!(
-        classify_icmp_ping_path(Some(ep), None, None),
+        classify_icmp_ping_path(Some(ep), None, None, None),
         (
             Some("[2001:db8:10::1]:41641".to_string()),
             None,
@@ -1013,7 +1014,7 @@ fn classify_icmp_ping_path_reports_direct_icmp_without_unknown_derp() {
         )
     );
     assert_eq!(
-        classify_icmp_ping_path(Some(ep), None, Some("r1".to_string())),
+        classify_icmp_ping_path(Some(ep), None, None, Some("r1".to_string())),
         (
             Some("[2001:db8:10::1]:41641".to_string()),
             None,
@@ -1025,6 +1026,7 @@ fn classify_icmp_ping_path_reports_direct_icmp_without_unknown_derp() {
         classify_icmp_ping_path(
             None,
             Some("198.51.100.7:40000:vni:42".to_string()),
+            None,
             Some("r1".to_string())
         ),
         (
@@ -1035,23 +1037,94 @@ fn classify_icmp_ping_path_reports_direct_icmp_without_unknown_derp() {
         )
     );
     assert_eq!(
-        classify_icmp_ping_path(None, None, Some("r1".to_string())),
+        classify_icmp_ping_path(None, None, None, Some("r1".to_string())),
         (None, None, Some("r1".to_string()), "derp+icmp")
     );
     assert_eq!(
-        classify_icmp_ping_path(None, None, None),
+        classify_icmp_ping_path(None, None, None, None),
         (None, None, None, "derp+icmp")
     );
     assert_eq!(
-        format_ping_timeout_path(Some(ep), None, None),
+        format_ping_timeout_path(Some(ep), None, None, None),
         "direct=[2001:db8:10::1]:41641"
     );
     assert_eq!(
-        format_ping_timeout_path(None, Some("198.51.100.7:40000:vni:42"), Some("r1")),
+        format_ping_timeout_path(None, Some("198.51.100.7:40000:vni:42"), None, Some("r1")),
         "peer-relay=198.51.100.7:40000:vni:42"
     );
-    assert_eq!(format_ping_timeout_path(None, None, Some("r1")), "relay=r1");
-    assert_eq!(format_ping_timeout_path(None, None, None), "relay=unknown");
+    assert_eq!(
+        format_ping_timeout_path(None, None, None, Some("r1")),
+        "relay=r1"
+    );
+    assert_eq!(
+        format_ping_timeout_path(None, None, None, None),
+        "relay=unknown"
+    );
+}
+
+#[test]
+fn classify_icmp_ping_path_prefers_peer_relay_name() {
+    let ep: SocketAddr = "198.51.100.20:41641".parse().unwrap();
+    assert_eq!(
+        classify_icmp_ping_path(
+            None,
+            Some("198.51.100.10:40000:vni:77".to_string()),
+            Some("hub-tw".to_string()),
+            Some("sin".to_string()),
+        ),
+        (
+            None,
+            Some("hub-tw".to_string()),
+            None,
+            "peer-relay+icmp"
+        )
+    );
+    assert_eq!(
+        classify_icmp_ping_path(
+            None,
+            Some("198.51.100.10:40000:vni:77".to_string()),
+            None,
+            Some("sin".to_string()),
+        ),
+        (
+            None,
+            Some("198.51.100.10:40000:vni:77".to_string()),
+            None,
+            "peer-relay+icmp"
+        )
+    );
+    assert_eq!(
+        classify_icmp_ping_path(
+            Some(ep),
+            Some("198.51.100.10:40000:vni:77".to_string()),
+            Some("hub-tw".to_string()),
+            Some("sin".to_string()),
+        ),
+        (
+            Some("198.51.100.20:41641".to_string()),
+            None,
+            None,
+            "icmp"
+        )
+    );
+    assert_eq!(
+        format_ping_timeout_path(
+            None,
+            Some("198.51.100.10:40000:vni:77"),
+            Some("hub-tw"),
+            Some("sin"),
+        ),
+        "peer-relay=hub-tw"
+    );
+    assert_eq!(
+        format_ping_timeout_path(
+            None,
+            Some("198.51.100.10:40000:vni:77"),
+            None,
+            Some("sin"),
+        ),
+        "peer-relay=198.51.100.10:40000:vni:77"
+    );
 }
 
 #[test]

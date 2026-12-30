@@ -233,6 +233,7 @@ pub(super) fn map_status_node(node: &keelscale_engine::StatusNode) -> StatusNode
         cur_addr: node.cur_addr.map(|a| a.to_string()),
         relay: node.relay.clone(),
         peer_relay: node.peer_relay.clone(),
+        peer_relay_name: node.peer_relay_name.clone(),
         path_rtt_ms: node.path_rtt_ms,
         path_loss_pct: node.path_loss_pct,
         allowed_routes: node
@@ -537,35 +538,53 @@ fn find_icmp_ping_binary(peer_ip: IpAddr) -> Option<&'static Path> {
 async fn snapshot_peer_path(
     qh: &keelscale_engine::DeviceQueryHandle,
     peer_stable_id: &ts_control::StableNodeId,
-) -> Option<(Option<SocketAddr>, Option<String>, Option<String>)> {
+) -> Option<(Option<SocketAddr>, Option<String>, Option<String>, Option<String>)> {
     qh.status().await.ok().and_then(|st| {
-        st.peers
-            .iter()
-            .find(|p| &p.stable_id == peer_stable_id)
-            .map(|p| (p.cur_addr, p.peer_relay.clone(), p.relay.clone()))
+        st.peers.iter().find(|p| &p.stable_id == peer_stable_id).map(|p| {
+            (
+                p.cur_addr,
+                p.peer_relay.clone(),
+                p.peer_relay_name.clone(),
+                p.relay.clone(),
+            )
+        })
     })
 }
 
-/// Classify a successful OS TUN ICMP ping fallback from the peer's live `(cur_addr, peer_relay, relay)` snapshot.
+/// Classify a successful OS TUN ICMP ping fallback from the peer's live `(cur_addr, peer_relay, peer_relay_name, relay)` snapshot.
 pub(super) fn classify_icmp_ping_path(
     cur_addr: Option<SocketAddr>,
     peer_relay: Option<String>,
+    peer_relay_name: Option<String>,
     relay: Option<String>,
 ) -> (Option<String>, Option<String>, Option<String>, &'static str) {
-    match (cur_addr, peer_relay) {
+    let effective_pr = match peer_relay {
+        Some(pr) => Some(
+            peer_relay_name
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(pr),
+        ),
+        None => peer_relay_name.filter(|name| !name.trim().is_empty()),
+    };
+    match (cur_addr, effective_pr) {
         (Some(addr), _) => (Some(addr.to_string()), None, None, "icmp"),
         (None, Some(pr)) => (None, Some(pr), None, "peer-relay+icmp"),
         (None, None) => (None, None, relay, "derp+icmp"),
     }
 }
 
-/// Format the active path summary (`direct=<addr>`, `peer-relay=<ep>`, or `relay=<code>`) for ping timeout errors.
+/// Format the active path summary (`direct=<addr>`, `peer-relay=<hub|ep>`, or `relay=<code>`) for ping timeout errors.
 pub(super) fn format_ping_timeout_path(
     cur_addr: Option<SocketAddr>,
     peer_relay: Option<&str>,
+    peer_relay_name: Option<&str>,
     relay: Option<&str>,
 ) -> String {
-    match (cur_addr, peer_relay) {
+    let effective_pr = peer_relay_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| peer_relay.map(str::trim).filter(|pr| !pr.is_empty()));
+    match (cur_addr, effective_pr) {
         (Some(addr), _) => format!("direct={addr}"),
         (None, Some(pr)) => format!("peer-relay={pr}"),
         (None, None) => format!("relay={}", relay.unwrap_or("unknown")),
@@ -602,6 +621,7 @@ pub(super) async fn handle_ping_once(
     let peer_name = peer.display_name.clone();
     let mut cur_addr = peer.cur_addr;
     let mut peer_relay = peer.peer_relay.clone();
+    let mut peer_relay_name = peer.peer_relay_name.clone();
     let mut relay_code = peer.relay.clone();
 
     let icmp_bin = if direct_only {
@@ -719,11 +739,12 @@ pub(super) async fn handle_ping_once(
         let t0 = Instant::now();
         let output_res =
             tokio::time::timeout(remaining + Duration::from_secs(1), cmd.output()).await;
-        if let Some((fresh_cur_addr, fresh_peer_relay, fresh_relay)) =
+        if let Some((fresh_cur_addr, fresh_peer_relay, fresh_peer_relay_name, fresh_relay)) =
             snapshot_peer_path(&qh, &peer_stable_id).await
         {
             cur_addr = fresh_cur_addr;
             peer_relay = fresh_peer_relay;
+            peer_relay_name = fresh_peer_relay_name;
             relay_code = fresh_relay;
         }
         if let Ok(Ok(output)) = output_res {
@@ -731,8 +752,12 @@ pub(super) async fn handle_ping_once(
             if output.status.success() {
                 let parsed_ms = parse_icmp_ping_ms(&String::from_utf8_lossy(&output.stdout))
                     .unwrap_or(elapsed.as_secs_f64() * 1000.0);
-                let (direct, peer_relay, relay, method) =
-                    classify_icmp_ping_path(cur_addr, peer_relay, relay_code);
+                let (direct, peer_relay, relay, method) = classify_icmp_ping_path(
+                    cur_addr,
+                    peer_relay,
+                    peer_relay_name,
+                    relay_code,
+                );
                 return Ok(PingPayload {
                     target_ip: peer_ip.to_string(),
                     target_name: peer_name,
@@ -751,11 +776,12 @@ pub(super) async fn handle_ping_once(
                 "ICMP ping fallback exited non-zero"
             );
         }
-    } else if let Some((fresh_cur_addr, fresh_peer_relay, fresh_relay)) =
+    } else if let Some((fresh_cur_addr, fresh_peer_relay, fresh_peer_relay_name, fresh_relay)) =
         snapshot_peer_path(&qh, &peer_stable_id).await
     {
         cur_addr = fresh_cur_addr;
         peer_relay = fresh_peer_relay;
+        peer_relay_name = fresh_peer_relay_name;
         relay_code = fresh_relay;
     }
 
@@ -763,7 +789,12 @@ pub(super) async fn handle_ping_once(
         "timed out waiting for pong from {} ({}) [{}]",
         peer_name,
         peer_ip,
-        format_ping_timeout_path(cur_addr, peer_relay.as_deref(), relay_code.as_deref())
+        format_ping_timeout_path(
+            cur_addr,
+            peer_relay.as_deref(),
+            peer_relay_name.as_deref(),
+            relay_code.as_deref()
+        )
     ))
 }
 

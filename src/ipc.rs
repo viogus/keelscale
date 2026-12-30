@@ -345,6 +345,8 @@ pub struct StatusNodePayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_relay: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_relay_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_rtt_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_loss_pct: Option<u8>,

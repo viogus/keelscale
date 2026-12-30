@@ -186,6 +186,7 @@ mod tests {
             leg: ActiveUdpLeg::Direct,
             addr: "198.51.100.10:41641".parse().unwrap(),
             vni: None,
+            relay_server_disco: None,
             ewma_rtt: Duration::from_millis(score_ms),
             loss_pct,
             effective_score_ms: score_ms,

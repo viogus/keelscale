@@ -2056,16 +2056,23 @@ impl MagicSock {
                     )) = hit
                     {
                         paths.sync_peer_candidates(owner);
-                        if was_armed && !paths.has_any_unanswered_direct_tx() {
+                        let cleared_urgent = was_armed
+                            && self.has_unanswered_direct_tx.load(Ordering::Acquire)
+                            && !paths.has_any_unanswered_direct_tx();
+                        if cleared_urgent {
                             self.has_unanswered_direct_tx
                                 .store(false, Ordering::Release);
                         }
                         if verify {
                             self.has_probe_maintenance.store(true, Ordering::Release);
-                        } else if !paths.has_any_probe_maintenance(now, allow_degraded_verify) {
-                            self.has_probe_maintenance.store(false, Ordering::Release);
-                            if !self.has_unanswered_direct_tx.load(Ordering::Acquire) {
-                                notify_fast_idle = true;
+                        } else {
+                            let had_probe_maint =
+                                self.has_probe_maintenance.load(Ordering::Acquire);
+                            if cleared_urgent || had_probe_maint {
+                                let _ = self.sync_fast_flags_locked(&paths, now);
+                                if !self.has_fast_work() {
+                                    notify_fast_idle = true;
+                                }
                             }
                         }
                         (Some(rtt), newly, mtu_chg, became_deg, verify, tgt)
