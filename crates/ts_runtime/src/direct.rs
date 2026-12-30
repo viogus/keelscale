@@ -1072,6 +1072,7 @@ async fn run_pinger(sock: Arc<MagicSock>, mut shutdown: tokio::sync::watch::Rece
     // out rather than firing a burst of catch-up ticks back-to-back.
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let fast_notify = sock.fast_failover_notify();
+    let fast_idle_notify = sock.fast_idle_notify();
     let mut next_fast_wait: Option<Duration> = None;
 
     while !*shutdown.borrow() {
@@ -1083,6 +1084,13 @@ async fn run_pinger(sock: Arc<MagicSock>, mut shutdown: tokio::sync::watch::Rece
                     _ = shutdown.changed() => break,
                     _ = tokio::time::sleep(wait) => true,
                     _ = fast_notify.notified() => true,
+                    _ = fast_idle_notify.notified() => {
+                        if !sock.has_fast_work() {
+                            next_fast_wait = None;
+                            continue;
+                        }
+                        true
+                    }
                     _ = interval.tick() => false,
                 }
             }

@@ -13503,3 +13503,222 @@ async fn v0910_ping_active_now_ignores_unsolicited_or_wrong_source_relay_pongs()
     assert!(a.relay_ping_waiters_is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn v0910_unsent_small_probe_ok_false_or_err_does_not_record_false_quality_loss() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(1105);
+    let peer = fx.peer.public_key();
+    let (a, _sends) = relay_client(&our_disco).await;
+
+    let peer_sock = std::net::UdpSocket::bind(localhost()).unwrap();
+    peer_sock.set_nonblocking(true).unwrap();
+    let direct_ep = peer_sock.local_addr().unwrap();
+    a.add_peer_endpoints_unfiltered(peer, [direct_ep]);
+
+    // Seed a confirmed 40 ms 0%-loss direct candidate (adaptive small-probe timeout = 600 ms).
+    let mut frames = Vec::new();
+    for _ in 0..4 {
+        let now = MagicSock::clock_now();
+        a.note_peer_activity(&peer, now);
+        let tx_id = disco::random_tx_id();
+        {
+            let mut paths = lock(&a.paths);
+            a.peer_paths_entry(&mut paths, peer)
+                .note_ping_sent(tx_id, direct_ep, now);
+        }
+        tokio::time::advance(Duration::from_millis(40)).await;
+        let pong = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, direct_ep).unwrap();
+        a.demux_datagram(crate::receive_batch::Datagram::plain(
+            PacketMut::from(pong.as_slice()),
+            direct_ep,
+        ))
+        .await
+        .unwrap();
+    }
+    let init_diag = a.peer_path_diagnostic(&peer);
+    assert_eq!(init_diag.direct_candidates[0].loss_pct, 0);
+    assert_eq!(
+        init_diag.direct_candidates[0].ewma_rtt,
+        Some(Duration::from_millis(40))
+    );
+
+    // 1. Local non-EMSGSIZE send error (`a.unreachable`) across both periodic `send_pings_at`
+    // (`emit_disco_pings_with_padding(..., 0)`) and on-demand `ping_now` (`ping_now_planned`)
+    // must immediately cancel `in_flight` and leave `loss_pct == 0` past 1,000 ms.
+    tokio::time::advance(Duration::from_millis(3600)).await;
+    lock(&a.unreachable).insert(direct_ep);
+    let t_err = MagicSock::clock_now();
+    a.note_peer_activity(&peer, t_err);
+    assert_eq!(a.send_pings_at(t_err).await.unwrap(), 0);
+    assert!(
+        !lock(&a.paths)
+            .get(&peer)
+            .unwrap()
+            .has_tracked_small_inflight(),
+        "unsent periodic small probe on local send Err must cancel in_flight immediately"
+    );
+    assert!(
+        !a.has_probe_maintenance.load(Ordering::Acquire),
+        "unsent periodic small probe leaving zero tracked work must clear has_probe_maintenance"
+    );
+    assert!(
+        a.ping_now(&peer, Duration::from_millis(200)).await.is_err(),
+        "ping_now must surface local send error when no probe left the socket"
+    );
+    assert!(
+        !lock(&a.paths)
+            .get(&peer)
+            .unwrap()
+            .has_tracked_small_inflight(),
+        "unsent ping_now small probe on local send Err must cancel in_flight immediately"
+    );
+    lock(&a.unreachable).remove(&direct_ep);
+
+    tokio::time::advance(Duration::from_millis(1100)).await;
+    assert_eq!(
+        a.drive_fast_failover_at(MagicSock::clock_now())
+            .await
+            .unwrap(),
+        None
+    );
+    lock(&a.paths)
+        .get_mut(&peer)
+        .unwrap()
+        .prune_expired_pings(MagicSock::clock_now());
+    assert_eq!(
+        a.peer_path_diagnostic(&peer).direct_candidates[0].loss_pct,
+        0,
+        "local socket send Err must never poison ProbeQuality as remote network packet loss"
+    );
+
+    // Refresh 40 ms trust before testing `send_udp_for_peer -> Ok(false)` and clock parity.
+    a.note_peer_activity(&peer, MagicSock::clock_now());
+    assert_eq!(a.send_pings_at(MagicSock::clock_now()).await.unwrap(), 1);
+    recv_nonblock_async(&peer_sock, &mut frames).await;
+    let refresh_tx = match disco::open(&fx.peer, &mut frames[0]).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected Ping, got {other:?}"),
+    };
+    tokio::time::advance(Duration::from_millis(40)).await;
+    let refresh_pong =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), refresh_tx, direct_ep).unwrap();
+    a.demux_datagram(crate::receive_batch::Datagram::plain(
+        PacketMut::from(refresh_pong.as_slice()),
+        direct_ep,
+    ))
+    .await
+    .unwrap();
+    frames.clear();
+
+    // 2. `send_udp_for_peer -> Ok(false)` (`only_tcp_443` engaging after `to_ping` / `planned`
+    // snapshot across `emit_disco_pings_with_padding(..., 0)` AND `ping_now_planned`) cancels
+    // both primary and `inactive_disco` `in_flight` entries immediately.
+    let alt_disco = DiscoPrivateKey::random();
+    {
+        let now = MagicSock::clock_now();
+        let mut paths = lock(&a.paths);
+        paths.set_inactive_for(peer, Some(alt_disco.public_key()));
+        let pp = paths.get_mut(&peer).unwrap();
+        pp.note_ping_sent([0x41; 12], direct_ep, now);
+        pp.note_ping_sent([0x42; 12], direct_ep, now);
+        pp.note_ping_sent_tracked([0x43; 12], direct_ep, now, false);
+        a.has_probe_maintenance.store(true, Ordering::Release);
+    }
+    a.only_tcp_443.store(true, Ordering::Release);
+    assert_eq!(
+        a.emit_disco_pings_with_padding(vec![(peer, direct_ep, None, [0x41; 12])], 0)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        a.ping_now_planned(
+            vec![
+                (peer, direct_ep, None, [0x42; 12]),
+                (alt_disco.public_key(), direct_ep, None, [0x43; 12]),
+            ],
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    assert!(
+        !lock(&a.paths)
+            .get(&peer)
+            .unwrap()
+            .has_tracked_small_inflight(),
+        "Ok(false) refusal in emit_disco_pings_with_padding(..., 0) and ping_now_planned must cancel in_flight immediately"
+    );
+    assert!(
+        lock(&a.paths)
+            .get(&peer)
+            .unwrap()
+            .in_flight_target(&[0x43; 12])
+            .is_none(),
+        "inactive_disco probe in ping_now_planned must also be rolled back from owner PeerPaths"
+    );
+    assert!(!a.has_probe_maintenance.load(Ordering::Acquire));
+    a.only_tcp_443.store(false, Ordering::Release);
+    lock(&a.paths).set_inactive_for(peer, None);
+
+    tokio::time::advance(Duration::from_millis(1100)).await;
+    assert_eq!(
+        a.drive_fast_failover_at(MagicSock::clock_now())
+            .await
+            .unwrap(),
+        None
+    );
+    lock(&a.paths)
+        .get_mut(&peer)
+        .unwrap()
+        .prune_expired_pings(MagicSock::clock_now());
+    assert_eq!(
+        a.peer_path_diagnostic(&peer).direct_candidates[0].loss_pct,
+        0,
+        "Ok(false) send refusal must never record synthetic ProbeQuality packet loss"
+    );
+
+    // 3. Monotonic clock parity: `send_pings_to_peer_now` (`send_pings_to_owner_now`) stamps
+    // `Self::clock_now()` rather than `Instant::now()`, and `Inbound::Pong` reuses `now` post-lock
+    // so `addr_to_disco` reclamation succeeds against an expired competing peer past `TRUST_DURATION`.
+    let stale_other = DiscoPrivateKey::random();
+    {
+        let stale_t = MagicSock::clock_now();
+        let mut paths = lock(&a.paths);
+        let other_pp = a.peer_paths_entry(&mut paths, stale_other.public_key());
+        other_pp.add_learned_candidates([direct_ep]);
+        other_pp.note_ping_sent([0x77; 12], direct_ep, stale_t);
+        other_pp.note_pong([0x77; 12], direct_ep, stale_t + Duration::from_millis(10));
+        paths.sync_peer_candidates(stale_other.public_key());
+    }
+    lock(&a.addr_to_disco).insert(direct_ep, stale_other.public_key());
+    tokio::time::advance(Duration::from_secs(15)).await;
+    assert_eq!(a.send_pings_to_peer_now(&peer).await.unwrap(), 1);
+    recv_nonblock_async(&peer_sock, &mut frames).await;
+    let forced_tx = match disco::open(&fx.peer, &mut frames[0]).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected forced Ping, got {other:?}"),
+    };
+    tokio::time::advance(Duration::from_millis(30)).await;
+    let forced_pong =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), forced_tx, direct_ep).unwrap();
+    a.demux_datagram(crate::receive_batch::Datagram::plain(
+        PacketMut::from(forced_pong.as_slice()),
+        direct_ep,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        a.peer_path_diagnostic(&peer).direct_candidates[0].last_rtt,
+        Some(Duration::from_millis(30)),
+        "send_pings_to_owner_now must use MagicSock::clock_now() instead of Instant::now()"
+    );
+    assert_eq!(
+        lock(&a.addr_to_disco).get(&direct_ep).copied(),
+        Some(peer),
+        "Inbound::Pong post-lock addr_to_disco reclaim must reuse sampled monotonic now"
+    );
+}
+
+

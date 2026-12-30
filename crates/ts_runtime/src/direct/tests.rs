@@ -3247,3 +3247,474 @@ async fn v0910_ping_active_disco_resolves_relay_short_hostname_and_direct_only()
     pump_b.abort();
     srv.shutdown().await;
 }
+
+struct CountPolls<F> {
+    inner: std::pin::Pin<Box<F>>,
+    polls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<F: std::future::Future> std::future::Future for CountPolls<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.as_mut().poll(cx)
+    }
+}
+
+async fn spawn_delayed_direct_proxy(
+    a_addr: SocketAddr,
+    b_addr: SocketAddr,
+    rtt_ms: Arc<std::sync::atomic::AtomicU64>,
+    drop_a_to_b: Arc<std::sync::atomic::AtomicBool>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let proxy = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let proxy_addr = proxy.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, from)) = proxy.recv_from(&mut buf).await {
+            let data = buf[..n].to_vec();
+            let p2 = proxy.clone();
+            if from == a_addr {
+                if drop_a_to_b.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
+                let delay = Duration::from_millis(rtt_ms.load(std::sync::atomic::Ordering::Acquire));
+                tokio::spawn(async move {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    drop(p2.send_to(&data, b_addr).await);
+                });
+            } else {
+                tokio::spawn(async move {
+                    drop(p2.send_to(&data, a_addr).await);
+                });
+            }
+        }
+    });
+    (proxy_addr, task)
+}
+
+async fn run_stepping_paused<T>(fut: impl std::future::Future<Output = T>) -> T {
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            biased;
+            out = &mut fut => return out,
+            _ = async {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                std::thread::sleep(Duration::from_micros(150));
+                tokio::time::advance(Duration::from_millis(1)).await;
+            } => {}
+        }
+    }
+}
+
+async fn step_paused_ms(ms: u64) {
+    for _ in 0..ms {
+        for _ in 0..6 {
+            tokio::task::yield_now().await;
+        }
+        std::thread::sleep(Duration::from_micros(100));
+        tokio::time::advance(Duration::from_millis(1)).await;
+    }
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn v0910_inbound_pong_draining_last_inflight_clears_probe_maintenance_and_cancels_fast_wait()
+{
+    let a_disco = DiscoPrivateKey::random();
+    let a_pub = a_disco.public_key();
+    let a_node = NodePrivateKey::random().public_key();
+    let b_disco = DiscoPrivateKey::random();
+    let b_pub = b_disco.public_key();
+    let b_node = NodePrivateKey::random().public_key();
+
+    let sock_a = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), a_disco, a_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true)),
+    );
+    let sock_b = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), b_disco, b_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true)),
+    );
+
+    let rtt_ms = Arc::new(std::sync::atomic::AtomicU64::new(30));
+    let drop_a_to_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (proxy_addr, proxy_task) = spawn_delayed_direct_proxy(
+        sock_a.local_addr().unwrap(),
+        sock_b.local_addr().unwrap(),
+        rtt_ms.clone(),
+        drop_a_to_b,
+    )
+    .await;
+
+    sock_a.set_netmap_endpoints(b_pub, [proxy_addr]);
+    sock_b.set_netmap_endpoints(a_pub, [proxy_addr]);
+
+    let pump_a = tokio::spawn({
+        let s = sock_a.clone();
+        async move { while let Ok(Some(_)) = s.recv_data().await {} }
+    });
+    let pump_b = tokio::spawn({
+        let s = sock_b.clone();
+        async move { while let Ok(Some(_)) = s.recv_data().await {} }
+    });
+
+    // Confirm healthy ~30 ms peer with 4 samples before starting `run_pinger`.
+    for _ in 0..4 {
+        let (addr, rtt) = run_stepping_paused(sock_a.ping_now(&b_pub, Duration::from_secs(1)))
+            .await
+            .unwrap()
+            .expect("initial 30 ms ping_now must succeed");
+        assert_eq!(addr, proxy_addr);
+        assert!(
+            (Duration::from_millis(28)..=Duration::from_millis(60)).contains(&rtt),
+            "expected ~30 ms RTT, got {rtt:?}"
+        );
+    }
+    assert_eq!(sock_a.best_addr(&b_pub), Some(proxy_addr));
+
+    // Advance into the refresh window (`>= 3,000 ms` after confirmation) so `run_pinger`'s first
+    // tick immediately emits a periodic small probe (`600 ms` adaptive expiry) and arms `next_fast_wait`.
+    tokio::time::advance(Duration::from_millis(3600)).await;
+    rtt_ms.store(20, std::sync::atomic::Ordering::Release);
+    sock_a.note_peer_activity(&b_pub, discovery_now());
+
+    let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let pinger = tokio::spawn(CountPolls {
+        inner: Box::pin(run_pinger(sock_a.clone(), stopped)),
+        polls: polls.clone(),
+    });
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        sock_a.has_probe_maintenance(),
+        "periodic ping on healthy 30 ms peer must arm has_probe_maintenance = true"
+    );
+
+    // Deliver matching Pong ~20 ms later -> `has_probe_maintenance` drops to false and
+    // `fast_idle_notify` cancels `next_fast_wait` immediately.
+    step_paused_ms(45).await;
+    let post_pong_rtt = sock_a
+        .peer_path_diagnostic(&b_pub)
+        .direct_candidates[0]
+        .last_rtt
+        .expect("confirmed last_rtt");
+    assert!(
+        post_pong_rtt <= Duration::from_millis(45),
+        "matching periodic ~20 ms Pong must be processed before +45 ms, got {post_pong_rtt:?}"
+    );
+    assert!(
+        !sock_a.has_probe_maintenance(),
+        "Inbound::Pong draining last inflight probe must clear has_probe_maintenance immediately"
+    );
+    let polls_after_pong = polls.load(std::sync::atomic::Ordering::SeqCst);
+
+    // Advance +1,800 ms across the +600 ms expiry window (staying before the +2,000 ms periodic tick):
+    // `run_pinger` must experience ZERO timer wakeups/polls at +600 ms!
+    for _ in 0..36 {
+        tokio::time::advance(Duration::from_millis(50)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+    }
+    assert_eq!(
+        polls.load(std::sync::atomic::Ordering::SeqCst),
+        polls_after_pong,
+        "Inbound::Pong draining last inflight probe must cancel 600 ms next_fast_wait wakeup"
+    );
+
+    stop.send(true).unwrap();
+    pinger.await.unwrap();
+    pump_a.abort();
+    pump_b.abort();
+    proxy_task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn v0910_multi_peer_partial_pong_preserves_other_peer_probe_maintenance() {
+    let a_disco = DiscoPrivateKey::random();
+    let a_pub = a_disco.public_key();
+    let a_node = NodePrivateKey::random().public_key();
+    let b_disco = DiscoPrivateKey::random();
+    let b_pub = b_disco.public_key();
+    let b_node = NodePrivateKey::random().public_key();
+    let c_disco = DiscoPrivateKey::random();
+    let c_pub = c_disco.public_key();
+    let c_node = NodePrivateKey::random().public_key();
+
+    let sock_a = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), a_disco, a_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true)),
+    );
+    let sock_b = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), b_disco, b_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true)),
+    );
+    let sock_c = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), c_disco, c_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true)),
+    );
+
+    let rtt_b = Arc::new(std::sync::atomic::AtomicU64::new(30));
+    let drop_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (proxy_b, proxy_b_task) = spawn_delayed_direct_proxy(
+        sock_a.local_addr().unwrap(),
+        sock_b.local_addr().unwrap(),
+        rtt_b.clone(),
+        drop_b,
+    )
+    .await;
+
+    let rtt_c = Arc::new(std::sync::atomic::AtomicU64::new(190));
+    let drop_c = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (proxy_c, proxy_c_task) = spawn_delayed_direct_proxy(
+        sock_a.local_addr().unwrap(),
+        sock_c.local_addr().unwrap(),
+        rtt_c.clone(),
+        drop_c.clone(),
+    )
+    .await;
+
+    sock_a.set_netmap_endpoints(b_pub, [proxy_b]);
+    sock_b.set_netmap_endpoints(a_pub, [proxy_b]);
+    sock_a.set_netmap_endpoints(c_pub, [proxy_c]);
+    sock_c.set_netmap_endpoints(a_pub, [proxy_c]);
+
+    let pump_a = tokio::spawn({
+        let s = sock_a.clone();
+        async move { while let Ok(Some(_)) = s.recv_data().await {} }
+    });
+    let pump_b = tokio::spawn({
+        let s = sock_b.clone();
+        async move { while let Ok(Some(_)) = s.recv_data().await {} }
+    });
+    let pump_c = tokio::spawn({
+        let s = sock_c.clone();
+        async move { while let Ok(Some(_)) = s.recv_data().await {} }
+    });
+
+    // Seed Peer A (`sock_b`, ~30 ms -> 600 ms timeout) and Peer B (`sock_c`, ~190 ms -> ~960 ms timeout)
+    // with 4 confirmed samples each (`0%` loss).
+    for _ in 0..4 {
+        let (got_b, _) = run_stepping_paused(sock_a.ping_now(&b_pub, Duration::from_secs(1)))
+            .await
+            .unwrap()
+            .expect("30 ms ping_now");
+        assert_eq!(got_b, proxy_b);
+        let (got_c, _) = run_stepping_paused(sock_a.ping_now(&c_pub, Duration::from_secs(1)))
+            .await
+            .unwrap()
+            .expect("190 ms ping_now");
+        assert_eq!(got_c, proxy_c);
+    }
+
+    // Phase 1: Both peers emit periodic pings at `t = T_ping`. Peer A (`~30 ms`) answers at `+20 ms`
+    // while Peer B (`~190 ms`) blackholes (`drop_c = true`). `has_probe_maintenance` must remain active
+    // so Peer B attributes its adaptive timeout loss right at `~960 ms` without waiting for `2,000 ms`.
+    tokio::time::advance(Duration::from_millis(3600)).await;
+    rtt_b.store(20, std::sync::atomic::Ordering::Release);
+    drop_c.store(true, std::sync::atomic::Ordering::Release);
+    sock_a.note_peer_activity(&b_pub, discovery_now());
+    sock_a.note_peer_activity(&c_pub, discovery_now());
+
+    let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let pinger = tokio::spawn(CountPolls {
+        inner: Box::pin(run_pinger(sock_a.clone(), stopped)),
+        polls: polls.clone(),
+    });
+
+    step_paused_ms(45).await;
+    assert!(
+        sock_a.peer_path_diagnostic(&b_pub).direct_candidates[0]
+            .last_rtt
+            .unwrap()
+            <= Duration::from_millis(45)
+    );
+    assert!(
+        sock_a.has_probe_maintenance(),
+        "Peer A's early Pong must preserve has_probe_maintenance = true while Peer B still has an unanswered probe"
+    );
+
+    // At +900 ms (< ~960 ms adaptive timeout for ~190 ms Peer B), loss must NOT be attributed yet.
+    tokio::time::advance(Duration::from_millis(855)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        sock_a.peer_path_diagnostic(&c_pub).direct_candidates[0].loss_pct,
+        0,
+        "Peer B (~190 ms -> ~960 ms timeout) must not expire early at +600 ms or +900 ms"
+    );
+
+    // At +1,020 ms (> ~960 ms, still ~980 ms before the 2s periodic tick!), Peer B attributes loss.
+    tokio::time::advance(Duration::from_millis(120)).await;
+    for _ in 0..12 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        sock_a.peer_path_diagnostic(&c_pub).direct_candidates[0].loss_pct > 0,
+        "Peer A's early Pong must preserve probe maintenance so Peer B attributes loss at ~960 ms"
+    );
+
+    // Phase 2: Heal Peer B (`drop_c = false`, `80 ms` reply) and advance to a fresh 2s periodic tick
+    // where both Peer A (`+20 ms`) and Peer B (`+80 ms`) answer staggered Pongs. Once Peer B's `+80 ms`
+    // Pong drains the LAST remaining in-flight probe, `next_fast_wait` must be cancelled (`0` wakeups
+    // across `+100 ms .. +1,850 ms`).
+    drop_c.store(false, std::sync::atomic::Ordering::Release);
+    rtt_c.store(80, std::sync::atomic::Ordering::Release);
+    assert!(
+        run_stepping_paused(sock_a.ping_now(&c_pub, Duration::from_secs(1)))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // Advance onto the next 2s interval boundary where both peers' `needs_refresh` windows are open.
+    // Current offset from `T_ping` is `1,020 ms + ~82 ms = ~1,102 ms`; advance cleanly across `T_ping + 2s`
+    // and `T_ping + 4s`, then arm activity right before `T_ping + 6,000 ms`.
+    let rem_to_6s = Duration::from_millis(6000).saturating_sub(
+        Duration::from_millis(1020)
+            + sock_a.peer_path_diagnostic(&c_pub).direct_candidates[0]
+                .last_rtt
+                .unwrap_or(Duration::from_millis(82))
+            + Duration::from_millis(20),
+    );
+    tokio::time::advance(rem_to_6s).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    sock_a.note_peer_activity(&b_pub, discovery_now());
+    sock_a.note_peer_activity(&c_pub, discovery_now());
+    // Step across the `T_ping + 6,000 ms` tick and `+100 ms` so both `+20 ms` and `+80 ms` Pongs arrive.
+    step_paused_ms(130).await;
+    assert!(
+        sock_a.peer_path_diagnostic(&c_pub).direct_candidates[0]
+            .last_rtt
+            .unwrap()
+            <= Duration::from_millis(90)
+    );
+    assert!(
+        !sock_a.has_probe_maintenance(),
+        "once final peer's Pong arrives, has_probe_maintenance must clear to false"
+    );
+    let polls_after_both = polls.load(std::sync::atomic::Ordering::SeqCst);
+
+    for _ in 0..30 {
+        tokio::time::advance(Duration::from_millis(50)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+    }
+    assert_eq!(
+        polls.load(std::sync::atomic::Ordering::SeqCst),
+        polls_after_both,
+        "once final multi-peer Pong drains all probe maintenance, run_pinger must cancel next_fast_wait"
+    );
+
+    // Phase 3: When another active peer (`d_pub`) has an active `degraded_verify` episode
+    // (`sample_count == 1 < 4` at ~195 ms, `0` probes currently in flight), Peer A's (`b_pub`)
+    // healthy Pong must STILL preserve `has_probe_maintenance == true` without firing `fast_idle_notify`.
+    stop.send(true).unwrap();
+    pinger.await.unwrap();
+
+    let d_disco = DiscoPrivateKey::random();
+    let d_pub = d_disco.public_key();
+    let d_node = NodePrivateKey::random().public_key();
+    let sock_d = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), d_disco, d_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true)),
+    );
+    let pump_d = tokio::spawn({
+        let s = sock_d.clone();
+        async move { while let Ok(Some(_)) = s.recv_data().await {} }
+    });
+    let (proxy_d, proxy_d_task) = spawn_delayed_direct_proxy(
+        sock_a.local_addr().unwrap(),
+        sock_d.local_addr().unwrap(),
+        Arc::new(std::sync::atomic::AtomicU64::new(195)),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+    .await;
+    sock_a.set_netmap_endpoints(d_pub, [proxy_d]);
+    sock_d.set_netmap_endpoints(a_pub, [proxy_d]);
+
+    assert!(
+        run_stepping_paused(sock_a.ping_now(&d_pub, Duration::from_secs(1)))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        sock_a.has_probe_maintenance(),
+        "1-sample 195 ms degraded peer must arm degraded_verify probe maintenance"
+    );
+    let idle_notify = sock_a.fast_idle_notify();
+    let _ = tokio::time::timeout(Duration::ZERO, idle_notify.notified()).await;
+    let idle_fut = idle_notify.notified();
+    tokio::pin!(idle_fut);
+    assert_eq!(
+        std::future::Future::poll(
+            idle_fut.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        ),
+        std::task::Poll::Pending
+    );
+
+    assert!(
+        run_stepping_paused(sock_a.ping_now(&b_pub, Duration::from_secs(1)))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        sock_a.has_probe_maintenance(),
+        "healthy Peer A Pong must preserve has_probe_maintenance while Peer D has degraded_verify work"
+    );
+    assert_eq!(
+        std::future::Future::poll(
+            idle_fut.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        ),
+        std::task::Poll::Pending,
+        "fast_idle_notify must NOT fire while another peer still has degraded_verify work"
+    );
+
+    pump_a.abort();
+    pump_b.abort();
+    pump_c.abort();
+    pump_d.abort();
+    proxy_b_task.abort();
+    proxy_c_task.abort();
+    proxy_d_task.abort();
+}

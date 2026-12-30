@@ -1912,7 +1912,7 @@ impl MagicSock {
                 }
                 if contested && self.allow_derp_peer_signal(path_owner, 5) {
                     let probe_tx: disco::TxId = rand::random();
-                    let probe_now = Instant::now();
+                    let probe_now = Self::clock_now();
                     // The contested arm records no InboundPing candidate (`Dual 2A-4`), so arm the
                     // probe directly on the owner: `note_ping_sent_tracked` records only the
                     // in-flight probe (it never creates a candidate; see 2B-2), staying inert for
@@ -1990,6 +1990,10 @@ impl MagicSock {
                     return Ok(());
                 }
                 let local_ip = self.sanitize_local_ip(local_ip);
+                let now = Self::clock_now();
+                let allow_degraded_verify =
+                    self.path_policy() == crate::quality::PathPolicy::Auto;
+                let mut notify_fast_idle = false;
                 let (
                     latency,
                     newly_confirmed,
@@ -1998,18 +2002,13 @@ impl MagicSock {
                     needs_verify,
                     confirmed_target,
                 ) = {
-                    let now = Self::clock_now();
-                    let allow_degraded_verify =
-                        self.path_policy() == crate::quality::PathPolicy::Auto;
-                    let mut clear_urgent = false;
                     let mut paths = lock(&self.paths);
-                    let direct_hit = if let Some(pp) = paths.get_mut(&sender) {
+                    let try_pong = |owner: DiscoPublicKey, pp: &mut PeerPaths| {
                         let target = pp.in_flight_target(&tx_id);
                         let had_best = pp.best_addr(now).is_some();
                         let was_degraded = pp.best_quality(now).is_some_and(|q| q.is_degraded());
                         let was_armed = pp.has_unanswered_direct_tx();
-                        let res = pp
-                            .note_pong_from_with_local_ip(tx_id, from, local_ip, now, sender)
+                        pp.note_pong_from_with_local_ip(tx_id, from, local_ip, now, sender)
                             .map(|rtt| {
                                 let mtu_chg = pp.take_mtu_state_changed();
                                 let is_degraded =
@@ -2017,99 +2016,60 @@ impl MagicSock {
                                 let became_deg = is_degraded && (!had_best || !was_degraded);
                                 let verify =
                                     allow_degraded_verify && pp.has_degraded_verify_work(now);
-                                if verify {
-                                    self.has_probe_maintenance.store(true, Ordering::Release);
-                                }
                                 (
+                                    owner,
+                                    was_armed,
                                     rtt,
                                     !had_best,
                                     mtu_chg,
                                     became_deg,
                                     verify,
-                                    target.map(|t| (sender, t)),
+                                    target.map(|t| (owner, t)),
                                 )
-                            });
-                        if res.is_some() {
-                            if was_armed && !paths.has_any_unanswered_direct_tx() {
-                                clear_urgent = true;
-                            }
-                            paths.sync_peer_candidates(sender);
+                            })
+                    };
+                    // Match `sender` directly first, falling back to any active entry holding
+                    // `sender` in its `inactive_disco` slot before key promotion migrates state.
+                    let hit = paths
+                        .get_mut(&sender)
+                        .and_then(|pp| try_pong(sender, pp))
+                        .or_else(|| {
+                            paths
+                                .inactive_owner_mut_with_key(&sender)
+                                .and_then(|(active, pp)| try_pong(active, pp))
+                        });
+                    if let Some((
+                        owner,
+                        was_armed,
+                        rtt,
+                        newly,
+                        mtu_chg,
+                        became_deg,
+                        verify,
+                        tgt,
+                    )) = hit
+                    {
+                        paths.sync_peer_candidates(owner);
+                        if was_armed && !paths.has_any_unanswered_direct_tx() {
+                            self.has_unanswered_direct_tx
+                                .store(false, Ordering::Release);
                         }
-                        res
+                        if verify {
+                            self.has_probe_maintenance.store(true, Ordering::Release);
+                        } else if !paths.has_any_probe_maintenance(now, allow_degraded_verify) {
+                            self.has_probe_maintenance.store(false, Ordering::Release);
+                            if !self.has_unanswered_direct_tx.load(Ordering::Acquire) {
+                                notify_fast_idle = true;
+                            }
+                        }
+                        (Some(rtt), newly, mtu_chg, became_deg, verify, tgt)
                     } else {
-                        None
-                    };
-                    let out = match direct_hit {
-                        Some((rtt, newly, mtu_chg, became_deg, verify, tgt)) => {
-                            (Some(rtt), newly, mtu_chg, became_deg, verify, tgt)
-                        }
-                        // Also check entries carrying `sender` in their inactive slot: before a
-                        // promoted key moves `PeerPaths`, outbound probes to `inactive_disco`
-                        // live on the active key's `PeerPaths`.
-                        None => {
-                            let res = paths.inactive_owner_mut_with_key(&sender).and_then(
-                                |(active, pp)| {
-                                    let target = pp.in_flight_target(&tx_id);
-                                    let had_best = pp.best_addr(now).is_some();
-                                    let was_degraded =
-                                        pp.best_quality(now).is_some_and(|q| q.is_degraded());
-                                    let was_armed = pp.has_unanswered_direct_tx();
-                                    pp.note_pong_from_with_local_ip(
-                                        tx_id, from, local_ip, now, sender,
-                                    )
-                                    .map(|rtt| {
-                                        let mtu_chg = pp.take_mtu_state_changed();
-                                        let is_degraded =
-                                            pp.best_quality(now).is_some_and(|q| q.is_degraded());
-                                        let became_deg =
-                                            is_degraded && (!had_best || !was_degraded);
-                                        let verify = allow_degraded_verify
-                                            && pp.has_degraded_verify_work(now);
-                                        if verify {
-                                            self.has_probe_maintenance
-                                                .store(true, Ordering::Release);
-                                        }
-                                        (
-                                            active,
-                                            was_armed,
-                                            Some(rtt),
-                                            !had_best,
-                                            mtu_chg,
-                                            became_deg,
-                                            verify,
-                                            target.map(|t| (active, t)),
-                                        )
-                                    })
-                                },
-                            );
-                            if let Some((
-                                active,
-                                was_armed,
-                                rtt,
-                                newly,
-                                mtu_chg,
-                                became_deg,
-                                verify,
-                                tgt,
-                            )) = res
-                            {
-                                if was_armed && !paths.has_any_unanswered_direct_tx() {
-                                    clear_urgent = true;
-                                }
-                                paths.sync_peer_candidates(active);
-                                (rtt, newly, mtu_chg, became_deg, verify, tgt)
-                            } else {
-                                (None, false, false, false, false, None)
-                            }
-                        }
-                    };
-                    drop(paths);
-                    if clear_urgent {
-                        self.has_unanswered_direct_tx
-                            .store(false, Ordering::Release);
+                        (None, false, false, false, false, None)
                     }
-                    out
                 };
+                if notify_fast_idle {
+                    self.fast_idle_notify.notify_one();
+                }
                 let solicited = latency.is_some();
                 tracing::trace!(%sender, %from, ?tx_id, ?latency, solicited,
                     "magicsock: disco pong received");
@@ -2146,7 +2106,6 @@ impl MagicSock {
                     // peer squatted it via `MapRequest.Endpoints` (`[H-02]`).
                     {
                         let _owners = lock(&self.endpoint_owners);
-                        let now = Instant::now();
                         let reclaim = {
                             let paths = lock(&self.paths);
                             let owner_and_best = paths
@@ -2223,7 +2182,7 @@ impl MagicSock {
                     } else if became_degraded
                         && let Some((owner, _)) = confirmed_target
                     {
-                        self.notify_standby_if_degraded(&[owner], Self::clock_now());
+                        self.notify_standby_if_degraded(&[owner], now);
                     }
                     if needs_verify {
                         self.fast_failover_notify.notify_one();

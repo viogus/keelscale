@@ -43,7 +43,7 @@ impl MagicSock {
     ///
     /// Call this periodically and on path-trust expiry to keep direct paths alive.
     pub async fn send_pings(&self) -> Result<usize, Error> {
-        self.send_pings_at(Instant::now()).await
+        self.send_pings_at(Self::clock_now()).await
     }
 
     /// [`send_pings`](Self::send_pings) as of `now`, for a caller that drives the pinger from its
@@ -142,9 +142,7 @@ impl MagicSock {
                         to_mtu_ping.push((peer, mtu_addr, local_ip, mtu_tx));
                     }
                     Self::queue_candidate_pings(peer, None, pp, addrs, now, &mut to_ping);
-                    if (pp.best_addr(now).is_some() && pp.has_tracked_small_inflight())
-                        || (allow_degraded_verify && pp.has_degraded_verify_work(now))
-                    {
+                    if pp.has_probe_maintenance(now, allow_degraded_verify) {
                         any_probe_maint = true;
                     }
                 }
@@ -475,7 +473,7 @@ impl MagicSock {
         if self.only_tcp_443() || !self.path_policy().allows_direct() {
             return Ok(0);
         }
-        let now = Instant::now();
+        let now = Self::clock_now();
 
         let mut to_ping: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)> =
             Vec::new();
@@ -539,6 +537,48 @@ impl MagicSock {
         self.emit_disco_pings_with_padding(to_ping, 0).await
     }
 
+    fn is_local_emsgsize(err: &Error) -> bool {
+        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
+        {
+            matches!(err, Error::Io(io_err) if io_err.raw_os_error() == Some(libc::EMSGSIZE))
+        }
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd")))]
+        {
+            let _ = err;
+            false
+        }
+    }
+
+    fn cancel_inflight_for_peer(
+        &self,
+        peer: DiscoPublicKey,
+        tx_id: disco::TxId,
+        keep_cand_cooldown_on_err: bool,
+    ) {
+        let now = Self::clock_now();
+        let allow_degraded_verify = self.path_policy() == crate::quality::PathPolicy::Auto;
+        let mut notify_idle = false;
+        {
+            let mut paths = lock(&self.paths);
+            if let Some(pp) = paths.get_mut(&peer) {
+                pp.cancel_inflight_ping(&tx_id, keep_cand_cooldown_on_err);
+            } else if let Some((_, pp)) = paths.inactive_owner_mut_with_key(&peer) {
+                pp.cancel_inflight_ping(&tx_id, keep_cand_cooldown_on_err);
+            }
+            if self.has_probe_maintenance.load(Ordering::Acquire)
+                && !paths.has_any_probe_maintenance(now, allow_degraded_verify)
+            {
+                self.has_probe_maintenance.store(false, Ordering::Release);
+                if !self.has_unanswered_direct_tx.load(Ordering::Acquire) {
+                    notify_idle = true;
+                }
+            }
+        }
+        if notify_idle {
+            self.fast_idle_notify.notify_one();
+        }
+    }
+
     pub(super) async fn emit_disco_pings_with_padding(
         &self,
         to_ping: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)>,
@@ -549,28 +589,9 @@ impl MagicSock {
         let mut last_error = None;
         let m = crate::metrics::metrics();
         let our_node_key = self.node_key();
-        let cancel_padded =
-            |peer: DiscoPublicKey, tx_id: disco::TxId, keep_blackholed_cand_stamp: bool| {
-                if padding_len > 0
-                    && let Some(pp) = lock(&self.paths).get_mut(&peer)
-                {
-                    pp.cancel_inflight_ping(&tx_id, keep_blackholed_cand_stamp);
-                }
-            };
-        let is_local_emsgsize = |err: &Error| -> bool {
-            #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
-            {
-                matches!(err, Error::Io(io_err) if io_err.raw_os_error() == Some(libc::EMSGSIZE))
-            }
-            #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd")))]
-            {
-                let _ = err;
-                false
-            }
-        };
         for (peer, addr, local_ip, tx_id) in to_ping {
             let Some(bx) = self.get_or_cache_disco_box(peer, false, None) else {
-                cancel_padded(peer, tx_id, true);
+                self.cancel_inflight_for_peer(peer, tx_id, true);
                 tracing::debug!(%peer, %addr, "skipping disco ping with unsealable peer key");
                 continue;
             };
@@ -581,14 +602,13 @@ impl MagicSock {
                 tx_id,
                 padding_len,
             ) else {
-                cancel_padded(peer, tx_id, true);
+                self.cancel_inflight_for_peer(peer, tx_id, true);
                 tracing::debug!(%peer, %addr, "skipping disco ping with unsealable peer key");
                 continue;
             };
-            // A refusal by the TCP-443-only gate is not a send: it must not move `disco_ping_sent`
-            // and must not be reported to the caller as one. The ping stays stamped in the path's
-            // in-flight set, which is upstream's ordering too (`startDiscoPingLocked` records the
-            // attempt before `sendDiscoMessage` decides); with no pong it simply expires.
+            // A refusal by the TCP-443-only gate (`Ok(false)`) or a local non-`EMSGSIZE` socket
+            // failure never put a probe on the wire: roll back its pre-recorded `in_flight` entry
+            // immediately so `prune_expired_pings` never attributes a synthetic network loss.
             match self.send_udp_for_peer(&peer, &wire, addr, local_ip).await {
                 Ok(true) => {
                     tracing::trace!(%peer, %addr, ?local_ip, ?tx_id, padding_len, "magicsock: disco ping sent");
@@ -596,14 +616,14 @@ impl MagicSock {
                     sent += 1;
                 }
                 Ok(false) => {
-                    cancel_padded(peer, tx_id, false);
+                    self.cancel_inflight_for_peer(peer, tx_id, false);
                 }
                 Err(e) => {
-                    if !is_local_emsgsize(&e) {
-                        cancel_padded(peer, tx_id, true);
+                    if !Self::is_local_emsgsize(&e) {
+                        self.cancel_inflight_for_peer(peer, tx_id, true);
                     }
-                    // The candidate's `last_ping` was already stamped by the caller; aborting here
-                    // would starve the rest of the sweep again on every subsequent round.
+                    // The candidate's `last_ping` remains stamped (`keep_cand_cooldown_on_err = true`)
+                    // so a persistently unreachable route respects the 5s discovery floor.
                     tracing::debug!(error = %e, %peer, %addr, padding_len, "sending disco ping; continuing discovery");
                     failed += 1;
                     last_error = Some(e);
@@ -636,7 +656,7 @@ impl MagicSock {
     /// across all known candidate endpoints so a single blackholed family/address (e.g. blocked
     /// IPv4 when IPv6 is reachable) cannot shadow working candidates. Every minted waiter entry is
     /// removed before returning (on pong, send refusal/failure, or timeout).
-    async fn ping_now_planned(
+    pub(super) async fn ping_now_planned(
         &self,
         planned: Vec<(DiscoPublicKey, SocketAddr, Option<IpAddr>, disco::TxId)>,
         timeout: Duration,
@@ -679,11 +699,13 @@ impl MagicSock {
         let our_node_key = self.node_key();
         for &(target, addr, local_ip, tx_id) in &planned {
             let Some(bx) = self.get_or_cache_disco_box(target, false, None) else {
+                self.cancel_inflight_for_peer(target, tx_id, false);
                 tracing::debug!(%target, %addr, "skipping on-demand disco ping with unsealable peer key");
                 continue;
             };
             let Ok(wire) = disco::seal_ping_with_box(self.our_disco_pub, our_node_key, &bx, tx_id)
             else {
+                self.cancel_inflight_for_peer(target, tx_id, false);
                 tracing::debug!(%target, %addr, "skipping on-demand disco ping with unsealable peer key");
                 continue;
             };
@@ -692,8 +714,13 @@ impl MagicSock {
                     crate::metrics::metrics().disco_ping_sent.inc();
                     sent_any = true;
                 }
-                Ok(false) => {}
+                Ok(false) => {
+                    self.cancel_inflight_for_peer(target, tx_id, false);
+                }
                 Err(e) => {
+                    if !Self::is_local_emsgsize(&e) {
+                        self.cancel_inflight_for_peer(target, tx_id, false);
+                    }
                     tracing::debug!(error = %e, %target, %addr, "sending on-demand disco ping");
                     last_error = Some(e);
                 }
@@ -863,6 +890,26 @@ impl MagicSock {
     /// Notifier signalled when outbound direct-UDP traffic arms rapid blackhole probing.
     pub fn fast_failover_notify(&self) -> Arc<Notify> {
         self.fast_failover_notify.clone()
+    }
+
+    /// Notifier signalled when all active probe maintenance and unanswered direct-TX tracking
+    /// drain to idle so `ts_runtime::direct` can cancel any pending `600 ms` `Sleep` timer.
+    pub fn fast_idle_notify(&self) -> Arc<Notify> {
+        self.fast_idle_notify.clone()
+    }
+
+    /// Whether any peer currently requires rapid blackhole probing or RTT-adaptive probe maintenance.
+    #[inline]
+    pub fn has_fast_work(&self) -> bool {
+        self.has_unanswered_direct_tx.load(Ordering::Acquire)
+            || self.has_probe_maintenance.load(Ordering::Acquire)
+    }
+
+    /// Whether any peer currently has active probe maintenance (`in_flight` small probe on a
+    /// trusted `best` path or bounded `degraded_verify` burst). Test-observability helper.
+    #[doc(hidden)]
+    pub fn has_probe_maintenance(&self) -> bool {
+        self.has_probe_maintenance.load(Ordering::Acquire)
     }
 
     /// Notifier signalled when rapid blackhole probing detects direct-path degradation or expiry

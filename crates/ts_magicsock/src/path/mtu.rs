@@ -383,6 +383,7 @@ impl PeerPaths {
                 sent,
                 track_loss: false,
                 is_mtu_probe: true,
+                prev_last_ping: None,
                 prev_mtu_probe_at,
                 prev_peer_recovery_at,
             },
@@ -394,14 +395,18 @@ impl PeerPaths {
     ///
     /// Rolls back `PeerPaths::last_mtu_recovery_probe_at` only if this exact probe updated it
     /// (`prev_peer_recovery_at == Some(_)`). When `keep_cand_cooldown_on_err` is `true` (local
-    /// seal/send failure rather than `only_tcp_443` `Ok(false)`), keeps `cand.mtu.last_probe_at`
-    /// stamped and resets any partial `mtu_recovery_successes` on `mtu_blackhole` candidates so
-    /// persistent local `ENETUNREACH` errors neither retry every `2s` nor starve sibling recovery
-    /// candidates.
+    /// seal/send failure rather than `only_tcp_443` `Ok(false)` or on-demand `ping_now`), keeps
+    /// `cand.last_ping` / `cand.mtu.last_probe_at` stamped and resets any partial
+    /// `mtu_recovery_successes` on `mtu_blackhole` candidates so persistent local `ENETUNREACH`
+    /// errors neither retry every `2s` nor starve sibling recovery candidates.
     pub fn cancel_inflight_ping(&mut self, tx_id: &TxId, keep_cand_cooldown_on_err: bool) {
-        if let Some(inflight) = self.in_flight.remove(tx_id)
-            && inflight.is_mtu_probe
-        {
+        let Some(inflight) = self.in_flight.remove(tx_id) else {
+            return;
+        };
+        if self.pending_fast_probe_txid == Some(*tx_id) {
+            self.pending_fast_probe_txid = None;
+        }
+        if inflight.is_mtu_probe {
             if let Some(cand) = self.candidates.get_mut(&inflight.to) {
                 if keep_cand_cooldown_on_err {
                     if cand.mtu.blackhole {
@@ -417,6 +422,16 @@ impl PeerPaths {
             {
                 self.last_mtu_recovery_probe_at = prev_peer_rec;
             }
+        } else if !keep_cand_cooldown_on_err
+            && !self
+                .in_flight
+                .values()
+                .any(|i| !i.is_mtu_probe && i.to == inflight.to && i.sent >= inflight.sent)
+            && let Some(cand) = self.candidates.get_mut(&inflight.to)
+            && cand.last_ping == Some(inflight.sent)
+            && cand.last_pong_at.is_none_or(|p| p < inflight.sent)
+        {
+            cand.last_ping = inflight.prev_last_ping;
         }
     }
 

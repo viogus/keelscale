@@ -264,6 +264,16 @@ impl PathTable {
             .any(PeerPaths::has_unanswered_direct_tx)
     }
 
+    pub(super) fn has_any_probe_maintenance(
+        &self,
+        now: Instant,
+        allow_degraded_verify: bool,
+    ) -> bool {
+        self.by_active
+            .values()
+            .any(|pp| pp.has_probe_maintenance(now, allow_degraded_verify))
+    }
+
     pub(super) fn set_pending_udp_rx_count(&mut self, count: usize) {
         self.pending_udp_rx_count = count;
     }

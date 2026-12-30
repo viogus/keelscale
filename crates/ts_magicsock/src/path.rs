@@ -332,6 +332,7 @@ struct InFlight {
     sent: Instant,
     track_loss: bool,
     is_mtu_probe: bool,
+    prev_last_ping: Option<Instant>,
     prev_mtu_probe_at: Option<Instant>,
     /// `Some(previous_stamp)` if and only if dispatching this probe wrote
     /// `PeerPaths::last_mtu_recovery_probe_at = Some(sent)`.
@@ -1565,6 +1566,16 @@ impl PeerPaths {
         track_loss: bool,
     ) {
         self.prune_expired_pings(sent);
+        let prev_last_ping = self.candidates.get(&to).and_then(|c| {
+            if c.last_ping == Some(sent) {
+                self.in_flight
+                    .values()
+                    .find(|i| !i.is_mtu_probe && i.to == to && i.sent == sent)
+                    .map_or(c.last_ping, |i| i.prev_last_ping)
+            } else {
+                c.last_ping
+            }
+        });
         self.in_flight.insert(
             tx_id,
             InFlight {
@@ -1572,6 +1583,7 @@ impl PeerPaths {
                 sent,
                 track_loss,
                 is_mtu_probe: false,
+                prev_last_ping,
                 prev_mtu_probe_at: None,
                 prev_peer_recovery_at: None,
             },

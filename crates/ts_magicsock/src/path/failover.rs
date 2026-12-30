@@ -111,6 +111,15 @@ impl PeerPaths {
             .any(|i| !i.is_mtu_probe && i.track_loss)
     }
 
+    /// Whether this peer currently has a tracked non-MTU small probe in flight on a trusted
+    /// `best` path or an active bounded degraded quality-verification episode requiring prompt
+    /// RTT-adaptive timer wakeups.
+    #[inline]
+    pub(crate) fn has_probe_maintenance(&self, now: Instant, allow_degraded_verify: bool) -> bool {
+        (self.best_addr(now).is_some() && self.has_tracked_small_inflight())
+            || (allow_degraded_verify && self.has_degraded_verify_work(now))
+    }
+
     #[inline]
     pub(super) fn clear_degraded_verify_state(&mut self) {
         self.degraded_verify_probes_sent = 0;

@@ -366,6 +366,10 @@ pub struct MagicSock {
     path_confirmed_notify: Arc<Notify>,
     /// Woken on the leading edge when an outbound direct-UDP send arms rapid blackhole monitoring.
     fast_failover_notify: Arc<Notify>,
+    /// Woken when `Inbound::Pong` (or local probe rollback) drains the final active probe
+    /// maintenance / unanswered-direct-TX item so `ts_runtime::direct` immediately drops any
+    /// pending `600 ms` `Sleep` timer without an extra timer interrupt.
+    fast_idle_notify: Arc<Notify>,
     /// Woken when rapid blackhole probing marks an active direct path degraded or expired so
     /// `run_relay_allocator` starts standby `PeerRelay` allocation immediately instead of waiting
     /// up to 2s for `RELAY_ALLOC_TICK`.
@@ -659,6 +663,7 @@ impl MagicSock {
             relay_ping_waiters: Default::default(),
             path_confirmed_notify: Arc::new(Notify::new()),
             fast_failover_notify: Arc::new(Notify::new()),
+            fast_idle_notify: Arc::new(Notify::new()),
             relay_standby_notify: Arc::new(Notify::new()),
             relay_paths: Default::default(),
             recent_ping_txids: Default::default(),
@@ -1189,6 +1194,7 @@ impl MagicSock {
             self.has_probe_maintenance.store(false, Ordering::Release);
             had
         };
+        self.fast_idle_notify.notify_one();
         lock(&self.stun_in_flight).clear();
         let had_relay = lock(&self.relay_paths).clear_on_rebind();
         lock(&self.relay_ping_waiters).clear();
