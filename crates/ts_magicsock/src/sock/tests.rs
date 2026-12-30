@@ -14166,10 +14166,6 @@ async fn ping_active_now_retries_lost_first_relay_ping_and_accepts_delayed_first
     confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
     tokio::time::sleep(Duration::from_millis(15)).await;
     while sends.try_recv().is_ok() {}
-    {
-        let mut drain = [0u8; 512];
-        while hub_sock.try_recv_from(&mut drain).is_ok() {}
-    }
     async fn recv_hub_ping(
         hub: &tokio::net::UdpSocket,
         fx_peer: &DiscoPrivateKey,
@@ -14332,6 +14328,7 @@ async fn ping_active_now_retries_lost_first_relay_ping_and_accepts_delayed_first
 
     // 3. `set_only_tcp_443(true)` during the initial `retry_after` wait must unblock `rx.recv()`
     // immediately without holding a stack sender or emitting a retry Ping.
+    while sends.try_recv().is_ok() {}
     let toggler = tokio::spawn({
         let a2 = a.clone();
         let hub = hub_sock.clone();
@@ -14357,8 +14354,22 @@ async fn ping_active_now_retries_lost_first_relay_ping_and_accepts_delayed_first
         t_cancel.elapsed() < Duration::from_millis(130),
         "set_only_tcp_443(true) must immediately close relay_ping_waiters channel without retrying"
     );
-    let mut extra_buf = [0u8; 512];
-    assert!(hub_sock.try_recv_from(&mut extra_buf).is_err());
+    let (sent_dst, sent_wire) = sends
+        .try_recv()
+        .expect("initial Geneve Disco Ping before only_tcp_443");
+    assert_eq!(sent_dst, fx.addr);
+    let mut sent_inner = expect_relay_frame(&sent_wire, fx.vni, false);
+    assert!(
+        matches!(
+            disco::open(&fx.peer, &mut sent_inner).unwrap(),
+            Inbound::Ping { .. }
+        ),
+        "expected initial relayed Ping before only_tcp_443"
+    );
+    assert!(
+        sends.try_recv().is_err(),
+        "set_only_tcp_443(true) must not emit any retry Geneve Disco Ping"
+    );
     assert!(a.relay_ping_waiters_is_empty());
 
     pump_a.abort();
@@ -14369,9 +14380,7 @@ async fn ping_active_now_skips_relay_retry_under_tight_budget() {
     use crate::quality::PathPolicy;
 
     let our_disco = DiscoPrivateKey::random();
-    let hub_sock = tokio::net::UdpSocket::bind(localhost()).await.unwrap();
-    let mut fx = RelayFixture::new(1112);
-    fx.addr = hub_sock.local_addr().unwrap();
+    let fx = RelayFixture::new(1112);
     let peer = fx.peer.public_key();
 
     let (a, mut sends) = relay_client(&our_disco).await;
@@ -14401,10 +14410,6 @@ async fn ping_active_now_skips_relay_retry_under_tight_budget() {
         .await;
 
     while sends.try_recv().is_ok() {}
-    {
-        let mut drain = [0u8; 512];
-        while hub_sock.try_recv_from(&mut drain).is_ok() {}
-    }
 
     // Under `timeout = 250 ms` (`< retry_after + 150 ms`), drop the 1st Geneve Ping and verify
     // `probe_relay_targets_now` transmits strictly 1 Geneve Ping before budget expiry.
@@ -14420,11 +14425,12 @@ async fn ping_active_now_skips_relay_retry_under_tight_budget() {
     );
 
     let mut ping_datagrams = 0usize;
-    let mut buf = [0u8; 512];
-    while let Ok((n, _)) = hub_sock.try_recv_from(&mut buf) {
-        let (got_vni, kind, _) = disco::geneve_prefix(&buf[..n]).unwrap();
-        if got_vni == fx.vni && kind == (GeneveKind::Disco { control: false }) {
-            ping_datagrams += 1;
+    while let Ok((dst, wire)) = sends.try_recv() {
+        assert_eq!(dst, fx.addr);
+        let mut inner = expect_relay_frame(&wire, fx.vni, false);
+        match disco::open(&fx.peer, &mut inner).unwrap() {
+            Inbound::Ping { .. } => ping_datagrams += 1,
+            other => panic!("expected relayed Ping, got {other:?}"),
         }
     }
     assert_eq!(
