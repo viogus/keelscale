@@ -59,14 +59,34 @@ fi
 node="${target#*@}"
 node_root="$TEST_TMP/nodes/$node/root"
 [ -d "$node_root" ] || { echo "mock ssh: unknown host $node" >&2; exit 255; }
+printf '%s|%s\n' "$node" "$(printf '%s' "$remote_cmd" | tr '\n' ' ')" >> "$TEST_TMP/state/ssh_calls.log"
 export MOCK_NODE="$node"
 export KEEL_DEPLOY_CONTROL_NODE_ROOT="$node_root"
 export PATH="$TEST_TMP/nodebin:$PATH"
 if [ "$stdin_null" = "1" ]; then
   exec "$SH_BIN" -c "$remote_cmd" </dev/null
-else
-  exec "$SH_BIN" -c "$remote_cmd"
 fi
+case "$remote_cmd" in
+  *"_ks_s=\$(cat)"*)
+    if [ -f "$TEST_TMP/state/truncate_stdin.$node" ]; then
+      in_file="$TEST_TMP/state/ssh_trunc.$$"
+      cat > "$in_file"
+      # Strip final 5 lines (removing #__KEEL_SMOKE_EOF_...__ trailer mid-script).
+      python3 - "$in_file" <<'PY_TR'
+import sys
+lines = open(sys.argv[1], encoding="utf-8").read().splitlines(True)
+keep = lines[:max(1, len(lines) - 5)]
+open(sys.argv[1], "w", encoding="utf-8").writelines(keep)
+PY_TR
+      rc=0
+      "$SH_BIN" -c "$remote_cmd" < "$in_file" || rc=$?
+      rm -f "$in_file"
+      printf '%s\n' "$rc" > "$TEST_TMP/state/trunc_rc.$node"
+      exit "$rc"
+    fi
+    ;;
+esac
+exec "$SH_BIN" -c "$remote_cmd"
 SH_SSH
 
 cat > "$TMP/localbin/curl" <<'SH_CURL'
@@ -465,6 +485,9 @@ printf 'node=%s role=%s leader=hs-primary term=7 quorum_lost_since=0 unhealthy_s
 EOF_HA
   cat > "$R/usr/local/bin/keel-control" <<'EOF_KC'
 #!/bin/sh
+R="${KEEL_DEPLOY_CONTROL_NODE_ROOT:?}"
+mkdir -p "$R/state"
+printf '%s\n' "${1:-}" >> "$R/state/kc_calls.log"
 case "${1:-}" in
   health) printf '{"status":"ok","version":"0.9.9","manifestValid":true,"stateReadable":true,"dynamicNodes":2}\n' ;;
   nodes)  printf '[{"name":"node-a"},{"name":"node-b"}]\n' ;;
@@ -1080,5 +1103,75 @@ for label, block in [("node-check", m_node.group(1)), ("derp-check", m_derp.grou
     assert "[[:space:]]" not in block, f"{label} contains [[:space:]] (use [ \\t] for mawk/nawk portability)"
 PY_PORT
 ok "Round-1 hardening regressions pass (peer/brd SSRF, 1e309, 08, HTTP 302, token-file=none/off, reassignment, mawk/nawk)"
+
+# ── Test 7: v0.9.10 hardenings ([::ffff:a.b.c.d] local_ips equivalence, single-SSH public DERP probe, ssh_stdin_script truncation & prefix guard) ──
+# (a) Public DERP `/` + `/metrics` probe via DERP_HK_PROBE_HOST (`node-a`) runs in a single SSH round-trip per endpoint!
+reset_all
+run_smoke >/dev/null || fail "Test 7a: healthy smoke failed"
+PROBE_SSH_CALLS=$(grep -c '^node-a|.*https://derp1\.example\.test:8443/' "$TMP/state/ssh_calls.log" || true)
+[ "$PROBE_SSH_CALLS" -eq 1 ] || fail "Test 7a: expected 1 combined SSH probe to node-a for derp1.example.test:8443 (/ + /metrics), got $PROBE_SSH_CALLS"
+
+# (b) IPv4-mapped IPv6 `[::ffff:192.0.2.10]:9093` (and hex `[::ffff:c000:020a]:9093`) matches `inet 192.0.2.10/24` in `local_ips`,
+#     while unassigned `[::ffff:198.51.100.99]:9093` still fails closed with `metrics_nonlocal_ip`!
+for mapped_ip in "::ffff:192.0.2.10" "::FFFF:c000:020a"; do
+  reset_all
+  D1R="$TMP/nodes/derp-1/root"
+  D2R="$TMP/nodes/derp-2/root"
+  setup_derp_node derp-1 systemd derper-1 0.9.9 "--metrics-listen [${mapped_ip}]:9093 --metrics-token-file /etc/derper/metrics.token"
+  write_derp_metrics "$D1R/state/metrics_body" 0.9.9 2 "3.3e+06" 0 0
+  printf '2: eth0: <UP>\n    inet 192.0.2.10/24 scope global eth0\n' > "$D1R/state/if_addrs.txt"
+  printf 'derp-secret-bearer-token-0123456789\n' > "$D1R/etc/derper/metrics.token"
+  chmod 0600 "$D1R/etc/derper/metrics.token"
+  for _dr_root in "$D1R" "$D2R"; do
+    mkdir -p "$_dr_root/etc/derper/certs"
+    chmod 0755 "$_dr_root/etc/derper/certs"
+    printf 'FAKE_CA\n' > "$_dr_root/etc/derper/certs/ca.pem"
+    chmod 0644 "$_dr_root/etc/derper/certs/ca.pem"
+  done
+  T7B_OUT=$(KEEL_SMOKE_CHECK_LOCAL_IP=1 SMOKE_DERP_METRICS_CA_CERT=/etc/derper/certs/ca.pem run_smoke 2>&1) \
+    || fail "Test 7b: IPv4-mapped IPv6 [${mapped_ip}]:9093 must match inet 192.0.2.10/24 in local_ips: $T7B_OUT"
+done
+
+reset_all
+D1R="$TMP/nodes/derp-1/root"
+setup_derp_node derp-1 systemd derper-1 0.9.9 "--metrics-listen [::ffff:198.51.100.99]:9093 --metrics-token-file /etc/derper/metrics.token"
+write_derp_metrics "$D1R/state/metrics_body" 0.9.9 2 "3.3e+06" 0 0
+printf '2: eth0: <UP>\n    inet 192.0.2.10/24 peer 198.51.100.99/32 scope global eth0\n' > "$D1R/state/if_addrs.txt"
+printf 'derp-secret-bearer-token-0123456789\n' > "$D1R/etc/derper/metrics.token"
+chmod 0600 "$D1R/etc/derper/metrics.token"
+assert_smoke_fails_with "non-local IPv4-mapped IPv6 rejected" "derp-1(metrics_nonlocal_ip)" \
+  env KEEL_SMOKE_CHECK_LOCAL_IP=1 \
+  TEST_TMP="$TMP" KEEL_FLEET_ENV="$TMP/fleet.env" KEEL_DEPLOY_CONTROL_TEST_ROOTS=1 \
+  KEEL_SMOKE_FAKE_DNS_A="198.51.100.10" PATH="$TMP/localbin:$PATH" "$SH_BIN" "$SMOKE_SRC"
+
+# (c) Mid-stream truncated stdin to `ssh_stdin_script` exits 255 without executing remote commands & fails closed,
+#     and `ssh_stdin_script` rejects any `$_sss_pfx` outside `""|"sudo -n "`.
+reset_all
+: > "$TMP/state/truncate_stdin.hs-primary"
+T7C_OUT=""
+T7C_RC=0
+T7C_OUT=$(run_smoke 2>&1) || T7C_RC=$?
+[ "$T7C_RC" -ne 0 ] || fail "Test 7c: truncated stdin on hs-primary ssh_stdin_script must fail closed: $T7C_OUT"
+[ -f "$TMP/state/trunc_rc.hs-primary" ] && [ "$(cat "$TMP/state/trunc_rc.hs-primary")" = "255" ] \
+  || fail "Test 7c: expected truncated ssh_stdin_script remote runner to exit 255, got $(cat "$TMP/state/trunc_rc.hs-primary" 2>/dev/null || echo missing)"
+if [ -f "$TMP/nodes/hs-primary/root/state/kc_calls.log" ] && grep -q '^health$' "$TMP/nodes/hs-primary/root/state/kc_calls.log"; then
+  fail "Test 7c: truncated stdin on hs-primary partially executed keel-control health!"
+fi
+
+sed -n '/^ssh_spec_for()/,/^}/p' "$SMOKE_SRC" > "$TMP/smoke_sss.sh"
+sed -n '/^validate_ssh_target()/,/^}/p' "$SMOKE_SRC" >> "$TMP/smoke_sss.sh"
+sed -n '/^ssh_stdin_script()/,/^}/p' "$SMOKE_SRC" >> "$TMP/smoke_sss.sh"
+if "$SH_BIN" -c '
+  set -eu
+  SSH_BASE=""
+  FLEET_SSH_OVERRIDES=""
+  ssh() { echo "UNEXPECTED_SSH" > "'"$TMP"'/state/bad_pfx_ssh"; exit 0; }
+  . "'"$TMP"'/smoke_sss.sh"
+  ssh_stdin_script "node-a" "sudo " "echo hi"
+' >/dev/null 2>&1; then
+  fail "Test 7c: tailnet-smoke ssh_stdin_script accepted invalid root prefix 'sudo '"
+fi
+[ ! -e "$TMP/state/bad_pfx_ssh" ] || fail "Test 7c: ssh was invoked despite invalid _sss_pfx in tailnet-smoke.sh"
+ok "v0.9.10 tailnet-smoke hardenings pass (single-SSH DERP probe, [::ffff:...] local_ips, ssh_stdin_script truncation & prefix guard)"
 
 printf 'ALL tailnet-smoke metrics tests passed\n'

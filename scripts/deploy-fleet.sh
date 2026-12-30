@@ -665,18 +665,6 @@ for _kn in $ALL_KNOWN; do
 done
 set +f
 
-ssh_node_n() {
-  local node="$1" target
-  shift
-  target=$(ssh_target_for "$node")
-  validate_ssh_target "$target"
-  set -f
-  # shellcheck disable=SC2086
-  set -- $SSH_OPTS $target "$@"
-  set +f
-  ssh -n "$@"
-}
-
 ssh_node_io() {
   local node="$1" target
   shift
@@ -1660,12 +1648,18 @@ schedule_commit_ttl() {
     trap ':' HUP INT TERM
     cd /
     exec </dev/null >/dev/null 2>&1
-    _sct_end=$(( $(wd_now_s) + _sct_ttl ))
+    _sct_now=$(wd_now_s)
+    _sct_end=$(( _sct_now + _sct_ttl ))
     _sct_iter=0
-    _sct_max=$((_sct_ttl * 4 + 10))
-    while [ "$(wd_now_s)" -lt "$_sct_end" ] && [ "$_sct_iter" -lt "$_sct_max" ]; do
-      sleep 1
+    _sct_max=$((_sct_ttl + 10))
+    while [ "$_sct_now" -lt "$_sct_end" ] && [ "$_sct_iter" -lt "$_sct_max" ]; do
+      _sct_rem=$(( _sct_end - _sct_now ))
+      if [ "$_sct_rem" -gt "$_sct_ttl" ]; then
+        _sct_rem="$_sct_ttl"
+      fi
+      sleep "$_sct_rem"
       _sct_iter=$((_sct_iter + 1))
+      _sct_now=$(wd_now_s)
     done
     if [ -f "$_sct_file" ] && [ ! -L "$_sct_file" ]; then
       rm -f "$_sct_file"
@@ -2509,9 +2503,19 @@ rollback_node_if_needed() {
   _rnin_node="$1"
   _rnin_sudo="$2"
   _rnin_token="$3"
+  _rnin_use_apk="${4:-0}"
+  _rnin_want_apk="${5:-}"
+  _rnin_want_sha="${6:-}"
+  _rnin_prev_apk="${7:-none}"
   _rnin_rsnip=$(node_remote_root_snippet) || return 1
   _rnin_psnip=$(node_proc_helpers_snippet)
   validate_rb_token "$_rnin_token"
+  case "$_rnin_use_apk" in 0|1) ;; *) _rnin_use_apk=0 ;; esac
+  case "$_rnin_want_apk" in *[!A-Za-z0-9._+-]*) _rnin_want_apk="" ;; esac
+  case "$_rnin_prev_apk" in *[!A-Za-z0-9._+-]*) _rnin_prev_apk="none" ;; esac
+  if [ -n "$_rnin_want_sha" ] && ! validate_sha256_hex "$_rnin_want_sha"; then
+    _rnin_want_sha=""
+  fi
   run_node_root_cmd "$_rnin_node" "$_rnin_sudo" "
     $_rnin_rsnip
     $_rnin_psnip
@@ -2546,6 +2550,20 @@ rollback_node_if_needed() {
     }
     if [ ! -e \"\$RB\" ] && [ ! -L \"\$RB\" ]; then
       clean_own_stage
+      if [ \"$_rnin_use_apk\" = \"1\" ] && [ \"$_rnin_prev_apk\" != \"none\" ] && [ -n \"$_rnin_want_apk\" ] && [ -n \"$_rnin_want_sha\" ] && command -v apk >/dev/null 2>&1; then
+        set -f
+        set -- \$(apk list -I keelscale 2>/dev/null || true)
+        set +f
+        _cur_apk=\"\${1:-none}\"
+        _cur_sha=\"\"
+        if [ -f \"\$R/usr/local/bin/keelscaled\" ] && [ ! -L \"\$R/usr/local/bin/keelscaled\" ]; then
+          set -- \$(sha256sum \"\$R/usr/local/bin/keelscaled\" 2>/dev/null || echo none)
+          _cur_sha=\"\$1\"
+        fi
+        if [ \"\$_cur_apk\" = \"$_rnin_want_apk\" ] && [ \"\$_cur_sha\" != \"$_rnin_want_sha\" ]; then
+          echo \"APK_ROLLBACK_DB_INCOMPLETE\"
+        fi
+      fi
       exit 0
     fi
     if [ -L \"\$RB\" ] || [ ! -d \"\$RB\" ]; then
@@ -2600,8 +2618,10 @@ rollback_node_if_needed() {
       exit 0
     fi
     if [ -f \"\$RB/watchdog.sh\" ] && [ ! -L \"\$RB/watchdog.sh\" ]; then
-      sh \"\$RB/watchdog.sh\" --rollback-now
-      exit \$?
+      _rb_now_rc=0
+      sh \"\$RB/watchdog.sh\" --rollback-now || _rb_now_rc=\$?
+      rm -f \"\$R/var/run/keelscale-commit-$_rnin_token\"
+      exit \"\$_rb_now_rc\"
     fi
     echo \"FALLBACK_ROLLBACK_NO_SCRIPT\" >&2
     exit 1
@@ -2877,7 +2897,11 @@ deploy_one() {
     rm -f "$_do_tmp_wd"
     die "[$stage] $node: rendered watchdog failed syntax check"
   fi
-  _do_wd_sha=$(local_sha256 "$_do_tmp_wd")
+  _do_wd_sha=""
+  if ! _do_wd_sha=$(local_sha256 "$_do_tmp_wd") || ! validate_sha256_hex "$_do_wd_sha"; then
+    rm -f "$_do_tmp_wd"
+    die "[$stage] $node: failed to compute SHA-256 for rendered watchdog script"
+  fi
 
   local reload_cmd=""
   if [ "$init_sys" = "systemd" ]; then
@@ -3391,7 +3415,12 @@ deploy_one() {
     fi
     if [ "$_do_wait_rc" -eq 76 ]; then
       _do_fb_rc=0
-      rollback_node_if_needed "$node" "$use_sudo" "$rb_token" || _do_fb_rc=$?
+      _do_fb_out=$(rollback_node_if_needed "$node" "$use_sudo" "$rb_token" "$use_apk" "${ROUTER_APK_PKG:-}" "$want_sha" "$r_apk_ver") || _do_fb_rc=$?
+      case "$_do_fb_out" in
+        *APK_ROLLBACK_DB_INCOMPLETE*|*db_incomplete*)
+          warn "[$node] apk rollback restored files from backup; reinstall a known-good .apk to reconcile apk db"
+          ;;
+      esac
       if [ "$_do_fb_rc" -eq 75 ]; then
         printf '[deploy-fleet] ERROR: [%s] %s: foreign rollback exists at /var/run/keelscale-rollback (exit 75)\n' "$stage" "$node" >&2
         exit 75
@@ -3420,7 +3449,12 @@ deploy_one() {
     fi
     if [ "$_do_wait_rc" -eq 77 ]; then
       _do_fb_rc=0
-      rollback_node_if_needed "$node" "$use_sudo" "$rb_token" || _do_fb_rc=$?
+      _do_fb_out=$(rollback_node_if_needed "$node" "$use_sudo" "$rb_token" "$use_apk" "${ROUTER_APK_PKG:-}" "$want_sha" "$r_apk_ver") || _do_fb_rc=$?
+      case "$_do_fb_out" in
+        *APK_ROLLBACK_DB_INCOMPLETE*|*db_incomplete*)
+          warn "[$node] apk rollback restored files from backup; reinstall a known-good .apk to reconcile apk db"
+          ;;
+      esac
       if [ "$_do_fb_rc" -eq 75 ]; then
         printf '[deploy-fleet] ERROR: [%s] %s: foreign rollback exists at /var/run/keelscale-rollback (exit 75)\n' "$stage" "$node" >&2
         exit 75
@@ -3442,6 +3476,9 @@ deploy_one() {
         fi
         die "[$stage] $node: deployment did not commit after handing off to active watchdog (rc=$_do_wait_rc)"
       fi
+      if [ "$_do_fb_rc" -ne 0 ]; then
+        die "[$stage] $node: watchdog/commit marker missing AND fallback rollback FAILED (rc=$_do_fb_rc); manual recovery required"
+      fi
       die "[$stage] $node: Phase 1 did not arm watchdog (or commit marker expired); fail-closed abort"
     fi
     die "[$stage] $node: deployment did not commit (stopped before continuing)"
@@ -3450,7 +3487,12 @@ deploy_one() {
   # Non-0 Phase 1 failure without WATCHDOG_ARMED: run fallback rollback strictly for our token.
   warn "[$stage] $node: Phase 1 failed (rc=$up_rc); checking whether fallback rollback is needed..."
   _do_fb_rc=0
-  rollback_node_if_needed "$node" "$use_sudo" "$rb_token" || _do_fb_rc=$?
+  _do_fb_out=$(rollback_node_if_needed "$node" "$use_sudo" "$rb_token" "$use_apk" "${ROUTER_APK_PKG:-}" "$want_sha" "$r_apk_ver") || _do_fb_rc=$?
+  case "$_do_fb_out" in
+    *APK_ROLLBACK_DB_INCOMPLETE*|*db_incomplete*)
+      warn "[$node] apk rollback restored files from backup; reinstall a known-good .apk to reconcile apk db"
+      ;;
+  esac
   if [ "$_do_fb_rc" -eq 75 ]; then
     printf '[deploy-fleet] ERROR: [%s] %s: foreign rollback exists at /var/run/keelscale-rollback (exit 75)\n' "$stage" "$node" >&2
     exit 75

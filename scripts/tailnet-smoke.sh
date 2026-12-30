@@ -790,6 +790,10 @@ ssh_stdin_script() {
   # Streams $3 over stdin with an atomic EOF sentinel trailer and redirects child fd 0 to /dev/null
   # so SSH exec strings stay <300B (well below OpenWrt Dropbear's 9000B MAX_CMD_LEN).
   _sss_host="$1"; _sss_pfx="$2"; _sss_cmd="$3"; shift 3
+  case "$_sss_pfx" in
+    ""|"sudo -n ") ;;
+    *) echo "ERROR: invalid root prefix in ssh_stdin_script: '$_sss_pfx'" >&2; return 1 ;;
+  esac
   _sss_eof="#__KEEL_SMOKE_EOF_$$__"
   case "$_sss_cmd" in
     *"$_sss_eof"*) echo "ERROR: internal smoke script contains reserved EOF sentinel" >&2; return 1 ;;
@@ -1714,6 +1718,12 @@ run_remote_kc_metrics_scrape() {
         function norm_v4_key(oct) {
           return sprintf(\\\"v4:%d.%d.%d.%d\\\", oct[1], oct[2], oct[3], oct[4])
         }
+        function is_v4_mapped(seg) {
+          return (seg[1]==0 && seg[2]==0 && seg[3]==0 && seg[4]==0 && seg[5]==0 && seg[6]==65535)
+        }
+        function mapped_v4_key(seg) {
+          return sprintf(\\\"v4:%d.%d.%d.%d\\\", int(seg[7] / 256), seg[7] % 256, int(seg[8] / 256), seg[8] % 256)
+        }
         {
           if (chk_loc + 0 == 1) {
             for (i = 1; i <= NF; i++) {
@@ -1723,7 +1733,10 @@ run_remote_kc_metrics_scrape() {
               sub(/%.*\\\$/, \\\"\\\", tok)
               if (tok == \\\"\\\") continue
               if (index(tok, \\\":\\\") > 0) {
-                if (parse_ipv6(tok, lseg)) local_ips[norm_v6_key(lseg)] = 1
+                if (parse_ipv6(tok, lseg)) {
+                  local_ips[norm_v6_key(lseg)] = 1
+                  if (is_v4_mapped(lseg)) local_ips[mapped_v4_key(lseg)] = 1
+                }
               } else if (index(tok, \\\".\\\") > 0) {
                 if (parse_ipv4(tok, loct)) local_ips[norm_v4_key(loct)] = 1
               }
@@ -1820,7 +1833,8 @@ run_remote_kc_metrics_scrape() {
             } else if (z17 && seg[8] == 0) {
               printf \\\"OK\\\\nunspec\\\\n[::1]\\\\n%s\\\\n1\\\\n\\\", port_s
             } else {
-              if (!v4loop && chk_loc + 0 == 1 && !(nkey in local_ips)) { print \\\"ERR:nonlocal_metrics_listen_ip\\\"; exit 0 }
+              loc_ok = (nkey in local_ips) || (is_v4_mapped(seg) && (mapped_v4_key(seg) in local_ips))
+              if (!v4loop && chk_loc + 0 == 1 && !loc_ok) { print \\\"ERR:nonlocal_metrics_listen_ip\\\"; exit 0 }
               cip = tolower(ip)
               printf \\\"OK\\\\nunicast\\\\n[%s]\\\\n%s\\\\n0\\\\n\\\", cip, port_s
             }
@@ -2572,11 +2586,31 @@ ${_ep_line}"
     ACTIVE_DERP_ENDPOINTS="${_ep_line}"
   fi
   if [ -n "$_ep_probe" ]; then
-    _derp_code=$(ssh_n "$_ep_probe" "curl -sS -m 8 -o /dev/null -w '%{http_code}' https://${_ep_host}:${DERP_PORT}/" 3<&- 2>/dev/null || echo 000)
+    _derp_ssh_rc=0
+    _derp_probe_out=$(ssh_n "$_ep_probe" "
+      _c1=\$(curl -sS -m 8 -o /dev/null -w '%{http_code}' 'https://${_ep_host}:${DERP_PORT}/' 2>/dev/null) || true
+      _mrc=0
+      _c2=\$(curl -q -gsS --noproxy '*' --proto =https --max-redirs 0 -m 8 -o /dev/null -w '%{http_code}' 'https://${_ep_host}:${DERP_PORT}/metrics' 2>/dev/null) || _mrc=\$?
+      printf '%s %s %s\n' \"\${_c1:-000}\" \"\${_c2:-000}\" \"\$_mrc\"
+    " 3<&- 2>/dev/null) || _derp_ssh_rc=$?
+    _derp_code="000"
+    _derp_mcode="000"
+    _derp_mrc="$_derp_ssh_rc"
+    if [ "$_derp_ssh_rc" -eq 0 ]; then
+      set -f
+      # shellcheck disable=SC2086
+      set -- $_derp_probe_out
+      set +f
+      if [ "$#" -eq 3 ]; then
+        _derp_code="$1"
+        _derp_mcode="$2"
+        _derp_mrc="$3"
+      else
+        _derp_mrc=1
+      fi
+    fi
+    case "$_derp_mrc" in ""|*[!0-9]*) _derp_mrc=1 ;; esac
     [ "$_derp_code" = "200" ] && ok "${_ep_name} ${DERP_PORT} (${_ep_id})" "$_derp_code" || bad "${_ep_name} ${DERP_PORT} (${_ep_id})" "${_derp_code:-fail}"
-    _derp_mrc=0
-    _derp_mcode=$(ssh_n "$_ep_probe" "curl -q -gsS --noproxy '*' --proto =https --max-redirs 0 -m 8 -o /dev/null -w '%{http_code}' 'https://${_ep_host}:${DERP_PORT}/metrics'" 3<&- 2>/dev/null) || _derp_mrc=$?
-    [ -n "$_derp_mcode" ] || _derp_mcode="000"
     if [ "$_derp_mrc" -eq 0 ] && [ "$_derp_mcode" = "404" ]; then
       ok "${_ep_name} ${DERP_PORT}/metrics" "$_derp_mcode"
     else
@@ -4121,6 +4155,12 @@ EOF
           function norm_v4_key(oct) {
             return sprintf("v4:%d.%d.%d.%d", oct[1], oct[2], oct[3], oct[4])
           }
+          function is_v4_mapped(seg) {
+            return (seg[1]==0 && seg[2]==0 && seg[3]==0 && seg[4]==0 && seg[5]==0 && seg[6]==65535)
+          }
+          function mapped_v4_key(seg) {
+            return sprintf("v4:%d.%d.%d.%d", int(seg[7] / 256), seg[7] % 256, int(seg[8] / 256), seg[8] % 256)
+          }
           {
             if (chk_loc + 0 == 1) {
               for (i = 1; i <= NF; i++) {
@@ -4143,7 +4183,10 @@ EOF
                 sub(/%.*$/, "", tok)
                 if (tok == "") continue
                 if (kw == "inet6") {
-                  if (parse_ipv6(tok, lseg)) local_ips[norm_v6_key(lseg)] = 1
+                  if (parse_ipv6(tok, lseg)) {
+                    local_ips[norm_v6_key(lseg)] = 1
+                    if (is_v4_mapped(lseg)) local_ips[mapped_v4_key(lseg)] = 1
+                  }
                 } else if (kw == "inet") {
                   if (parse_ipv4(tok, loct)) local_ips[norm_v4_key(loct)] = 1
                 }
@@ -4195,7 +4238,8 @@ EOF
               } else if (z17 && seg[8] == 0) {
                 printf "OK\nunspec\n[::1]\n%s\n1\n", port_s
               } else {
-                if (chk_loc + 0 == 1 && !(nkey in local_ips)) { print "ERR:metrics_nonlocal_ip"; exit 0 }
+                loc_ok = (nkey in local_ips) || (is_v4_mapped(seg) && (mapped_v4_key(seg) in local_ips))
+                if (chk_loc + 0 == 1 && !loc_ok) { print "ERR:metrics_nonlocal_ip"; exit 0 }
                 printf "OK\nunicast\n[%s]\n%s\n0\n", tolower(ip), port_s
               }
             }

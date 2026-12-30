@@ -307,8 +307,10 @@ if [ "$stdin_null" = "0" ]; then
         mv -f "${in_file}.trunc" "$in_file"
       elif [ -f "$TEST_TMP/truncate_phase1_stdin_once/$node" ] && grep -q 'phase1\.pid' "$in_file" 2>/dev/null; then
         rm -f "$TEST_TMP/truncate_phase1_stdin_once/$node"
-        # Truncate Phase 1 mid-script (first 80 lines, no EOF sentinel) to simulate mid-Phase-1 stream reset.
-        sed -n '1,80p' "$in_file" > "${in_file}.trunc"
+        # Truncate Phase 1 mid-script AFTER `apk add` (`sed '/OLD_PIDS=/,$d'`, stripping EOF sentinel)
+        # so any partial execution before EOF check would mutate the router binary and apk state!
+        grep -q 'OLD_PIDS=' "$in_file" || { echo "mock ssh: missing OLD_PIDS= marker in Phase 1 stdin" >&2; exit 96; }
+        sed '/OLD_PIDS=/,$d' "$in_file" > "${in_file}.trunc"
         mv -f "${in_file}.trunc" "$in_file"
       fi
       inspect_cmd="$remote_cmd
@@ -1286,6 +1288,75 @@ rc=0
 [ "$("$TMP/nodebin/sha256sum" "$TMP/nodes/r1/root/usr/local/bin/keelscaled" | awk '{print $1}')" = "$OLD_ARM_SHA" ] || fail "Scenario 8b: truncated Phase 1 stdin partially evaluated and mutated r1 binary"
 [ ! -e "$TMP/nodes/r1/root/var/run/keelscale-rollback" ] || fail "Scenario 8b: truncated Phase 1 stdin created rollback dir via partial eval"
 [ ! -e "$TMP/nodes/r1/root/var/run/keelscale-deploy" ] || fail "Scenario 8b: staging dir was not cleaned after NOT_ARMED fallback"
-ok "Scenario 8: max SSH exec command=${max_cmd_bytes}B (<=1500B Dropbear budget) and truncated probe/Phase 1 stdin failed closed without partial eval"
+! grep -q 'reinstall a known-good .apk' "$TMP/out.8b" || fail "Scenario 8b: pre-arm truncation must not emit false-positive apk db incomplete warning"
+ok "Scenario 8: max SSH exec command=${max_cmd_bytes}B (<=1500B Dropbear budget) and post-apk-add truncated probe/Phase 1 stdin failed closed without partial eval"
+
+# ---------------------------------------------------------------------------
+# Scenario 9: v0.9.10 deploy-fleet hardenings:
+#   9a. NOT_ARMED (77) fallback emits _db_incomplete warning when watchdog rolled
+#       back .apk files locally and commit marker expired before reconnect.
+#   9b. schedule_commit_ttl uses single-delta sleep (`sleep "$_sct_rem"`) instead
+#       of 1-second polling wakeups.
+#   9c. _do_tmp_wd is cleaned up before `die` if `local_sha256` fails.
+#   9d. Dead `ssh_node_n` helper is absent from scripts/deploy-fleet.sh.
+# ---------------------------------------------------------------------------
+reset_nodes
+printf '%s\n' "$OLD_ARM_SHA" > "$TMP/sever_until_old/r1"
+printf '4\n' > "$TMP/drop_remaining/r1"
+OUT9A="$TMP/out.9a"
+rc=0
+(
+  KEEL_DEPLOY_NODE_WATCHDOG_SECS=2 \
+  KEEL_DEPLOY_COMMIT_MARKER_TTL_SECS=1 \
+  KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=25 \
+    run_deploy --stage routers --nodes r1 --apk "$APK_BROKEN" >"$OUT9A" 2>&1
+) || rc=$?
+[ "$rc" -ne 0 ] || { cat "$OUT9A" >&2; fail "Scenario 9a: broken .apk with expired commit marker must exit non-zero"; }
+grep -q 'Phase 1 did not arm watchdog (or commit marker expired)' "$OUT9A" || { cat "$OUT9A" >&2; fail "Scenario 9a: expected NOT_ARMED (77) commit-marker-expired path"; }
+grep -q 'reinstall a known-good .apk to reconcile apk db' "$OUT9A" || { cat "$OUT9A" >&2; fail "Scenario 9a: expected apk db reconcile warning parity on NOT_ARMED (77) fallback"; }
+[ "$(file_sha256 "$TMP/nodes/r1/root/usr/local/bin/keelscaled")" = "$OLD_ARM_SHA" ] || fail "Scenario 9a: old 0.9.8 router binary not restored"
+
+# 9b: schedule_commit_ttl single-delta sleep check
+SCT_BODY=$(sed -n '/^schedule_commit_ttl()/,/^}/p' "$DEPLOY_SRC")
+printf '%s\n' "$SCT_BODY" | grep -Fq 'sleep "$_sct_rem"' || fail "Scenario 9b: schedule_commit_ttl must sleep remaining delta (\$_sct_rem), got: $SCT_BODY"
+! printf '%s\n' "$SCT_BODY" | grep -Fq 'sleep 1' || fail "Scenario 9b: schedule_commit_ttl still contains 1s polling 'sleep 1'"
+
+# 9c: _do_tmp_wd cleanup when local_sha256 fails on rendered watchdog
+reset_nodes
+mkdir -p "$TMP/fail_sha_tmp" "$TMP/fail_sha_bin"
+chmod 0700 "$TMP/fail_sha_tmp" "$TMP/fail_sha_bin"
+cat > "$TMP/fail_sha_bin/sha256sum" <<'SH_FSHA'
+#!/bin/sh
+set -eu
+case "${1:-}" in
+  */keel-wd.*) exit 1 ;;
+esac
+if [ -x /usr/bin/sha256sum ]; then
+  exec /usr/bin/sha256sum "$@"
+elif [ -x /bin/sha256sum ]; then
+  exec /bin/sha256sum "$@"
+else
+  exec /usr/bin/shasum -a 256 "$@"
+fi
+SH_FSHA
+cp -f "$TMP/fail_sha_bin/sha256sum" "$TMP/fail_sha_bin/shasum"
+chmod 0755 "$TMP/fail_sha_bin/sha256sum" "$TMP/fail_sha_bin/shasum"
+cp -f "$TMP/x86-good" "$TMP/repo/target/x86_64-unknown-linux-musl/release/keelscaled"
+rc=0
+(
+  TMPDIR="$TMP/fail_sha_tmp" \
+  TEST_TMP="$TMP" \
+  KEEL_FLEET_ENV="$TMP/fleet.env" \
+  KEEL_DEPLOY_NODE_TEST_ROOT="$TMP/nodes" \
+  PATH="$TMP/fail_sha_bin:$TMP/localbin:$PATH" \
+  "$SH_BIN" "$TMP/repo/scripts/deploy-fleet.sh" --no-build --skip-smoke --stage vps --nodes n-sys >"$TMP/out.9c" 2>&1
+) || rc=$?
+[ "$rc" -ne 0 ] || { cat "$TMP/out.9c" >&2; fail "Scenario 9c: failing local_sha256 on _do_tmp_wd must exit non-zero"; }
+[ -z "$(find "$TMP/fail_sha_tmp" -maxdepth 1 -name 'keel-wd.*' 2>/dev/null)" ] \
+  || fail "Scenario 9c: leaked _do_tmp_wd file(s) in TMPDIR after local_sha256 failure: $(ls -la "$TMP/fail_sha_tmp")"
+
+# 9d: dead ssh_node_n helper removed
+! grep -Eq '^[ 	]*ssh_node_n\(\)' "$DEPLOY_SRC" || fail "Scenario 9d: dead ssh_node_n() helper still present in deploy-fleet.sh"
+ok "Scenario 9: NOT_ARMED _db_incomplete warning parity, single-delta TTL sleep, _do_tmp_wd cleanup, and dead ssh_node_n removal verified"
 
 echo "PASS: all in-band node/router watchdog regression tests succeeded ($SH_BIN)"
