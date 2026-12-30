@@ -2,23 +2,120 @@
 //! [`ts_magicsock::PeerPathDiag`] with netmap peer metadata, relay server names, and 1st-hop +
 //! Top-2 race candidate rankings for `keel path`.
 
-use core::net::IpAddr;
+use core::{
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 
 use ts_keys::DiscoPublicKey;
-use ts_magicsock::{PeerPathDiag, SelectedUdpLeg};
+use ts_magicsock::{DiscoPingLeg, PeerPathDiag, SelectedUdpLeg};
 use ts_transport::PeerId;
 
 use super::{
-    DirectManager, discovery_now, poisoned_read,
+    DirectManager, SockHandle, discovery_now, poisoned_read,
     relay_driver::{
         RelayServerCandidate, collect_relay_server_candidates, pick_relay_race_pair,
         relay_tiebreak_hash,
     },
 };
 use crate::{
-    actor::{Context, Message},
-    peer_tracker::PeerDb,
+    Error, ErrorKind,
+    actor::{Context, Message, WeakActorRef},
+    peer_tracker::{self, PeerDb, PeerTracker},
 };
+
+/// Answering leg resolved by [`crate::RuntimeQueryHandle::ping_active_disco`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveDiscoPingResult {
+    Direct(SocketAddr),
+    PeerRelay {
+        relay_name: String,
+        addr: SocketAddr,
+        vni: u32,
+    },
+}
+
+fn relay_node_short_hostname(node: &ts_control::Node) -> Option<String> {
+    let first_label = |s: &str| {
+        s.trim()
+            .trim_end_matches('.')
+            .split('.')
+            .next()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+    };
+    first_label(&node.hostname).or_else(|| node.fqdn_opt(false).and_then(|f| first_label(&f)))
+}
+
+pub(crate) async fn ping_active_disco_with(
+    peer_tracker: &WeakActorRef<PeerTracker>,
+    direct: &WeakActorRef<DirectManager>,
+    dst: IpAddr,
+    timeout: Duration,
+    direct_only: bool,
+) -> Result<Option<(ActiveDiscoPingResult, Duration)>, Error> {
+    let actor_gone = || Error {
+        kind: ErrorKind::ActorGone,
+        target_actor: None,
+        message_ty: None,
+    };
+    let pt = peer_tracker.upgrade().ok_or_else(actor_gone)?;
+    let Some(node) = pt.ask(peer_tracker::PeerByTailnetIp { ip: dst }).await? else {
+        return Ok(None);
+    };
+    if node.expired || node.unsigned_peer_api_only {
+        return Ok(None);
+    }
+    let Some(disco) = node.disco_key else {
+        return Ok(None);
+    };
+    let Some(sock) = direct.upgrade().ok_or_else(actor_gone)?.ask(SockHandle).await? else {
+        return Ok(None);
+    };
+    let reply_err = |_: ts_magicsock::Error| Error {
+        kind: ErrorKind::ReplyErr,
+        target_actor: None,
+        message_ty: None,
+    };
+    if direct_only {
+        return Ok(sock
+            .ping_now(&disco, timeout)
+            .await
+            .map_err(reply_err)?
+            .map(|(addr, rtt)| (ActiveDiscoPingResult::Direct(addr), rtt)));
+    }
+    let Some(pong) = sock.ping_active_now(&disco, timeout).await.map_err(reply_err)? else {
+        return Ok(None);
+    };
+    match pong.leg {
+        DiscoPingLeg::Direct { addr } => Ok(Some((ActiveDiscoPingResult::Direct(addr), pong.rtt))),
+        DiscoPingLeg::PeerRelay {
+            server_disco,
+            addr,
+            vni,
+        } => {
+            let relay_name = match peer_tracker.upgrade() {
+                Some(pt) => pt
+                    .ask(peer_tracker::PeerByDiscoKey { key: server_disco })
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|n| relay_node_short_hostname(&n))
+                    .unwrap_or_else(|| format!("{addr}#vni={vni}")),
+                None => format!("{addr}#vni={vni}"),
+            };
+            Ok(Some((
+                ActiveDiscoPingResult::PeerRelay {
+                    relay_name,
+                    addr,
+                    vni,
+                },
+                pong.rtt,
+            )))
+        }
+    }
+}
 
 /// Query [`DirectManager`] for a full path-selection diagnostic report for `target` (matched by
 /// tailnet IP, hostname/FQDN, or node stable ID), optionally waking an idle session (`wake_probe`).

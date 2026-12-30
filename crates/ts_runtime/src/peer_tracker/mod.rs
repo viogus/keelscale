@@ -462,6 +462,11 @@ mod msg_impl {
     }
 
     #[derive(Debug, Clone, Copy)]
+    pub struct PeerByDiscoKey {
+        pub key: DiscoPublicKey,
+    }
+
+    #[derive(Debug, Clone, Copy)]
     pub struct Whois {
         pub addr: std::net::SocketAddr,
     }
@@ -637,6 +642,17 @@ mod msg_impl {
                 .map(|(_id, node)| node.clone())
         }
 
+        /// Non-queuing lookup of an active tunnel peer by its active or inactive [`DiscoPublicKey`].
+        pub fn peer_by_disco_key(&self, key: DiscoPublicKey) -> Option<Node> {
+            if !self.has_live_peers {
+                return None;
+            }
+            self.peer_db
+                .peer_by_known_disco_key(&key)
+                .filter(|(id, _, _)| self.peer_db.is_tunnel_peer_owner(*id))
+                .map(|(_, node, _)| node.clone())
+        }
+
         /// Resolve which node owns a tailnet source address.
         ///
         /// Maps the source IP of `addr` to the owning node via the tailnet-IP index, returning a
@@ -773,6 +789,18 @@ mod msg_impl {
             _ctx: &mut Context<Self, Self::Reply>,
         ) -> Self::Reply {
             self.peer_by_node_key(msg.key)
+        }
+    }
+
+    impl Message<PeerByDiscoKey> for PeerTracker {
+        type Reply = Option<Node>;
+
+        async fn handle(
+            &mut self,
+            msg: PeerByDiscoKey,
+            _ctx: &mut Context<Self, Self::Reply>,
+        ) -> Self::Reply {
+            self.peer_by_disco_key(msg.key)
         }
     }
 

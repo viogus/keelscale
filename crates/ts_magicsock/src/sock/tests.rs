@@ -12958,3 +12958,548 @@ async fn v099_flapping_degraded_pongs_coalesce_standby_notify_and_alloc_cooldown
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn v0910_ping_active_now_probes_winning_peer_relay_instead_of_degraded_direct() {
+    use crate::{ActiveDiscoPong, DiscoPingLeg};
+
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(1101);
+    let peer = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    let peer_sock = std::net::UdpSocket::bind(localhost()).unwrap();
+    peer_sock.set_nonblocking(true).unwrap();
+    let direct_ep = peer_sock.local_addr().unwrap();
+    a.add_peer_endpoints_unfiltered(peer, [direct_ep]);
+
+    // Seed confirmed 320 ms degraded direct candidate (>= 180 ms DEGRADED_DIRECT_RTT).
+    for _ in 0..2 {
+        let now = MagicSock::clock_now();
+        a.note_peer_activity(&peer, now);
+        let tx_id = disco::random_tx_id();
+        {
+            let mut paths = lock(&a.paths);
+            a.peer_paths_entry(&mut paths, peer)
+                .note_ping_sent(tx_id, direct_ep, now);
+        }
+        tokio::time::advance(Duration::from_millis(320)).await;
+        let pong = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, direct_ep).unwrap();
+        a.demux_datagram(crate::receive_batch::Datagram::plain(
+            PacketMut::from(pong.as_slice()),
+            direct_ep,
+        ))
+        .await
+        .unwrap();
+    }
+
+    // Confirm PeerRelay slot and measure 50 ms 2-hop RTT (weighted 63 ms << 320 ms direct).
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+    while sends.try_recv().is_ok() {}
+    for _ in 0..2 {
+        let now = MagicSock::clock_now();
+        a.note_peer_activity(&peer, now);
+        assert!(a.send_relay_ping(peer, fx.addr, fx.vni).await.unwrap());
+        let (_, wire) = sends.try_recv().expect("50 ms relay sample ping");
+        let mut ping = expect_relay_frame(&wire, fx.vni, false);
+        let tx_sample = match disco::open(&fx.peer, &mut ping).unwrap() {
+            Inbound::Ping { tx_id, .. } => tx_id,
+            other => panic!("expected Ping, got {other:?}"),
+        };
+        tokio::time::advance(Duration::from_millis(50)).await;
+        let mut sample_pong =
+            disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_sample, fx.addr).unwrap();
+        a.handle_relay_disco(&mut sample_pong, fx.addr, fx.vni, false)
+            .await;
+    }
+
+    assert_eq!(
+        a.select_udp_leg(&peer, MagicSock::clock_now()),
+        Some(SelectedUdpLeg::PeerRelay {
+            addr: fx.addr,
+            vni: fx.vni,
+        }),
+        "PeerRelay (weighted 63 ms) must win select_udp_leg over degraded 320 ms direct"
+    );
+
+    let relay_responder = tokio::spawn({
+        let a = a.clone();
+        let fx_peer = fx.peer.clone();
+        let fx_addr = fx.addr;
+        let fx_vni = fx.vni;
+        let our_pub = our_disco.public_key();
+        async move {
+            let (to, wire) = sends.recv().await.expect("expected on-demand relay ping");
+            assert_eq!(to, fx_addr);
+            let mut inner = expect_relay_frame(&wire, fx_vni, false);
+            let tx_id = match disco::open(&fx_peer, &mut inner).unwrap() {
+                Inbound::Ping { tx_id, .. } => tx_id,
+                other => panic!("expected relayed Ping, got {other:?}"),
+            };
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut pong = disco::seal_pong(&fx_peer, &our_pub, tx_id, fx_addr).unwrap();
+            a.handle_relay_disco(&mut pong, fx_addr, fx_vni, false)
+                .await;
+        }
+    });
+
+    let active_got = a
+        .ping_active_now(&peer, Duration::from_millis(1500))
+        .await
+        .unwrap()
+        .expect("ping_active_now must succeed via winning PeerRelay");
+    relay_responder.await.unwrap();
+    assert_eq!(
+        active_got,
+        ActiveDiscoPong {
+            leg: DiscoPingLeg::PeerRelay {
+                server_disco: fx.server.public_key(),
+                addr: fx.addr,
+                vni: fx.vni,
+            },
+            rtt: Duration::from_millis(50),
+        }
+    );
+    let mut direct_probe_buf = [0u8; 64];
+    assert!(
+        peer_sock.recv_from(&mut direct_probe_buf).is_err(),
+        "winning PeerRelay probe must not touch degraded direct candidate"
+    );
+    assert!(a.relay_ping_waiters_is_empty());
+    assert!(a.ping_waiters_is_empty());
+
+    // Meanwhile `ping_now` (--direct-only underlay) still probes direct UDP and measures 320 ms.
+    let direct_probe = tokio::spawn({
+        let a = a.clone();
+        async move { a.ping_now(&peer, Duration::from_millis(1500)).await }
+    });
+    tokio::task::yield_now().await;
+    let mut frames = Vec::new();
+    recv_nonblock_async(&peer_sock, &mut frames).await;
+    assert_eq!(frames.len(), 1, "ping_now must emit 1 direct Disco Ping");
+    let direct_tx = match disco::open(&fx.peer, &mut frames[0]).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected direct Ping, got {other:?}"),
+    };
+    tokio::time::advance(Duration::from_millis(320)).await;
+    let direct_pong =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), direct_tx, direct_ep).unwrap();
+    a.demux_datagram(crate::receive_batch::Datagram::plain(
+        PacketMut::from(direct_pong.as_slice()),
+        direct_ep,
+    ))
+    .await
+    .unwrap();
+    let direct_got = direct_probe
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("ping_now must still probe direct UDP");
+    assert_eq!(direct_got, (direct_ep, Duration::from_millis(320)));
+    assert!(a.ping_waiters_is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn v0910_ping_active_now_works_under_relay_only_policy_and_cleans_waiter_on_timeout() {
+    use crate::{ActiveDiscoPong, DiscoPingLeg, quality::PathPolicy};
+
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(1102);
+    let peer = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    let peer_sock = tokio::net::UdpSocket::bind(localhost()).await.unwrap();
+    let direct_ep = peer_sock.local_addr().unwrap();
+    a.add_peer_endpoints_unfiltered(peer, [direct_ep]);
+    a.set_path_policy(PathPolicy::RelayOnly);
+
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+    while sends.try_recv().is_ok() {}
+
+    // 1. Confirmed PeerRelay under PathPolicy::RelayOnly succeeds in real time without touching direct.
+    let sends_cell = Arc::new(tokio::sync::Mutex::new(sends));
+    let answer_once = |delay_ms: u64| {
+        let a = a.clone();
+        let sc = sends_cell.clone();
+        let fx_peer = fx.peer.clone();
+        let fx_addr = fx.addr;
+        let fx_vni = fx.vni;
+        let our_pub = our_disco.public_key();
+        tokio::spawn(async move {
+            let (to, wire) = sc.lock().await.recv().await.expect("relay ping");
+            assert_eq!(to, fx_addr);
+            let mut inner = expect_relay_frame(&wire, fx_vni, false);
+            let tx_id = match disco::open(&fx_peer, &mut inner).unwrap() {
+                Inbound::Ping { tx_id, .. } => tx_id,
+                other => panic!("expected relayed Ping, got {other:?}"),
+            };
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let mut pong = disco::seal_pong(&fx_peer, &our_pub, tx_id, fx_addr).unwrap();
+            a.handle_relay_disco(&mut pong, fx_addr, fx_vni, false)
+                .await;
+        })
+    };
+
+    let r1 = answer_once(45);
+    let got = a
+        .ping_active_now(&peer, Duration::from_millis(1000))
+        .await
+        .unwrap()
+        .expect("RelayOnly ping_active_now must succeed via PeerRelay");
+    r1.await.unwrap();
+    assert_eq!(
+        got,
+        ActiveDiscoPong {
+            leg: DiscoPingLeg::PeerRelay {
+                server_disco: fx.server.public_key(),
+                addr: fx.addr,
+                vni: fx.vni,
+            },
+            rtt: Duration::from_millis(45),
+        }
+    );
+    let mut direct_buf = [0u8; 64];
+    assert!(
+        peer_sock.try_recv_from(&mut direct_buf).is_err(),
+        "RelayOnly must never emit direct UDP probes"
+    );
+    assert!(a.relay_ping_waiters_is_empty());
+
+    // 2. Idle warm-standby PeerRelay under PathPolicy::RelayOnly (select_udp_leg == None) wakes & answers.
+    tokio::time::advance(Duration::from_secs(90)).await;
+    assert_eq!(a.select_udp_leg(&peer, MagicSock::clock_now()), None);
+    let r2 = answer_once(40);
+    let woke_got = a
+        .ping_active_now(&peer, Duration::from_millis(1000))
+        .await
+        .unwrap()
+        .expect("RelayOnly ping_active_now must wake warm-standby PeerRelay");
+    r2.await.unwrap();
+    assert_eq!(
+        woke_got,
+        ActiveDiscoPong {
+            leg: DiscoPingLeg::PeerRelay {
+                server_disco: fx.server.public_key(),
+                addr: fx.addr,
+                vni: fx.vni,
+            },
+            rtt: Duration::from_millis(40),
+        }
+    );
+    assert!(a.relay_ping_waiters_is_empty());
+
+    // 3. Unanswered relay ping times out cleanly and removes waiter entry.
+    while sends_cell.lock().await.try_recv().is_ok() {}
+    let timed_out = a
+        .ping_active_now(&peer, Duration::from_millis(400))
+        .await
+        .unwrap();
+    assert!(timed_out.is_none());
+    assert!(
+        a.relay_ping_waiters_is_empty(),
+        "timed-out relay ping must clean up relay_ping_waiters"
+    );
+
+    // 4. Mid-flight task cancellation / RPC disconnect cleans up waiter via RAII Drop guard.
+    while sends_cell.lock().await.try_recv().is_ok() {}
+    let inflight = tokio::spawn({
+        let a = a.clone();
+        async move { a.ping_active_now(&peer, Duration::from_secs(5)).await }
+    });
+    drop(
+        sends_cell
+            .lock()
+            .await
+            .recv()
+            .await
+            .expect("in-flight relay ping emitted"),
+    );
+    assert!(
+        !a.relay_ping_waiters_is_empty(),
+        "waiter must be registered while probe is in flight"
+    );
+    inflight.abort();
+    drop(inflight.await);
+    assert!(
+        a.relay_ping_waiters_is_empty(),
+        "aborted ping_active_now future must drop its relay_ping_waiters entry immediately"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn v0910_ping_active_now_falls_back_to_direct_if_selected_relay_times_out() {
+    use crate::{ActiveDiscoPong, DiscoPingLeg, quality::PathPolicy};
+
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(1103);
+    let peer = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    let peer_sock = std::net::UdpSocket::bind(localhost()).unwrap();
+    peer_sock.set_nonblocking(true).unwrap();
+    let direct_ep = peer_sock.local_addr().unwrap();
+    a.add_peer_endpoints_unfiltered(peer, [direct_ep]);
+
+    // Confirm PeerRelay at 40 ms so SelectedUdpLeg is PeerRelay.
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+    while sends.try_recv().is_ok() {}
+    let t0 = MagicSock::clock_now();
+    a.note_peer_activity(&peer, t0);
+    assert!(a.send_relay_ping(peer, fx.addr, fx.vni).await.unwrap());
+    let (_, wire) = sends.try_recv().expect("40 ms relay sample");
+    let mut ping = expect_relay_frame(&wire, fx.vni, false);
+    let tx_sample = match disco::open(&fx.peer, &mut ping).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected Ping, got {other:?}"),
+    };
+    tokio::time::advance(Duration::from_millis(40)).await;
+    let mut sample_pong =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_sample, fx.addr).unwrap();
+    a.handle_relay_disco(&mut sample_pong, fx.addr, fx.vni, false)
+        .await;
+
+    assert_eq!(
+        a.select_udp_leg(&peer, MagicSock::clock_now()),
+        Some(SelectedUdpLeg::PeerRelay {
+            addr: fx.addr,
+            vni: fx.vni,
+        })
+    );
+
+    // 1. PeerRelay stops answering (`sends` ignored) -> times out after 600 ms and falls back to
+    // direct UDP answering in 80 ms within remaining budget.
+    let fb_task = tokio::spawn({
+        let a = a.clone();
+        async move { a.ping_active_now(&peer, Duration::from_millis(1200)).await }
+    });
+    let (_to, _unanswered_relay_ping) = sends.recv().await.expect("initial relay probe");
+    tokio::time::advance(Duration::from_millis(600)).await;
+    tokio::task::yield_now().await;
+    let mut frames = Vec::new();
+    recv_nonblock_async(&peer_sock, &mut frames).await;
+    assert_eq!(frames.len(), 1, "fallback must emit direct Disco Ping");
+    let fb_direct_tx = match disco::open(&fx.peer, &mut frames[0]).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected direct Ping, got {other:?}"),
+    };
+    tokio::time::advance(Duration::from_millis(80)).await;
+    let fb_direct_pong =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), fb_direct_tx, direct_ep).unwrap();
+    a.demux_datagram(crate::receive_batch::Datagram::plain(
+        PacketMut::from(fb_direct_pong.as_slice()),
+        direct_ep,
+    ))
+    .await
+    .unwrap();
+    let fb_direct = fb_task
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("must fall back to direct UDP when selected PeerRelay times out");
+    assert_eq!(
+        fb_direct,
+        ActiveDiscoPong {
+            leg: DiscoPingLeg::Direct { addr: direct_ep },
+            rtt: Duration::from_millis(80),
+        }
+    );
+    assert!(a.relay_ping_waiters_is_empty());
+    assert!(a.ping_waiters_is_empty());
+
+    // 2. Symmetric fallback: under DirectFirst with blackholed direct UDP while PeerRelay answers in 55 ms,
+    // `ping_active_now` falls back to the usable PeerRelay slot after direct times out.
+    while sends.try_recv().is_ok() {}
+    a.set_path_policy(PathPolicy::DirectFirst);
+    let sends_cell = Arc::new(tokio::sync::Mutex::new(sends));
+    let answer_relay = |delay_ms: u64| {
+        let a = a.clone();
+        let sc = sends_cell.clone();
+        let fx_peer = fx.peer.clone();
+        let fx_addr = fx.addr;
+        let fx_vni = fx.vni;
+        let our_pub = our_disco.public_key();
+        tokio::spawn(async move {
+            let (_to, wire) = sc.lock().await.recv().await.expect("relay fallback ping");
+            let mut inner = expect_relay_frame(&wire, fx_vni, false);
+            let tx_id = match disco::open(&fx_peer, &mut inner).unwrap() {
+                Inbound::Ping { tx_id, .. } => tx_id,
+                other => panic!("expected relayed Ping, got {other:?}"),
+            };
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let mut pong = disco::seal_pong(&fx_peer, &our_pub, tx_id, fx_addr).unwrap();
+            a.handle_relay_disco(&mut pong, fx_addr, fx_vni, false)
+                .await;
+        })
+    };
+    let r_fb = answer_relay(55);
+    let fb_relay = a
+        .ping_active_now(&peer, Duration::from_millis(1200))
+        .await
+        .unwrap()
+        .expect("must fall back to PeerRelay when direct UDP is blackholed");
+    r_fb.await.unwrap();
+    let mut drain_buf = [0u8; 512];
+    while peer_sock.recv_from(&mut drain_buf).is_ok() {}
+    assert_eq!(
+        fb_relay,
+        ActiveDiscoPong {
+            leg: DiscoPingLeg::PeerRelay {
+                server_disco: fx.server.public_key(),
+                addr: fx.addr,
+                vni: fx.vni,
+            },
+            rtt: Duration::from_millis(55),
+        }
+    );
+
+    // 3. Cold-start promotion under Auto: after 90s idle (`select_udp_leg == None`), direct answers
+    // degraded (320 ms) while warm-standby PeerRelay wakes in 50 ms and wins `select_udp_leg`;
+    // `ping_active_now` performs one confirmation 2-hop relay ping within remaining budget.
+    a.set_path_policy(PathPolicy::Auto);
+    tokio::time::advance(Duration::from_secs(90)).await;
+    assert_eq!(a.select_udp_leg(&peer, MagicSock::clock_now()), None);
+    while sends_cell.lock().await.try_recv().is_ok() {}
+    let r_cold = tokio::spawn({
+        let a = a.clone();
+        let sc = sends_cell.clone();
+        let fx_peer = fx.peer.clone();
+        let fx_addr = fx.addr;
+        let fx_vni = fx.vni;
+        let our_pub = our_disco.public_key();
+        async move {
+            for _ in 0..2 {
+                let (_to, wire) = sc.lock().await.recv().await.expect("cold-start relay ping");
+                let mut inner = expect_relay_frame(&wire, fx_vni, false);
+                let tx_id = match disco::open(&fx_peer, &mut inner).unwrap() {
+                    Inbound::Ping { tx_id, .. } => tx_id,
+                    other => panic!("expected relayed Ping, got {other:?}"),
+                };
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let mut pong = disco::seal_pong(&fx_peer, &our_pub, tx_id, fx_addr).unwrap();
+                a.handle_relay_disco(&mut pong, fx_addr, fx_vni, false)
+                    .await;
+            }
+        }
+    });
+    let cold_task = tokio::spawn({
+        let a = a.clone();
+        async move { a.ping_active_now(&peer, Duration::from_millis(1500)).await }
+    });
+    tokio::task::yield_now().await;
+    recv_nonblock_async(&peer_sock, &mut frames).await;
+    assert_eq!(frames.len(), 1, "cold-start must emit direct Disco Ping");
+    let cold_direct_tx = match disco::open(&fx.peer, &mut frames[0]).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected direct Ping, got {other:?}"),
+    };
+    tokio::time::advance(Duration::from_millis(50)).await;
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(270)).await;
+    let cold_direct_pong =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), cold_direct_tx, direct_ep).unwrap();
+    a.demux_datagram(crate::receive_batch::Datagram::plain(
+        PacketMut::from(cold_direct_pong.as_slice()),
+        direct_ep,
+    ))
+    .await
+    .unwrap();
+    let cold_got = cold_task
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("cold-start wakeup must confirm winning PeerRelay");
+    r_cold.await.unwrap();
+    assert_eq!(
+        cold_got,
+        ActiveDiscoPong {
+            leg: DiscoPingLeg::PeerRelay {
+                server_disco: fx.server.public_key(),
+                addr: fx.addr,
+                vni: fx.vni,
+            },
+            rtt: Duration::from_millis(50),
+        }
+    );
+    assert!(a.relay_ping_waiters_is_empty());
+    assert!(a.ping_waiters_is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn v0910_ping_active_now_ignores_unsolicited_or_wrong_source_relay_pongs() {
+    use crate::{ActiveDiscoPong, DiscoPingLeg, quality::PathPolicy};
+
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(1104);
+    let peer = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+    a.set_path_policy(PathPolicy::RelayOnly);
+
+    // Advance handshake only to `AnswerSent` (bound to `fx.addr`, not yet `Confirmed`) so
+    // `accepts_pong_from` rejects any source other than `fx.addr`.
+    let generation = begin_handshake(&a, &fx, &our_disco, &mut sends).await;
+    let mut challenge = fx.challenge(our_disco.public_key(), fx.vni, generation, 7);
+    a.handle_relay_disco(&mut challenge, fx.addr, fx.vni, true)
+        .await;
+    while sends.try_recv().is_ok() {}
+
+    let probe_task = tokio::spawn({
+        let a = a.clone();
+        async move { a.ping_active_now(&peer, Duration::from_millis(800)).await }
+    });
+    // Drain optional cached 0x06 bind answer (`control = true`) before reading the `control = false` Ping.
+    let real_tx_id = loop {
+        let (_to, wire) = sends.recv().await.expect("expected relay frame");
+        let (got_vni, kind, offset) = disco::geneve_prefix(&wire).unwrap();
+        assert_eq!(got_vni, fx.vni);
+        if kind == (GeneveKind::Disco { control: true }) {
+            continue;
+        }
+        assert_eq!(kind, GeneveKind::Disco { control: false });
+        let mut inner = wire[offset..].to_vec();
+        break match disco::open(&fx.peer, &mut inner).unwrap() {
+            Inbound::Ping { tx_id, .. } => tx_id,
+            other => panic!("expected relayed Ping, got {other:?}"),
+        };
+    };
+
+    // 1. Unsolicited bogus `tx_id` Pong from `fx.addr` must NOT wake waiter.
+    let mut bogus_tx = real_tx_id;
+    bogus_tx[0] ^= 0xFF;
+    let mut unsolicited =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), bogus_tx, fx.addr).unwrap();
+    a.handle_relay_disco(&mut unsolicited, fx.addr, fx.vni, false)
+        .await;
+    tokio::task::yield_now().await;
+    assert!(!probe_task.is_finished());
+
+    // 2. Wrong-source Pong (`127.0.0.1:49999 != fx.addr`) carrying `real_tx_id` must fail
+    // `accepts_pong_from` without consuming `real_tx_id` or waking waiter.
+    let spoof_from: SocketAddr = "127.0.0.1:49999".parse().unwrap();
+    let mut wrong_src =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), real_tx_id, spoof_from).unwrap();
+    a.handle_relay_disco(&mut wrong_src, spoof_from, fx.vni, false)
+        .await;
+    tokio::task::yield_now().await;
+    assert!(!probe_task.is_finished());
+    assert!(!a.relay_ping_waiters_is_empty());
+
+    // 3. Legitimate Pong from `fx.addr` after 60 ms confirms slot and wakes waiter cleanly.
+    tokio::time::advance(Duration::from_millis(60)).await;
+    let mut valid_pong =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), real_tx_id, fx.addr).unwrap();
+    a.handle_relay_disco(&mut valid_pong, fx.addr, fx.vni, false)
+        .await;
+    let res = probe_task.await.unwrap().unwrap().expect("legitimate pong");
+    assert_eq!(
+        res,
+        ActiveDiscoPong {
+            leg: DiscoPingLeg::PeerRelay {
+                server_disco: fx.server.public_key(),
+                addr: fx.addr,
+                vni: fx.vni,
+            },
+            rtt: Duration::from_millis(60),
+        }
+    );
+    assert!(a.relay_ping_waiters_is_empty());
+}
+

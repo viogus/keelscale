@@ -2991,3 +2991,259 @@ async fn v099_degraded_lossy_direct_converges_to_peer_relay_sub_1300ms() {
         "expected Direct -> PeerRelay convergence <= 1,300 ms, got {elapsed:?} (dtx={dtx} drx={drx} diag={diag:?})"
     );
 }
+
+#[tokio::test]
+async fn v0910_ping_active_disco_resolves_relay_short_hostname_and_direct_only() {
+    use crate::{
+        ActiveDiscoPingResult,
+        actor::Spawn as _,
+        dataplane::DataplaneActor,
+        multiderp::Multiderp,
+        peer_tracker::PeerTracker,
+        ping_active_disco_with,
+    };
+    use ts_magicsock::{DerpSource, PathPolicy, relay_server::UdpRelayServer};
+
+    let srv_disco = DiscoPrivateKey::random();
+    let srv_pub = srv_disco.public_key();
+    let srv_node_key = NodePrivateKey::random().public_key();
+    let srv = UdpRelayServer::bind_on(
+        "127.0.0.1:0".parse().unwrap(),
+        srv_disco,
+        vec![],
+        Arc::new(|| vec![std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+    )
+    .await
+    .unwrap();
+    srv.allow_loopback_for_test();
+    let srv_addr = srv.local_addr();
+
+    let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+    let keys_a = ts_keys::NodeState::generate();
+    let a_disco = keys_a.disco_keys.private.clone();
+    let a_pub = keys_a.disco_keys.public;
+    let a_node = keys_a.node_keys.public;
+    let env = crate::env::Env::new(
+        keys_a,
+        sd_rx,
+        crate::env::ForwarderConfig {
+            accept_routes: false,
+            snat_subnet_routes: true,
+            accept_dns: false,
+            exit_node: None,
+            forward_routes: vec![],
+            forward_tcp_ports: vec![],
+            forward_udp_ports: vec![],
+            forward_all_ports: false,
+            forward_exit_egress: false,
+            block_incoming: false,
+            exit_proxy: None,
+            exit_node_dns: None,
+            peerapi_port: None,
+            enable_ipv6: false,
+            wireguard_listen_port: None,
+            network_monitor: false,
+            port_mapper: None,
+            persistent_keepalive_interval: None,
+        },
+    );
+
+    env.bus.wait_for_startup_result().await.unwrap();
+    let dataplane = DataplaneActor::spawn(env.clone());
+    dataplane.wait_for_startup_result().await.unwrap();
+    let (_home_tx, home_rx) = tokio::sync::watch::channel(None);
+    let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
+    multiderp.wait_for_startup_result().await.unwrap();
+    let direct = DirectManager::spawn((env.clone(), dataplane.clone(), multiderp.clone()));
+    direct.wait_for_startup_result().await.unwrap();
+    let peer_tracker = PeerTracker::spawn(env.clone());
+    peer_tracker.wait_for_startup_result().await.unwrap();
+
+    let b_disco = DiscoPrivateKey::random();
+    let b_pub = b_disco.public_key();
+    let b_node = NodePrivateKey::random().public_key();
+    let sock_b = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), b_disco.clone(), b_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_relay_server_verifier(Arc::new(|_| true))
+            .with_peer_cap_version(Arc::new(|_| Some(ts_capability::CapabilityVersion::CURRENT))),
+    );
+    sock_b.allow_loopback_relay();
+    let pump_b = tokio::spawn({
+        let s = sock_b.clone();
+        async move { while let Ok(Some(_)) = s.recv_data().await {} }
+    });
+
+    let mut me = node_with_keys(a_pub, a_node, "self-a");
+    me.id = 1;
+    me.hostname = "router-a".into();
+    me.addresses = vec!["100.64.0.1/32".parse().unwrap()];
+    me.tailnet_address.ipv4 = "100.64.0.1/32".parse().unwrap();
+
+    let mut peer_b = node_with_keys(b_pub, b_node, "node-b");
+    peer_b.id = 2;
+    peer_b.hostname = "peer-b".into();
+    peer_b.addresses = vec!["100.64.0.2/32".parse().unwrap()];
+    peer_b.tailnet_address.ipv4 = "100.64.0.2/32".parse().unwrap();
+    peer_b.cap = ts_capability::CapabilityVersion::CURRENT;
+
+    let mut hub = node_with_keys(srv_pub, srv_node_key, "node-hub");
+    hub.id = 3;
+    hub.hostname = "hub-tw.ts.net.".into();
+    hub.addresses = vec!["100.64.0.3/32".parse().unwrap()];
+    hub.tailnet_address.ipv4 = "100.64.0.3/32".parse().unwrap();
+    hub.cap = ts_capability::CapabilityVersion::CURRENT;
+    hub.peer_relay = true;
+
+    env.publish(Arc::new(ts_control::StateUpdate {
+        node: Some(me.clone()),
+        peer_update: Some(ts_control::PeerUpdate::Full(vec![
+            peer_b.clone(),
+            hub.clone(),
+        ])),
+        new_map_session: true,
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+
+    // Wait until PeerTracker serves `100.64.0.2` and DirectManager applies netmap + RelayOnly.
+    let b_ip: std::net::IpAddr = "100.64.0.2".parse().unwrap();
+    drop(
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            peer_tracker.ask(crate::peer_tracker::PeerByTailnetIp { ip: b_ip }),
+        )
+        .await
+        .expect("PeerTracker timed out on PeerByTailnetIp")
+        .unwrap()
+        .expect("peer-b must be indexed in PeerTracker"),
+    );
+    for _ in 0..40 {
+        if direct
+            .ask(super::InspectPeerPath {
+                target: "100.64.0.2".into(),
+                wake_probe: false,
+            })
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    direct
+        .ask(super::ConfigurePathPolicy {
+            policy: PathPolicy::RelayOnly,
+            relay_cost_permille: None,
+            allow_private_relay_addrs: true,
+        })
+        .await
+        .unwrap();
+    let sock_a = direct
+        .ask(super::SockHandle)
+        .await
+        .unwrap()
+        .expect("bound MagicSock");
+    sock_a.allow_loopback_relay();
+
+    let mut ep = srv.allocate_endpoint([a_pub, b_pub]).unwrap();
+    ep.addr_ports = vec![srv_addr];
+    let vni = ep.vni;
+    let mut via_for_b = ts_magicsock::seal_call_me_maybe_via(&a_disco, &b_pub, &ep).unwrap();
+    let mut via_for_a = ts_magicsock::seal_call_me_maybe_via(&b_disco, &a_pub, &ep).unwrap();
+    sock_b
+        .handle_relayed_disco(
+            &mut via_for_b,
+            DerpSource {
+                node_key: a_node,
+                region_id: 1,
+            },
+        )
+        .await;
+    sock_a
+        .handle_relayed_disco(
+            &mut via_for_a,
+            DerpSource {
+                node_key: b_node,
+                region_id: 1,
+            },
+        )
+        .await;
+
+    for _ in 0..40 {
+        if sock_a.relay_path(&b_pub) == Some((srv_addr, vni)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(sock_a.relay_path(&b_pub), Some((srv_addr, vni)));
+
+    let pt_weak = peer_tracker.downgrade();
+    let direct_weak = direct.downgrade();
+
+    // 1. Default (`direct_only = false`) probes 2-hop PeerRelay and resolves bare short hostname `"hub-tw"`.
+    let (res, rtt) = ping_active_disco_with(&pt_weak, &direct_weak, b_ip, Duration::from_secs(2), false)
+        .await
+        .unwrap()
+        .expect("ping_active_disco must succeed over PeerRelay under RelayOnly");
+    assert_eq!(
+        res,
+        ActiveDiscoPingResult::PeerRelay {
+            relay_name: "hub-tw".to_owned(),
+            addr: srv_addr,
+            vni,
+        }
+    );
+    assert!(rtt < Duration::from_secs(2));
+
+    // 2. `direct_only = true` refuses PeerRelay and returns `Ok(None)` under RelayOnly.
+    assert_eq!(
+        ping_active_disco_with(
+            &pt_weak,
+            &direct_weak,
+            b_ip,
+            Duration::from_millis(250),
+            true
+        )
+        .await
+        .unwrap(),
+        None
+    );
+
+    // 3. Fallback format `"<addr>#vni=<vni>"` when `server_disco` is unknown to `PeerTracker`.
+    let mut hub_diff = hub;
+    hub_diff.disco_key = Some(DiscoPrivateKey::random().public_key());
+    env.publish(Arc::new(ts_control::StateUpdate {
+        node: Some(me),
+        peer_update: Some(ts_control::PeerUpdate::Full(vec![peer_b, hub_diff])),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    drop(
+        peer_tracker
+            .ask(crate::peer_tracker::PeerByTailnetIp { ip: b_ip })
+            .await
+            .unwrap(),
+    );
+    let (fb_res, _) =
+        ping_active_disco_with(&pt_weak, &direct_weak, b_ip, Duration::from_secs(2), false)
+            .await
+            .unwrap()
+            .expect("ping_active_disco with unindexed relay key must use fallback label");
+    assert_eq!(
+        fb_res,
+        ActiveDiscoPingResult::PeerRelay {
+            relay_name: format!("{srv_addr}#vni={vni}"),
+            addr: srv_addr,
+            vni,
+        }
+    );
+
+    let _ = sd_tx.send(true);
+    pump_b.abort();
+    srv.shutdown().await;
+}

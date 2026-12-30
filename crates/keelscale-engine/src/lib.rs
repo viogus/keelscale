@@ -112,9 +112,10 @@ pub use ts_runtime::fallback_tcp::{
 };
 #[doc(inline)]
 pub use ts_runtime::{
-    AclDropRecord, ActiveUdpLeg, DeviceState, DnsQueryResult, ExitNodeSuggestion, IpnBusWatcher,
-    NetcheckReport, Notify, NotifyWatchOpt, PathPolicy, PortMapFacets, PortMapStatus,
-    RegionLatency, RegistrationError, Status, StatusNode, WhoIs,
+    AclDropRecord, ActiveDiscoPingResult, ActiveDiscoPong, ActiveUdpLeg, DeviceState, DiscoPingLeg,
+    DnsQueryResult, ExitNodeSuggestion, IpnBusWatcher, NetcheckReport, Notify, NotifyWatchOpt,
+    PathPolicy, PortMapFacets, PortMapStatus, RegionLatency, RegistrationError, Status, StatusNode,
+    WhoIs,
 };
 /// The interactive-login URL type returned by [`Device::pop_browser_url`].
 #[doc(inline)]
@@ -215,6 +216,18 @@ impl DeviceQueryHandle {
     ) -> Result<Option<(SocketAddr, Duration)>, Error> {
         self.runtime
             .ping_disco(dst, timeout)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn ping_active_disco(
+        &self,
+        dst: IpAddr,
+        timeout: Duration,
+        direct_only: bool,
+    ) -> Result<Option<(ActiveDiscoPingResult, Duration)>, Error> {
+        self.runtime
+            .ping_active_disco(dst, timeout, direct_only)
             .await
             .map_err(Into::into)
     }
@@ -1518,6 +1531,19 @@ impl Device {
         timeout: Duration,
     ) -> Result<Option<(SocketAddr, Duration)>, Error> {
         self.query_handle().ping_disco(dst, timeout).await
+    }
+
+    /// Probe the currently active Disco leg (`Direct` UDP or 2-hop Geneve `PeerRelay`, or
+    /// direct-only when `direct_only` is `true`) for `dst` in real time.
+    pub async fn ping_active_disco(
+        &self,
+        dst: IpAddr,
+        timeout: Duration,
+        direct_only: bool,
+    ) -> Result<Option<(ActiveDiscoPingResult, Duration)>, Error> {
+        self.query_handle()
+            .ping_active_disco(dst, timeout, direct_only)
+            .await
     }
 
     /// Host a Tailscale **VIP service** (`svc:<label>`) by binding an overlay listener on the

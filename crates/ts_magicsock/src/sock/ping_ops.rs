@@ -2,6 +2,33 @@
 
 use super::*;
 
+/// Which underlay UDP leg answered an on-demand [`MagicSock::ping_active_now`] probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoPingLeg {
+    Direct { addr: SocketAddr },
+    PeerRelay {
+        server_disco: DiscoPublicKey,
+        addr: SocketAddr,
+        vni: u32,
+    },
+}
+
+/// Outcome of an on-demand active-path Disco probe ([`MagicSock::ping_active_now`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveDiscoPong {
+    pub leg: DiscoPingLeg,
+    pub rtt: Duration,
+}
+
+const MAX_RELAY_PING_WAITERS: usize = 64;
+
+struct RelayProbeTarget {
+    server_disco: DiscoPublicKey,
+    addr: SocketAddr,
+    vni: u32,
+    cached_answer: Option<Vec<u8>>,
+}
+
 impl MagicSock {
     /// Prune active `UdpRelayServer` VNI sessions that no longer satisfy `keep` (for example,
     /// after a live `tailscale.com/cap/relay` ACL revocation or peer key expiry).
@@ -696,7 +723,7 @@ impl MagicSock {
         if !self.is_valid_peer_disco_key(peer) {
             return Ok(None);
         }
-        let now = Instant::now();
+        let now = Self::clock_now();
         if !self.path_policy().allows_direct() || self.only_tcp_443() {
             self.note_peer_activity(peer, now);
             return Ok(None);
@@ -782,14 +809,15 @@ impl MagicSock {
             }
             PingPlan::ConfirmedWithFallback { primary } => {
                 let primary_wait = (timeout / 2).max(Duration::from_millis(250)).min(timeout);
-                let t0 = Instant::now();
+                let t0 = Self::clock_now();
                 if let Some(ans) = self.ping_now_planned(primary, primary_wait).await? {
                     return Ok(Some(ans));
                 }
-                let Some(rem) = timeout.checked_sub(t0.elapsed()).filter(|d| !d.is_zero()) else {
+                let elapsed = Self::clock_now().saturating_duration_since(t0);
+                let Some(rem) = timeout.checked_sub(elapsed).filter(|d| !d.is_zero()) else {
                     return Ok(None);
                 };
-                let now_fb = Instant::now();
+                let now_fb = Self::clock_now();
                 let (fallback, fb_mtu_changed) = {
                     let mut paths = lock(&self.paths);
                     let Some(pp) = paths.get_mut(peer) else {
@@ -868,5 +896,348 @@ impl MagicSock {
     #[doc(hidden)]
     pub fn ping_waiters_is_empty(&self) -> bool {
         lock(&self.ping_waiters).is_empty()
+    }
+
+    /// Whether the on-demand 2-hop relay-ping waiter registry is empty. Test-observability only.
+    #[doc(hidden)]
+    pub fn relay_ping_waiters_is_empty(&self) -> bool {
+        lock(&self.relay_ping_waiters).is_empty()
+    }
+
+    /// Wake any registered [`Self::ping_active_now`] waiter matching `(server_disco, vni, tx_id)`.
+    ///
+    /// Called strictly AFTER `handle_relay_pong` has passed anti-replay, `accepts_pong_from`, and
+    /// `path.note_pong(tx_id, now)` AND released the `relay_paths` lock.
+    pub(super) fn notify_relay_ping_waiter(
+        &self,
+        server_disco: DiscoPublicKey,
+        addr: SocketAddr,
+        vni: u32,
+        tx_id: disco::TxId,
+        rtt: Duration,
+    ) {
+        let matched = {
+            let mut waiters = lock(&self.relay_ping_waiters);
+            match waiters.get(&tx_id) {
+                Some(w) if w.server_disco == server_disco && w.vni == vni => {
+                    waiters.remove(&tx_id)
+                }
+                _ => None,
+            }
+        };
+        if let Some(w) = matched {
+            let _ = w.tx.send((server_disco, addr, vni, rtt));
+        }
+    }
+
+    fn has_direct_candidates_for_ping(&self, peer: &DiscoPublicKey, now: Instant) -> bool {
+        self.path_policy().allows_direct()
+            && lock(&self.paths)
+                .get(peer)
+                .is_some_and(|pp| pp.best_addr(now).is_some() || !pp.candidate_addrs().is_empty())
+    }
+
+    fn collect_relay_probe_targets(
+        &self,
+        peer: &DiscoPublicKey,
+        preferred: Option<(SocketAddr, u32)>,
+        now: Instant,
+    ) -> Vec<RelayProbeTarget> {
+        let mut relay = lock(&self.relay_paths);
+        relay.prune_stale_slots_for_peer(peer, now);
+        if let Some((pref_addr, pref_vni)) = preferred
+            && let Some(rp) = relay
+                .slots(peer)
+                .iter()
+                .find(|rp| rp.usable(now) == Some((pref_addr, pref_vni)))
+        {
+            return vec![RelayProbeTarget {
+                server_disco: rp.endpoint.server_disco,
+                addr: pref_addr,
+                vni: pref_vni,
+                cached_answer: None,
+            }];
+        }
+        if let Some(best) = relay.select_best_usable(peer, now)
+            && let Some((u_addr, u_vni)) = best.usable(now)
+        {
+            return vec![RelayProbeTarget {
+                server_disco: best.endpoint.server_disco,
+                addr: u_addr,
+                vni: u_vni,
+                cached_answer: None,
+            }];
+        }
+        let mut wakeable: Vec<(u64, RelayProbeTarget)> = relay
+            .slots(peer)
+            .iter()
+            .filter_map(|rp| {
+                let score = rp
+                    .raw_quality()
+                    .effective_score_ms(crate::quality::DEFAULT_DIRECT_COST_PERMILLE, 0)
+                    .unwrap_or(u64::MAX);
+                if rp.is_warm_standby(now) {
+                    let addr = rp.active_or_answered_addr()?;
+                    Some((
+                        score,
+                        RelayProbeTarget {
+                            server_disco: rp.endpoint.server_disco,
+                            addr,
+                            vni: rp.endpoint.vni,
+                            cached_answer: None,
+                        },
+                    ))
+                } else if !rp.has_confirmed_record() && rp.state == HandshakeState::AnswerSent {
+                    let addr = rp.active_or_answered_addr()?;
+                    let cached_answer = rp.unconfirmed_bind_answer().map(<[u8]>::to_vec);
+                    Some((
+                        score,
+                        RelayProbeTarget {
+                            server_disco: rp.endpoint.server_disco,
+                            addr,
+                            vni: rp.endpoint.vni,
+                            cached_answer,
+                        },
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        wakeable.sort_by_key(|(score, tgt)| (*score, tgt.vni));
+        wakeable.into_iter().map(|(_, tgt)| tgt).collect()
+    }
+
+    async fn probe_relay_targets_now(
+        &self,
+        peer: &DiscoPublicKey,
+        targets: Vec<RelayProbeTarget>,
+        budget: Duration,
+    ) -> Result<Option<ActiveDiscoPong>, Error> {
+        if targets.is_empty() || budget.is_zero() || self.only_tcp_443() {
+            return Ok(None);
+        }
+        struct RelayPingWaiterGuard<'a> {
+            waiters: &'a Mutex<RelayPingWaiterMap>,
+            tx_ids: Vec<disco::TxId>,
+        }
+        impl Drop for RelayPingWaiterGuard<'_> {
+            fn drop(&mut self) {
+                let mut waiters = lock(self.waiters);
+                for tx_id in &self.tx_ids {
+                    waiters.remove(tx_id);
+                }
+            }
+        }
+
+        // Mint `tx_id`s and register waiters under an RAII Drop guard BEFORE putting any Geneve
+        // UDP packet on the wire so fast localhost/LAN 2-hop pongs never race waiter registration,
+        // keeping `relay_ping_waiters` strictly disjoint from `paths` and `relay_paths`.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut planned = Vec::with_capacity(targets.len());
+        let mut tx_ids = Vec::with_capacity(targets.len());
+        {
+            let mut waiters = lock(&self.relay_ping_waiters);
+            for tgt in targets {
+                if waiters.len() >= MAX_RELAY_PING_WAITERS {
+                    break;
+                }
+                let tx_id = disco::random_tx_id();
+                waiters.insert(
+                    tx_id,
+                    RelayPingWaiter {
+                        server_disco: tgt.server_disco,
+                        vni: tgt.vni,
+                        tx: tx.clone(),
+                    },
+                );
+                tx_ids.push(tx_id);
+                planned.push((tgt, tx_id));
+            }
+        }
+        drop(tx);
+        if planned.is_empty() {
+            return Ok(None);
+        }
+        let _waiter_guard = RelayPingWaiterGuard {
+            waiters: &self.relay_ping_waiters,
+            tx_ids,
+        };
+
+        let mut sent_any = false;
+        let mut last_error = None;
+        for (tgt, tx_id) in planned {
+            match self
+                .send_relay_ping_for_slot_with_answer_at(
+                    *peer,
+                    tgt.server_disco,
+                    tgt.addr,
+                    tgt.vni,
+                    tgt.cached_answer.as_deref(),
+                    Some(tx_id),
+                    Self::clock_now(),
+                    true,
+                )
+                .await
+            {
+                Ok(true) => sent_any = true,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::debug!(
+                        error = %e,
+                        %peer,
+                        addr = %tgt.addr,
+                        vni = tgt.vni,
+                        "sending on-demand relay disco ping"
+                    );
+                    last_error = Some(e);
+                }
+            }
+        }
+
+        if !sent_any {
+            return match last_error {
+                Some(e) => Err(e),
+                None => Ok(None),
+            };
+        }
+
+        match tokio::time::timeout(budget, rx.recv()).await {
+            Ok(Some((server_disco, addr, vni, rtt))) => Ok(Some(ActiveDiscoPong {
+                leg: DiscoPingLeg::PeerRelay {
+                    server_disco,
+                    addr,
+                    vni,
+                },
+                rtt,
+            })),
+            _ => Ok(None),
+        }
+    }
+
+    /// Probe `peer`'s currently active winning UDP leg (`PeerRelay` or `Direct`) in real time and
+    /// await a fresh Disco `Pong`, falling back across available legs within `timeout`.
+    pub async fn ping_active_now(
+        &self,
+        peer: &DiscoPublicKey,
+        timeout: Duration,
+    ) -> Result<Option<ActiveDiscoPong>, Error> {
+        if !self.is_valid_peer_disco_key(peer) || timeout.is_zero() {
+            return Ok(None);
+        }
+        let t_start = Self::clock_now();
+        let known_in_paths = lock(&self.paths).get(peer).is_some();
+        let known_in_relay = !lock(&self.relay_paths).slots(peer).is_empty();
+        if !known_in_paths && !known_in_relay {
+            return Ok(None);
+        }
+        self.note_peer_activity(peer, t_start);
+        if self.only_tcp_443() {
+            return Ok(None);
+        }
+
+        let remaining_budget = || -> Option<Duration> {
+            let elapsed = Self::clock_now().saturating_duration_since(t_start);
+            timeout.checked_sub(elapsed).filter(|d| !d.is_zero())
+        };
+
+        match self.select_udp_leg(peer, t_start) {
+            Some(SelectedUdpLeg::PeerRelay { addr, vni }) => {
+                let can_fallback_direct = self.has_direct_candidates_for_ping(peer, t_start);
+                let relay_budget = if can_fallback_direct {
+                    (timeout / 2).max(Duration::from_millis(350)).min(timeout)
+                } else {
+                    timeout
+                };
+                let targets = self.collect_relay_probe_targets(peer, Some((addr, vni)), t_start);
+                match self.probe_relay_targets_now(peer, targets, relay_budget).await {
+                    Ok(Some(pong)) => return Ok(Some(pong)),
+                    Ok(None) => {}
+                    Err(e) if !can_fallback_direct => return Err(e),
+                    Err(e) => {
+                        tracing::debug!(
+                            error = %e,
+                            %peer,
+                            "on-demand peer-relay disco ping failed; falling back to direct UDP"
+                        );
+                    }
+                }
+                if self.path_policy().allows_direct()
+                    && let Some(rem) = remaining_budget()
+                    && let Some((d_addr, rtt)) = self.ping_now(peer, rem).await?
+                {
+                    return Ok(Some(ActiveDiscoPong {
+                        leg: DiscoPingLeg::Direct { addr: d_addr },
+                        rtt,
+                    }));
+                }
+                Ok(None)
+            }
+            selected @ (Some(SelectedUdpLeg::Direct { .. }) | None) => {
+                if self.path_policy().allows_direct() {
+                    if selected.is_none() {
+                        drop(self.wake_dormant_relay_paths(peer, t_start).await);
+                    }
+                    let now_pre = Self::clock_now();
+                    let has_relay_fallback =
+                        !self.collect_relay_probe_targets(peer, None, now_pre).is_empty();
+                    let direct_budget = if has_relay_fallback {
+                        (timeout / 2).max(Duration::from_millis(350)).min(timeout)
+                    } else {
+                        timeout
+                    };
+                    let direct_res = if self.has_direct_candidates_for_ping(peer, now_pre) {
+                        match self.ping_now(peer, direct_budget).await {
+                            Ok(ans) => ans,
+                            Err(e) if !has_relay_fallback => return Err(e),
+                            Err(e) => {
+                                tracing::debug!(
+                                    error = %e,
+                                    %peer,
+                                    "on-demand direct disco ping failed; falling back to peer-relay"
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((d_addr, d_rtt)) = direct_res {
+                        let now_after = Self::clock_now();
+                        if let Some(SelectedUdpLeg::PeerRelay { addr, vni }) =
+                            self.select_udp_leg(peer, now_after)
+                            && let Some(rem) = remaining_budget()
+                        {
+                            let targets =
+                                self.collect_relay_probe_targets(peer, Some((addr, vni)), now_after);
+                            if let Ok(Some(relay_pong)) =
+                                self.probe_relay_targets_now(peer, targets, rem).await
+                            {
+                                return Ok(Some(relay_pong));
+                            }
+                        }
+                        return Ok(Some(ActiveDiscoPong {
+                            leg: DiscoPingLeg::Direct { addr: d_addr },
+                            rtt: d_rtt,
+                        }));
+                    }
+                }
+
+                if let Some(rem) = remaining_budget() {
+                    let now_fb = Self::clock_now();
+                    let targets = self.collect_relay_probe_targets(peer, None, now_fb);
+                    if targets.is_empty() {
+                        if !self.is_relay_alloc_cooldown_full(peer, now_fb)
+                            && self.wants_relay_standby(peer, now_fb)
+                        {
+                            self.relay_standby_notify.notify_one();
+                        }
+                        return Ok(None);
+                    }
+                    return self.probe_relay_targets_now(peer, targets, rem).await;
+                }
+                Ok(None)
+            }
+        }
     }
 }

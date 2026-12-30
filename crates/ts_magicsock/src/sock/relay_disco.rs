@@ -607,6 +607,8 @@ impl MagicSock {
                 latency_ms = latency.as_millis(),
                 "relayed pong matched no trusted address; attribution unchanged"
             );
+            drop(relay);
+            self.notify_relay_ping_waiter(server_disco, to, vni, tx_id, latency);
             return;
         };
         if to != addr {
@@ -621,6 +623,8 @@ impl MagicSock {
                 vni,
                 "relayed pong from a rival relay address that did not win; attribution unchanged"
             );
+            drop(relay);
+            self.notify_relay_ping_waiter(server_disco, to, vni, tx_id, latency);
             return;
         }
         // Attribute both the address we send to and the source we actually observed: a relay may
@@ -631,6 +635,7 @@ impl MagicSock {
         relay.set_confirmed_addrs(path_owner, server_disco, [addr, from], vni);
         relay.mark_usable(path_owner);
         drop(relay);
+        self.notify_relay_ping_waiter(server_disco, addr, vni, tx_id, latency);
         m.peer_relay_bound.inc();
         if !had_usable {
             self.path_confirmed_notify.notify_one();
@@ -672,6 +677,7 @@ impl MagicSock {
             addr,
             vni,
             None,
+            None,
             now,
             true,
         )
@@ -686,13 +692,14 @@ impl MagicSock {
         addr: SocketAddr,
         vni: u32,
         pre_answer_wire: Option<&[u8]>,
+        tx_id_override: Option<disco::TxId>,
         now: Instant,
         notify_on_stall: bool,
     ) -> Result<bool, Error> {
         if self.only_tcp_443() {
             return Ok(false);
         }
-        let tx_id = disco::random_tx_id();
+        let tx_id = tx_id_override.unwrap_or_else(disco::random_tx_id);
         let (recorded, peer_disco) = {
             let mut relay = lock(&self.relay_paths);
             match relay.get_slot_mut(&path_owner, &server_disco, vni) {
@@ -832,6 +839,7 @@ impl MagicSock {
                     addr,
                     vni,
                     cached_answer.as_deref(),
+                    None,
                     now,
                     true,
                 )
@@ -891,6 +899,7 @@ impl MagicSock {
                     cand.addr,
                     cand.vni,
                     cand.cached_answer.as_deref(),
+                    None,
                     now,
                     notify_allocator,
                 )

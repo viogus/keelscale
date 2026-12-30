@@ -333,11 +333,12 @@ Options:
         }
         "ping" => {
             "\
-Ping a tailnet peer via Disco (direct UDP) or WireGuard-over-DERP
+Ping a tailnet peer via active Disco leg (direct UDP or 2-hop PeerRelay) or WireGuard-over-DERP
 
 Usage: keel ping [OPTIONS] <TARGET>
 
 Options:
+      --direct-only        Probe direct UDP candidates only (skip PeerRelay and TUN ICMP fallback)
   -c, --count <COUNT>      Number of pings to send [default: 4]
       --timeout <TIMEOUT>  Per-probe timeout in seconds [default: 3]
       --socket <SOCKET>
@@ -454,7 +455,7 @@ pub enum CliCommand {
         /// Return the cached report instead of forcing a fresh probe.
         cached: bool,
     },
-    /// Ping a tailnet peer via Disco (direct UDP) or WireGuard-over-DERP.
+    /// Ping a tailnet peer via active Disco leg (direct UDP or 2-hop PeerRelay) or WireGuard-over-DERP.
     Ping {
         /// Peer hostname, FQDN, or tailnet IP.
         target: String,
@@ -462,6 +463,8 @@ pub enum CliCommand {
         count: u32,
         /// Per-probe timeout in seconds.
         timeout: u64,
+        /// Probe direct UDP candidates only (skip PeerRelay and TUN ICMP fallback).
+        direct_only: bool,
     },
     /// Import NodeKey/MachineKey and prefs from an existing Go tailscaled.state (read-only on source).
     MigrateState {
@@ -832,6 +835,7 @@ fn parse_ping(
     let mut target: Option<String> = None;
     let mut count: u32 = 4;
     let mut timeout: u64 = 3;
+    let mut direct_only = false;
     let mut after_double_dash = false;
 
     while *idx < args.len() {
@@ -884,6 +888,11 @@ fn parse_ping(
                     *idx += 1;
                     continue;
                 }
+                "--direct-only" => {
+                    direct_only = parse_bool_flag("--direct-only", inline)?;
+                    *idx += 1;
+                    continue;
+                }
                 _ if tok.starts_with('-') => {
                     return Err(CliParseError::invalid(format!(
                         "error: unexpected argument '{tok}' found\n"
@@ -911,6 +920,7 @@ fn parse_ping(
         target,
         count,
         timeout,
+        direct_only,
     })
 }
 
@@ -1613,7 +1623,8 @@ pub async fn run_cli(argv: Vec<String>) -> Result<(), String> {
             target,
             count,
             timeout,
-        } => run_ping(&socket, &target, count, timeout).await,
+            direct_only,
+        } => run_ping(&socket, &target, count, timeout, direct_only).await,
         CliCommand::Up(up) => run_up(&socket, up).await,
         CliCommand::Set(set) => run_set(&socket, set).await,
         CliCommand::Ip {
@@ -2063,6 +2074,7 @@ async fn run_ping(
     target: &str,
     count: u32,
     timeout_secs: u64,
+    direct_only: bool,
 ) -> Result<(), String> {
     let n = count.max(1);
     let timeout_ms = timeout_secs.max(1).saturating_mul(1000);
@@ -2074,6 +2086,7 @@ async fn run_ping(
             &IpcRequest::PingOnce {
                 target: target.to_string(),
                 timeout_ms,
+                direct_only,
             },
         )
         .await;

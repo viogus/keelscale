@@ -428,12 +428,21 @@ async fn dispatch_request(ctx: &Arc<DaemonCtx>, req: IpcRequest) -> IpcResponse 
             Ok(report) => IpcResponse::Ok(Box::new(ResponsePayload::Netcheck(report))),
             Err(message) => IpcResponse::Error { message },
         },
-        IpcRequest::PingOnce { target, timeout_ms } => {
-            match handle_ping_once(ctx, &target, Duration::from_millis(timeout_ms)).await {
-                Ok(payload) => IpcResponse::Ok(Box::new(ResponsePayload::PingOnce(payload))),
-                Err(message) => IpcResponse::Error { message },
-            }
-        }
+        IpcRequest::PingOnce {
+            target,
+            timeout_ms,
+            direct_only,
+        } => match handle_ping_once(
+            ctx,
+            &target,
+            Duration::from_millis(timeout_ms),
+            direct_only,
+        )
+        .await
+        {
+            Ok(payload) => IpcResponse::Ok(Box::new(ResponsePayload::PingOnce(payload))),
+            Err(message) => IpcResponse::Error { message },
+        },
         IpcRequest::VerifyPeerKey { node_key } => {
             let key = ts_keys::NodePublicKey::from(node_key);
             let admitted = handle_verify_peer_key(ctx, key).await;

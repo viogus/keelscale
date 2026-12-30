@@ -35,7 +35,12 @@ pub enum IpcRequest {
     Version,
     Status,
     Netcheck { refresh: bool },
-    PingOnce { target: String, timeout_ms: u64 },
+    PingOnce {
+        target: String,
+        timeout_ms: u64,
+        #[serde(default)]
+        direct_only: bool,
+    },
     VerifyPeerKey { node_key: [u8; 32] },
     Up(UpParams),
     Set(SetParams),

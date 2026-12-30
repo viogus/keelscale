@@ -49,7 +49,8 @@ pub mod fallback_tcp;
 mod forwarder_actor;
 pub mod ipn_bus;
 mod magic_dns;
-pub use direct::{PeerPathReport, RelayCandidateRankReport};
+pub(crate) use direct::ping_active_disco_with;
+pub use direct::{ActiveDiscoPingResult, PeerPathReport, RelayCandidateRankReport};
 pub use magic_dns::DnsQueryResult;
 pub use ts_magicsock::SelectedUdpLeg;
 mod multiderp;
@@ -79,7 +80,7 @@ pub use ipn_bus::{IpnBusWatcher, Notify, NotifyWatchOpt};
 pub use status::{NetcheckReport, RegionLatency, Status, StatusNode, WhoIs};
 pub use ts_control::{PortMapFacets, StunFacts};
 pub use ts_dataplane::{AclDropRecord, CaptureHook, CapturePath};
-pub use ts_magicsock::{ActiveUdpLeg, PathPolicy};
+pub use ts_magicsock::{ActiveDiscoPong, ActiveUdpLeg, DiscoPingLeg, PathPolicy};
 
 /// Ensure all `magicsock_*` and `tstun_*` counters are registered in `ts_metrics` (initialized to `0`).
 #[inline]
@@ -1188,36 +1189,19 @@ impl RuntimeQueryHandle {
         dst: core::net::IpAddr,
         timeout: Duration,
     ) -> Result<Option<(core::net::SocketAddr, Duration)>, Error> {
-        let Some(node) = self
-            .peer_tracker
-            .upgrade()
-            .ok_or_else(actor_gone_err)?
-            .ask(peer_tracker::PeerByTailnetIp { ip: dst })
-            .await?
-        else {
-            return Ok(None);
-        };
-        if node.expired || node.unsigned_peer_api_only {
-            return Ok(None);
+        match self.ping_active_disco(dst, timeout, true).await? {
+            Some((ActiveDiscoPingResult::Direct(addr), rtt)) => Ok(Some((addr, rtt))),
+            _ => Ok(None),
         }
-        let Some(disco) = node.disco_key else {
-            return Ok(None);
-        };
+    }
 
-        let Some(sock) = self
-            .direct
-            .upgrade()
-            .ok_or_else(actor_gone_err)?
-            .ask(direct::SockHandle)
-            .await?
-        else {
-            return Ok(None);
-        };
-        sock.ping_now(&disco, timeout).await.map_err(|_| Error {
-            kind: ErrorKind::ReplyErr,
-            target_actor: None,
-            message_ty: None,
-        })
+    pub async fn ping_active_disco(
+        &self,
+        dst: core::net::IpAddr,
+        timeout: Duration,
+        direct_only: bool,
+    ) -> Result<Option<(ActiveDiscoPingResult, Duration)>, Error> {
+        ping_active_disco_with(&self.peer_tracker, &self.direct, dst, timeout, direct_only).await
     }
 }
 
@@ -1536,6 +1520,17 @@ impl Runtime {
         timeout: Duration,
     ) -> Result<Option<(core::net::SocketAddr, Duration)>, Error> {
         self.query_handle().ping_disco(dst, timeout).await
+    }
+
+    pub async fn ping_active_disco(
+        &self,
+        dst: core::net::IpAddr,
+        timeout: Duration,
+        direct_only: bool,
+    ) -> Result<Option<(ActiveDiscoPingResult, Duration)>, Error> {
+        self.query_handle()
+            .ping_active_disco(dst, timeout, direct_only)
+            .await
     }
 
     /// Re-publish peer state and, when `TransportMode::Tun` is active, synchronously wait for

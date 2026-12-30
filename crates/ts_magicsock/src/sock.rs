@@ -49,6 +49,7 @@ pub use self::{
     bind::ReceivedData,
     io::DirectTransport,
     path_diag::{PeerPathDiag, RelaySlotDiag},
+    ping_ops::{ActiveDiscoPong, DiscoPingLeg},
     relay_alloc::{PeerUdpPathSummary, RelayAllocAuthorizer, SelectedUdpLeg, ViaAnnouncement},
 };
 #[allow(unused_imports)]
@@ -128,6 +129,15 @@ pub enum RelayedDisco {
 /// Map of in-flight on-demand disco ping transaction IDs to `(peer_addr, waiter_tx)` pairs.
 type PingWaiterMap =
     HashMap<disco::TxId, (SocketAddr, mpsc::UnboundedSender<(SocketAddr, Duration)>)>;
+
+pub(super) struct RelayPingWaiter {
+    pub(super) server_disco: DiscoPublicKey,
+    pub(super) vni: u32,
+    pub(super) tx: mpsc::UnboundedSender<(DiscoPublicKey, SocketAddr, u32, Duration)>,
+}
+
+/// Map of in-flight on-demand 2-hop peer-relay disco ping transaction IDs to their waiters.
+pub(super) type RelayPingWaiterMap = HashMap<disco::TxId, RelayPingWaiter>;
 
 /// Upper bound on Linux `SO_REUSEPORT` multi-queue UDP sockets bound to a [`MagicSock`]'s single
 /// local `(IP, port)`.
@@ -347,6 +357,9 @@ pub struct MagicSock {
     /// and cleaned up on return/timeout so stale entries cannot linger. Locked disjointly from
     /// `paths`/`addr_to_disco`/`reflexive`/`stun_in_flight` — never nested with them.
     ping_waiters: Arc<Mutex<PingWaiterMap>>,
+    /// Waiters for an **on-demand** 2-hop peer-relay disco ping ([`ping_active_now`](Self::ping_active_now)).
+    /// Locked strictly disjointly from `paths`, `relay_paths`, `ping_waiters`, and all other locks.
+    relay_ping_waiters: Mutex<RelayPingWaiterMap>,
     /// Woken whenever a solicited disco pong transitions a peer's `best_addr` from `None` to
     /// `Some` (or a confirmed UDP path expires/invalidates `Some` to `None`), so the route updater
     /// promotes or demotes that peer immediately without waiting up to 2s.
@@ -643,6 +656,7 @@ impl MagicSock {
             has_probe_maintenance: AtomicBool::new(false),
             only_tcp_443: AtomicBool::new(false),
             ping_waiters: Default::default(),
+            relay_ping_waiters: Default::default(),
             path_confirmed_notify: Arc::new(Notify::new()),
             fast_failover_notify: Arc::new(Notify::new()),
             relay_standby_notify: Arc::new(Notify::new()),
@@ -1040,6 +1054,7 @@ impl MagicSock {
         }
         if self.only_tcp_443() {
             self.clear_udp_state_for_only_tcp_443();
+            lock(&self.relay_ping_waiters).clear();
         }
     }
 
@@ -1176,6 +1191,7 @@ impl MagicSock {
         };
         lock(&self.stun_in_flight).clear();
         let had_relay = lock(&self.relay_paths).clear_on_rebind();
+        lock(&self.relay_ping_waiters).clear();
         self.leg_memory_epoch.fetch_add(1, Ordering::AcqRel);
         let had_selected_leg = {
             let mut legs = lock(&self.udp_legs);

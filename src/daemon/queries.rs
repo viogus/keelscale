@@ -576,6 +576,7 @@ pub(super) async fn handle_ping_once(
     ctx: &Arc<DaemonCtx>,
     target: &str,
     timeout: Duration,
+    direct_only: bool,
 ) -> Result<PingPayload, String> {
     let timeout = timeout.clamp(Duration::from_millis(500), Duration::from_secs(15));
     let ping_start = Instant::now();
@@ -603,27 +604,65 @@ pub(super) async fn handle_ping_once(
     let mut peer_relay = peer.peer_relay.clone();
     let mut relay_code = peer.relay.clone();
 
-    let icmp_bin = tun_if.as_ref().and_then(|_| find_icmp_ping_binary(peer_ip));
+    let icmp_bin = if direct_only {
+        None
+    } else {
+        tun_if.as_ref().and_then(|_| find_icmp_ping_binary(peer_ip))
+    };
     let disco_budget = if icmp_bin.is_some() {
         timeout.min(Duration::from_millis(1500))
     } else {
         timeout
     };
-    match qh.ping_disco(peer_ip, disco_budget).await {
-        Ok(Some((addr, rtt))) => {
-            return Ok(PingPayload {
-                target_ip: peer_ip.to_string(),
-                target_name: peer_name,
-                direct: Some(addr.to_string()),
-                relay: None,
-                peer_relay: None,
-                rtt_ms: rtt.as_secs_f64() * 1000.0,
-                method: "disco".to_string(),
-            });
+    if direct_only {
+        match qh.ping_disco(peer_ip, disco_budget).await {
+            Ok(Some((addr, rtt))) => {
+                return Ok(PingPayload {
+                    target_ip: peer_ip.to_string(),
+                    target_name: peer_name,
+                    direct: Some(addr.to_string()),
+                    relay: None,
+                    peer_relay: None,
+                    rtt_ms: rtt.as_secs_f64() * 1000.0,
+                    method: "disco".to_string(),
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::debug!(error = %err, peer = %peer_ip, "direct-only disco ping failed");
+            }
         }
-        Ok(None) => {}
-        Err(err) => {
-            tracing::debug!(error = %err, peer = %peer_ip, "disco ping failed; trying ICMP fallback");
+    } else {
+        match qh.ping_active_disco(peer_ip, disco_budget, false).await {
+            Ok(Some((keelscale_engine::ActiveDiscoPingResult::Direct(addr), rtt))) => {
+                return Ok(PingPayload {
+                    target_ip: peer_ip.to_string(),
+                    target_name: peer_name,
+                    direct: Some(addr.to_string()),
+                    relay: None,
+                    peer_relay: None,
+                    rtt_ms: rtt.as_secs_f64() * 1000.0,
+                    method: "disco".to_string(),
+                });
+            }
+            Ok(Some((
+                keelscale_engine::ActiveDiscoPingResult::PeerRelay { relay_name, .. },
+                rtt,
+            ))) => {
+                return Ok(PingPayload {
+                    target_ip: peer_ip.to_string(),
+                    target_name: peer_name,
+                    direct: None,
+                    relay: None,
+                    peer_relay: Some(relay_name),
+                    rtt_ms: rtt.as_secs_f64() * 1000.0,
+                    method: "disco-relay".to_string(),
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::debug!(error = %err, peer = %peer_ip, "active disco ping failed; trying ICMP fallback");
+            }
         }
     }
 
@@ -712,6 +751,12 @@ pub(super) async fn handle_ping_once(
                 "ICMP ping fallback exited non-zero"
             );
         }
+    } else if let Some((fresh_cur_addr, fresh_peer_relay, fresh_relay)) =
+        snapshot_peer_path(&qh, &peer_stable_id).await
+    {
+        cur_addr = fresh_cur_addr;
+        peer_relay = fresh_peer_relay;
+        relay_code = fresh_relay;
     }
 
     Err(format!(

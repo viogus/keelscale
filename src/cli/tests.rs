@@ -165,10 +165,12 @@ fn parses_global_socket_before_and_after_subcommand_and_edge_cases() {
             target,
             count,
             timeout,
+            direct_only,
         } => {
             assert_eq!(target, "peer1");
             assert_eq!(count, 7);
             assert_eq!(timeout, 5);
+            assert!(!direct_only);
         }
         _ => panic!("expected Ping"),
     }
@@ -837,4 +839,142 @@ async fn v098_run_debug_metrics_round_trips_over_unix_socket() {
     super::run_debug_metrics(&sock_path).await.unwrap();
     srv.await.unwrap();
     drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn v0910_cli_parse_ping_direct_only_and_ipc_serde_default() {
+    use crate::ipc::PingPayload;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let direct_args = CliArgs::try_parse_from(["keel", "ping", "--direct-only", "peer-a"]).unwrap();
+    match direct_args.command {
+        CliCommand::Ping {
+            target,
+            count,
+            timeout,
+            direct_only,
+        } => {
+            assert_eq!(target, "peer-a");
+            assert_eq!(count, 4);
+            assert_eq!(timeout, 3);
+            assert!(direct_only);
+        }
+        _ => panic!("expected Ping subcommand"),
+    }
+
+    let default_args = CliArgs::try_parse_from(["keel", "ping", "peer-a"]).unwrap();
+    match default_args.command {
+        CliCommand::Ping {
+            target,
+            count,
+            timeout,
+            direct_only,
+        } => {
+            assert_eq!(target, "peer-a");
+            assert_eq!(count, 4);
+            assert_eq!(timeout, 3);
+            assert!(!direct_only);
+        }
+        _ => panic!("expected Ping subcommand"),
+    }
+
+    let explicit_false = CliArgs::try_parse_from([
+        "keel",
+        "ping",
+        "--direct-only=false",
+        "-c",
+        "2",
+        "--timeout",
+        "5",
+        "peer-a",
+    ])
+    .unwrap();
+    match explicit_false.command {
+        CliCommand::Ping {
+            target,
+            count,
+            timeout,
+            direct_only,
+        } => {
+            assert_eq!(target, "peer-a");
+            assert_eq!(count, 2);
+            assert_eq!(timeout, 5);
+            assert!(!direct_only);
+        }
+        _ => panic!("expected Ping subcommand"),
+    }
+
+    let help = CliArgs::try_parse_from(["keel", "ping", "--help"]).unwrap_err();
+    assert_eq!(help.kind(), CliErrorKind::DisplayHelp);
+    assert!(help.to_string().contains("--direct-only"));
+
+    // Legacy IPC JSON omitting `direct_only` must deserialize with `direct_only == false`.
+    let legacy_json = r#"{"PingOnce":{"target":"peer-a","timeout_ms":3000}}"#;
+    let parsed_legacy: IpcRequest = serde_json::from_str(legacy_json).unwrap();
+    match parsed_legacy {
+        IpcRequest::PingOnce {
+            target,
+            timeout_ms,
+            direct_only,
+        } => {
+            assert_eq!(target, "peer-a");
+            assert_eq!(timeout_ms, 3000);
+            assert!(!direct_only);
+        }
+        other => panic!("expected PingOnce, got {other:?}"),
+    }
+
+    // Round-trip `direct_only = true` over Unix socket via `run_cli`.
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let sock_path = std::env::temp_dir().join(format!("kc-ping-{}-{uniq}.sock", std::process::id()));
+    drop(std::fs::remove_file(&sock_path));
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+
+    let srv = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (rd, mut wr) = stream.into_split();
+        let mut line = String::new();
+        BufReader::new(rd).read_line(&mut line).await.unwrap();
+        let req: IpcRequest = serde_json::from_str(line.trim()).unwrap();
+        assert!(matches!(
+            req,
+            IpcRequest::PingOnce {
+                ref target,
+                timeout_ms: 4000,
+                direct_only: true,
+            } if target == "peer-a"
+        ));
+        let resp = IpcResponse::Ok(Box::new(ResponsePayload::PingOnce(PingPayload {
+            target_ip: "100.64.0.2".into(),
+            target_name: "peer-a.e2e.test".into(),
+            direct: Some("198.51.100.20:41641".into()),
+            relay: None,
+            peer_relay: None,
+            rtt_ms: 12.5,
+            method: "disco".into(),
+        })));
+        let mut encoded = serde_json::to_vec(&resp).unwrap();
+        encoded.push(b'\n');
+        wr.write_all(&encoded).await.unwrap();
+    });
+
+    run_cli(vec![
+        "keel".into(),
+        "--socket".into(),
+        sock_path.to_string_lossy().into_owned(),
+        "ping".into(),
+        "--direct-only".into(),
+        "-c".into(),
+        "1".into(),
+        "--timeout".into(),
+        "4".into(),
+        "peer-a".into(),
+    ])
+    .await
+    .unwrap();
+    srv.await.unwrap();
+    drop(std::fs::remove_file(&sock_path));
 }
