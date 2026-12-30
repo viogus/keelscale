@@ -158,7 +158,7 @@ Commands:
   whois          Look up owning node, user, and capabilities for a tailnet IP
   debug          Inspect runtime debugging counters and ring buffers
   netcheck       Probe DERP latencies and STUN reflexive endpoints
-  ping           Ping a tailnet peer via Disco (direct UDP) or WireGuard-over-DERP
+  ping           Ping a tailnet peer via active Disco leg (direct UDP or 2-hop PeerRelay) or WireGuard-over-DERP
   migrate-state  Import NodeKey/MachineKey and prefs from an existing Go tailscaled.state
   cleanup-net    Idempotently remove residual policy rules, table 5280 routes, and TUN link
   derper         Run built-in pure-Rust DERP v2 + STUN relay server

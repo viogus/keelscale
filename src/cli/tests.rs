@@ -908,6 +908,14 @@ async fn v0910_cli_parse_ping_direct_only_and_ipc_serde_default() {
     assert_eq!(help.kind(), CliErrorKind::DisplayHelp);
     assert!(help.to_string().contains("--direct-only"));
 
+    let top_help = CliArgs::try_parse_from(["keel", "--help"]).unwrap_err();
+    assert_eq!(top_help.kind(), CliErrorKind::DisplayHelp);
+    assert!(
+        top_help
+            .to_string()
+            .contains("direct UDP or 2-hop PeerRelay")
+    );
+
     // Legacy IPC JSON omitting `direct_only` must deserialize with `direct_only == false`.
     let legacy_json = r#"{"PingOnce":{"target":"peer-a","timeout_ms":3000}}"#;
     let parsed_legacy: IpcRequest = serde_json::from_str(legacy_json).unwrap();
