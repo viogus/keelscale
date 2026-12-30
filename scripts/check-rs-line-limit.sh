@@ -1,0 +1,185 @@
+#!/bin/sh
+# Enforce the physical total line-count ceiling on non-test Rust source files
+# under `src/` and `crates/`.
+#
+# Usage:
+#   scripts/check-rs-line-limit.sh [--max N] [--root DIR]
+#
+# Excluded paths:
+#   */tests/*, */benches/*, */fuzz/*, */target/*, */tests.rs, *_tests.rs, */test.rs
+#
+# Exit codes:
+#   0  All scanned files have <= N physical total lines
+#   1  One or more scanned files exceed N physical total lines
+#   2  Invalid CLI flags or missing directories
+set -eu
+CDPATH=''
+unset CDPATH
+
+SCRIPT_DIR=$(dirname -- "$0")
+DEFAULT_ROOT=$(cd -- "$SCRIPT_DIR/.." 2>/dev/null && pwd) || {
+  echo "[check-rs-line-limit] ERROR: unable to resolve default repository root" >&2
+  exit 2
+}
+
+MAX_LINES="2500"
+ROOT_DIR="$DEFAULT_ROOT"
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/check-rs-line-limit.sh [--max N] [--root DIR]
+
+Options:
+  --max N      Maximum allowed physical lines per non-test .rs file (default: 2500)
+  --root DIR   Workspace root containing src/ and crates/ (default: repository root)
+  -h, --help   Show this help message
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --max)
+      if [ "$#" -lt 2 ]; then
+        echo "[check-rs-line-limit] ERROR: --max requires a positive integer argument" >&2
+        usage >&2
+        exit 2
+      fi
+      MAX_LINES="$2"
+      shift 2
+      ;;
+    --max=*)
+      MAX_LINES="${1#--max=}"
+      shift
+      ;;
+    --root)
+      if [ "$#" -lt 2 ]; then
+        echo "[check-rs-line-limit] ERROR: --root requires a directory argument" >&2
+        usage >&2
+        exit 2
+      fi
+      ROOT_DIR="$2"
+      shift 2
+      ;;
+    --root=*)
+      ROOT_DIR="${1#--root=}"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "[check-rs-line-limit] ERROR: unknown argument '$1'" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+case "$MAX_LINES" in
+  ''|*[!0-9]*)
+    echo "[check-rs-line-limit] ERROR: --max must be a positive integer (got '$MAX_LINES')" >&2
+    exit 2
+    ;;
+esac
+
+MAX_TRIM=$(printf '%s' "$MAX_LINES" | sed 's/^0*//')
+if [ -z "$MAX_TRIM" ] || [ "${#MAX_TRIM}" -gt 9 ]; then
+  echo "[check-rs-line-limit] ERROR: --max must be between 1 and 999999999 (got '$MAX_LINES')" >&2
+  exit 2
+fi
+MAX_LINES="$MAX_TRIM"
+
+if [ -z "$ROOT_DIR" ] || [ ! -d "$ROOT_DIR" ]; then
+  echo "[check-rs-line-limit] ERROR: root directory does not exist: '$ROOT_DIR'" >&2
+  exit 2
+fi
+
+ROOT_ABS=$(cd -- "$ROOT_DIR" 2>/dev/null && pwd) || {
+  echo "[check-rs-line-limit] ERROR: cannot enter root directory: '$ROOT_DIR'" >&2
+  exit 2
+}
+
+if [ ! -d "$ROOT_ABS/src" ] || [ ! -d "$ROOT_ABS/crates" ]; then
+  echo "[check-rs-line-limit] ERROR: missing required workspace directories ('src/' and 'crates/') under '$ROOT_ABS'" >&2
+  exit 2
+fi
+
+RAW_LIST=$(mktemp "${TMPDIR:-/tmp}/keel-rs-line-limit-raw.XXXXXX")
+SORTED_LIST=$(mktemp "${TMPDIR:-/tmp}/keel-rs-line-limit-sorted.XXXXXX")
+cleanup() {
+  rm -f "$RAW_LIST" "$SORTED_LIST"
+}
+trap cleanup EXIT INT TERM
+
+if ! (
+  cd "$ROOT_ABS" &&
+  find src crates \
+    \( -name target -o -name tests -o -name benches -o -name fuzz \) -type d -prune \
+    -o \( -type f -o -type l \) -name '*.rs' \
+    ! -path '*/tests/*' \
+    ! -path '*/benches/*' \
+    ! -path '*/fuzz/*' \
+    ! -path '*/target/*' \
+    ! -name 'tests.rs' \
+    ! -name '*_tests.rs' \
+    ! -name 'test.rs' \
+    -print
+) >"$RAW_LIST"; then
+  echo "[check-rs-line-limit] ERROR: failed scanning '$ROOT_ABS/src' and '$ROOT_ABS/crates'" >&2
+  exit 2
+fi
+
+LC_ALL=C sort "$RAW_LIST" >"$SORTED_LIST"
+
+checked=0
+offending=0
+highest_lines=0
+highest_file=""
+
+while IFS= read -r rel_path; do
+  [ -n "$rel_path" ] || continue
+  full_path="$ROOT_ABS/$rel_path"
+  if [ ! -f "$full_path" ] || [ ! -r "$full_path" ]; then
+    echo "[check-rs-line-limit] ERROR: unreadable or broken Rust source path '$rel_path'" >&2
+    exit 2
+  fi
+  raw_wc=$(wc -l < "$full_path") || {
+    echo "[check-rs-line-limit] ERROR: failed counting lines in '$rel_path'" >&2
+    exit 2
+  }
+  lines=$((raw_wc + 0))
+  # Guard the >= MAX_LINES - 1 boundary against files missing a final trailing newline,
+  # where `wc -l` counts newline bytes rather than physical lines.
+  if [ "$((lines + 1))" -ge "$MAX_LINES" ] && [ -s "$full_path" ]; then
+    last_nl=$(tail -c 1 "$full_path" | wc -l)
+    if [ "$((last_nl + 0))" -eq 0 ]; then
+      lines=$((lines + 1))
+    fi
+  fi
+
+  checked=$((checked + 1))
+  if [ "$lines" -gt "$highest_lines" ]; then
+    highest_lines="$lines"
+    highest_file="$rel_path"
+  fi
+  if [ "$lines" -gt "$MAX_LINES" ]; then
+    printf '[check-rs-line-limit] FAIL: %s has %s physical lines (max %s)\n' \
+      "$rel_path" "$lines" "$MAX_LINES" >&2
+    offending=$((offending + 1))
+  fi
+done <"$SORTED_LIST"
+
+if [ "$offending" -gt 0 ]; then
+  printf '[check-rs-line-limit] FAILED: %s of %s scanned non-test .rs file(s) exceed %s physical lines\n' \
+    "$offending" "$checked" "$MAX_LINES" >&2
+  exit 1
+fi
+
+if [ -n "$highest_file" ]; then
+  printf '[check-rs-line-limit] OK: %s non-test .rs file(s) <= %s physical lines (highest: %s lines in %s)\n' \
+    "$checked" "$MAX_LINES" "$highest_lines" "$highest_file"
+else
+  printf '[check-rs-line-limit] OK: 0 non-test .rs files scanned (max %s physical lines)\n' \
+    "$MAX_LINES"
+fi

@@ -1,0 +1,166 @@
+#!/bin/sh
+# Offline POSIX regression tests for `scripts/check-rs-line-limit.sh`.
+set -eu
+CDPATH=''
+unset CDPATH
+
+REPO_ROOT=$(cd -- "$(dirname -- "$0")/.." && pwd)
+CHECK_SCRIPT="$REPO_ROOT/scripts/check-rs-line-limit.sh"
+
+fail() {
+  echo "[test-check-rs-line-limit] FAIL: $*" >&2
+  exit 1
+}
+
+[ -x "$CHECK_SCRIPT" ] || fail "$CHECK_SCRIPT does not exist or is not executable"
+
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck -S warning "$CHECK_SCRIPT" "$0" || fail "shellcheck reported warnings"
+fi
+
+TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/keel-test-rs-line-limit.XXXXXX")
+cleanup() {
+  rm -rf "$TMP_ROOT"
+}
+trap cleanup EXIT INT TERM
+
+mk_workspace() {
+  _ws="$1"
+  rm -rf "$_ws"
+  mkdir -p "$_ws/src" "$_ws/crates"
+}
+
+write_n_lines() {
+  _dst="$1"
+  _count="$2"
+  mkdir -p "$(dirname -- "$_dst")"
+  awk -v n="$_count" 'BEGIN { for (i = 1; i <= n; i++) printf "// line %d\n", i }' >"$_dst"
+}
+
+write_inline_cfg_test_file() {
+  _dst="$1"
+  _count="$2"
+  mkdir -p "$(dirname -- "$_dst")"
+  awk -v n="$_count" 'BEGIN {
+    for (i = 1; i <= n; i++) {
+      if (i == 10) {
+        print "#[cfg(test)]"
+      } else if (i == 11) {
+        print "mod tests {"
+      } else if (i == n) {
+        print "}"
+      } else {
+        printf "pub fn item_%d() {}\n", i
+      }
+    }
+  }' >"$_dst"
+}
+
+run_expect_rc() {
+  _expected_rc="$1"
+  _out_file="$2"
+  shift 2
+  _rc=0
+  "${KEEL_TEST_SHELL:-sh}" "$CHECK_SCRIPT" "$@" >"$_out_file" 2>&1 || _rc=$?
+  if [ "$_rc" -ne "$_expected_rc" ]; then
+    echo "--- command output ---" >&2
+    cat "$_out_file" >&2
+    echo "----------------------" >&2
+    fail "expected rc=$_expected_rc for args ($*), got rc=$_rc"
+  fi
+}
+
+# --- Case 1: Exact 2500-line production file passes; excluded test/bench/fuzz/target files >2500 ignored ---
+WS1="$TMP_ROOT/ws1"
+mk_workspace "$WS1"
+write_n_lines "$WS1/src/exact_limit.rs" 2500
+write_n_lines "$WS1/crates/alpha/src/lib.rs" 400
+write_n_lines "$WS1/src/foo/tests.rs" 3200
+write_n_lines "$WS1/src/foo_tests.rs" 3100
+write_n_lines "$WS1/crates/x/src/sub/test.rs" 2900
+write_n_lines "$WS1/crates/x/tests/integration.rs" 4000
+write_n_lines "$WS1/crates/x/benches/b.rs" 3500
+write_n_lines "$WS1/crates/x/fuzz/fuzz_targets/f.rs" 2800
+write_n_lines "$WS1/crates/x/target/debug/build/out/generated.rs" 5000
+
+run_expect_rc 0 "$TMP_ROOT/c1.out" --root "$WS1"
+grep -q 'OK: 2 non-test .rs file(s) <= 2500 physical lines' "$TMP_ROOT/c1.out" \
+  || fail "Case 1 missing expected OK summary: $(cat "$TMP_ROOT/c1.out")"
+echo "ok: Case 1 clean 2500-line boundary passes and test/bench/fuzz/target paths are excluded"
+
+# --- Case 2: 2501-line production file fails rc=1 even when line 10 has #[cfg(test)] ---
+WS2="$TMP_ROOT/ws2"
+mk_workspace "$WS2"
+write_n_lines "$WS2/src/ok.rs" 2500
+write_inline_cfg_test_file "$WS2/src/state.rs" 2501
+write_n_lines "$WS2/crates/beta/src/too_big.rs" 2610
+write_n_lines "$WS2/crates/beta/src/relay/tests.rs" 5000
+
+run_expect_rc 1 "$TMP_ROOT/c2.out" --root "$WS2"
+grep -q 'src/state.rs has 2501 physical lines (max 2500)' "$TMP_ROOT/c2.out" \
+  || fail "Case 2 did not report src/state.rs (2501): $(cat "$TMP_ROOT/c2.out")"
+grep -q 'crates/beta/src/too_big.rs has 2610 physical lines (max 2500)' "$TMP_ROOT/c2.out" \
+  || fail "Case 2 did not report crates/beta/src/too_big.rs (2610): $(cat "$TMP_ROOT/c2.out")"
+if grep -q 'relay/tests.rs' "$TMP_ROOT/c2.out"; then
+  fail "Case 2 unexpectedly flagged excluded relay/tests.rs"
+fi
+echo "ok: Case 2 2501-line file with early #[cfg(test)] fails rc=1 and lists all offenders"
+
+# --- Case 3: Custom --max N and --max=N / --root=DIR flags ---
+WS3="$TMP_ROOT/ws3"
+mk_workspace "$WS3"
+write_n_lines "$WS3/crates/gamma/src/lib.rs" 100
+
+run_expect_rc 0 "$TMP_ROOT/c3a.out" --max 100 --root "$WS3"
+run_expect_rc 1 "$TMP_ROOT/c3b.out" --max=99 --root="$WS3"
+grep -q 'crates/gamma/src/lib.rs has 100 physical lines (max 99)' "$TMP_ROOT/c3b.out" \
+  || fail "Case 3 custom --max=99 output mismatch: $(cat "$TMP_ROOT/c3b.out")"
+echo "ok: Case 3 custom --max and --root flag forms work"
+
+# --- Case 4: Missing trailing newline on line 2501 cannot bypass --max 2500 ---
+WS4="$TMP_ROOT/ws4"
+mk_workspace "$WS4"
+write_n_lines "$WS4/src/no_eof_nl.rs" 2499
+printf '// line 2500 without trailing newline' >>"$WS4/src/no_eof_nl.rs"
+run_expect_rc 0 "$TMP_ROOT/c4a.out" --root "$WS4"
+
+write_n_lines "$WS4/src/no_eof_nl.rs" 2500
+printf '// line 2501 without trailing newline' >>"$WS4/src/no_eof_nl.rs"
+run_expect_rc 1 "$TMP_ROOT/c4b.out" --root "$WS4"
+grep -q 'src/no_eof_nl.rs has 2501 physical lines (max 2500)' "$TMP_ROOT/c4b.out" \
+  || fail "Case 4 missing-EOF-newline 2501-line file was not caught: $(cat "$TMP_ROOT/c4b.out")"
+echo "ok: Case 4 missing trailing newline on line 2501 still fails rc=1"
+
+# --- Case 5: Production helper named test_util.rs is NOT over-excluded ---
+WS5="$TMP_ROOT/ws5"
+mk_workspace "$WS5"
+write_n_lines "$WS5/crates/delta/src/test_util.rs" 2501
+run_expect_rc 1 "$TMP_ROOT/c5.out" --root "$WS5"
+grep -q 'crates/delta/src/test_util.rs has 2501 physical lines' "$TMP_ROOT/c5.out" \
+  || fail "Case 5 test_util.rs should be checked as non-test source"
+echo "ok: Case 5 non-excluded test_util.rs is enforced"
+
+# --- Case 6: Invalid flags and missing directories fail rc=2 ---
+run_expect_rc 2 "$TMP_ROOT/c6_zero.out" --root "$WS1" --max 0
+run_expect_rc 2 "$TMP_ROOT/c6_zeros.out" --root "$WS1" --max 000
+run_expect_rc 2 "$TMP_ROOT/c6_neg.out" --root "$WS1" --max -5
+run_expect_rc 2 "$TMP_ROOT/c6_abc.out" --root "$WS1" --max abc
+run_expect_rc 2 "$TMP_ROOT/c6_empty.out" --root "$WS1" --max ""
+run_expect_rc 2 "$TMP_ROOT/c6_noarg.out" --root "$WS1" --max
+run_expect_rc 2 "$TMP_ROOT/c6_noroot.out" --root
+run_expect_rc 2 "$TMP_ROOT/c6_badflag.out" --bogus
+run_expect_rc 2 "$TMP_ROOT/c6_missing_root.out" --root "$TMP_ROOT/does_not_exist"
+
+mkdir -p "$TMP_ROOT/only_src/src"
+run_expect_rc 2 "$TMP_ROOT/c6_missing_crates.out" --root "$TMP_ROOT/only_src"
+
+mkdir -p "$TMP_ROOT/only_crates/crates"
+run_expect_rc 2 "$TMP_ROOT/c6_missing_src.out" --root "$TMP_ROOT/only_crates"
+echo "ok: Case 6 invalid flags and missing directories fail rc=2"
+
+# --- Case 7: --help exits 0 ---
+run_expect_rc 0 "$TMP_ROOT/c7.out" --help
+grep -q '^Usage:' "$TMP_ROOT/c7.out" || fail "Case 7 --help output missing Usage:"
+echo "ok: Case 7 --help exits 0"
+
+echo "[test-check-rs-line-limit] PASS (all 7 test cases succeeded)"

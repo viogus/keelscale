@@ -67,6 +67,7 @@ jobs:
             sh -n "$f"
           done
           sh scripts/pre-commit-privacy.sh --all
+          sh scripts/check-rs-line-limit.sh
           sh scripts/test-apk-validator.sh
           sh scripts/test-keel-control-ha.sh
           sh scripts/test-deploy-fleet-control.sh
@@ -76,6 +77,7 @@ jobs:
           sh scripts/test-sync-derp-keys.sh
           sh scripts/test-openwrt-wan-rps.sh
           sh scripts/test-ci-bench.sh
+          sh scripts/test-check-rs-line-limit.sh
           python3 -c '
           import glob, json, pathlib, re
           comment_re = re.compile(r"(\"(?:\\.|[^\"\\])*\")|//[^\n]*|/\*[\s\S]*?\*/")
