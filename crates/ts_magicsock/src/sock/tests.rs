@@ -14194,6 +14194,7 @@ async fn ping_active_now_retries_lost_first_relay_ping_and_accepts_delayed_first
             return (tx_id, from);
         }
     }
+    let _ = recv_hub_ping(&hub_sock, &fx.peer, fx.vni, Duration::from_secs(1)).await;
     for _ in 0..3 {
         let now = MagicSock::clock_now();
         a.note_peer_activity(&peer, now);
@@ -14216,6 +14217,7 @@ async fn ping_active_now_retries_lost_first_relay_ping_and_accepts_delayed_first
 
     // 1. Drop the 1st Geneve Disco Ping and answer the 2nd (retry) Ping -> resolves on PeerRelay
     // in < 600 ms without ever falling back to the 350 ms direct socket.
+    while sends.try_recv().is_ok() {}
     let hub_retry = tokio::spawn({
         let hub = hub_sock.clone();
         let fx_peer = fx.peer.clone();
@@ -14231,6 +14233,7 @@ async fn ping_active_now_retries_lost_first_relay_ping_and_accepts_delayed_first
             let pong = disco::seal_pong(&fx_peer, &our_pub, tx_2, fx_addr).unwrap();
             let wire_pong = disco::geneve_encap_disco(fx_vni, false, &pong);
             hub.send_to(&wire_pong, from2).await.unwrap();
+            (tx_1, tx_2)
         }
     });
 
@@ -14241,10 +14244,25 @@ async fn ping_active_now_retries_lost_first_relay_ping_and_accepts_delayed_first
         .unwrap()
         .expect("ping_active_now must recover via 1-retry 2-hop PeerRelay Ping");
     let elapsed_retry = t0.elapsed();
-    hub_retry.await.unwrap();
+    let (tx_1, tx_2) = hub_retry.await.unwrap();
     assert!(
-        elapsed_retry < Duration::from_millis(600),
-        "1-retry 2-hop Ping must resolve in < 600 ms, took {elapsed_retry:?}"
+        elapsed_retry >= Duration::from_millis(150) && elapsed_retry < Duration::from_millis(600),
+        "1-retry 2-hop Ping must wait out first_wait (>= 150 ms) and resolve in < 600 ms, took {elapsed_retry:?}"
+    );
+    for expected_tx in [tx_1, tx_2] {
+        let (dst, wire) = sends
+            .try_recv()
+            .expect("expected tapped Geneve Disco Ping from Case 1");
+        assert_eq!(dst, fx.addr);
+        let mut inner = expect_relay_frame(&wire, fx.vni, false);
+        match disco::open(&fx.peer, &mut inner).unwrap() {
+            Inbound::Ping { tx_id, .. } => assert_eq!(tx_id, expected_tx),
+            other => panic!("expected relayed Ping, got {other:?}"),
+        }
+    }
+    assert!(
+        sends.try_recv().is_err(),
+        "1-retry 2-hop Ping must emit exactly 2 Geneve Disco Ping frames"
     );
     assert!(matches!(
         got_retry,
