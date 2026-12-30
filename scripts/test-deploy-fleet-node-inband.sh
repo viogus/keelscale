@@ -92,6 +92,7 @@ mkdir -p \
   "$TMP/phase1_drop_before_arm" \
   "$TMP/phase1_drop_129_after_arm" \
   "$TMP/phase1_live_pid_drop" \
+  "$TMP/action_lock_78_after_arm" \
   "$TMP/slow_phase1" \
   "$TMP/sever_until_old" \
   "$TMP/force_restore_fail" \
@@ -447,6 +448,36 @@ if [ "$rc" -eq 0 ] && [ -f "$TEST_TMP/phase1_drop_after_arm/$node" ] && grep -q 
   exit 255
 fi
 
+if [ "$rc" -eq 0 ] && [ -f "$TEST_TMP/action_lock_78_after_arm/$node" ] && grep -q 'WATCHDOG_ARMED' "$out_file" 2>/dev/null; then
+  rm -f "$TEST_TMP/action_lock_78_after_arm/$node"
+  rm -f "$out_file"
+  cp -f "$node_root/var/run/keelscale-rollback/watchdog.sh" "$TEST_TMP/saved_wd.$node"
+  _al_i=0
+  _cf_path=""
+  while [ "$_al_i" -lt 20 ]; do
+    _cf_path=$(find "$node_root/var/run" -maxdepth 1 -name 'keelscale-commit-*' 2>/dev/null | head -n 1 || true)
+    if [ -n "$_cf_path" ] && [ ! -e "$node_root/var/run/keelscale-rollback" ]; then
+      break
+    fi
+    sleep 1
+    _al_i=$((_al_i + 1))
+  done
+  [ -n "$_cf_path" ] || { echo "mock ssh: timed out waiting for COMMITTED_OK before 78 race" >&2; exit 95; }
+  _al_tok="${_cf_path##*keelscale-commit-}"
+  mkdir -m 0700 "$node_root/var/run/keelscale-rollback" "$node_root/var/run/keelscale-rollback/action.lock"
+  printf '%s\n' "$_al_tok" > "$node_root/var/run/keelscale-rollback/owner"
+  : > "$node_root/var/run/keelscale-rollback/applied"
+  mv -f "$TEST_TMP/saved_wd.$node" "$node_root/var/run/keelscale-rollback/watchdog.sh"
+  chmod 0700 "$node_root/var/run/keelscale-rollback/watchdog.sh"
+  : > "$TEST_TMP/cleanup_rb_after_78.$node"
+  echo "mock ssh: simulated non-zero Phase 1 exit during concurrent watchdog commit" >&2
+  exit 1
+fi
+if [ "$rc" -eq 78 ] && [ -f "$TEST_TMP/cleanup_rb_after_78.$node" ]; then
+  rm -f "$TEST_TMP/cleanup_rb_after_78.$node"
+  rm -rf "$node_root/var/run/keelscale-rollback"
+fi
+
 cat "$out_file"
 rm -f "$out_file"
 exit "$rc"
@@ -764,10 +795,10 @@ reset_nodes() {
   fi
   rm -rf "$TMP/nodes" "$TMP/drop_remaining"/* "$TMP/phase1_drop_after_arm"/* \
     "$TMP/phase1_drop_before_arm"/* "$TMP/phase1_drop_129_after_arm"/* \
-    "$TMP/phase1_live_pid_drop"/* "$TMP/slow_phase1"/* \
+    "$TMP/phase1_live_pid_drop"/* "$TMP/action_lock_78_after_arm"/* "$TMP/slow_phase1"/* \
     "$TMP/sever_until_old"/* "$TMP/force_restore_fail"/* \
     "$TMP/term_ignore_mode"/* "$TMP/check_child_signals"/* "$TMP/send_hup_to_wd"/* \
-    "$TMP"/poll_count.* "$TMP"/drop_log.* "$TMP/sudo.log"
+    "$TMP"/poll_count.* "$TMP"/drop_log.* "$TMP"/cleanup_rb_after_78.* "$TMP/sudo.log"
 
   # 1) r1: OpenWrt procd + apk router (aarch64)
   R="$TMP/nodes/r1/root"
@@ -1357,6 +1388,19 @@ rc=0
 
 # 9d: dead ssh_node_n helper removed
 ! grep -Eq '^[ 	]*ssh_node_n\(\)' "$DEPLOY_SRC" || fail "Scenario 9d: dead ssh_node_n() helper still present in deploy-fleet.sh"
-ok "Scenario 9: NOT_ARMED _db_incomplete warning parity, single-delta TTL sleep, _do_tmp_wd cleanup, and dead ssh_node_n removal verified"
+
+# 9e: exit 78 (ACTION_LOCK_HELD) handoff from `watchdog.sh --rollback-now` inside
+#     `rollback_node_if_needed` MUST preserve `COMMITTED_OK` so `wait_for_node_watchdog_commit` succeeds!
+reset_nodes
+cp -f "$TMP/x86-good" "$TMP/repo/target/x86_64-unknown-linux-musl/release/keelscaled"
+: > "$TMP/action_lock_78_after_arm/n-sys"
+OUT9E="$TMP/out.9e"
+if ! (KEEL_DEPLOY_RECONNECT_TIMEOUT_SECS=15 run_deploy --stage vps --nodes n-sys >"$OUT9E" 2>&1); then
+  cat "$OUT9E" >&2
+  fail "Scenario 9e: exit 78 ACTION_LOCK_HELD handoff deleted or lost COMMITTED_OK"
+fi
+grep -q 'n-sys.*UPDATED OK' "$OUT9E" || { cat "$OUT9E" >&2; fail "Scenario 9e: missing UPDATED OK after exit 78 handoff"; }
+[ "$(file_sha256 "$TMP/nodes/n-sys/root/usr/local/bin/keelscaled")" = "$GOOD_X86_SHA" ] || fail "Scenario 9e: n-sys binary SHA mismatch"
+ok "Scenario 9: NOT_ARMED _db_incomplete warning parity, single-delta TTL sleep, _do_tmp_wd cleanup, dead ssh_node_n removal, and exit-78 COMMITTED_OK preservation verified"
 
 echo "PASS: all in-band node/router watchdog regression tests succeeded ($SH_BIN)"

@@ -1727,18 +1727,37 @@ run_remote_kc_metrics_scrape() {
         {
           if (chk_loc + 0 == 1) {
             for (i = 1; i <= NF; i++) {
-              tok = \\\$i
+              kw = \\\$i
+              if (kw != \\\"inet\\\" && kw != \\\"inet6\\\") continue
+              if (i > 1) {
+                prev_kw = tolower(\\\$(i - 1))
+                if (prev_kw == \\\"peer\\\" || prev_kw == \\\"-->\\\" || prev_kw == \\\"destination\\\" || prev_kw == \\\"brd\\\" || prev_kw == \\\"broadcast\\\" || prev_kw == \\\"bcast:\\\" || prev_kw == \\\"netmask\\\") continue
+              }
+              if (i >= NF) continue
+              tok = \\\$(i + 1)
+              if (tolower(tok) == \\\"addr:\\\" && i + 2 <= NF) {
+                tok = \\\$(i + 2)
+                i += 2
+              } else {
+                i += 1
+              }
               sub(/^[aA][dD][dD][rR]:/, \\\"\\\", tok)
               sub(/\\/.*\\\$/, \\\"\\\", tok)
               sub(/%.*\\\$/, \\\"\\\", tok)
               if (tok == \\\"\\\") continue
-              if (index(tok, \\\":\\\") > 0) {
+              if (kw == \\\"inet6\\\") {
                 if (parse_ipv6(tok, lseg)) {
-                  local_ips[norm_v6_key(lseg)] = 1
-                  if (is_v4_mapped(lseg)) local_ips[mapped_v4_key(lseg)] = 1
+                  v6_zero = (lseg[1]==0 && lseg[2]==0 && lseg[3]==0 && lseg[4]==0 && lseg[5]==0 && lseg[6]==0 && lseg[7]==0 && lseg[8]==0)
+                  v4m_zero = (is_v4_mapped(lseg) && lseg[7]==0 && lseg[8]==0)
+                  if (!v6_zero && !v4m_zero) {
+                    local_ips[norm_v6_key(lseg)] = 1
+                    if (is_v4_mapped(lseg)) local_ips[mapped_v4_key(lseg)] = 1
+                  }
                 }
-              } else if (index(tok, \\\".\\\") > 0) {
-                if (parse_ipv4(tok, loct)) local_ips[norm_v4_key(loct)] = 1
+              } else if (kw == \\\"inet\\\") {
+                if (parse_ipv4(tok, loct) && !(loct[1]==0 && loct[2]==0 && loct[3]==0 && loct[4]==0)) {
+                  local_ips[norm_v4_key(loct)] = 1
+                }
               }
             }
           }
@@ -1941,7 +1960,11 @@ run_remote_kc_metrics_scrape() {
     if [ -n \"\$CA_F\" ] && [ -n \"\$R\" ]; then
       case \"\$CA_F\" in \"\$R\"/*) ;; /*) CA_F=\"\${R}\${CA_F}\" ;; esac
     fi
-    set -- -q -gfsS --max-time 8 --max-filesize 262144
+    case \"\$M_URL\" in
+      http://*) _m_proto=\"=http\" ;;
+      *)        _m_proto=\"=https\" ;;
+    esac
+    set -- -q -gfsS --noproxy \"*\" --proto \"\$_m_proto\" --max-redirs 0 --max-time 8 --max-filesize 262144
     if [ -n \"\$RESOLVE_OPT\" ]; then
       set -- \"\$@\" --resolve \"\$RESOLVE_OPT\"
     fi
@@ -4168,7 +4191,7 @@ EOF
                 if (kw != "inet" && kw != "inet6") continue
                 if (i > 1) {
                   prev_kw = tolower($(i - 1))
-                  if (prev_kw == "peer" || prev_kw == "-->" || prev_kw == "brd" || prev_kw == "broadcast" || prev_kw == "bcast:" || prev_kw == "netmask") continue
+                  if (prev_kw == "peer" || prev_kw == "-->" || prev_kw == "destination" || prev_kw == "brd" || prev_kw == "broadcast" || prev_kw == "bcast:" || prev_kw == "netmask") continue
                 }
                 if (i >= NF) continue
                 tok = $(i + 1)
@@ -4184,11 +4207,17 @@ EOF
                 if (tok == "") continue
                 if (kw == "inet6") {
                   if (parse_ipv6(tok, lseg)) {
-                    local_ips[norm_v6_key(lseg)] = 1
-                    if (is_v4_mapped(lseg)) local_ips[mapped_v4_key(lseg)] = 1
+                    v6_zero = (lseg[1]==0 && lseg[2]==0 && lseg[3]==0 && lseg[4]==0 && lseg[5]==0 && lseg[6]==0 && lseg[7]==0 && lseg[8]==0)
+                    v4m_zero = (is_v4_mapped(lseg) && lseg[7]==0 && lseg[8]==0)
+                    if (!v6_zero && !v4m_zero) {
+                      local_ips[norm_v6_key(lseg)] = 1
+                      if (is_v4_mapped(lseg)) local_ips[mapped_v4_key(lseg)] = 1
+                    }
                   }
                 } else if (kw == "inet") {
-                  if (parse_ipv4(tok, loct)) local_ips[norm_v4_key(loct)] = 1
+                  if (parse_ipv4(tok, loct) && !(loct[1]==0 && loct[2]==0 && loct[3]==0 && loct[4]==0)) {
+                    local_ips[norm_v4_key(loct)] = 1
+                  }
                 }
               }
             }

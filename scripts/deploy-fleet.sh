@@ -2620,7 +2620,9 @@ rollback_node_if_needed() {
     if [ -f \"\$RB/watchdog.sh\" ] && [ ! -L \"\$RB/watchdog.sh\" ]; then
       _rb_now_rc=0
       sh \"\$RB/watchdog.sh\" --rollback-now || _rb_now_rc=\$?
-      rm -f \"\$R/var/run/keelscale-commit-$_rnin_token\"
+      if [ \"\$_rb_now_rc\" -eq 0 ]; then
+        rm -f \"\$R/var/run/keelscale-commit-$_rnin_token\"
+      fi
       exit \"\$_rb_now_rc\"
     fi
     echo \"FALLBACK_ROLLBACK_NO_SCRIPT\" >&2

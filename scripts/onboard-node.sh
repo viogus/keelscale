@@ -1593,25 +1593,28 @@ else
   if [ -n "$TAGS" ]; then
     log "Minting single-use pre-auth key on '$CONTROL_HOST' (mode=$CTRL_MODE user=$HS_USER tags=$TAGS exp=$EXPIRATION)..."
     if [ "$CTRL_MODE" = "keel" ]; then
-      KEY_JSON=$(ssh_resolved_n "$CONTROL_SSH" "$(keel_mint_remote_cmd)") \
+      KEY_JSON=$(ssh_stdin_script "$CONTROL_SSH" "" "$(keel_mint_remote_cmd)") \
         || die "Failed to create pre-auth key on '$CONTROL_HOST'"
     else
-      KEY_JSON=$(ssh_resolved_n "$CONTROL_SSH" "${CTRL_SUDO}headscale preauthkeys create -u '$HS_USER' --tags '$TAGS' --expiration '$EXPIRATION' -o json") \
+      KEY_JSON=$(ssh_stdin_script "$CONTROL_SSH" "" "exec ${CTRL_SUDO}headscale preauthkeys create -u '$HS_USER' --tags '$TAGS' --expiration '$EXPIRATION' -o json") \
         || die "Failed to create pre-auth key on '$CONTROL_HOST'"
     fi
   else
     log "Minting single-use pre-auth key on '$CONTROL_HOST' (mode=$CTRL_MODE user=$HS_USER tags=none exp=$EXPIRATION)..."
     if [ "$CTRL_MODE" = "keel" ]; then
-      KEY_JSON=$(ssh_resolved_n "$CONTROL_SSH" "$(keel_mint_remote_cmd)") \
+      KEY_JSON=$(ssh_stdin_script "$CONTROL_SSH" "" "$(keel_mint_remote_cmd)") \
         || die "Failed to create pre-auth key on '$CONTROL_HOST'"
     else
-      KEY_JSON=$(ssh_resolved_n "$CONTROL_SSH" "${CTRL_SUDO}headscale preauthkeys create -u '$HS_USER' --expiration '$EXPIRATION' -o json") \
+      KEY_JSON=$(ssh_stdin_script "$CONTROL_SSH" "" "exec ${CTRL_SUDO}headscale preauthkeys create -u '$HS_USER' --expiration '$EXPIRATION' -o json") \
         || die "Failed to create pre-auth key on '$CONTROL_HOST'"
     fi
   fi
   KEY=$(printf '%s\n' "$KEY_JSON" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d["key"] if isinstance(d,dict) else d)')
   KEY_JSON=""
   [ "${#KEY}" -ge 20 ] || die "Control host returned malformed pre-auth key"
+  case "$KEY" in
+    *[[:space:]]*) die "Control host returned pre-auth key containing forbidden whitespace" ;;
+  esac
 fi
 
 log "Preflight activation state check on '$TARGET_SSH_RAW'..."
@@ -2094,13 +2097,31 @@ fi
 
 log "Registering node '$NODE_NAME' against $LOGIN_SERVER (KEEL_AUTHKEY delivered over stdin)..."
 keel_up_rc=0
-printf '%s\n' "$KEY" | ssh_resolved_io "$TARGET_SSH" "${T_SUDO}sh -eu -c '
-  login_server=\"\$1\" node_name=\"\$2\" adv_tags=\"\$3\"
-  accept_routes=\"\$4\" accept_dns=\"\$5\" adv_routes=\"\$6\"
-  snat_routes=\"\$7\" adv_exit=\"\$8\" pref_derp=\"\$9\"
-  shift 9
-  force_reauth=\"\${1:-0}\"
-  if ! IFS= read -r KEEL_AUTHKEY || [ -z \"\$KEEL_AUTHKEY\" ]; then
+_kup_eof="#__KEEL_ONBOARD_EOF_$$__"
+(
+  trap - PIPE
+  printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+    "$KEY" "$LOGIN_SERVER" "$NODE_NAME" "$ADV_TAGS" \
+    "$ACCEPT_ROUTES" "$ACCEPT_DNS" "$ADV_ROUTES" \
+    "$SNAT_ROUTES" "$ADV_EXIT" "$PREF_DERP" "$FORCE_REAUTH" \
+    "$_kup_eof"
+) | ssh_resolved_io "$TARGET_SSH" "${T_SUDO}sh -eu -c '
+  eof_tag=\"\$1\"
+  IFS= read -r KEEL_AUTHKEY || exit 255
+  IFS= read -r login_server || exit 255
+  IFS= read -r node_name || exit 255
+  IFS= read -r adv_tags || exit 255
+  IFS= read -r accept_routes || exit 255
+  IFS= read -r accept_dns || exit 255
+  IFS= read -r adv_routes || exit 255
+  IFS= read -r snat_routes || exit 255
+  IFS= read -r adv_exit || exit 255
+  IFS= read -r pref_derp || exit 255
+  IFS= read -r force_reauth || exit 255
+  IFS= read -r got_eof || exit 255
+  exec </dev/null
+  [ \"\$got_eof\" = \"\$eof_tag\" ] || exit 255
+  if [ -z \"\$KEEL_AUTHKEY\" ]; then
     echo \"Missing KEEL_AUTHKEY on stdin\" >&2
     exit 1
   fi
@@ -2123,7 +2144,7 @@ printf '%s\n' "$KEY" | ssh_resolved_io "$TARGET_SSH" "${T_SUDO}sh -eu -c '
   [ -z \"\$pref_derp\" ] || set -- \"\$@\" --preferred-derp \"\$pref_derp\"
   [ \"\$force_reauth\" != \"1\" ] || set -- \"\$@\" --force-reauth
   exec \"\$@\"
-' _ '$LOGIN_SERVER' '$NODE_NAME' '$ADV_TAGS' '$ACCEPT_ROUTES' '$ACCEPT_DNS' '$ADV_ROUTES' '$SNAT_ROUTES' '$ADV_EXIT' '$PREF_DERP' '$FORCE_REAUTH'" \
+' _ '$_kup_eof'" \
   || keel_up_rc=$?
 if [ "$keel_up_rc" -ne 0 ]; then
   warn "keel up failed on '$TARGET_SSH_RAW'; rolling back activation..."

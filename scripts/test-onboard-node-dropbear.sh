@@ -65,7 +65,7 @@ file_sha256() {
   fi
 }
 
-mkdir -p "$TMP/localbin" "$TMP/nodebin" "$TMP/nodes" "$TMP/apk_out" "$TMP/truncate_activate"
+mkdir -p "$TMP/localbin" "$TMP/nodebin" "$TMP/nodes" "$TMP/apk_out" "$TMP/truncate_activate" "$TMP/truncate_keel_up"
 chmod 0700 "$TMP/localbin" "$TMP/nodebin" "$TMP/nodes"
 
 PKG_VER=$(awk -F'"' '/^version =/{print $2; exit}' "$ROOT/Cargo.toml")
@@ -196,10 +196,22 @@ case "$remote_cmd" in
     python3 "$TEST_TMP/rewrite_root.py" "$node_root" < "$in_file" > "${in_file}.rw"
     mv -f "${in_file}.rw" "$in_file"
     ;;
+  *"KEEL_AUTHKEY"*)
+    if [ -f "$TEST_TMP/truncate_keel_up/$node" ]; then
+      rm -f "$TEST_TMP/truncate_keel_up/$node"
+      # Strip trailing 2 lines (removing EOF sentinel trailer) to simulate mid-stream TCP reset on `keel up`.
+      sed '$d' "$in_file" | sed '$d' > "${in_file}.rw"
+      mv -f "${in_file}.rw" "$in_file"
+      printf 'truncated_keel_up\n' > "$TEST_TMP/truncated_up.$node"
+    fi
+    ;;
 esac
 
 rc=0
 "$SH_BIN" -c "$exec_cmd" < "$in_file" || rc=$?
+if [ -f "$TEST_TMP/truncated_up.$node" ] && [ ! -f "$TEST_TMP/truncated_up_rc.$node" ]; then
+  printf '%s\n' "$rc" > "$TEST_TMP/truncated_up_rc.$node"
+fi
 rm -f "$in_file" "${in_file}.rw"
 trap - EXIT
 exit "$rc"
@@ -735,6 +747,59 @@ RTW="$TMP/nodes/trunc-owrt/root"
 [ -f "$RTW/state/tailscaled.running" ] || fail "Scenario 4c: legacy tailscale stopped despite truncated activation stdin"
 [ ! -e "$RTW/var/run/keelscale-onboard.apk" ] && [ ! -e "$RTW/var/run/keelscale-onboard.restore.sh" ] || fail "Scenario 4c: /var/run/keelscale-onboard.* leaked after truncated apk activation"
 ok "Scenario 4: truncated activation stdin exited 255 with zero partial execution across systemd, openrc, and procd+apk"
+
+# ---------------------------------------------------------------------------
+# Scenario 4d & 6: Worst-case 220-IPv6-CIDR --advertise-routes (~9.5 KB) +
+# 32-tag --tag / --advertise-tags onboarding with HA key minting stays <= 2500B
+# on every SSH exec request, and truncated `keel up` stdin exits 255 without
+# invoking `keel up`!
+# ---------------------------------------------------------------------------
+LARGE_ROUTES=$(python3 -c 'print(",".join(f"2001:0db8:0001:{i:04x}:0000:0000:0000:0000/64" for i in range(1, 221)))')
+LARGE_TAGS=$(python3 -c 'print(",".join(f"tag:enterprise-role-{i:02d}" for i in range(1, 33)))')
+setup_control_host
+setup_systemd_target large-sys
+OUT6="$TMP/out.6"
+if ! run_onboard \
+  --ssh large-sys \
+  --name edge-large \
+  --bin "$TMP/bin-x86" \
+  --sha256 "$X86_SHA" \
+  --control-host hs-primary \
+  --tag "$LARGE_TAGS" \
+  --advertise-tags "$LARGE_TAGS" \
+  --advertise-routes "$LARGE_ROUTES" \
+  --snat-subnet-routes=false \
+  --advertise-exit-node=true \
+  --preferred-derp 900 \
+  --force-reauth \
+  --login-server https://hs.example.test >"$OUT6" 2>&1; then
+  cat "$OUT6" >&2
+  fail "Scenario 6a: worst-case 220-IPv6-CIDR + 32-tag onboarding failed under Dropbear limit"
+fi
+RLG="$TMP/nodes/large-sys/root"
+grep -Fq -- "--advertise-routes $LARGE_ROUTES" "$RLG/state/keel_up_args" || fail "Scenario 6a: 220 IPv6 CIDRs missing in keel up args"
+grep -Fq -- "--advertise-tags $LARGE_TAGS" "$RLG/state/keel_up_args" || fail "Scenario 6a: 32 advertise-tags missing in keel up args"
+grep -Fq -- "--snat-subnet-routes=false --advertise-exit-node=true --preferred-derp 900 --force-reauth" "$RLG/state/keel_up_args" || fail "Scenario 6a: optional flags missing in keel up args"
+
+# Truncated `keel up` stdin must exit 255 without running `keel up` and roll back cleanly!
+setup_systemd_target trunc-up-sys
+: > "$TMP/truncate_keel_up/trunc-up-sys"
+rc=0
+KEEL_AUTHKEY="keel-mock-preauth-env-0123456789abcdef" run_onboard \
+  --ssh trunc-up-sys \
+  --name edge-trunc-up \
+  --bin "$TMP/bin-x86" \
+  --sha256 "$X86_SHA" \
+  --auth-key-env \
+  --advertise-routes "$LARGE_ROUTES" \
+  --login-server https://hs.example.test \
+  --skip-derp-sync >"$TMP/out.6b" 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || { cat "$TMP/out.6b" >&2; fail "Scenario 6b: truncated keel up stdin must fail closed"; }
+[ -f "$TMP/truncated_up_rc.trunc-up-sys" ] && [ "$(cat "$TMP/truncated_up_rc.trunc-up-sys")" = "255" ] \
+  || fail "Scenario 6b: expected truncated keel up remote runner to exit 255, got $(cat "$TMP/truncated_up_rc.trunc-up-sys" 2>/dev/null || echo missing)"
+[ ! -e "$TMP/nodes/trunc-up-sys/root/state/keel_up_args" ] || fail "Scenario 6b: truncated keel up stdin still invoked keel up!"
+[ ! -e "$TMP/nodes/trunc-up-sys/root/usr/local/bin/keelscaled" ] || fail "Scenario 6b: rollback did not restore pre-onboard binary absence"
+ok "Scenario 6: worst-case 220-IPv6-CIDR + 32-tag onboarding and truncated keel up stdin guard verified"
 
 # ---------------------------------------------------------------------------
 # Scenario 5: Max SSH exec command budget (<= 2500B << 5000B / 9000B) &

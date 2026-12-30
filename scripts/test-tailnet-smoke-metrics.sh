@@ -362,18 +362,23 @@ case "$last" in
       echo "remote local /metrics curl invoked without -q first arg: $*" >&2
       exit 99
     fi
-    case "$MOCK_NODE" in
-      hs-*)
-        # Control /metrics is exercised in test-deploy-fleet-control.sh; simulate unconfigured here.
-        exit 7
-        ;;
-    esac
     want_proto="=https"
     case "$last" in http://*) want_proto="=http" ;; esac
     if [ "$max_redirs" != "0" ] || [ "$noproxy" != "*" ] || [ "$proto" != "$want_proto" ]; then
       echo "remote local /metrics curl missing --max-redirs 0 / --noproxy '*' / --proto $want_proto: $*" >&2
       exit 98
     fi
+    case "$MOCK_NODE" in
+      hs-*)
+        R="${KEEL_DEPLOY_CONTROL_NODE_ROOT:?}"
+        if [ -f "$R/state/ctrl_metrics_body" ]; then
+          cat "$R/state/ctrl_metrics_body"
+          exit 0
+        fi
+        # Simulate unconfigured control /metrics unless explicitly populated by test.
+        exit 7
+        ;;
+    esac
     printf '%s\n' "$*" > "$TEST_TMP/state/${MOCK_NODE}.curl_argv"
     printf '%s|%s|%s\n' "$last" "$resolve_seen" "$cacert_seen" > "$TEST_TMP/state/${MOCK_NODE}.curl_meta"
     if [ "$use_stdin_cfg" = "1" ]; then
@@ -1143,6 +1148,74 @@ assert_smoke_fails_with "non-local IPv4-mapped IPv6 rejected" "derp-1(metrics_no
   env KEEL_SMOKE_CHECK_LOCAL_IP=1 \
   TEST_TMP="$TMP" KEEL_FLEET_ENV="$TMP/fleet.env" KEEL_DEPLOY_CONTROL_TEST_ROOTS=1 \
   KEEL_SMOKE_FAKE_DNS_A="198.51.100.10" PATH="$TMP/localbin:$PATH" "$SH_BIN" "$SMOKE_SRC"
+
+# `[::ffff:0.0.0.0]` on unconfigured DHCP `inet 0.0.0.0/8` MUST also fail closed on DERP!
+reset_all
+D1R="$TMP/nodes/derp-1/root"
+setup_derp_node derp-1 systemd derper-1 0.9.9 "--metrics-listen [::ffff:0.0.0.0]:9093 --metrics-token-file /etc/derper/metrics.token"
+write_derp_metrics "$D1R/state/metrics_body" 0.9.9 2 "3.3e+06" 0 0
+printf '2: eth0: <UP>\n    inet 0.0.0.0/8 scope global eth0\n' > "$D1R/state/if_addrs.txt"
+printf 'derp-secret-bearer-token-0123456789\n' > "$D1R/etc/derper/metrics.token"
+chmod 0600 "$D1R/etc/derper/metrics.token"
+assert_smoke_fails_with "DERP [::ffff:0.0.0.0] on inet 0.0.0.0 rejected" "derp-1(metrics_nonlocal_ip)" \
+  env KEEL_SMOKE_CHECK_LOCAL_IP=1 \
+  TEST_TMP="$TMP" KEEL_FLEET_ENV="$TMP/fleet.env" KEEL_DEPLOY_CONTROL_TEST_ROOTS=1 \
+  KEEL_SMOKE_FAKE_DNS_A="198.51.100.10" PATH="$TMP/localbin:$PATH" "$SH_BIN" "$SMOKE_SRC"
+
+# Control host `hs-primary` `local_ips` parity:
+# - `[::ffff:192.0.2.10]:9091` matches `inet 192.0.2.10/24` (and enforces `-q --noproxy '*' --proto =https --max-redirs 0`);
+# - `[::ffff:198.51.100.99]:9091` is rejected when `198.51.100.99` appears as a P2P `peer` token;
+# - `[::ffff:0.0.0.0]:9091` is rejected when `inet 0.0.0.0/8` appears on an unconfigured DHCP interface!
+write_ctrl_metrics() {
+  cat > "$1" <<'EOF_CM'
+keel_control_build_info{version="0.9.9"} 1
+keel_control_uptime_seconds 120
+keel_control_state_persistence_healthy 1
+keel_control_authorized_keys_sync_healthy 1
+keel_control_tls_enabled 1
+keel_control_tls_cert_remaining_seconds 3.3e+06
+keel_control_nodes_online 2
+keel_control_map_streams_active 2
+keel_control_ha_unhealthy_routers 0
+EOF_CM
+}
+
+reset_all
+HSR="$TMP/nodes/hs-primary/root"
+mkdir -p "$HSR/etc/systemd/system" "$HSR/etc/keelscale/certs" "$HSR/state"
+chmod 0755 "$HSR/etc" "$HSR/etc/systemd" "$HSR/etc/systemd/system" "$HSR/etc/keelscale/certs"
+printf 'FAKE_CA\n' > "$HSR/etc/keelscale/certs/ca.pem"
+chmod 0644 "$HSR/etc/keelscale/certs/ca.pem"
+printf 'ctrl-secret-bearer-token-0123456789\n' > "$HSR/etc/keelscale/metrics.token"
+chmod 0600 "$HSR/etc/keelscale/metrics.token"
+write_ctrl_metrics "$HSR/state/ctrl_metrics_body"
+printf '2: eth0: <UP>\n    inet 192.0.2.10/24 peer 198.51.100.99/32 scope global eth0\n' > "$HSR/state/if_addrs.txt"
+cat > "$HSR/etc/systemd/system/keel-control.service" <<'EOF_CS1'
+[Service]
+ExecStart=/usr/local/bin/keel-control serve --metrics-listen [::ffff:192.0.2.10]:9091 --metrics-token-file /etc/keelscale/metrics.token
+EOF_CS1
+chmod 0644 "$HSR/etc/systemd/system/keel-control.service"
+T7B_CTRL_OK=$(KEEL_SMOKE_CHECK_LOCAL_IP=1 SMOKE_REQUIRE_CONTROL_METRICS=1 SMOKE_CONTROL_METRICS_CA_CERT=/etc/keelscale/certs/ca.pem run_smoke --control-only 2>&1) \
+  || fail "Test 7b: hs-primary [::ffff:192.0.2.10]:9091 should match inet 192.0.2.10/24: $T7B_CTRL_OK"
+
+cat > "$HSR/etc/systemd/system/keel-control.service" <<'EOF_CS2'
+[Service]
+ExecStart=/usr/local/bin/keel-control serve --metrics-listen [::ffff:198.51.100.99]:9091 --metrics-token-file /etc/keelscale/metrics.token
+EOF_CS2
+assert_smoke_fails_with "hs-primary P2P peer [::ffff:198.51.100.99] rejected" "nonlocal_metrics_listen_ip" \
+  env KEEL_SMOKE_CHECK_LOCAL_IP=1 SMOKE_REQUIRE_CONTROL_METRICS=1 SMOKE_CONTROL_METRICS_CA_CERT=/etc/keelscale/certs/ca.pem \
+  TEST_TMP="$TMP" KEEL_FLEET_ENV="$TMP/fleet.env" KEEL_DEPLOY_CONTROL_TEST_ROOTS=1 \
+  KEEL_SMOKE_FAKE_DNS_A="198.51.100.10" PATH="$TMP/localbin:$PATH" "$SH_BIN" "$SMOKE_SRC" --control-only
+
+printf '2: eth0: <UP>\n    inet 0.0.0.0/8 scope global eth0\n' > "$HSR/state/if_addrs.txt"
+cat > "$HSR/etc/systemd/system/keel-control.service" <<'EOF_CS3'
+[Service]
+ExecStart=/usr/local/bin/keel-control serve --metrics-listen [::ffff:0.0.0.0]:9091 --metrics-token-file /etc/keelscale/metrics.token
+EOF_CS3
+assert_smoke_fails_with "hs-primary [::ffff:0.0.0.0] on inet 0.0.0.0 rejected" "nonlocal_metrics_listen_ip" \
+  env KEEL_SMOKE_CHECK_LOCAL_IP=1 SMOKE_REQUIRE_CONTROL_METRICS=1 SMOKE_CONTROL_METRICS_CA_CERT=/etc/keelscale/certs/ca.pem \
+  TEST_TMP="$TMP" KEEL_FLEET_ENV="$TMP/fleet.env" KEEL_DEPLOY_CONTROL_TEST_ROOTS=1 \
+  KEEL_SMOKE_FAKE_DNS_A="198.51.100.10" PATH="$TMP/localbin:$PATH" "$SH_BIN" "$SMOKE_SRC" --control-only
 
 # (c) Mid-stream truncated stdin to `ssh_stdin_script` exits 255 without executing remote commands & fails closed,
 #     and `ssh_stdin_script` rejects any `$_sss_pfx` outside `""|"sudo -n "`.
