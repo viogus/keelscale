@@ -300,7 +300,10 @@ mod self_node_key_expired_tests {
         //    must NOT falsely report expired AND must schedule exact `5m + slack` delay.
         let fast_local = control_t + TimeDelta::hours(24);
         let mut clock = ControlClock::default();
-        assert!(clock.observe(control_t, mono_t0));
+        assert_eq!(
+            clock.observe_with_local(control_t, fast_local, mono_t0),
+            (true, true)
+        );
         let node = make_self_node(1, Some(future_exp), false);
         let mut boot_latch = None;
         assert!(!self_node_key_expired(
@@ -321,7 +324,10 @@ mod self_node_key_expired_tests {
         //    monotonic `ControlClock` must NOT double-count the +56.9y delta!
         let pre_ntp_local = DateTime::from_timestamp(0, 0).unwrap();
         let mut ntp_clock = ControlClock::default();
-        assert!(ntp_clock.observe(control_t, mono_t0));
+        assert_eq!(
+            ntp_clock.observe_with_local(control_t, pre_ntp_local, mono_t0),
+            (true, true)
+        );
         assert_eq!(
             self_expiry_delay(&node, &ntp_clock, mono_t0, pre_ntp_local),
             Some(Duration::from_secs(300 + EXPIRY_TIMER_SLACK_SECS as u64)),
@@ -426,16 +432,27 @@ mod self_node_key_expired_tests {
         assert!(!max_clock.is_anchored());
 
         let mut drift_clock = ControlClock::default();
-        assert!(drift_clock.observe(control_t, mono_t0));
+        assert_eq!(
+            drift_clock.observe_with_local(control_t, control_t, mono_t0),
+            (true, true)
+        );
         // +800ms drift (< 1000ms) keeps original anchor so cumulative +1600ms triggers `true`.
-        assert!(!drift_clock.observe(
-            control_t + TimeDelta::milliseconds(50_800),
-            mono_t0 + Duration::from_secs(50)
-        ));
-        assert!(drift_clock.observe(
-            control_t + TimeDelta::milliseconds(101_600),
-            mono_t0 + Duration::from_secs(100)
-        ));
+        assert_eq!(
+            drift_clock.observe_with_local(
+                control_t + TimeDelta::milliseconds(50_800),
+                control_t + TimeDelta::seconds(50),
+                mono_t0 + Duration::from_secs(50),
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            drift_clock.observe_with_local(
+                control_t + TimeDelta::milliseconds(101_600),
+                control_t + TimeDelta::seconds(100),
+                mono_t0 + Duration::from_secs(100),
+            ),
+            (true, true)
+        );
     }
 }
 
