@@ -372,12 +372,86 @@ ENUM_ALL_BLOCK_RE = re.compile(
 )
 ENUM_PAIR_RE = re.compile(r'\(\s*Self::[A-Za-z0-9_]+\s*,\s*"([^"]+)"\s*\)')
 FOR_ENUM_VAR_RE = re.compile(
-    r"for\s+\(\s*[A-Za-z0-9_]+\s*,\s*([A-Za-z0-9_]+)\s*\)\s+in\s+([A-Za-z0-9_]+)::ALL\b"
+    r"for\s+\(\s*[A-Za-z0-9_]+\s*,\s*([A-Za-z0-9_]+)\s*\)\s+in\s+([A-Za-z0-9_]+)::ALL\s*\{"
 )
 SAMPLE_BRACE_RE = re.compile(
     r"\b((?:keel_control_|keelscaled_|keel_derper_)[a-z0-9_]+)\{\{((?:\{[A-Za-z0-9_]+\}|[^}])*)\}\}"
 )
 LABEL_KV_FMT_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)=\\"(?:\{([A-Za-z0-9_]+)\}|([^"\\]+))\\"')
+
+
+def find_rust_brace_block_end(txt: str, open_brace_idx: int) -> int:
+    """Return index of matching `}` for `{` at `open_brace_idx`, skipping comments and string literals."""
+    if open_brace_idx >= len(txt) or txt[open_brace_idx] != "{":
+        raise SystemExit(f"expected '{{' at offset {open_brace_idx}")
+    depth = 0
+    i = open_brace_idx
+    n = len(txt)
+    while i < n:
+        ch = txt[i]
+        # Line comment `// ...`
+        if ch == "/" and i + 1 < n and txt[i + 1] == "/":
+            nl = txt.find("\n", i + 2)
+            if nl == -1:
+                break
+            i = nl + 1
+            continue
+        # Block comment `/* ... */` (nestable in Rust)
+        if ch == "/" and i + 1 < n and txt[i + 1] == "*":
+            cdepth = 1
+            i += 2
+            while i + 1 < n and cdepth > 0:
+                if txt[i] == "/" and txt[i + 1] == "*":
+                    cdepth += 1
+                    i += 2
+                elif txt[i] == "*" and txt[i + 1] == "/":
+                    cdepth -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+        # Raw string literal `r#"..."#` / `r"..."`
+        if ch == "r" and i + 1 < n and txt[i + 1] in ('"', "#"):
+            j = i + 1
+            hashes = 0
+            while j < n and txt[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and txt[j] == '"':
+                closing = '"' + ("#" * hashes)
+                end_q = txt.find(closing, j + 1)
+                if end_q == -1:
+                    raise SystemExit("unterminated raw string literal in Rust source")
+                i = end_q + len(closing)
+                continue
+        # Normal string literal `"..."`
+        if ch == '"':
+            i += 1
+            while i < n:
+                if txt[i] == "\\":
+                    i += 2
+                    continue
+                if txt[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        # Char literal `'x'` / `'\n'` (without misparsing `'lifetime`)
+        if ch == "'" and i + 2 < n:
+            if txt[i + 1] == "\\" and i + 3 < n and txt[i + 3] == "'":
+                i += 4
+                continue
+            if txt[i + 2] == "'" and txt[i + 1] != "'":
+                i += 3
+                continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    raise SystemExit(f"unclosed '{{' block starting at offset {open_brace_idx}")
 
 
 def extract_rust_metric_schema() -> dict:
@@ -401,25 +475,41 @@ def extract_rust_metric_schema() -> dict:
                 raise SystemExit(f"failed parsing {ename}::ALL values in {src_path}")
             enum_tables[ename] = vals
 
-        var_to_enum = {}
-        for var_name, ename in FOR_ENUM_VAR_RE.findall(txt):
+        scoped_enum_loops = []
+        for fm in FOR_ENUM_VAR_RE.finditer(txt):
+            var_name, ename = fm.group(1), fm.group(2)
             if ename not in enum_tables:
                 raise SystemExit(f"unknown enum {ename}::ALL for loop var {var_name} in {src_path}")
-            var_to_enum[var_name] = enum_tables[ename]
+            open_idx = fm.end() - 1
+            close_idx = find_rust_brace_block_end(txt, open_idx)
+            scoped_enum_loops.append((open_idx, close_idx, var_name, enum_tables[ename]))
 
-        for mname, raw_labels in SAMPLE_BRACE_RE.findall(txt):
+        for sm in SAMPLE_BRACE_RE.finditer(txt):
+            mname, raw_labels = sm.group(1), sm.group(2)
+            sample_pos = sm.start()
             if mname not in schema:
                 raise SystemExit(f"sample {mname} found without # TYPE in {src_path}")
             _, ldict = schema[mname]
             pairs = LABEL_KV_FMT_RE.findall(raw_labels)
             if not pairs:
                 raise SystemExit(f"unparsed label format {raw_labels!r} on {mname} in {src_path}")
+
+            # Resolve loop bindings strictly from enclosing `for ... in <Enum>::ALL { ... }` block(s),
+            # sorted outer-to-inner so innermost scope wins on shadowed variable names.
+            enclosing = [
+                loop_entry
+                for loop_entry in scoped_enum_loops
+                if loop_entry[0] < sample_pos < loop_entry[1]
+            ]
+            enclosing.sort(key=lambda item: item[0])
+            local_var_to_enum = {vname: evals for _, _, vname, evals in enclosing}
+
             for lkey, interp_var, literal_val in pairs:
                 if interp_var:
-                    if interp_var in var_to_enum:
+                    if interp_var in local_var_to_enum:
                         cur = ldict.get(lkey, set())
                         if cur is not None:
-                            ldict[lkey] = set(cur) | set(var_to_enum[interp_var])
+                            ldict[lkey] = set(cur) | set(local_var_to_enum[interp_var])
                     elif "version" in interp_var:
                         ldict[lkey] = None  # open string (build version)
                     else:
@@ -435,14 +525,50 @@ def extract_rust_metric_schema() -> dict:
         if not any(m.startswith(expected_prefix) for m in schema):
             raise SystemExit(f"failed to extract any {expected_prefix}* metrics from Rust sources")
 
-    assert schema["keel_control_reloads_total"] == (
-        "counter",
-        {"target": {"manifest", "tls"}, "result": {"ok", "err"}},
-    ), schema["keel_control_reloads_total"]
-    assert schema["keel_derper_reloads_total"] == (
-        "counter",
-        {"target": {"tls", "authorized_keys"}, "result": {"ok", "err"}},
-    ), schema["keel_derper_reloads_total"]
+    expected_labeled_metrics = {
+        "keel_control_build_info": ("gauge", {"version": None}),
+        "keel_control_nodes": ("gauge", {"kind": {"static", "dynamic", "ephemeral"}}),
+        "keel_control_sessions_active": (
+            "gauge",
+            {"stage": {"preauth", "unauth_h2", "authed_static", "authed_dynamic"}},
+        ),
+        "keel_control_stage_evictions_total": ("counter", {"stage": {"preauth", "unauth_h2"}}),
+        "keel_control_rate_limited_connections_total": (
+            "counter",
+            {"stage": {"preauth", "unauth_h2", "session_ip"}},
+        ),
+        "keel_control_noise_handshakes_total": ("counter", {"result": {"ok", "err"}}),
+        "keel_control_rpc_requests_total": (
+            "counter",
+            {
+                "endpoint": {"key", "health", "register", "map_poll", "map_stream", "ping_response"},
+                "result": {"ok", "rejected", "rate_limited", "error"},
+            },
+        ),
+        "keel_control_reloads_total": (
+            "counter",
+            {"target": {"manifest", "tls"}, "result": {"ok", "err"}},
+        ),
+        "keel_control_last_reload_success_timestamp_seconds": (
+            "gauge",
+            {"target": {"manifest", "tls"}},
+        ),
+        "keelscaled_build_info": ("gauge", {"version": None}),
+        "keel_derper_build_info": ("gauge", {"version": None}),
+        "keel_derper_handshakes_total": (
+            "counter",
+            {"result": {"ok", "unauthorized", "rate_limited", "error"}},
+        ),
+        "keel_derper_reloads_total": (
+            "counter",
+            {"target": {"tls", "authorized_keys"}, "result": {"ok", "err"}},
+        ),
+    }
+    actual_labeled_metrics = {k: v for k, v in schema.items() if v[1]}
+    if actual_labeled_metrics != expected_labeled_metrics:
+        raise SystemExit(
+            f"labeled metric schema mismatch:\n  actual={actual_labeled_metrics}\n  expected={expected_labeled_metrics}"
+        )
     return schema
 
 
@@ -1361,6 +1487,8 @@ NEGATIVE_RULE_CASES = [
     ("unexpected label on keelscaled_up", make_single_rule_yaml('keelscaled_up{bad="1"} == 0'), "bad"),
     ("scrape label typo jobs", make_single_rule_yaml('up{jobs=~"keel.*"} == 0'), "jobs"),
     ("closed-enum value typo result=error", make_single_rule_yaml('increase(keel_control_reloads_total{result="error"}[5m]) > 0'), "error"),
+    ("derper handshake shadowed enum result=tls", make_single_rule_yaml('rate(keel_derper_handshakes_total{result="tls"}[5m]) > 1'), "tls"),
+    ("derper handshake result=err vs error", make_single_rule_yaml('rate(keel_derper_handshakes_total{result="err"}[5m]) > 1'), "err"),
     ("gauge inside increase()", make_single_rule_yaml("increase(keelscaled_up[5m]) > 0"), "requires a counter"),
     ("gauge inside rate()", make_single_rule_yaml("rate(keel_control_nodes_online[5m]) > 0"), "requires a counter"),
     (
@@ -1385,6 +1513,15 @@ for case_desc, bad_yaml, expected_substr in NEGATIVE_RULE_CASES:
             )
     else:
         raise SystemExit(f"validator failed to reject negative rule case: {case_desc}")
+
+# Positive self-tests ensuring valid `keel_derper_handshakes_total` and `keel_control_rpc_requests_total`
+# closed-enum values (e.g. `result="error"`, `result="unauthorized"`) are accepted cleanly.
+for pos_expr in (
+    'rate(keel_derper_handshakes_total{result="error"}[5m]) > 1',
+    'rate(keel_derper_handshakes_total{result="unauthorized"}[5m]) > 1',
+    'rate(keel_control_rpc_requests_total{endpoint="register",result="rate_limited"}[5m]) > 1',
+):
+    validate_rules_doc(parse_yaml_subset(make_single_rule_yaml(pos_expr)))
 
 dup_alert_yaml = """
 groups:
