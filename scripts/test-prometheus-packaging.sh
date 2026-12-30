@@ -31,11 +31,13 @@ fi
 
 TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/keel-test-prom-pkg.XXXXXX")
 cleanup() {
-  rm -rf "$TMP_ROOT"
+  chmod -R u+rwx "$TMP_ROOT" 2>/dev/null || true
+  rm -rf -- "$TMP_ROOT"
 }
 trap cleanup EXIT INT TERM HUP
 
-# 2. Pure-stdlib Python 3 YAML structure, zero-PII endpoint, and 100% source-metric parity check.
+# 2. Pure-stdlib Python 3 YAML structure, per-job transport/auth, zero-PII endpoint, and
+#    100% source-metric / type / label / closed-enum / annotation parity check.
 python3 - "$REPO_ROOT" "$TMP_ROOT" <<'PY'
 import ipaddress
 import pathlib
@@ -43,7 +45,6 @@ import re
 import sys
 
 repo_root = pathlib.Path(sys.argv[1]).resolve()
-tmp_root = pathlib.Path(sys.argv[2]).resolve()
 prom_dir = repo_root / "packaging" / "prometheus"
 
 
@@ -199,7 +200,6 @@ def parse_yaml_subset(text: str):
             continue
         indent = len(cleaned) - len(cleaned.lstrip(" "))
         content = cleaned[indent:]
-        # Handle block scalar (`|` or `>`) on `key: |` / `key: >`
         if not content.startswith("-") and ":" in content:
             try:
                 k, v = split_key_val(content, lineno)
@@ -268,7 +268,6 @@ def parse_yaml_subset(text: str):
                     item, pos = parse_block(pos, indent + 1)
                     seq.append(item)
                 elif ":" in rest and not (rest.startswith('"') or rest.startswith("'") or rest.startswith("[")):
-                    # Check whether `rest` is `key: val` starting an inline mapping item
                     try:
                         k, v = split_key_val(rest, cur_line)
                         is_kv = True
@@ -353,7 +352,7 @@ def parse_yaml_subset(text: str):
     return doc
 
 
-# Extract ground-truth exported metric names from Rust sources.
+# ── Ground-truth Rust metric + type + label + closed-enum schema extraction ──
 METRIC_SOURCES = [
     repo_root / "crates" / "keel-control" / "src" / "metrics.rs",
     repo_root / "src" / "daemon" / "queries.rs",
@@ -363,44 +362,681 @@ METRIC_SOURCES = [
     repo_root / "src" / "derper" / "metrics.rs",
 ]
 
-TYPE_RE = re.compile(r"# TYPE ([a-zA-Z_:][a-zA-Z0-9_:]*) (?:gauge|counter)\b")
-NEW_METRIC_RE = re.compile(r'Metric::new_(?:counter|gauge)\(\s*"([a-zA-Z_:][a-zA-Z0-9_:]*)"\s*,?\s*\)')
+TYPE_DECL_RE = re.compile(r"# TYPE ([a-zA-Z_:][a-zA-Z0-9_:]*) (gauge|counter)\b")
+NEW_METRIC_TYPED_RE = re.compile(
+    r'Metric::new_(counter|gauge)\(\s*"([a-zA-Z_:][a-zA-Z0-9_:]*)"\s*,?\s*\)'
+)
+ENUM_ALL_BLOCK_RE = re.compile(
+    r"impl\s+([A-Za-z0-9_]+)\s*\{\s*const\s+ALL\s*:[^=]+=\s*\[(.*?)\];",
+    re.DOTALL,
+)
+ENUM_PAIR_RE = re.compile(r'\(\s*Self::[A-Za-z0-9_]+\s*,\s*"([^"]+)"\s*\)')
+FOR_ENUM_VAR_RE = re.compile(
+    r"for\s+\(\s*[A-Za-z0-9_]+\s*,\s*([A-Za-z0-9_]+)\s*\)\s+in\s+([A-Za-z0-9_]+)::ALL\b"
+)
+SAMPLE_BRACE_RE = re.compile(
+    r"\b((?:keel_control_|keelscaled_|keel_derper_)[a-z0-9_]+)\{\{((?:\{[A-Za-z0-9_]+\}|[^}])*)\}\}"
+)
+LABEL_KV_FMT_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)=\\"(?:\{([A-Za-z0-9_]+)\}|([^"\\]+))\\"')
 
-known_metrics = set()
-for src_path in METRIC_SOURCES:
-    if not src_path.is_file():
-        raise SystemExit(f"missing expected Rust metric source file: {src_path}")
-    src_txt = src_path.read_text(encoding="utf-8")
-    known_metrics.update(TYPE_RE.findall(src_txt))
-    known_metrics.update(NEW_METRIC_RE.findall(src_txt))
 
-for expected_prefix in ("keel_control_", "keelscaled_", "keel_derper_", "magicsock_", "tstun_"):
-    if not any(m.startswith(expected_prefix) for m in known_metrics):
-        raise SystemExit(f"failed to extract any {expected_prefix}* metrics from Rust sources")
+def extract_rust_metric_schema() -> dict:
+    # schema[metric_name] = (metric_type, {label_name: set_of_enum_values_or_None_if_open})
+    schema = {}
+    for src_path in METRIC_SOURCES:
+        if not src_path.is_file():
+            raise SystemExit(f"missing expected Rust metric source file: {src_path}")
+        txt = src_path.read_text(encoding="utf-8")
+
+        for mtype, mname in NEW_METRIC_TYPED_RE.findall(txt):
+            schema[mname] = (mtype, {})
+
+        for mname, mtype in TYPE_DECL_RE.findall(txt):
+            schema.setdefault(mname, (mtype, {}))
+
+        enum_tables = {}
+        for ename, body in ENUM_ALL_BLOCK_RE.findall(txt):
+            vals = set(ENUM_PAIR_RE.findall(body))
+            if not vals:
+                raise SystemExit(f"failed parsing {ename}::ALL values in {src_path}")
+            enum_tables[ename] = vals
+
+        var_to_enum = {}
+        for var_name, ename in FOR_ENUM_VAR_RE.findall(txt):
+            if ename not in enum_tables:
+                raise SystemExit(f"unknown enum {ename}::ALL for loop var {var_name} in {src_path}")
+            var_to_enum[var_name] = enum_tables[ename]
+
+        for mname, raw_labels in SAMPLE_BRACE_RE.findall(txt):
+            if mname not in schema:
+                raise SystemExit(f"sample {mname} found without # TYPE in {src_path}")
+            _, ldict = schema[mname]
+            pairs = LABEL_KV_FMT_RE.findall(raw_labels)
+            if not pairs:
+                raise SystemExit(f"unparsed label format {raw_labels!r} on {mname} in {src_path}")
+            for lkey, interp_var, literal_val in pairs:
+                if interp_var:
+                    if interp_var in var_to_enum:
+                        cur = ldict.get(lkey, set())
+                        if cur is not None:
+                            ldict[lkey] = set(cur) | set(var_to_enum[interp_var])
+                    elif "version" in interp_var:
+                        ldict[lkey] = None  # open string (build version)
+                    else:
+                        raise SystemExit(
+                            f"unresolved interpolated label var {{{interp_var}}} on {mname} in {src_path}"
+                        )
+                else:
+                    if lkey in ldict and ldict[lkey] is None:
+                        continue
+                    ldict.setdefault(lkey, set()).add(literal_val)
+
+    for expected_prefix in ("keel_control_", "keelscaled_", "keel_derper_", "magicsock_", "tstun_"):
+        if not any(m.startswith(expected_prefix) for m in schema):
+            raise SystemExit(f"failed to extract any {expected_prefix}* metrics from Rust sources")
+
+    assert schema["keel_control_reloads_total"] == (
+        "counter",
+        {"target": {"manifest", "tls"}, "result": {"ok", "err"}},
+    ), schema["keel_control_reloads_total"]
+    assert schema["keel_derper_reloads_total"] == (
+        "counter",
+        {"target": {"tls", "authorized_keys"}, "result": {"ok", "err"}},
+    ), schema["keel_derper_reloads_total"]
+    return schema
+
+
+metric_schema = extract_rust_metric_schema()
+
+UNIVERSAL_SCRAPE_LABELS = {"job", "instance"}
+ALLOWED_EXTERNAL_METRICS = {
+    "up": ("gauge", {}),
+    "node_textfile_mtime_seconds": ("gauge", {"file": None}),
+    "node_textfile_scrape_error": ("gauge", {}),
+}
+FULL_SCHEMA = {**metric_schema, **ALLOWED_EXTERNAL_METRICS}
 
 PROM_DURATION_RE = re.compile(r"^[0-9]+(?:ms|s|m|h|d|w|y)$")
-KEEL_METRIC_ID_RE = re.compile(
-    r"\b((?:keel_control_|keelscaled_|keel_derper_|magicsock_|tstun_)[a-z0-9_]+)\b"
+RANGE_LITERAL_RE = re.compile(r"\[([^\[\]]*)\]")
+RANGE_INNER_RE = re.compile(r"^[0-9]+(?:ms|s|m|h|d|w|y)(?::(?:[0-9]+(?:ms|s|m|h|d|w|y))?)?$")
+STRING_LITERAL_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`[^`]*`')
+LABEL_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+MATCHER_RE = re.compile(
+    r'^([a-zA-Z_][a-zA-Z0-9_]*)\s*(=~|!~|!=|=)\s*("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`[^`]*`)$'
 )
-STRING_LITERAL_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+ANNOTATION_LABEL_VAR_RE = re.compile(r"\{\{([^}]*)\}\}")
+DOLLAR_LABELS_FIELD_RE = re.compile(r"\$labels(?:\.([A-Za-z0-9_]+)|(\S*))")
+
+PROMQL_AGGREGATORS = {
+    "sum",
+    "min",
+    "max",
+    "avg",
+    "group",
+    "stddev",
+    "stdvar",
+    "count",
+    "count_values",
+    "bottomk",
+    "topk",
+    "quantile",
+}
+PROMQL_FUNCTIONS = {
+    "abs",
+    "absent",
+    "absent_over_time",
+    "ceil",
+    "changes",
+    "clamp",
+    "clamp_max",
+    "clamp_min",
+    "day_of_month",
+    "day_of_week",
+    "day_of_year",
+    "days_in_month",
+    "delta",
+    "deriv",
+    "exp",
+    "floor",
+    "histogram_count",
+    "histogram_sum",
+    "histogram_fraction",
+    "histogram_quantile",
+    "holt_winters",
+    "hour",
+    "idelta",
+    "increase",
+    "irate",
+    "label_join",
+    "label_replace",
+    "ln",
+    "log2",
+    "log10",
+    "minute",
+    "month",
+    "predict_linear",
+    "rate",
+    "resets",
+    "round",
+    "scalar",
+    "sgn",
+    "sort",
+    "sort_desc",
+    "sqrt",
+    "time",
+    "timestamp",
+    "vector",
+    "year",
+    "avg_over_time",
+    "min_over_time",
+    "max_over_time",
+    "sum_over_time",
+    "count_over_time",
+    "quantile_over_time",
+    "stddev_over_time",
+    "stdvar_over_time",
+    "last_over_time",
+    "present_over_time",
+}
+PROMQL_CALLABLES = PROMQL_AGGREGATORS | PROMQL_FUNCTIONS
+PROMQL_MODIFIER_CLAUSES = {"by", "without", "on", "ignoring", "group_left", "group_right"}
+PROMQL_BINARY_OR_SPECIAL = {"and", "or", "unless", "bool", "offset", "inf", "nan"}
+COUNTER_ONLY_FUNCS = {"rate", "irate", "increase"}
 
 
-def check_balanced_promql(expr: str, alert_name: str) -> None:
-    stripped = STRING_LITERAL_RE.sub('""', expr)
+def check_quotes_and_balance(expr: str, alert_name: str) -> None:
+    in_sq = False
+    in_dq = False
+    in_bt = False
+    esc = False
     pairs = {")": "(", "]": "[", "}": "{"}
     stack = []
-    for ch in stripped:
-        if ch in "([{":
-            stack.append(ch)
-        elif ch in pairs:
-            if not stack or stack[-1] != pairs[ch]:
-                raise ValueError(f"alert {alert_name}: unbalanced {ch!r} in expr: {expr!r}")
-            stack.pop()
+    for ch in expr:
+        if esc:
+            esc = False
+            continue
+        if in_dq:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_dq = False
+        elif in_sq:
+            if ch == "\\":
+                esc = True
+            elif ch == "'":
+                in_sq = False
+        elif in_bt:
+            if ch == "`":
+                in_bt = False
+        else:
+            if ch == '"':
+                in_dq = True
+            elif ch == "'":
+                in_sq = True
+            elif ch == "`":
+                in_bt = True
+            elif ch in "([{":
+                stack.append(ch)
+            elif ch in pairs:
+                if not stack or stack[-1] != pairs[ch]:
+                    raise ValueError(f"alert {alert_name}: unbalanced {ch!r} in expr: {expr!r}")
+                stack.pop()
+    if in_sq or in_dq or in_bt:
+        raise ValueError(f"alert {alert_name}: unclosed string literal in expr: {expr!r}")
     if stack:
         raise ValueError(f"alert {alert_name}: unclosed {stack[-1]!r} in expr: {expr!r}")
 
 
-def validate_rules_doc(doc, known: set) -> set:
+def unquote_promql_str(lit: str) -> str:
+    if lit.startswith("`") and lit.endswith("`"):
+        return lit[1:-1]
+    if lit.startswith("'") and lit.endswith("'"):
+        return re.sub(r"\\(['\\])", r"\1", lit[1:-1])
+    if lit.startswith('"') and lit.endswith('"'):
+        out = []
+        i = 1
+        end = len(lit) - 1
+        while i < end:
+            if lit[i] == "\\" and i + 1 < end:
+                i += 1
+                esc_map = {'"': '"', "\\": "\\", "n": "\n", "t": "\t", "r": "\r"}
+                out.append(esc_map.get(lit[i], lit[i]))
+            else:
+                out.append(lit[i])
+            i += 1
+        return "".join(out)
+    raise ValueError(f"invalid quoted literal: {lit!r}")
+
+
+def split_top_level_commas(inner: str) -> list:
+    parts = []
+    cur = []
+    in_sq = in_dq = in_bt = esc = False
+    for ch in inner:
+        if esc:
+            cur.append(ch)
+            esc = False
+            continue
+        if in_dq:
+            cur.append(ch)
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_dq = False
+        elif in_sq:
+            cur.append(ch)
+            if ch == "\\":
+                esc = True
+            elif ch == "'":
+                in_sq = False
+        elif in_bt:
+            cur.append(ch)
+            if ch == "`":
+                in_bt = False
+        else:
+            if ch == '"':
+                in_dq = True
+                cur.append(ch)
+            elif ch == "'":
+                in_sq = True
+                cur.append(ch)
+            elif ch == "`":
+                in_bt = True
+                cur.append(ch)
+            elif ch == ",":
+                parts.append("".join(cur).strip())
+                cur = []
+            else:
+                cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def iter_selector_spans(expr: str):
+    """Yield (start, end, preceding_metric_or_None, inner_text) for every `{...}` outside strings."""
+    in_sq = in_dq = in_bt = esc = False
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if esc:
+            esc = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if in_sq:
+            if ch == "\\":
+                esc = True
+            elif ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_bt:
+            if ch == "`":
+                in_bt = False
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+            i += 1
+            continue
+        if ch == "`":
+            in_bt = True
+            i += 1
+            continue
+        if ch == "{":
+            j = i + 1
+            s_sq = s_dq = s_bt = s_esc = False
+            while j < n:
+                c2 = expr[j]
+                if s_esc:
+                    s_esc = False
+                    j += 1
+                    continue
+                if s_dq:
+                    if c2 == "\\":
+                        s_esc = True
+                    elif c2 == '"':
+                        s_dq = False
+                elif s_sq:
+                    if c2 == "\\":
+                        s_esc = True
+                    elif c2 == "'":
+                        s_sq = False
+                elif s_bt:
+                    if c2 == "`":
+                        s_bt = False
+                else:
+                    if c2 == '"':
+                        s_dq = True
+                    elif c2 == "'":
+                        s_sq = True
+                    elif c2 == "`":
+                        s_bt = True
+                    elif c2 == "}":
+                        break
+                j += 1
+            prefix = expr[:i].rstrip()
+            m_prev = re.search(r"([A-Za-z_:][A-Za-z0-9_:]*)$", prefix)
+            metric_name = m_prev.group(1) if m_prev else None
+            yield (i, j + 1, metric_name, expr[i + 1 : j])
+            i = j + 1
+            continue
+        i += 1
+
+
+def validate_promql_selectors(expr: str, alert_name: str) -> None:
+    for _, _, metric_name, inner in iter_selector_spans(expr):
+        matchers = split_top_level_commas(inner)
+        target_metric = metric_name
+        parsed_matchers = []
+        for raw_m in matchers:
+            mm = MATCHER_RE.fullmatch(raw_m)
+            if not mm:
+                raise ValueError(f"alert {alert_name}: invalid label matcher {raw_m!r} in expr {expr!r}")
+            lkey, op, raw_val = mm.group(1), mm.group(2), mm.group(3)
+            lval = unquote_promql_str(raw_val)
+            if lkey == "__name__" and op == "=":
+                target_metric = lval
+            parsed_matchers.append((lkey, op, lval))
+
+        if target_metric is None:
+            raise ValueError(f"alert {alert_name}: bare label selector {{{inner}}} missing metric name")
+        if target_metric not in FULL_SCHEMA:
+            raise ValueError(
+                f"alert {alert_name}: selector metric {target_metric!r} is not an exported Rust or allowed external metric"
+            )
+        _, m_labels = FULL_SCHEMA[target_metric]
+        allowed_keys = set(m_labels.keys()) | UNIVERSAL_SCRAPE_LABELS | {"__name__"}
+        for lkey, op, lval in parsed_matchers:
+            if lkey not in allowed_keys:
+                raise ValueError(
+                    f"alert {alert_name}: metric {target_metric!r} does not export label {lkey!r} (allowed: {sorted(allowed_keys)})"
+                )
+            if lkey in m_labels and m_labels[lkey] is not None:
+                enum_vals = m_labels[lkey]
+                if op in ("=", "!="):
+                    if lval not in enum_vals:
+                        raise ValueError(
+                            f"alert {alert_name}: metric {target_metric!r} label {lkey!r}={lval!r} not in exported enum {sorted(enum_vals)}"
+                        )
+                else:
+                    try:
+                        rx = re.compile(f"^(?:{lval})$")
+                    except re.error as exc:
+                        raise ValueError(f"alert {alert_name}: invalid label regex {lval!r}: {exc}") from exc
+                    if not any(rx.search(ev) for ev in enum_vals):
+                        raise ValueError(
+                            f"alert {alert_name}: metric {target_metric!r} regex {lkey}{op}{lval!r} matches 0 exported enum values {sorted(enum_vals)}"
+                        )
+
+
+def mask_selectors_and_strings(expr: str) -> str:
+    # Mask `{...}` selector interiors first so label names/values are not scanned as bare metrics.
+    chars = list(expr)
+    for start, end, _, _ in iter_selector_spans(expr):
+        for k in range(start, end):
+            chars[k] = " "
+    no_sel = "".join(chars)
+    return STRING_LITERAL_RE.sub('""', no_sel)
+
+
+def extract_call_arg_span(s: str, open_paren_idx: int) -> str:
+    depth = 0
+    for idx in range(open_paren_idx, len(s)):
+        if s[idx] == "(":
+            depth += 1
+        elif s[idx] == ")":
+            depth -= 1
+            if depth == 0:
+                return s[open_paren_idx + 1 : idx]
+    raise ValueError("unbalanced parentheses")
+
+
+def validate_promql_tokens_and_types(expr: str, alert_name: str) -> set:
+    masked = mask_selectors_and_strings(expr)
+
+    # 1. Validate every `[...]` range/subquery duration literal before stripping.
+    for rm in RANGE_LITERAL_RE.finditer(masked):
+        r_inner = rm.group(1).strip()
+        if not RANGE_INNER_RE.fullmatch(r_inner):
+            raise ValueError(f"alert {alert_name}: invalid PromQL range duration [{r_inner}] in {expr!r}")
+
+    # 2. Validate counter-only functions (`rate`, `irate`, `increase`).
+    for fm in re.finditer(r"\b(rate|irate|increase)\s*\(", masked):
+        fname = fm.group(1)
+        open_idx = fm.end() - 1
+        arg = extract_call_arg_span(masked, open_idx)
+        if not RANGE_LITERAL_RE.search(arg):
+            raise ValueError(f"alert {alert_name}: {fname}(...) requires a range vector in {expr!r}")
+        arg_clean = RANGE_LITERAL_RE.sub(" ", arg)
+        arg_clean = re.sub(r"(?<![A-Za-z0-9_:])[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?![A-Za-z0-9_:])", " ", arg_clean)
+        inner_ids = [
+            tok
+            for tok in re.findall(r"[A-Za-z_:][A-Za-z0-9_:]*", arg_clean)
+            if tok not in PROMQL_CALLABLES and tok.lower() not in PROMQL_BINARY_OR_SPECIAL
+        ]
+        if not inner_ids:
+            raise ValueError(f"alert {alert_name}: {fname}(...) wraps 0 metrics in {expr!r}")
+        for mid in inner_ids:
+            if mid not in FULL_SCHEMA:
+                raise ValueError(f"alert {alert_name}: unknown metric {mid!r} inside {fname}(...)")
+            mtype, _ = FULL_SCHEMA[mid]
+            if mtype != "counter":
+                raise ValueError(
+                    f"alert {alert_name}: {fname}({mid}[...]) wraps a {mtype}, but {fname}() requires a counter"
+                )
+
+    # 3. Validate & strip `(by|without|on|ignoring|group_left|group_right) (...)` label-list clauses.
+    clause_re = re.compile(r"\b(by|without|on|ignoring|group_left|group_right)\s*\(([^()]*)\)", re.IGNORECASE)
+    clause_labels = []
+    for cm in clause_re.finditer(masked):
+        raw_ll = cm.group(2).strip()
+        if raw_ll:
+            for lname in [x.strip() for x in raw_ll.split(",") if x.strip()]:
+                if not LABEL_NAME_RE.fullmatch(lname):
+                    raise ValueError(f"alert {alert_name}: invalid label {lname!r} in {cm.group(0)!r}")
+                clause_labels.append(lname)
+    stripped = clause_re.sub(" ", masked)
+
+    # 4. Strip range vectors, `offset <dur>`, and numeric literals.
+    stripped = RANGE_LITERAL_RE.sub(" ", stripped)
+    stripped = re.sub(r"\boffset\s+-?[0-9]+(?:ms|s|m|h|d|w|y)\b", " ", stripped, flags=re.IGNORECASE)
+    stripped = re.sub(r"\b0x[0-9a-fA-F]+\b", " ", stripped)
+    stripped = re.sub(
+        r"(?<![A-Za-z0-9_:])[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?![A-Za-z0-9_:])",
+        " ",
+        stripped,
+    )
+
+    # 5. Every remaining identifier must be a known PromQL callable, binary keyword, or exact metric.
+    referenced_keel = set()
+    referenced_all = set()
+    for tm in re.finditer(r"[A-Za-z_:][A-Za-z0-9_:]*", stripped):
+        tok = tm.group(0)
+        rest = stripped[tm.end() :].lstrip()
+        is_call = rest.startswith("(")
+        if tok.lower() in PROMQL_BINARY_OR_SPECIAL or tok.lower() in PROMQL_MODIFIER_CLAUSES:
+            continue
+        if is_call:
+            if tok.lower() in PROMQL_AGGREGATORS or tok in PROMQL_FUNCTIONS:
+                continue
+            raise ValueError(f"alert {alert_name}: unknown PromQL function or aggregator {tok!r} in {expr!r}")
+        if tok not in FULL_SCHEMA:
+            raise ValueError(
+                f"alert {alert_name}: unknown or misspelled metric identifier {tok!r} in {expr!r}"
+            )
+        referenced_all.add(tok)
+        if tok in metric_schema:
+            referenced_keel.add(tok)
+
+    # Verify every label used in `by/without/on/ignoring` exists on at least one referenced metric.
+    possible_expr_labels = set(UNIVERSAL_SCRAPE_LABELS)
+    for mid in referenced_all:
+        possible_expr_labels.update(FULL_SCHEMA[mid][1].keys())
+    for lname in clause_labels:
+        if lname not in possible_expr_labels:
+            raise ValueError(
+                f"alert {alert_name}: grouping/matching label {lname!r} is not exported by any metric in expr"
+            )
+
+    return referenced_keel
+
+
+def split_top_level_keyword(s: str, kw: str) -> list:
+    """Split PromQL `s` at top-level binary keyword `kw` (outside `()`, `{}`, `[]`)."""
+    out = []
+    depth = 0
+    last = 0
+    i = 0
+    n = len(s)
+    kw_len = len(kw)
+    while i < n:
+        ch = s[i]
+        if ch in "([{":
+            depth += 1
+            i += 1
+            continue
+        if ch in ")]}":
+            depth -= 1
+            i += 1
+            continue
+        if depth == 0 and s[i : i + kw_len].lower() == kw:
+            before_ok = i == 0 or not (s[i - 1].isalnum() or s[i - 1] in "_:")
+            after_idx = i + kw_len
+            after_ok = after_idx == n or not (s[after_idx].isalnum() or s[after_idx] in "_:")
+            if before_ok and after_ok:
+                out.append(s[last:i].strip())
+                last = after_idx
+                i = after_idx
+                continue
+        i += 1
+    out.append(s[last:].strip())
+    return [p for p in out if p]
+
+
+def strip_outer_parens(s: str) -> str:
+    cur = s.strip()
+    while cur.startswith("(") and cur.endswith(")"):
+        depth = 0
+        wraps_all = True
+        for idx, ch in enumerate(cur):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx != len(cur) - 1:
+                    wraps_all = False
+                    break
+        if wraps_all:
+            cur = cur[1:-1].strip()
+        else:
+            break
+    return cur
+
+
+def metrics_labels_union(fragment: str) -> set:
+    clause_re = re.compile(r"\b(by|without|on|ignoring|group_left|group_right)\s*\(([^()]*)\)", re.IGNORECASE)
+    s = RANGE_LITERAL_RE.sub(" ", clause_re.sub(" ", fragment))
+    found = set()
+    for tok in re.findall(r"[A-Za-z_:][A-Za-z0-9_:]*", s):
+        if tok in FULL_SCHEMA:
+            found.update(UNIVERSAL_SCRAPE_LABELS)
+            found.update(FULL_SCHEMA[tok][1].keys())
+    return found
+
+
+def branch_surviving_labels(branch: str) -> set:
+    b = strip_outer_parens(branch)
+    # For `LHS unless ...` or `LHS and ...`, Prometheus preserves LHS labels.
+    for kw in ("unless", "and"):
+        parts = split_top_level_keyword(b, kw)
+        if len(parts) > 1:
+            return branch_surviving_labels(parts[0])
+
+    agg_names = "|".join(sorted(PROMQL_AGGREGATORS, key=len, reverse=True))
+    m_by_pre = re.search(
+        rf"\b(?:{agg_names})\s+by\s*\(([^()]*)\)\s*\(",
+        b,
+        flags=re.IGNORECASE,
+    )
+    if m_by_pre:
+        by_set = {x.strip() for x in m_by_pre.group(1).split(",") if x.strip()}
+        return by_set & metrics_labels_union(b)
+
+    m_without_pre = re.search(
+        rf"\b(?:{agg_names})\s+without\s*\(([^()]*)\)\s*\(",
+        b,
+        flags=re.IGNORECASE,
+    )
+    if m_without_pre:
+        wo_set = {x.strip() for x in m_without_pre.group(1).split(",") if x.strip()}
+        return metrics_labels_union(b) - wo_set
+
+    m_bare_agg = re.search(rf"\b({agg_names})\s*\(", b, flags=re.IGNORECASE)
+    if m_bare_agg:
+        open_idx = m_bare_agg.end() - 1
+        span = extract_call_arg_span(b, open_idx)
+        close_idx = open_idx + len(span) + 1
+        after = b[close_idx:].lstrip()
+        m_post_by = re.match(r"^by\s*\(([^()]*)\)", after, flags=re.IGNORECASE)
+        if m_post_by:
+            by_set = {x.strip() for x in m_post_by.group(1).split(",") if x.strip()}
+            return by_set & metrics_labels_union(b)
+        m_post_wo = re.match(r"^without\s*\(([^()]*)\)", after, flags=re.IGNORECASE)
+        if m_post_wo:
+            wo_set = {x.strip() for x in m_post_wo.group(1).split(",") if x.strip()}
+            return metrics_labels_union(b) - wo_set
+        return set()
+
+    return metrics_labels_union(b)
+
+
+def surviving_labels_for_expr(expr: str) -> set:
+    masked = mask_selectors_and_strings(expr)
+    or_branches = split_top_level_keyword(masked, "or")
+    branch_sets = [branch_surviving_labels(br) for br in or_branches]
+    if not branch_sets:
+        return set()
+    common = set(branch_sets[0])
+    for s in branch_sets[1:]:
+        common &= s
+    return common
+
+
+def validate_annotation_templates(ann: dict, expr: str, alert_name: str) -> None:
+    surviving = surviving_labels_for_expr(expr)
+    for field, text in ann.items():
+        if not isinstance(text, str):
+            continue
+        for tm in ANNOTATION_LABEL_VAR_RE.finditer(text):
+            inner = tm.group(1)
+            for dm in DOLLAR_LABELS_FIELD_RE.finditer(inner):
+                good_field, bad_tail = dm.group(1), dm.group(2)
+                if not good_field:
+                    raise ValueError(
+                        f"alert {alert_name}: malformed $labels reference {bad_tail!r} in annotations.{field}"
+                    )
+                if good_field not in surviving:
+                    raise ValueError(
+                        f"alert {alert_name}: annotations.{field} references {{{{ $labels.{good_field} }}}}, "
+                        f"which does not survive expr (surviving labels: {sorted(surviving)})"
+                    )
+
+
+def validate_rules_doc(doc) -> tuple:
     if not isinstance(doc, dict) or "groups" not in doc:
         raise ValueError("rules YAML must be a mapping containing 'groups'")
     groups = doc["groups"]
@@ -437,7 +1073,9 @@ def validate_rules_doc(doc, known: set) -> set:
             expr = rule.get("expr")
             if not isinstance(expr, str) or not expr.strip():
                 raise ValueError(f"alert {alert}: missing non-empty 'expr'")
-            check_balanced_promql(expr, alert)
+            check_quotes_and_balance(expr, alert)
+            validate_promql_selectors(expr, alert)
+            referenced_metrics.update(validate_promql_tokens_and_types(expr, alert))
 
             dur = rule.get("for")
             if not isinstance(dur, str) or not PROM_DURATION_RE.fullmatch(dur.strip()):
@@ -457,16 +1095,46 @@ def validate_rules_doc(doc, known: set) -> set:
                 val = ann.get(field)
                 if not isinstance(val, str) or not val.strip():
                     raise ValueError(f"alert {alert}: missing non-empty annotations.{field}")
+            validate_annotation_templates(ann, expr, alert)
 
-            expr_no_strings = STRING_LITERAL_RE.sub('""', expr)
-            for m_id in KEEL_METRIC_ID_RE.findall(expr_no_strings):
-                if m_id not in known:
-                    raise ValueError(
-                        f"alert {alert}: PromQL metric {m_id!r} is NOT exported in Rust sources!"
-                    )
-                referenced_metrics.add(m_id)
+    return referenced_metrics, seen_alerts
 
-    return referenced_metrics
+
+LOOPBACK_V4 = ipaddress.ip_network("127.0.0.0/8")
+OVERLAY_V4 = ipaddress.ip_network("100.64.0.0/10")
+LOOPBACK_V6 = ipaddress.ip_network("::1/128")
+OVERLAY_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+KEEL_DAEMON_METRICS_PORTS = {9091, 9092, 9093}
+
+
+def parse_host_port(target: str, jname: str) -> tuple:
+    t = target.strip()
+    if t.startswith("["):
+        rb = t.find("]")
+        if rb <= 1 or rb + 1 >= len(t) or t[rb + 1] != ":":
+            raise ValueError(f"job {jname}: invalid bracketed IPv6 target {target!r}")
+        host = t[1:rb]
+        port_str = t[rb + 2 :]
+    else:
+        if t.count(":") != 1:
+            raise ValueError(f"job {jname}: invalid host:port target {target!r}")
+        host, port_str = t.rsplit(":", 1)
+    if not host or not port_str.isdigit() or not (1 <= int(port_str) <= 65535):
+        raise ValueError(f"job {jname}: invalid host or port in target {target!r}")
+    return host, int(port_str)
+
+
+def classify_target_host(host: str) -> tuple:
+    """Return (is_loopback, is_overlay)."""
+    if host.lower() == "localhost":
+        return True, False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False, False
+    if isinstance(ip, ipaddress.IPv4Address):
+        return (ip in LOOPBACK_V4), (ip in OVERLAY_V4)
+    return (ip in LOOPBACK_V6), (ip in OVERLAY_V6)
 
 
 def validate_prom_cfg_doc(doc) -> set:
@@ -504,21 +1172,33 @@ def validate_prom_cfg_doc(doc) -> set:
             raise ValueError(f"duplicate job_name in prometheus.example.yml: {jname!r}")
         seen_jobs.add(jname)
 
-        scheme = sc.get("scheme", "http")
+        explicit_scheme = sc.get("scheme")
+        scheme = explicit_scheme if explicit_scheme is not None else "http"
         if scheme not in ("http", "https"):
             raise ValueError(f"job {jname}: invalid scheme {scheme!r}")
+
+        has_bearer_file = False
         if "authorization" in sc:
             auth = sc["authorization"]
             if not isinstance(auth, dict) or not auth.get("credentials_file"):
                 raise ValueError(f"job {jname}: authorization must use credentials_file (zero inline secrets)")
+            if str(auth.get("type", "Bearer")).lower() != "bearer":
+                raise ValueError(f"job {jname}: authorization.type must be Bearer")
             if "credentials" in auth:
                 raise ValueError(f"job {jname}: inline authorization.credentials is forbidden")
+            has_bearer_file = True
             saw_bearer_file = True
         if "bearer_token" in sc:
             raise ValueError(f"job {jname}: inline bearer_token is forbidden")
+
+        has_valid_tls_cfg = False
         if "tls_config" in sc:
-            if not isinstance(sc["tls_config"], dict):
-                raise ValueError(f"job {jname}: tls_config must be a mapping")
+            tls_cfg = sc["tls_config"]
+            if not isinstance(tls_cfg, dict) or not tls_cfg:
+                raise ValueError(f"job {jname}: tls_config must be a non-empty mapping")
+            if tls_cfg.get("insecure_skip_verify") is True:
+                raise ValueError(f"job {jname}: tls_config.insecure_skip_verify: true is forbidden")
+            has_valid_tls_cfg = True
             saw_tls_cfg = True
 
         st_list = sc.get("static_configs")
@@ -528,12 +1208,27 @@ def validate_prom_cfg_doc(doc) -> set:
             if not isinstance(st, dict) or not isinstance(st.get("targets"), list) or not st["targets"]:
                 raise ValueError(f"job {jname}: each static_config must have non-empty targets list")
             for tgt in st["targets"]:
-                if not isinstance(tgt, str) or ":" not in tgt:
-                    raise ValueError(f"job {jname}: invalid host:port target {tgt!r}")
-                port_str = tgt.rsplit(":", 1)[1]
-                if not port_str.isdigit() or not (1 <= int(port_str) <= 65535):
-                    raise ValueError(f"job {jname}: invalid target port in {tgt!r}")
-                seen_ports.add(int(port_str))
+                if not isinstance(tgt, str):
+                    raise ValueError(f"job {jname}: non-string target {tgt!r}")
+                host, port = parse_host_port(tgt, jname)
+                seen_ports.add(port)
+                is_loopback, is_overlay = classify_target_host(host)
+
+                # Per-job transport security invariant: non-loopback & non-overlay targets must use
+                # explicit `scheme: https` + `tls_config` (never plain-HTTP over public/WAN networks).
+                if not is_loopback and not is_overlay:
+                    if explicit_scheme != "https" or not has_valid_tls_cfg:
+                        raise ValueError(
+                            f"job {jname}: off-overlay non-loopback target {tgt!r} requires explicit scheme: https and tls_config"
+                        )
+
+                # Per-job Keelscale daemon auth invariant: non-loopback :9091/:9092/:9093 targets
+                # (including overlay `100.64.0.x:9092`) always require Bearer `credentials_file`.
+                if not is_loopback and port in KEEL_DAEMON_METRICS_PORTS:
+                    if not has_bearer_file:
+                        raise ValueError(
+                            f"job {jname}: non-loopback Keelscale metrics target {tgt!r} requires authorization.credentials_file"
+                        )
 
     for req_port in (9091, 9093):
         if req_port not in seen_ports:
@@ -548,18 +1243,18 @@ def validate_prom_cfg_doc(doc) -> set:
 
 
 ALLOWED_V4_NETS = [
-    ipaddress.ip_network("127.0.0.0/8"),
+    LOOPBACK_V4,
     ipaddress.ip_network("0.0.0.0/32"),
     ipaddress.ip_network("192.0.2.0/24"),     # RFC 5737 TEST-NET-1
     ipaddress.ip_network("198.51.100.0/24"),  # RFC 5737 TEST-NET-2
     ipaddress.ip_network("203.0.113.0/24"),   # RFC 5737 TEST-NET-3
-    ipaddress.ip_network("100.64.0.0/10"),    # RFC 6598 Tailscale overlay doc addresses
+    OVERLAY_V4,                               # RFC 6598 Tailscale overlay doc addresses
 ]
 ALLOWED_V6_NETS = [
-    ipaddress.ip_network("::1/128"),
+    LOOPBACK_V6,
     ipaddress.ip_network("::/128"),
-    ipaddress.ip_network("2001:db8::/32"),         # RFC 3849 documentation IPv6
-    ipaddress.ip_network("fd7a:115c:a1e0::/48"),   # Tailscale ULA overlay doc addresses
+    ipaddress.ip_network("2001:db8::/32"),    # RFC 3849 documentation IPv6
+    OVERLAY_V6,                               # Tailscale ULA overlay doc addresses
 ]
 IPV4_RE = re.compile(r"(?<![0-9.])((?:[0-9]{1,3}\.){3}[0-9]{1,3})(?![0-9.])")
 IPV6_CAND_RE = re.compile(r"(?<![A-Za-z0-9:])([0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7})(?![A-Za-z0-9:])")
@@ -615,13 +1310,11 @@ def audit_zero_pii_text(name: str, text: str) -> None:
         parts = dom.split(".")
         if all(part.isdigit() for part in parts):
             continue
-        # Per RFC 3696 section 2, DNS TLDs are never purely numeric (filters 'X.509', 'v0.9.11', etc.).
         tld = parts[-1]
         if tld.isdigit() or len(tld) < 2:
             continue
         if dom.endswith(NON_DOMAIN_SUFFIXES) or tld == "xxxxxx":
             continue
-        # Ignore Prometheus/code dotted identifiers like `labels.severity`, `annotations.summary`, `collector.textfile.directory`
         if dom.startswith(("labels.", "annotations.", "global.", "authorization.", "tls_config.", "collector.")):
             continue
         if dom in ("github.com", "prometheus.io"):
@@ -633,26 +1326,65 @@ def audit_zero_pii_text(name: str, text: str) -> None:
             raise ValueError(f"{name}: non-RFC2606 domain identifier forbidden: {dom!r}")
 
 
-# Self-test validator fail-closed behavior against negative mutations first!
-bad_metric_yaml = """
+# ── Self-test validator fail-closed behavior against negative mutations ──
+def make_single_rule_yaml(
+    expr: str,
+    summary: str = "s",
+    description: str = "d",
+    alert: str = "TestAlert",
+) -> str:
+    return f"""
 groups:
   - name: test_group
     rules:
-      - alert: TypoMetricAlert
-        expr: keel_control_nonexistent_typo_metric == 0
+      - alert: {alert}
+        expr: '{expr}'
         for: 2m
         labels:
           severity: critical
         annotations:
-          summary: "s"
-          description: "d"
+          summary: "{summary}"
+          description: "{description}"
 """
-try:
-    validate_rules_doc(parse_yaml_subset(bad_metric_yaml), known_metrics)
-except ValueError as exc:
-    assert "keel_control_nonexistent_typo_metric" in str(exc), exc
-else:
-    raise SystemExit("validator failed to reject nonexistent PromQL metric typo!")
+
+
+NEGATIVE_RULE_CASES = [
+    ("same-prefix typo", make_single_rule_yaml("keel_control_nonexistent_typo_metric == 0"), "keel_control_nonexistent_typo_metric"),
+    ("wrong-prefix typo keelscale_up", make_single_rule_yaml("keelscale_up == 0"), "keelscale_up"),
+    ("wrong-prefix typo keel_derp_*", make_single_rule_yaml("keel_derp_clients_active == 0"), "keel_derp_clients_active"),
+    ("wrong-prefix typo magicsoc_*", make_single_rule_yaml("rate(magicsoc_send_udp_error[5m]) > 1"), "magicsoc_send_udp_error"),
+    ("mixed-case typo keelscaled_Up", make_single_rule_yaml("keelscaled_Up == 0"), "keelscaled_Up"),
+    ("backtick string metric bypass", make_single_rule_yaml("up{job=`keel-control`} == 0 and bogus_metric == 1"), "bogus_metric"),
+    ("function typo increse()", make_single_rule_yaml("increse(keel_control_reloads_total[5m]) > 0"), "increse"),
+    ("external metric typo", make_single_rule_yaml("node_textfile_mtime_second > 300"), "node_textfile_mtime_second"),
+    ("label-name typo resul", make_single_rule_yaml('increase(keel_control_reloads_total{resul="err"}[5m]) > 0'), "resul"),
+    ("unexpected label on keelscaled_up", make_single_rule_yaml('keelscaled_up{bad="1"} == 0'), "bad"),
+    ("scrape label typo jobs", make_single_rule_yaml('up{jobs=~"keel.*"} == 0'), "jobs"),
+    ("closed-enum value typo result=error", make_single_rule_yaml('increase(keel_control_reloads_total{result="error"}[5m]) > 0'), "error"),
+    ("gauge inside increase()", make_single_rule_yaml("increase(keelscaled_up[5m]) > 0"), "requires a counter"),
+    ("gauge inside rate()", make_single_rule_yaml("rate(keel_control_nodes_online[5m]) > 0"), "requires a counter"),
+    (
+        "dropped instance label after max by (job)",
+        make_single_rule_yaml('max by (job) (up{job=~"keel-control.*"}) == 0', summary="down {{ $labels.instance }}"),
+        "$labels.instance",
+    ),
+    (
+        "nonexistent annotation label",
+        make_single_rule_yaml("keelscaled_up == 0", description="bad {{ $labels.nonexistent }}"),
+        "$labels.nonexistent",
+    ),
+]
+
+for case_desc, bad_yaml, expected_substr in NEGATIVE_RULE_CASES:
+    try:
+        validate_rules_doc(parse_yaml_subset(bad_yaml))
+    except ValueError as exc:
+        if expected_substr not in str(exc):
+            raise SystemExit(
+                f"negative self-test ({case_desc}) raised unexpected error {exc!r} (wanted {expected_substr!r})"
+            )
+    else:
+        raise SystemExit(f"validator failed to reject negative rule case: {case_desc}")
 
 dup_alert_yaml = """
 groups:
@@ -676,11 +1408,53 @@ groups:
           description: "d"
 """
 try:
-    validate_rules_doc(parse_yaml_subset(dup_alert_yaml), known_metrics)
+    validate_rules_doc(parse_yaml_subset(dup_alert_yaml))
 except ValueError as exc:
     assert "duplicate alert name" in str(exc), exc
 else:
     raise SystemExit("validator failed to reject duplicate alert names!")
+
+bad_plain_http_wan_cfg = """
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+rule_files:
+  - /etc/prometheus/rules/keelscale-alerts.rules.yml
+scrape_configs:
+  - job_name: keel-control
+    scheme: http
+    static_configs:
+      - targets: ["127.0.0.1:9091"]
+  - job_name: node-exporter-wan-insecure
+    scheme: http
+    static_configs:
+      - targets: ["198.51.100.20:9100"]
+  - job_name: keel-derper-remote
+    scheme: https
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/tok
+    tls_config:
+      ca_file: /etc/prometheus/certs/ca.pem
+    static_configs:
+      - targets: ["198.51.100.30:9093"]
+"""
+try:
+    validate_prom_cfg_doc(parse_yaml_subset(bad_plain_http_wan_cfg))
+except ValueError as exc:
+    assert "198.51.100.20:9100" in str(exc), exc
+else:
+    raise SystemExit("validator failed to reject plain-HTTP WAN scrape target 198.51.100.20:9100!")
+
+bad_unauthed_overlay_daemon_cfg = bad_plain_http_wan_cfg.replace(
+    "198.51.100.20:9100", "100.64.0.20:9092"
+)
+try:
+    validate_prom_cfg_doc(parse_yaml_subset(bad_unauthed_overlay_daemon_cfg))
+except ValueError as exc:
+    assert "authorization.credentials_file" in str(exc), exc
+else:
+    raise SystemExit("validator failed to reject unauthenticated non-loopback :9092 scrape target!")
 
 try:
     audit_zero_pii_text("neg-ip", "targets: ['10.20.30.40:9091']")
@@ -696,7 +1470,7 @@ except ValueError:
 else:
     raise SystemExit("zero-PII auditor failed to reject public IPv6 2606:4700:4700::1111!")
 
-# Now validate the real packaging/prometheus/* files.
+# ── Validate the real packaging/prometheus/* files and CHANGELOG/README rule count parity ──
 cfg_text = (prom_dir / "prometheus.example.yml").read_text(encoding="utf-8")
 rules_text = (prom_dir / "keelscale-alerts.rules.yml").read_text(encoding="utf-8")
 export_text = (prom_dir / "export-node-metrics.sh").read_text(encoding="utf-8")
@@ -714,7 +1488,7 @@ cfg_doc = parse_yaml_subset(cfg_text)
 jobs = validate_prom_cfg_doc(cfg_doc)
 
 rules_doc = parse_yaml_subset(rules_text)
-ref_metrics = validate_rules_doc(rules_doc, known_metrics)
+ref_metrics, seen_alerts = validate_rules_doc(rules_doc)
 
 REQUIRED_ALERT_METRICS = {
     "keel_control_state_persistence_healthy",
@@ -733,9 +1507,26 @@ missing_req = sorted(REQUIRED_ALERT_METRICS - ref_metrics)
 if missing_req:
     raise SystemExit(f"keelscale-alerts.rules.yml is missing required metrics: {missing_req}")
 
+changelog_path = repo_root / "CHANGELOG.md"
+if changelog_path.is_file():
+    cl_txt = changelog_path.read_text(encoding="utf-8")
+    for m_cnt in re.finditer(r"`(\d+)`\s+zero-PII PromQL alert rules", cl_txt):
+        cited = int(m_cnt.group(1))
+        if cited != len(seen_alerts):
+            raise SystemExit(
+                f"CHANGELOG.md cites `{cited}` zero-PII PromQL alert rules, but keelscale-alerts.rules.yml defines {len(seen_alerts)}"
+            )
+
+for m_rcnt in re.finditer(r"`(\d+)`\s+rules total", readme_text):
+    cited_r = int(m_rcnt.group(1))
+    if cited_r != len(seen_alerts):
+        raise SystemExit(
+            f"packaging/prometheus/README.md cites `{cited_r}` rules total, but keelscale-alerts.rules.yml defines {len(seen_alerts)}"
+        )
+
 print(
-    f"ok: YAML & PromQL parity verified ({len(jobs)} scrape jobs, "
-    f"{len(ref_metrics)}/{len(known_metrics)} source-verified Keelscale metrics referenced, 0 PII)"
+    f"ok: YAML & PromQL parity verified ({len(jobs)} scrape jobs, {len(seen_alerts)} alert rules, "
+    f"{len(ref_metrics)}/{len(metric_schema)} source-verified Keelscale metrics referenced, 0 PII)"
 )
 PY
 
@@ -753,8 +1544,9 @@ assert_no_tmp_leftovers() {
 run_exporter_suite() {
   _sh_bin="$1"
   _sub="$TMP_ROOT/run_$(basename -- "$_sh_bin")"
-  rm -rf "$_sub"
+  rm -rf -- "$_sub"
   mkdir -p "$_sub/bin" "$_sub/textfile" "$_sub/other"
+  chmod 0755 "$_sub" "$_sub/bin" "$_sub/textfile" "$_sub/other"
 
   # Mock keel binary controlled via KEEL_MOCK_MODE env var.
   MOCK_KEEL="$_sub/bin/keel"
@@ -782,6 +1574,9 @@ magicsock_mtu_blackhole_detected 0
 # TYPE magicsock_mtu_blackhole_cleared counter
 magicsock_mtu_blackhole_cleared 0
 PROM
+    ;;
+  escaped_labels_ok)
+    printf '# HELP keelscaled_build_info Build info.\n# TYPE keelscaled_build_info gauge\nkeelscaled_build_info{version="0.9.11-\\"rc\\\\1\\n"} 1\n# TYPE keelscaled_up gauge\nkeelscaled_up 1\n'
     ;;
   down_valid)
     cat <<'PROM'
@@ -816,6 +1611,36 @@ PROM
   garbage_line)
     printf '# TYPE keelscaled_up gauge\nkeelscaled_up 1\nNOT VALID PROMETHEUS LINE\n'
     ;;
+  nul_byte)
+    printf '# TYPE keelscaled_up gauge\nkeelscaled_up 1\n\000# trailing\n'
+    ;;
+  ctrl_byte)
+    printf '# TYPE keelscaled_up gauge\nkeelscaled_up 1\n# HELP foo \033[31mred\n'
+    ;;
+  bad_type_header)
+    printf '# TYPE foo badtype\n# TYPE keelscaled_up gauge\nkeelscaled_up 1\n'
+    ;;
+  bad_help_header)
+    printf '# HELP\n# TYPE keelscaled_up gauge\nkeelscaled_up 1\n'
+    ;;
+  malformed_labels)
+    printf '# TYPE keelscaled_build_info gauge\nkeelscaled_build_info{NOT_LABELS;;;} 1\n# TYPE keelscaled_up gauge\nkeelscaled_up 1\n'
+    ;;
+  space_separated_labels)
+    printf '# TYPE keelscaled_build_info gauge\nkeelscaled_build_info{a="1" b="2"} 1\n# TYPE keelscaled_up gauge\nkeelscaled_up 1\n'
+    ;;
+  invalid_label_escape)
+    printf '# TYPE keelscaled_build_info gauge\nkeelscaled_build_info{version="bad\\xescape"} 1\n# TYPE keelscaled_up gauge\nkeelscaled_up 1\n'
+    ;;
+  type_after_sample)
+    printf 'keelscaled_up 1\n# TYPE keelscaled_up gauge\n'
+    ;;
+  duplicate_up_sample)
+    printf '# TYPE keelscaled_up gauge\nkeelscaled_up 1\nkeelscaled_up 0\n'
+    ;;
+  duplicate_up_type)
+    printf '# TYPE keelscaled_up gauge\n# TYPE keelscaled_up gauge\nkeelscaled_up 1\n'
+    ;;
   *)
     exit 2
     ;;
@@ -829,7 +1654,9 @@ EOF
   "$_sh_bin" "$EXPORT_SCRIPT" --help >"$_sub/help.out" 2>&1 || fail "($_sh_bin) --help failed"
   grep -q '^Usage:' "$_sub/help.out" || fail "($_sh_bin) --help missing Usage:"
 
-  # Case B: Valid `keel debug metrics` writes atomic 0644 keelscale.prom with trailing newline
+  # Case B: Valid `keel debug metrics` (including valid escaped label values) writes atomic 0644 keelscale.prom
+  KEEL_MOCK_MODE=escaped_labels_ok "$_sh_bin" "$EXPORT_SCRIPT" --out "$OUT_FILE" --keel-bin "$MOCK_KEEL" \
+    || fail "($_sh_bin) valid escaped-label export failed"
   KEEL_MOCK_MODE=ok "$_sh_bin" "$EXPORT_SCRIPT" --out "$OUT_FILE" --keel-bin "$MOCK_KEEL" \
     || fail "($_sh_bin) valid export failed"
   [ -f "$OUT_FILE" ] && [ ! -L "$OUT_FILE" ] || fail "($_sh_bin) $OUT_FILE not created as regular file"
@@ -839,12 +1666,28 @@ EOF
   assert_no_tmp_leftovers "$_sub/textfile"
   cp "$OUT_FILE" "$_sub/expected_preserved.prom"
 
-  # Case C: Daemon failure / empty / truncated / missing-newline / garbage preserves old .prom untouched
-  for bad_mode in fail_exit empty missing_up missing_sample no_trailing_nl garbage_line; do
+  # Case C: Daemon failure / empty / truncated / NUL / control / malformed TYPE/HELP/labels / order / duplicate preserves old .prom
+  for bad_mode in \
+    fail_exit \
+    empty \
+    missing_up \
+    missing_sample \
+    no_trailing_nl \
+    garbage_line \
+    nul_byte \
+    ctrl_byte \
+    bad_type_header \
+    bad_help_header \
+    malformed_labels \
+    space_separated_labels \
+    invalid_label_escape \
+    type_after_sample \
+    duplicate_up_sample \
+    duplicate_up_type; do
     _rc=0
     KEEL_MOCK_MODE="$bad_mode" "$_sh_bin" "$EXPORT_SCRIPT" --out "$OUT_FILE" --keel-bin "$MOCK_KEEL" \
       >"$_sub/err_${bad_mode}.out" 2>&1 || _rc=$?
-    [ "$_rc" -ne 0 ] || fail "($_sh_bin) mode '$bad_mode' unexpectedly succeeded"
+    [ "$_rc" -eq 1 ] || fail "($_sh_bin) mode '$bad_mode' expected rc=1, got rc=$_rc"
     cmp -s "$OUT_FILE" "$_sub/expected_preserved.prom" \
       || fail "($_sh_bin) mode '$bad_mode' corrupted existing $OUT_FILE"
     assert_no_tmp_leftovers "$_sub/textfile"
@@ -852,6 +1695,7 @@ EOF
 
   # Case D: Canonical BusyBox symlink layout (`bin_bb/keel -> keelscaled`) succeeds
   mkdir -p "$_sub/bin_bb"
+  chmod 0755 "$_sub/bin_bb"
   cp "$MOCK_KEEL" "$_sub/bin_bb/keelscaled"
   chmod 0755 "$_sub/bin_bb/keelscaled"
   ln -s keelscaled "$_sub/bin_bb/keel"
@@ -907,6 +1751,7 @@ EOF
   # Case H: Arbitrary symlinked --keel-bin and symlinked --keel-bin parent dir refuse with exit 2
   ln -s "$MOCK_KEEL" "$_sub/bin/keel-arbitrary-link"
   mkdir -p "$_sub/bin_evil"
+  chmod 0755 "$_sub/bin_evil"
   ln -s "$MOCK_KEEL" "$_sub/bin_evil/keel"
   ln -s "$_sub/bin" "$_sub/sym_bin_dir"
   for bad_bin in "$_sub/bin/keel-arbitrary-link" "$_sub/bin_evil/keel" "$_sub/sym_bin_dir/keel"; do
@@ -915,10 +1760,51 @@ EOF
       >"$_sub/bad_bin.err" 2>&1 || _rc=$?
     [ "$_rc" -eq 2 ] || fail "($_sh_bin) expected rc=2 for untrusted symlink --keel-bin $bad_bin, got rc=$_rc"
   done
-  cmp -s "$OUT_FILE" "$_sub/expected_preserved.prom" \
-    || fail "($_sh_bin) existing $OUT_FILE changed after rejected --keel-bin tests"
 
-  echo "ok: export-node-metrics.sh passed all atomic/truncation/symlink/traversal cases under $_sh_bin"
+  # Case I: Group/world-writable or sticky leaf OUT_DIR (0775, 0777, 1777) and un-sticky writable ancestor refuse with exit 2
+  for bad_dir_mode in 0775 0777 1777; do
+    _wdir="$_sub/writable_${bad_dir_mode}"
+    mkdir -p "$_wdir"
+    chmod "$bad_dir_mode" "$_wdir"
+    _rc=0
+    KEEL_MOCK_MODE=ok "$_sh_bin" "$EXPORT_SCRIPT" --out "$_wdir/keelscale.prom" --keel-bin "$MOCK_KEEL" \
+      >"$_sub/wdir_${bad_dir_mode}.err" 2>&1 || _rc=$?
+    chmod 0755 "$_wdir"
+    [ "$_rc" -eq 2 ] || fail "($_sh_bin) expected rc=2 for mode $bad_dir_mode OUT_DIR, got rc=$_rc"
+    [ ! -e "$_wdir/keelscale.prom" ] || fail "($_sh_bin) unexpectedly wrote to mode $bad_dir_mode OUT_DIR"
+  done
+
+  mkdir -p "$_sub/writable_anc/safe_leaf"
+  chmod 0755 "$_sub/writable_anc/safe_leaf"
+  chmod 0775 "$_sub/writable_anc"
+  _rc=0
+  KEEL_MOCK_MODE=ok "$_sh_bin" "$EXPORT_SCRIPT" --out "$_sub/writable_anc/safe_leaf/keelscale.prom" --keel-bin "$MOCK_KEEL" \
+    >"$_sub/wanc.err" 2>&1 || _rc=$?
+  chmod 0755 "$_sub/writable_anc"
+  [ "$_rc" -eq 2 ] || fail "($_sh_bin) expected rc=2 for 0775 intermediate ancestor dir, got rc=$_rc"
+
+  # Case J: Group/world-writable --keel-bin (0775, 0777) and BusyBox target (0775) refuse with exit 2
+  cp "$MOCK_KEEL" "$_sub/bin/keel_writable"
+  for bad_bin_mode in 0775 0777; do
+    chmod "$bad_bin_mode" "$_sub/bin/keel_writable"
+    _rc=0
+    KEEL_MOCK_MODE=ok "$_sh_bin" "$EXPORT_SCRIPT" --out "$OUT_FILE" --keel-bin "$_sub/bin/keel_writable" \
+      >"$_sub/wbin_${bad_bin_mode}.err" 2>&1 || _rc=$?
+    [ "$_rc" -eq 2 ] || fail "($_sh_bin) expected rc=2 for mode $bad_bin_mode --keel-bin, got rc=$_rc"
+  done
+  chmod 0755 "$_sub/bin/keel_writable"
+
+  chmod 0775 "$_sub/bin_bb/keelscaled"
+  _rc=0
+  KEEL_MOCK_MODE=ok "$_sh_bin" "$EXPORT_SCRIPT" --out "$OUT_FILE" --keel-bin "$_sub/bin_bb/keel" \
+    >"$_sub/wbb.err" 2>&1 || _rc=$?
+  chmod 0755 "$_sub/bin_bb/keelscaled"
+  [ "$_rc" -eq 2 ] || fail "($_sh_bin) expected rc=2 for 0775 BusyBox keelscaled target, got rc=$_rc"
+
+  cmp -s "$OUT_FILE" "$_sub/expected_preserved.prom" \
+    || fail "($_sh_bin) existing $OUT_FILE changed after rejected permission/symlink tests"
+
+  echo "ok: export-node-metrics.sh passed all atomic/grammar/ownership/writability/symlink cases under $_sh_bin"
 }
 
 run_exporter_suite "/bin/sh"

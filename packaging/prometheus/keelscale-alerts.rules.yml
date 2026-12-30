@@ -11,14 +11,14 @@ groups:
   - name: keelscale_control
     rules:
       - alert: KeelControlTargetDown
-        expr: 'up{job=~"keel-control.*"} == 0'
+        expr: 'max by (job) (up{job=~"keel-control.*"}) == 0'
         for: 2m
         labels:
           severity: critical
           component: keel-control
         annotations:
-          summary: "keel-control metrics endpoint unreachable ({{ $labels.instance }})"
-          description: "Prometheus failed to scrape keel-control on {{ $labels.instance }} for 2m. Verify keel-control / keel-control-ha quorum status and --metrics-listen."
+          summary: "No reachable keel-control metrics endpoint in job {{ $labels.job }}"
+          description: "All keel-control target(s) in job {{ $labels.job }} reported up == 0 for 2m. On a standalone deployment the control server is unreachable; on a 3-node HA cluster zero nodes have an active reachable leader (fenced standbys normally report up == 0). Verify keel-control / keel-control-ha quorum status and --metrics-listen."
 
       - alert: KeelControlStatePersistenceUnhealthy
         expr: "keel_control_state_persistence_healthy == 0"
@@ -110,7 +110,17 @@ groups:
           component: keelscaled
         annotations:
           summary: "keelscaled metrics listener unreachable ({{ $labels.instance }})"
-          description: "Prometheus failed to scrape keelscaled --metrics-listen on {{ $labels.instance }} for 2m."
+          description: "Prometheus failed to scrape keelscaled or node_exporter on {{ $labels.instance }} for 2m."
+
+      - alert: KeelscaledTextfileMetricsMissing
+        expr: '(up{job="node-exporter-keelscale"} == 1 unless on(instance, job) keelscaled_up) or (node_textfile_scrape_error{job="node-exporter-keelscale"} > 0)'
+        for: 5m
+        labels:
+          severity: critical
+          component: keelscaled
+        annotations:
+          summary: "keelscaled textfile metrics missing or unparsable ({{ $labels.instance }})"
+          description: "node_exporter is up on {{ $labels.instance }} (job={{ $labels.job }}) for >= 5m, but keelscale.prom is either absent (no keelscaled_up series exported, e.g. after a tmpfs reboot with keelscaled stopped) or failed textfile collector parsing (node_textfile_scrape_error > 0)."
 
       - alert: KeelscaledTextfileMetricsStale
         expr: '(time() - node_textfile_mtime_seconds{file="keelscale.prom"}) > 300'
@@ -143,14 +153,14 @@ groups:
           description: "keelscaled on {{ $labels.instance }} is Running with configured peers (keelscaled_peers_total > 0) but 0 peers report online for >= 5m. Check control-plane stream connectivity."
 
       - alert: KeelscaledPersistentMtuBlackhole
-        expr: "(magicsock_mtu_blackhole_detected - magicsock_mtu_blackhole_cleared) > 0"
+        expr: "increase(magicsock_mtu_blackhole_detected[15m]) > increase(magicsock_mtu_blackhole_cleared[15m])"
         for: 15m
         labels:
           severity: warning
           component: keelscaled
         annotations:
-          summary: "Persistent direct UDP 1200B MTU blackhole active ({{ $labels.instance }})"
-          description: "At least one direct UDP candidate on {{ $labels.instance }} has remained flagged for differential 1200B padded-Disco blackhole for >= 15m (traffic failed over to alternate direct or PeerRelay). Inspect underlay WAN/PPPoE PMTU or ISP QoS."
+          summary: "Unrecovered direct UDP 1200B MTU blackhole detections ({{ $labels.instance }})"
+          description: "Direct UDP 1200B padded-Disco MTU blackhole detections on {{ $labels.instance }} exceeded confirmed 2-pong recoveries over the active 15m window for >= 15m (traffic failed over to alternate direct or PeerRelay). Inspect underlay WAN/PPPoE PMTU or ISP QoS."
 
       - alert: KeelscaledDirectUdpSendErrors
         expr: "rate(magicsock_send_udp_error[5m]) > 1"

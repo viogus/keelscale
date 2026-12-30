@@ -40,16 +40,19 @@ scrape_configs:
           - "192.0.2.11:9091"
           - "192.0.2.12:9091"
 
-  # Tier 2a (Recommended, 0 extra listening ports on nodes): `keelscaled` exported via local
+  # Tier 2a (Recommended, 0 extra listening ports on keelscaled): `keelscaled` exported via local
   # `SO_PEERCRED`-verified Unix IPC (`packaging/prometheus/export-node-metrics.sh`) into
   # Prometheus `node_exporter --collector.textfile.directory=/var/lib/node_exporter/textfile_collector`.
+  # Plain-HTTP `node_exporter` scrapes must target loopback (`127.0.0.1` / `[::1]`) or an encrypted
+  # Keelscale WireGuard overlay IP (`100.64.0.x` / `fd7a:115c:a1e0::`); never expose unauthenticated
+  # plain-HTTP `:9100` on public WAN interfaces (use `scheme: https` + authentication if off-overlay).
   - job_name: node-exporter-keelscale
     scheme: http
     metrics_path: /metrics
     static_configs:
       - targets:
           - "127.0.0.1:9100"
-          - "198.51.100.20:9100"
+          - "100.64.0.20:9100"
 
   # Tier 2b (Optional): Co-located `keelscaled --metrics-listen 127.0.0.1:9092`.
   - job_name: keelscaled
