@@ -12322,7 +12322,7 @@ async fn inbound_padded_direct_ping_pongs_up_to_1472b_while_oversized_non_ping_a
 async fn recv_nonblock_async(sock: &std::net::UdpSocket, out: &mut Vec<Vec<u8>>) {
     out.clear();
     let mut tmp = [0u8; 2048];
-    for attempt in 0..10 {
+    for attempt in 0..50 {
         while let Ok((len, _)) = sock.recv_from(&mut tmp) {
             out.push(tmp[..len].to_vec());
         }
@@ -12332,9 +12332,24 @@ async fn recv_nonblock_async(sock: &std::net::UdpSocket, out: &mut Vec<Vec<u8>>)
         tokio::task::yield_now().await;
         // Under `tokio::time::pause()`, `tokio::time::sleep` advances simulated time without
         // waiting for kernel loopback UDP socket delivery; if yielding did not drain the OS queue,
-        // wait 200us of wall-clock time without advancing Tokio's paused clock.
+        // wait 500us of wall-clock time without advancing Tokio's paused clock.
         if attempt >= 1 {
-            std::thread::sleep(Duration::from_micros(200));
+            std::thread::sleep(Duration::from_micros(500));
+        }
+    }
+    if !out.is_empty() {
+        // Settle back-to-back multi-datagram bursts so trailing frames still in macOS loopback
+        // transit are drained in the same call rather than stranded into the next tick.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_micros(250));
+            let prev_len = out.len();
+            while let Ok((len, _)) = sock.recv_from(&mut tmp) {
+                out.push(tmp[..len].to_vec());
+            }
+            if out.len() == prev_len {
+                break;
+            }
         }
     }
 }
@@ -13107,7 +13122,8 @@ async fn v0910_ping_active_now_works_under_relay_only_policy_and_cleans_waiter_o
     let peer = fx.peer.public_key();
     let (a, mut sends) = relay_client(&our_disco).await;
 
-    let peer_sock = tokio::net::UdpSocket::bind(localhost()).await.unwrap();
+    let peer_sock = std::net::UdpSocket::bind(localhost()).unwrap();
+    peer_sock.set_nonblocking(true).unwrap();
     let direct_ep = peer_sock.local_addr().unwrap();
     a.add_peer_endpoints_unfiltered(peer, [direct_ep]);
     a.set_path_policy(PathPolicy::RelayOnly);
@@ -13157,9 +13173,10 @@ async fn v0910_ping_active_now_works_under_relay_only_policy_and_cleans_waiter_o
             rtt: Duration::from_millis(45),
         }
     );
+    std::thread::sleep(Duration::from_micros(250));
     let mut direct_buf = [0u8; 64];
     assert!(
-        peer_sock.try_recv_from(&mut direct_buf).is_err(),
+        peer_sock.recv_from(&mut direct_buf).is_err(),
         "RelayOnly must never emit direct UDP probes"
     );
     assert!(a.relay_ping_waiters_is_empty());
