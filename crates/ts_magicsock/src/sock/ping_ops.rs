@@ -22,12 +22,12 @@ pub struct ActiveDiscoPong {
 
 const MAX_RELAY_PING_WAITERS: usize = 64;
 
-struct RelayProbeTarget {
-    server_disco: DiscoPublicKey,
-    addr: SocketAddr,
-    vni: u32,
-    cached_answer: Option<Vec<u8>>,
-    ewma_rtt: Option<Duration>,
+pub(super) struct RelayProbeTarget {
+    pub(super) server_disco: DiscoPublicKey,
+    pub(super) addr: SocketAddr,
+    pub(super) vni: u32,
+    pub(super) cached_answer: Option<Vec<u8>>,
+    pub(super) ewma_rtt: Option<Duration>,
 }
 
 impl MagicSock {
@@ -1109,7 +1109,7 @@ impl MagicSock {
         wakeable.into_iter().map(|(_, tgt)| tgt).collect()
     }
 
-    async fn probe_relay_targets_now(
+    pub(super) async fn probe_relay_targets_now(
         &self,
         peer: &DiscoPublicKey,
         targets: Vec<RelayProbeTarget>,
@@ -1215,6 +1215,44 @@ impl MagicSock {
             };
         }
 
+        let make_pong = |(server_disco, addr, vni, rtt)| ActiveDiscoPong {
+            leg: DiscoPingLeg::PeerRelay {
+                server_disco,
+                addr,
+                vni,
+            },
+            rtt,
+        };
+        let drain_at_expiry = async |rx: &mut mpsc::UnboundedReceiver<(
+            DiscoPublicKey,
+            SocketAddr,
+            u32,
+            Duration,
+        )>,
+                                     ids: &[disco::TxId]| {
+            if self.only_tcp_443() {
+                return None;
+            }
+            if let Ok(hit) = rx.try_recv() {
+                return (!self.only_tcp_443()).then(|| make_pong(hit));
+            }
+            let any_pending = {
+                let waiters = lock(&self.relay_ping_waiters);
+                ids.iter().any(|id| waiters.contains_key(id))
+            };
+            if !any_pending {
+                rx.recv()
+                    .await
+                    .filter(|_| !self.only_tcp_443())
+                    .map(make_pong)
+            } else {
+                rx.try_recv()
+                    .ok()
+                    .filter(|_| !self.only_tcp_443())
+                    .map(make_pong)
+            }
+        };
+
         let retry_after = (max_slot_rtt
             .unwrap_or(Duration::from_millis(100))
             .saturating_mul(2)
@@ -1222,19 +1260,22 @@ impl MagicSock {
         .clamp(Duration::from_millis(150), Duration::from_millis(350));
 
         if budget < retry_after + Duration::from_millis(150) {
+            if self.only_tcp_443() {
+                return Ok(None);
+            }
+            if let Ok(hit) = rx.try_recv() {
+                return Ok((!self.only_tcp_443()).then(|| make_pong(hit)));
+            }
             let rem = budget
                 .checked_sub(Self::clock_now().saturating_duration_since(t_probe_start))
                 .unwrap_or(Duration::ZERO);
+            if rem.is_zero() {
+                return Ok(drain_at_expiry(&mut rx, &sent_tx_ids).await);
+            }
             return match tokio::time::timeout(rem, rx.recv()).await {
-                Ok(Some((server_disco, addr, vni, rtt))) => Ok(Some(ActiveDiscoPong {
-                    leg: DiscoPingLeg::PeerRelay {
-                        server_disco,
-                        addr,
-                        vni,
-                    },
-                    rtt,
-                })),
-                _ => Ok(None),
+                Ok(Some(hit)) if !self.only_tcp_443() => Ok(Some(make_pong(hit))),
+                Ok(_) => Ok(None),
+                Err(_) => Ok(drain_at_expiry(&mut rx, &sent_tx_ids).await),
             };
         }
 
@@ -1244,58 +1285,88 @@ impl MagicSock {
                 .unwrap_or(Duration::ZERO),
         );
         match tokio::time::timeout(first_wait, rx.recv()).await {
-            Ok(Some((server_disco, addr, vni, rtt))) => {
-                return Ok(Some(ActiveDiscoPong {
-                    leg: DiscoPingLeg::PeerRelay {
-                        server_disco,
-                        addr,
-                        vni,
-                    },
-                    rtt,
-                }));
-            }
-            // Channel closed because `set_only_tcp_443(true)` or `rebind()` cleared waiters.
-            Ok(None) => return Ok(None),
+            Ok(Some(hit)) if !self.only_tcp_443() => return Ok(Some(make_pong(hit))),
+            // Channel closed because `set_only_tcp_443(true)` or `rebind()` cleared waiters,
+            // or `only_tcp_443` latched concurrently.
+            Ok(_) => return Ok(None),
             Err(_elapsed) => {}
         }
 
-        if self.only_tcp_443()
-            || budget
-                .checked_sub(Self::clock_now().saturating_duration_since(t_probe_start))
-                .is_none_or(|d| d.is_zero())
-        {
+        if self.only_tcp_443() {
             return Ok(None);
         }
-
-        let mut retry_planned = Vec::with_capacity(sent_targets.len());
+        if let Ok(hit) = rx.try_recv() {
+            return Ok((!self.only_tcp_443()).then(|| make_pong(hit)));
+        }
+        if budget
+            .checked_sub(Self::clock_now().saturating_duration_since(t_probe_start))
+            .is_none_or(|d| d.is_zero())
         {
-            let mut waiters = lock(&self.relay_ping_waiters);
-            let Some(retry_tx) = sent_tx_ids
-                .iter()
-                .find_map(|id| waiters.get(id).map(|w| w.tx.clone()))
-            else {
-                return Ok(None);
-            };
-            for tgt in sent_targets {
-                if waiters.len() >= MAX_RELAY_PING_WAITERS {
-                    break;
-                }
-                let retry_tx_id = disco::random_tx_id();
-                waiters.insert(
-                    retry_tx_id,
-                    RelayPingWaiter {
-                        server_disco: tgt.server_disco,
-                        vni: tgt.vni,
-                        tx: retry_tx.clone(),
-                    },
-                );
-                waiter_guard.tx_ids.push(retry_tx_id);
-                retry_planned.push((tgt, retry_tx_id));
-            }
-            drop(retry_tx);
+            return Ok(drain_at_expiry(&mut rx, &sent_tx_ids).await);
         }
 
+        enum RetryPrep {
+            Hit((DiscoPublicKey, SocketAddr, u32, Duration)),
+            Cancelled,
+            AllPopped,
+            Planned(Vec<(RelayProbeTarget, disco::TxId)>),
+        }
+        let prep = {
+            let mut waiters = lock(&self.relay_ping_waiters);
+            if self.only_tcp_443() {
+                RetryPrep::Cancelled
+            } else if let Ok(hit) = rx.try_recv() {
+                RetryPrep::Hit(hit)
+            } else if let Some(retry_tx) = sent_tx_ids
+                .iter()
+                .find_map(|id| waiters.get(id).map(|w| w.tx.clone()))
+            {
+                let mut retry_planned = Vec::with_capacity(sent_targets.len());
+                for tgt in sent_targets {
+                    if waiters.len() >= MAX_RELAY_PING_WAITERS {
+                        break;
+                    }
+                    let retry_tx_id = disco::random_tx_id();
+                    waiters.insert(
+                        retry_tx_id,
+                        RelayPingWaiter {
+                            server_disco: tgt.server_disco,
+                            vni: tgt.vni,
+                            tx: retry_tx.clone(),
+                        },
+                    );
+                    waiter_guard.tx_ids.push(retry_tx_id);
+                    retry_planned.push((tgt, retry_tx_id));
+                }
+                drop(retry_tx);
+                RetryPrep::Planned(retry_planned)
+            } else {
+                RetryPrep::AllPopped
+            }
+        };
+        let retry_planned = match prep {
+            RetryPrep::Cancelled => return Ok(None),
+            RetryPrep::Hit(hit) => return Ok((!self.only_tcp_443()).then(|| make_pong(hit))),
+            RetryPrep::AllPopped => {
+                if self.only_tcp_443() {
+                    return Ok(None);
+                }
+                return Ok(rx
+                    .recv()
+                    .await
+                    .filter(|_| !self.only_tcp_443())
+                    .map(make_pong));
+            }
+            RetryPrep::Planned(planned) => planned,
+        };
+
         for (tgt, retry_tx_id) in retry_planned {
+            if self.only_tcp_443() {
+                return Ok(None);
+            }
+            if let Ok(hit) = rx.try_recv() {
+                return Ok((!self.only_tcp_443()).then(|| make_pong(hit)));
+            }
             match self
                 .send_relay_ping_for_slot_with_answer_at(
                     *peer,
@@ -1326,22 +1397,22 @@ impl MagicSock {
             }
         }
 
-        let Some(rem) = budget
-            .checked_sub(Self::clock_now().saturating_duration_since(t_probe_start))
-            .filter(|d| !d.is_zero())
-        else {
+        if self.only_tcp_443() {
             return Ok(None);
-        };
+        }
+        if let Ok(hit) = rx.try_recv() {
+            return Ok((!self.only_tcp_443()).then(|| make_pong(hit)));
+        }
+        let rem = budget
+            .checked_sub(Self::clock_now().saturating_duration_since(t_probe_start))
+            .unwrap_or(Duration::ZERO);
+        if rem.is_zero() {
+            return Ok(drain_at_expiry(&mut rx, &waiter_guard.tx_ids).await);
+        }
         match tokio::time::timeout(rem, rx.recv()).await {
-            Ok(Some((server_disco, addr, vni, rtt))) => Ok(Some(ActiveDiscoPong {
-                leg: DiscoPingLeg::PeerRelay {
-                    server_disco,
-                    addr,
-                    vni,
-                },
-                rtt,
-            })),
-            _ => Ok(None),
+            Ok(Some(hit)) if !self.only_tcp_443() => Ok(Some(make_pong(hit))),
+            Ok(_) => Ok(None),
+            Err(_) => Ok(drain_at_expiry(&mut rx, &waiter_guard.tx_ids).await),
         }
     }
 

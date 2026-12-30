@@ -14494,6 +14494,243 @@ async fn cold_discovery_pong_does_not_emit_spurious_fast_idle_permit() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_relay_targets_now_preserves_first_pong_across_first_wait_to_retry_boundary() {
+    use crate::{ActiveDiscoPong, DiscoPingLeg, quality::PathPolicy};
+
+    let our_disco = DiscoPrivateKey::random();
+    let fx1 = RelayFixture::new(1113);
+    let peer = fx1.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+    a.set_path_policy(PathPolicy::RelayOnly);
+
+    confirm_relay_path(&a, &fx1, &our_disco, &mut sends).await;
+    while sends.try_recv().is_ok() {}
+    // Seed 50 ms EWMA RTT so `retry_after = clamp(2 * 50ms + 50ms, 150ms, 350ms) = 150ms`.
+    for _ in 0..2 {
+        let now = MagicSock::clock_now();
+        a.note_peer_activity(&peer, now);
+        assert!(a.send_relay_ping(peer, fx1.addr, fx1.vni).await.unwrap());
+        let (_, wire) = sends.recv().await.expect("sample ping");
+        let mut inner = expect_relay_frame(&wire, fx1.vni, false);
+        let tx_s = match disco::open(&fx1.peer, &mut inner).unwrap() {
+            Inbound::Ping { tx_id, .. } => tx_id,
+            other => panic!("expected relayed Ping, got {other:?}"),
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut pong =
+            disco::seal_pong(&fx1.peer, &our_disco.public_key(), tx_s, fx1.addr).unwrap();
+        a.handle_relay_disco(&mut pong, fx1.addr, fx1.vni, false)
+            .await;
+    }
+    while sends.try_recv().is_ok() {}
+
+    // 1. Main TOCTOU + Sub-case B: `first_wait` (150 ms) expires with `Err(_elapsed)` while
+    // `notify_relay_ping_waiter` pops the sole `tx_1` from `relay_ping_waiters` and delivers
+    // `w.tx.send(...)` outside the lock 5 ms *after* releasing `relay_ping_waiters`.
+    let probe_task = tokio::spawn({
+        let a2 = a.clone();
+        async move { a2.ping_active_now(&peer, Duration::from_millis(1000)).await }
+    });
+    let (_, wire_1) = tokio::time::timeout(Duration::from_secs(1), sends.recv())
+        .await
+        .expect("1st relay Ping")
+        .unwrap();
+    let mut inner_1 = expect_relay_frame(&wire_1, fx1.vni, false);
+    let tx_1 = match disco::open(&fx1.peer, &mut inner_1).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected 1st relayed Ping, got {other:?}"),
+    };
+
+    tokio::time::sleep(Duration::from_millis(115)).await;
+    let a_race = a.clone();
+    let srv_pub_1 = fx1.server.public_key();
+    let addr_1 = fx1.addr;
+    let vni_1 = fx1.vni;
+    tokio::task::spawn_blocking(move || {
+        // Hold `relay_ping_waiters` across `t = 150 ms` so `probe_task`'s `first_wait` timeout
+        // returns `Err(_elapsed)` with an empty `rx` and parks on `lock(&self.relay_ping_waiters)`.
+        let mut waiters = lock(&a_race.relay_ping_waiters);
+        std::thread::sleep(Duration::from_millis(65));
+        let w = waiters
+            .remove(&tx_1)
+            .expect("tx_1 must still be registered at first_wait expiry");
+        drop(waiters);
+        // Delay `w.tx.send` by 5 ms after unlocking `relay_ping_waiters` (Sub-case B).
+        std::thread::sleep(Duration::from_millis(5));
+        let _ = w.tx.send((srv_pub_1, addr_1, vni_1, Duration::from_millis(149)));
+    })
+    .await
+    .unwrap();
+
+    let got_1 = probe_task
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("TOCTOU boundary Pong at first_wait expiry must not be dropped");
+    assert_eq!(
+        got_1,
+        ActiveDiscoPong {
+            leg: DiscoPingLeg::PeerRelay {
+                server_disco: srv_pub_1,
+                addr: addr_1,
+                vni: vni_1,
+            },
+            rtt: Duration::from_millis(149),
+        }
+    );
+    assert!(
+        sends.try_recv().is_err(),
+        "must not emit retry Ping when sole initial waiter already matched"
+    );
+    assert!(a.relay_ping_waiters_is_empty());
+
+    // 2. Sub-case C: budget completely exhausted (`elapsed >= budget`) at `first_wait` expiry
+    // when a valid Pong is already queued in `rx` must still return `Ok(Some(pong))`.
+    while sends.try_recv().is_ok() {}
+    let probe_exhausted = tokio::spawn({
+        let a2 = a.clone();
+        // `budget = 310 ms >= 150 ms + 150 ms` engages two-stage wait; holding the lock for 220 ms
+        // starting at +115 ms pushes total elapsed to ~335 ms (> 310 ms budget) right after `first_wait`.
+        async move { a2.ping_active_now(&peer, Duration::from_millis(310)).await }
+    });
+    let (_, wire_c) = tokio::time::timeout(Duration::from_secs(1), sends.recv())
+        .await
+        .expect("1st relay Ping for Sub-case C")
+        .unwrap();
+    let mut inner_c = expect_relay_frame(&wire_c, fx1.vni, false);
+    let tx_c = match disco::open(&fx1.peer, &mut inner_c).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected relayed Ping, got {other:?}"),
+    };
+    tokio::time::sleep(Duration::from_millis(115)).await;
+    let a_exhaust = a.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut waiters = lock(&a_exhaust.relay_ping_waiters);
+        std::thread::sleep(Duration::from_millis(220));
+        let w = waiters.remove(&tx_c).expect("tx_c registered");
+        w.tx.send((srv_pub_1, addr_1, vni_1, Duration::from_millis(145)))
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    let got_c = probe_exhausted
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("already-queued Pong at budget exhaustion must not be discarded");
+    assert_eq!(got_c.rtt, Duration::from_millis(145));
+    assert!(sends.try_recv().is_err());
+    assert!(a.relay_ping_waiters_is_empty());
+
+    // 3. Sub-case A: 2-target probe where Target 1 answers across `first_wait` expiry while
+    // Target 2 remains in `relay_ping_waiters` must return Target 1's Pong immediately without
+    // transmitting retry Geneve Pings.
+    let mut fx2 = RelayFixture::new(1114);
+    fx2.peer = fx1.peer.clone();
+    fx2.peer_node = fx1.peer_node;
+    fx2.addr = "127.0.0.1:41642".parse().unwrap();
+    let mut ep2 = fx2.endpoint(our_disco.public_key());
+    ep2.lamport_id = 8;
+    let mut via2 = disco::seal_call_me_maybe_via(&fx2.peer, &our_disco.public_key(), &ep2).unwrap();
+    assert_eq!(
+        a.handle_relayed_disco(&mut via2, derp_src()).await,
+        RelayedDisco::Consumed
+    );
+    let (_, bind2_wire) = sends.recv().await.expect("fx2 bind");
+    let mut bind2 = expect_relay_frame(&bind2_wire, fx2.vni, true);
+    let gen2 = match disco::open(&fx2.server, &mut bind2).unwrap() {
+        Inbound::BindUdpRelayEndpoint { common, .. } => common.generation,
+        other => panic!("expected bind, got {other:?}"),
+    };
+    let mut chal2 = fx2.challenge(our_disco.public_key(), fx2.vni, gen2, 9);
+    a.handle_relay_disco(&mut chal2, fx2.addr, fx2.vni, true)
+        .await;
+    while sends.try_recv().is_ok() {}
+    // Confirm fx2 so both fx1 and fx2 become warm-standby slots once trust lapses.
+    assert!(a.send_relay_ping(peer, fx2.addr, fx2.vni).await.unwrap());
+    let (_, fx2_ping_wire) = sends.recv().await.expect("fx2 confirm ping");
+    let mut fx2_ping = expect_relay_frame(&fx2_ping_wire, fx2.vni, false);
+    let tx_fx2_conf = match disco::open(&fx2.peer, &mut fx2_ping).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected fx2 Ping, got {other:?}"),
+    };
+    let mut fx2_pong =
+        disco::seal_pong(&fx2.peer, &our_disco.public_key(), tx_fx2_conf, fx2.addr).unwrap();
+    a.handle_relay_disco(&mut fx2_pong, fx2.addr, fx2.vni, false)
+        .await;
+    while sends.try_recv().is_ok() {}
+
+    // Advance RelayPath trust into warm-standby by probing the 2 targets directly via
+    // `probe_relay_targets_now` so `sent_tx_ids` has 2 live targets (`fx1` and `fx2`).
+    let two_targets = vec![
+        super::ping_ops::RelayProbeTarget {
+            server_disco: fx1.server.public_key(),
+            addr: fx1.addr,
+            vni: fx1.vni,
+            cached_answer: None,
+            ewma_rtt: Some(Duration::from_millis(50)),
+        },
+        super::ping_ops::RelayProbeTarget {
+            server_disco: fx2.server.public_key(),
+            addr: fx2.addr,
+            vni: fx2.vni,
+            cached_answer: None,
+            ewma_rtt: Some(Duration::from_millis(50)),
+        },
+    ];
+    let probe_two = tokio::spawn({
+        let a2 = a.clone();
+        async move {
+            a2.probe_relay_targets_now(&peer, two_targets, Duration::from_millis(1000))
+                .await
+        }
+    });
+    let (_, w_t1) = tokio::time::timeout(Duration::from_secs(1), sends.recv())
+        .await
+        .expect("target 1 initial Ping")
+        .unwrap();
+    let (_, _w_t2) = tokio::time::timeout(Duration::from_secs(1), sends.recv())
+        .await
+        .expect("target 2 initial Ping")
+        .unwrap();
+    let mut in_t1 = expect_relay_frame(&w_t1, fx1.vni, false);
+    let tx_t1 = match disco::open(&fx1.peer, &mut in_t1).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected target 1 Ping, got {other:?}"),
+    };
+
+    tokio::time::sleep(Duration::from_millis(115)).await;
+    let a_two = a.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut waiters = lock(&a_two.relay_ping_waiters);
+        std::thread::sleep(Duration::from_millis(65));
+        // Pop and answer ONLY target 1 (`tx_t1`) while leaving target 2 in `waiters`.
+        let w1 = waiters.remove(&tx_t1).expect("tx_t1 registered");
+        assert!(
+            !waiters.is_empty(),
+            "target 2 must still remain in relay_ping_waiters"
+        );
+        w1.tx
+            .send((srv_pub_1, addr_1, vni_1, Duration::from_millis(147)))
+            .unwrap();
+    })
+    .await
+    .unwrap();
+
+    let got_two = probe_two
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("2-target probe must return Target 1 Pong");
+    assert_eq!(got_two.rtt, Duration::from_millis(147));
+    assert!(
+        sends.try_recv().is_err(),
+        "Sub-case A: already-answered Target 1 must prevent unnecessary retry Pings"
+    );
+    assert!(a.relay_ping_waiters_is_empty());
+}
+
 
 
 
