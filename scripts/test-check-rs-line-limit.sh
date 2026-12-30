@@ -81,6 +81,7 @@ write_n_lines "$WS1/crates/x/src/sub/test.rs" 2900
 write_n_lines "$WS1/crates/x/tests/integration.rs" 4000
 write_n_lines "$WS1/crates/x/benches/b.rs" 3500
 write_n_lines "$WS1/crates/x/fuzz/fuzz_targets/f.rs" 2800
+write_n_lines "$WS1/crates/x/target/generated.rs" 3000
 write_n_lines "$WS1/crates/x/target/debug/build/out/generated.rs" 5000
 
 run_expect_rc 0 "$TMP_ROOT/c1.out" --root "$WS1"
@@ -163,4 +164,69 @@ run_expect_rc 0 "$TMP_ROOT/c7.out" --help
 grep -q '^Usage:' "$TMP_ROOT/c7.out" || fail "Case 7 --help output missing Usage:"
 echo "ok: Case 7 --help exits 0"
 
-echo "[test-check-rs-line-limit] PASS (all 7 test cases succeeded)"
+# --- Case 8: Production modules named target/ under src/ or crates/*/src/ are enforced (rc=1) ---
+WS8A="$TMP_ROOT/ws8a"
+mk_workspace "$WS8A"
+write_n_lines "$WS8A/crates/delta/src/target/mod.rs" 2501
+run_expect_rc 1 "$TMP_ROOT/c8a.out" --root "$WS8A"
+grep -q 'crates/delta/src/target/mod.rs has 2501 physical lines' "$TMP_ROOT/c8a.out" \
+  || fail "Case 8a crates/delta/src/target/mod.rs was not enforced: $(cat "$TMP_ROOT/c8a.out")"
+
+WS8B="$TMP_ROOT/ws8b"
+mk_workspace "$WS8B"
+write_n_lines "$WS8B/src/target/mod.rs" 2501
+run_expect_rc 1 "$TMP_ROOT/c8b.out" --root "$WS8B"
+grep -q 'src/target/mod.rs has 2501 physical lines' "$TMP_ROOT/c8b.out" \
+  || fail "Case 8b src/target/mod.rs was not enforced: $(cat "$TMP_ROOT/c8b.out")"
+echo "ok: Case 8 production target/ module directories under src/ and crates/*/src/ are enforced"
+
+# --- Case 9: Any symlink (src/, crates/, module dir, .rs file, or dangling) fails closed rc=2 ---
+HIDDEN_MOD="$TMP_ROOT/hidden_mod"
+write_n_lines "$HIDDEN_MOD/mod.rs" 5000
+
+WS9_SRC="$TMP_ROOT/ws9_src"
+mkdir -p "$WS9_SRC/crates"
+ln -s "$HIDDEN_MOD" "$WS9_SRC/src"
+run_expect_rc 2 "$TMP_ROOT/c9_src.out" --root "$WS9_SRC"
+
+WS9_CRATES="$TMP_ROOT/ws9_crates"
+mkdir -p "$WS9_CRATES/src"
+ln -s "$HIDDEN_MOD" "$WS9_CRATES/crates"
+run_expect_rc 2 "$TMP_ROOT/c9_crates.out" --root "$WS9_CRATES"
+
+WS9_DIR="$TMP_ROOT/ws9_dir"
+mk_workspace "$WS9_DIR"
+write_n_lines "$WS9_DIR/src/lib.rs" 10
+ln -s "$HIDDEN_MOD" "$WS9_DIR/src/bigmod"
+run_expect_rc 2 "$TMP_ROOT/c9_dir.out" --root "$WS9_DIR"
+
+WS9_FILE="$TMP_ROOT/ws9_file"
+mk_workspace "$WS9_FILE"
+ln -s "$HIDDEN_MOD/mod.rs" "$WS9_FILE/src/linked.rs"
+run_expect_rc 2 "$TMP_ROOT/c9_file.out" --root "$WS9_FILE"
+
+WS9_DANGLING="$TMP_ROOT/ws9_dangling"
+mk_workspace "$WS9_DANGLING"
+mkdir -p "$WS9_DANGLING/crates/alpha/src"
+ln -s "$TMP_ROOT/no_such_target" "$WS9_DANGLING/crates/alpha/src/dangling"
+run_expect_rc 2 "$TMP_ROOT/c9_dangling.out" --root "$WS9_DANGLING"
+echo "ok: Case 9 symlinks (src/, crates/, module dir, .rs file, dangling) fail closed rc=2"
+
+# --- Case 10: Embedded-newline filenames/directories fail closed rc=2 ---
+NL=$(printf '\nX')
+NL=${NL%X}
+
+WS10_FILE="$TMP_ROOT/ws10_file"
+mk_workspace "$WS10_FILE"
+write_n_lines "$WS10_FILE/src/state.rs" 10
+write_n_lines "$WS10_FILE/build.rs" 10
+write_n_lines "$WS10_FILE/src/state.rs${NL}build.rs" 5000
+run_expect_rc 2 "$TMP_ROOT/c10_file.out" --root "$WS10_FILE"
+
+WS10_DIR="$TMP_ROOT/ws10_dir"
+mk_workspace "$WS10_DIR"
+write_n_lines "$WS10_DIR/crates/alpha/src/bad${NL}dir/mod.rs" 5000
+run_expect_rc 2 "$TMP_ROOT/c10_dir.out" --root "$WS10_DIR"
+echo "ok: Case 10 embedded-newline filenames and directories fail closed rc=2"
+
+echo "[test-check-rs-line-limit] PASS (all 10 test cases succeeded)"

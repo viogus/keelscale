@@ -6,12 +6,13 @@
 #   scripts/check-rs-line-limit.sh [--max N] [--root DIR]
 #
 # Excluded paths:
-#   */tests/*, */benches/*, */fuzz/*, */target/*, */tests.rs, *_tests.rs, */test.rs
+#   crates/<crate>/target/*, */tests/*, */benches/*, */fuzz/*,
+#   */tests.rs, *_tests.rs, */test.rs
 #
 # Exit codes:
 #   0  All scanned files have <= N physical total lines
 #   1  One or more scanned files exceed N physical total lines
-#   2  Invalid CLI flags or missing directories
+#   2  Invalid CLI flags, missing directories, symlinks, or newline-containing paths
 set -eu
 CDPATH=''
 unset CDPATH
@@ -95,32 +96,58 @@ if [ -z "$ROOT_DIR" ] || [ ! -d "$ROOT_DIR" ]; then
   exit 2
 fi
 
-ROOT_ABS=$(cd -- "$ROOT_DIR" 2>/dev/null && pwd) || {
+ROOT_ABS=$(cd -- "$ROOT_DIR" 2>/dev/null && pwd -P) || {
   echo "[check-rs-line-limit] ERROR: cannot enter root directory: '$ROOT_DIR'" >&2
   exit 2
 }
+
+if [ -L "$ROOT_ABS/src" ] || [ -L "$ROOT_ABS/crates" ]; then
+  echo "[check-rs-line-limit] ERROR: 'src/' and 'crates/' must not be symlinks under '$ROOT_ABS'" >&2
+  exit 2
+fi
 
 if [ ! -d "$ROOT_ABS/src" ] || [ ! -d "$ROOT_ABS/crates" ]; then
   echo "[check-rs-line-limit] ERROR: missing required workspace directories ('src/' and 'crates/') under '$ROOT_ABS'" >&2
   exit 2
 fi
 
+NL=$(printf '\nX')
+NL=${NL%X}
+
+BAD_LIST=$(mktemp "${TMPDIR:-/tmp}/keel-rs-line-limit-bad.XXXXXX")
 RAW_LIST=$(mktemp "${TMPDIR:-/tmp}/keel-rs-line-limit-raw.XXXXXX")
 SORTED_LIST=$(mktemp "${TMPDIR:-/tmp}/keel-rs-line-limit-sorted.XXXXXX")
 cleanup() {
-  rm -f "$RAW_LIST" "$SORTED_LIST"
+  rm -f "$BAD_LIST" "$RAW_LIST" "$SORTED_LIST"
 }
 trap cleanup EXIT INT TERM
 
 if ! (
   cd "$ROOT_ABS" &&
   find src crates \
-    \( -name target -o -name tests -o -name benches -o -name fuzz \) -type d -prune \
-    -o \( -type f -o -type l \) -name '*.rs' \
+    \( \( -path 'crates/*/target' ! -path 'crates/*/*/*' \) -o -name tests -o -name benches -o -name fuzz \) \
+    -type d ! -name "*${NL}*" ! -path "*${NL}*" -prune \
+    -o \( -type l -o -name "*${NL}*" \) -print
+) >"$BAD_LIST"; then
+  echo "[check-rs-line-limit] ERROR: failed validating '$ROOT_ABS/src' and '$ROOT_ABS/crates'" >&2
+  exit 2
+fi
+
+if [ -s "$BAD_LIST" ]; then
+  echo "[check-rs-line-limit] ERROR: symlinks and newline-containing paths are forbidden under 'src/' and 'crates/':" >&2
+  LC_ALL=C tr -c '[:print:]\n' '?' <"$BAD_LIST" | sed 's/^/  /' >&2
+  exit 2
+fi
+
+if ! (
+  cd "$ROOT_ABS" &&
+  find src crates \
+    \( \( -path 'crates/*/target' ! -path 'crates/*/*/*' \) -o -name tests -o -name benches -o -name fuzz \) \
+    -type d -prune \
+    -o -type f -name '*.rs' \
     ! -path '*/tests/*' \
     ! -path '*/benches/*' \
     ! -path '*/fuzz/*' \
-    ! -path '*/target/*' \
     ! -name 'tests.rs' \
     ! -name '*_tests.rs' \
     ! -name 'test.rs' \
@@ -138,10 +165,16 @@ highest_lines=0
 highest_file=""
 
 while IFS= read -r rel_path; do
-  [ -n "$rel_path" ] || continue
+  case "$rel_path" in
+    src/*.rs|crates/*.rs) ;;
+    *)
+      echo "[check-rs-line-limit] ERROR: unexpected scanned path '$rel_path'" >&2
+      exit 2
+      ;;
+  esac
   full_path="$ROOT_ABS/$rel_path"
-  if [ ! -f "$full_path" ] || [ ! -r "$full_path" ]; then
-    echo "[check-rs-line-limit] ERROR: unreadable or broken Rust source path '$rel_path'" >&2
+  if [ -L "$full_path" ] || [ ! -f "$full_path" ] || [ ! -r "$full_path" ]; then
+    echo "[check-rs-line-limit] ERROR: unreadable, symlinked, or broken Rust source path '$rel_path'" >&2
     exit 2
   fi
   raw_wc=$(wc -l < "$full_path") || {
