@@ -52,6 +52,17 @@ pub(crate) struct RelayFastProbeTarget {
     pub(crate) is_primary_fast_probe: bool,
 }
 
+/// Authenticated in-place `0x04 -> 0x05 -> 0x06` re-bind request emitted when an active VNI
+/// promotes a healthier/live alternate ECMP `addr_port` (`F1`, `F5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RelayPortRebind {
+    pub(crate) peer: DiscoPublicKey,
+    pub(crate) peer_disco: DiscoPublicKey,
+    pub(crate) server_disco: DiscoPublicKey,
+    pub(crate) addr: SocketAddr,
+    pub(crate) vni: u32,
+}
+
 /// Aggregated actions across all active peers produced by [`RelayPaths::step_all_fast_failover`].
 #[derive(Debug, Default)]
 pub(crate) struct RelayFastFailoverBatch {
@@ -59,6 +70,8 @@ pub(crate) struct RelayFastFailoverBatch {
     pub(crate) next_wait: Option<Duration>,
     pub(crate) fast_probes: Vec<RelayFastProbeTarget>,
     pub(crate) prewakes: Vec<(DiscoPublicKey, DormantWakeCandidate)>,
+    pub(crate) rebinds: Vec<RelayPortRebind>,
+    pub(crate) any_promoted_port: bool,
     pub(crate) any_expired: bool,
     pub(crate) any_lapsed_all_relay: bool,
     pub(crate) degraded_peers: Vec<DiscoPublicKey>,
@@ -263,6 +276,75 @@ impl RelayPath {
             self.last_probe_timed_out = true;
         }
     }
+
+    /// Select the best freshly-confirmed healthy alternate ECMP `addr_port` (`!= cur_addr`) on
+    /// this VNI (`addr_consecutive_losses == 0`, `!is_relay_degraded()`, fresh `addr_quality_at`,
+    /// and no unanswered probe hanging since `tx_since`) for in-place dead-port failover (`F5`).
+    fn fresh_healthy_ecmp_alt(
+        &self,
+        cur_addr: SocketAddr,
+        tx_since: Instant,
+        now: Instant,
+    ) -> Option<(SocketAddr, ProbeQuality, Instant)> {
+        self.endpoint
+            .addr_ports
+            .iter()
+            .map(|&a| canonical_socket_addr(a))
+            .filter(|&alt| alt != cur_addr)
+            .filter_map(|alt| {
+                if self.addr_consecutive_losses.get(&alt).copied().unwrap_or(0) != 0 {
+                    return None;
+                }
+                let q = *self.addr_qualities.get(&alt)?;
+                if q.sample_count() == 0 || q.is_relay_degraded() {
+                    return None;
+                }
+                let at = *self.addr_quality_at.get(&alt)?;
+                let has_hanging_probe = self
+                    .in_flight
+                    .values()
+                    .any(|&(to, sent, _)| to == alt && sent >= tx_since);
+                if has_hanging_probe
+                    || (at < tx_since && now.saturating_duration_since(at) >= TRUST_DURATION)
+                {
+                    return None;
+                }
+                let score = q
+                    .effective_score_ms(DEFAULT_DIRECT_COST_PERMILLE, 0)
+                    .unwrap_or(u64::MAX);
+                Some((alt, q, at, score))
+            })
+            .min_by_key(|&(_, _, _, score)| score)
+            .map(|(alt, q, at, _)| (alt, q, at))
+    }
+
+    fn promote_ecmp_port_in_place(
+        &mut self,
+        alt_addr: SocketAddr,
+        alt_q: ProbeQuality,
+        alt_at: Instant,
+    ) {
+        let alt_addr = canonical_socket_addr(alt_addr);
+        let prev_latency = self
+            .confirmed
+            .map(|c| c.latency)
+            .unwrap_or(Duration::from_millis(40));
+        let prev_trust = self.confirmed.map(|c| c.trust_until).unwrap_or(alt_at);
+        self.confirmed = Some(super::ConfirmedRelay {
+            addr: alt_addr,
+            latency: alt_q.ewma_rtt().unwrap_or(prev_latency),
+            confirmed_at: alt_at,
+            trust_until: prev_trust.max(alt_at + TRUST_DURATION),
+            gso_disabled: false,
+        });
+        self.answered_addr = Some(alt_addr);
+        self.cached_bind_answer = None;
+        self.last_probe_timed_out = false;
+        self.last_wake_attempt_at = None;
+        self.quality = alt_q;
+        self.last_relay_rx_at = Some(self.last_relay_rx_at.map_or(alt_at, |t| t.max(alt_at)));
+        self.clear_fast_failover_state();
+    }
 }
 
 impl RelayPaths {
@@ -271,6 +353,32 @@ impl RelayPaths {
         self.by_peer
             .values()
             .any(|slots| slots.iter().any(RelayPath::has_unanswered_relay_tx))
+    }
+
+    pub(crate) fn armed_fast_failover_peers(&self) -> Vec<DiscoPublicKey> {
+        self.by_peer
+            .iter()
+            .filter_map(|(&peer, slots)| {
+                slots
+                    .iter()
+                    .any(RelayPath::has_unanswered_relay_tx)
+                    .then_some(peer)
+            })
+            .collect()
+    }
+
+    pub(crate) fn disarm_peer_fast_failover(&mut self, peer: &DiscoPublicKey) -> bool {
+        let Some(slots) = self.by_peer.get_mut(peer) else {
+            return false;
+        };
+        let mut disarmed = false;
+        for slot in slots {
+            if slot.has_unanswered_relay_tx() {
+                disarmed = true;
+            }
+            slot.clear_fast_failover_state();
+        }
+        disarmed
     }
 
     pub(crate) fn disarm_all_fast_failover_state(&mut self) {
@@ -474,6 +582,7 @@ impl RelayPaths {
                 out.next_wait = Some(out.next_wait.map_or(wait, |cur| cur.min(wait)));
                 return;
             }
+            let alt_ecmp = slots[idx].best_ecmp_challenger_addr(cur_addr, now, probe_spacing);
             slots[idx].fast_probes_sent = 1;
             slots[idx].last_fast_probe_at = Some(now);
             out.any_armed = true;
@@ -488,6 +597,15 @@ impl RelayPaths {
                 vni,
                 is_primary_fast_probe: true,
             });
+            if let Some(alt_addr) = alt_ecmp {
+                out.fast_probes.push(RelayFastProbeTarget {
+                    peer,
+                    server_disco: srv_disco,
+                    addr: alt_addr,
+                    vni,
+                    is_primary_fast_probe: false,
+                });
+            }
             for cand in Self::collect_runner_up_prewakes(slots, slot_key, now) {
                 out.prewakes.push((peer, cand));
             }
@@ -513,6 +631,31 @@ impl RelayPaths {
             .any(|(i, s)| i != idx && s.usable(now).is_some());
 
         if has_usable_alternate || probes_sent >= RELAY_FAST_MAX_UNANSWERED {
+            if probes_sent >= RELAY_FAST_MAX_UNANSWERED
+                && let Some((alt_addr, alt_q, alt_at)) =
+                    slots[idx].fresh_healthy_ecmp_alt(cur_addr, tx_since, now)
+            {
+                let peer_disco = slots[idx].peer_disco;
+                let slot_addrs = slots[idx].endpoint.addr_ports.clone();
+                slots[idx].promote_ecmp_port_in_place(alt_addr, alt_q, alt_at);
+                self.set_confirmed_addrs(
+                    peer,
+                    srv_disco,
+                    slot_addrs.into_iter().chain([alt_addr]),
+                    vni,
+                );
+                self.mark_usable(peer);
+                let _ = self.select_best_usable(&peer, now);
+                out.any_promoted_port = true;
+                out.rebinds.push(RelayPortRebind {
+                    peer,
+                    peer_disco,
+                    server_disco: srv_disco,
+                    addr: alt_addr,
+                    vni,
+                });
+                return;
+            }
             if let Some(ref mut c) = slots[idx].confirmed {
                 c.trust_until = now;
             }

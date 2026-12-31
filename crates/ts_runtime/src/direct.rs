@@ -1898,16 +1898,17 @@ impl Actor for DirectManager {
                     let Some(db_ref) = db.as_ref() else {
                         return;
                     };
-                    for &(peer_id, confirmed_src, confirmed_local_ip) in peers {
+                    for &(peer_id, confirmed_src, confirmed_local_ip, is_relay) in peers {
                         if !db_ref.is_tunnel_peer_owner(peer_id) {
                             continue;
                         }
                         let primary = db_ref.get(&peer_id).and_then(|(_, node)| node.disco_key);
                         if let Some(dk) = primary.or_else(|| db_ref.inactive_disco_key(peer_id)) {
-                            hook_sock.confirm_authenticated_udp_rx(
+                            hook_sock.confirm_authenticated_udp_rx_from(
                                 &dk,
                                 confirmed_src,
                                 confirmed_local_ip,
+                                is_relay,
                             );
                         }
                     }

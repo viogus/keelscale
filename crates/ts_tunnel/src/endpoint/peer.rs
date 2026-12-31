@@ -488,7 +488,7 @@ impl Peer {
         // CROSS-CRATE INVARIANT: a delivered buffer may carry trailing AEAD zero-padding;
         // consumers bound the real packet by the inner IP header's total-length field.
         for p in &packets {
-            out.note_authenticated_peer(self.id, p.direct_udp_src());
+            out.note_authenticated_peer(self.id, p.udp_rx_src());
         }
         out.push_to_local_vec(self.id, packets);
 
@@ -514,7 +514,7 @@ impl Peer {
 
         let data_received = packets.iter().any(|p| !p.as_ref().is_empty());
         for p in &packets {
-            out.note_authenticated_peer(self.id, p.direct_udp_src());
+            out.note_authenticated_peer(self.id, p.udp_rx_src());
         }
         out.push_to_local_vec(self.id, packets);
 

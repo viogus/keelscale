@@ -1206,13 +1206,18 @@ impl MagicSock {
             let had = paths.invalidate_all_best();
             self.has_pending_udp_rx.store(false, Ordering::Release);
             self.has_unanswered_direct_tx.store(false, Ordering::Release);
-            self.has_unanswered_relay_tx.store(false, Ordering::Release);
             self.has_probe_maintenance.store(false, Ordering::Release);
             had
         };
-        self.fast_idle_notify.notify_one();
         lock(&self.stun_in_flight).clear();
-        let had_relay = lock(&self.relay_paths).clear_on_rebind();
+        let had_relay = {
+            let mut relay = lock(&self.relay_paths);
+            let had = relay.clear_on_rebind();
+            self.has_unanswered_relay_tx.store(false, Ordering::Release);
+            self.clear_relay_rx_cache();
+            had
+        };
+        self.fast_idle_notify.notify_one();
         lock(&self.relay_ping_waiters).clear();
         self.leg_memory_epoch.fetch_add(1, Ordering::AcqRel);
         let had_selected_leg = {
@@ -1929,18 +1934,35 @@ impl MagicSock {
         confirmed_src: SocketAddr,
         confirmed_local_ip: Option<IpAddr>,
     ) {
+        self.confirm_authenticated_udp_rx_from(peer, confirmed_src, confirmed_local_ip, false);
+    }
+
+    /// Confirm an AEAD-authenticated UDP WireGuard packet, branching strictly on `is_relay` (`F2`)
+    /// so Geneve `PeerRelay` traffic never enters direct `silent_disco`/`addr_to_disco` paths and
+    /// Direct UDP traffic never runs the `relay_rx_slots` SipHash cache (while still disarming any
+    /// armed relay fast-failover window on `PeerRelay -> Direct` cutover, `F4`).
+    pub fn confirm_authenticated_udp_rx_from(
+        &self,
+        peer: &DiscoPublicKey,
+        confirmed_src: SocketAddr,
+        confirmed_local_ip: Option<IpAddr>,
+        is_relay: bool,
+    ) {
         if self.only_tcp_443() {
             return;
         }
         let confirmed_src = canonical_socket_addr(confirmed_src);
         let now = Self::clock_now();
-        if self.try_fast_relay_rx_cache(peer, confirmed_src, now) {
+        if is_relay {
+            if !self.try_fast_relay_rx_cache(peer, confirmed_src, now) {
+                let _ = self.note_authenticated_relay_rx_slow(peer, confirmed_src, now);
+            }
             return;
+        }
+        if self.has_unanswered_relay_tx.load(Ordering::Acquire) {
+            self.disarm_peer_relay_fast_failover(peer);
         }
         let is_direct_a2d = lock(&self.addr_to_disco).get(&confirmed_src).copied() == Some(*peer);
-        if !is_direct_a2d && self.note_authenticated_relay_rx_slow(peer, confirmed_src, now) {
-            return;
-        }
         let mut fresh_confirm = false;
         let mut newly_retrusted = false;
         if self.silent_disco.load(Ordering::Relaxed)

@@ -268,7 +268,8 @@ impl MagicSock {
                 .await
             }
             Inbound::Pong { sender, tx_id, .. } if !control => {
-                self.handle_relay_pong(path_owner, sender, tx_id, from, vni, rx_nonce);
+                self.handle_relay_pong(path_owner, sender, tx_id, from, vni, rx_nonce)
+                    .await;
                 Ok(())
             }
             other => {
@@ -341,12 +342,19 @@ impl MagicSock {
                 );
                 return Ok(());
             }
-            if path.state >= HandshakeState::AnswerSent {
+            let already_confirmed = path.confirmed.is_some();
+            let rebind_match = path.rebind_pending.is_some_and(|(g, target)| {
+                g == challenge.generation && target == canonical_socket_addr(from)
+            });
+            if !rebind_match && path.state >= HandshakeState::AnswerSent {
+                return Ok(());
+            }
+            if already_confirmed && !rebind_match {
                 return Ok(());
             }
             (
                 owner_peer,
-                peer,
+                already_confirmed,
                 RelayHandshakeCommon {
                     vni,
                     generation: path.generation,
@@ -355,7 +363,7 @@ impl MagicSock {
                 },
             )
         };
-        let (owner_peer, _peer, common) = candidate;
+        let (owner_peer, already_confirmed, common) = candidate;
         if !self.try_take_udp_disco_token_for(server) {
             return Ok(());
         }
@@ -376,7 +384,12 @@ impl MagicSock {
             let Some(path) = relay.get_slot_mut(&owner_peer, &server, vni) else {
                 return Ok(());
             };
-            if path.generation != common.generation || path.state >= HandshakeState::AnswerSent {
+            let rebind_match = path.rebind_pending.is_some_and(|(g, target)| {
+                g == common.generation && target == canonical_socket_addr(from)
+            });
+            if path.generation != common.generation
+                || (!rebind_match && path.state >= HandshakeState::AnswerSent)
+            {
                 return Ok(());
             }
             path.note_answered_with_wire(from, wire.clone());
@@ -384,9 +397,12 @@ impl MagicSock {
         self.send_relay_datagram(&wire, from).await?;
 
         // Pass `owner_peer` (post-rotation active disco key), NOT pre-rotation `challenge.remote_key`
-        // (`[M-04]`).
-        self.send_relay_ping_for_slot(owner_peer, server, from, vni)
-            .await?;
+        // (`[M-04]`). Skip an extra ping when this `0x04 -> 0x05 -> 0x06` completed an in-place
+        // re-bind for an already-confirmed ECMP port promotion (`F1`).
+        if !already_confirmed {
+            self.send_relay_ping_for_slot(owner_peer, server, from, vni)
+                .await?;
+        }
         Ok(())
     }
 
@@ -532,7 +548,7 @@ impl MagicSock {
     /// [`relay_reply_target_allowed`](Self::relay_reply_target_allowed) for why the address-class
     /// filter stops short of this branch, and `set_confirmed_addrs` for why a differing source is
     /// attributed at all.
-    pub(super) fn handle_relay_pong(
+    pub(super) async fn handle_relay_pong(
         &self,
         path_owner: DiscoPublicKey,
         sender: DiscoPublicKey,
@@ -557,122 +573,172 @@ impl MagicSock {
         if self.has_seen_disco_nonce(sender, rx_nonce) {
             return;
         }
+        enum PongStep {
+            Ignore,
+            WaiterOnly {
+                server_disco: DiscoPublicKey,
+                to: SocketAddr,
+                latency: Duration,
+            },
+            Confirmed {
+                server_disco: DiscoPublicKey,
+                addr: SocketAddr,
+                latency: Duration,
+                had_usable: bool,
+                port_changed: bool,
+                notify_fast_idle: bool,
+                rebind: Option<crate::relay::RelayPortRebind>,
+            },
+        }
+
         let replay_cid = self.disco_replay_key(&sender);
         let now = Self::clock_now();
-        let mut relay = lock(&self.relay_paths);
-        if self.only_tcp_443() {
-            return;
-        }
-        let Some(path) = relay.get_for_inbound_pong_mut(&path_owner, &sender, &tx_id, from, vni)
-        else {
-            return;
+        let step = {
+            let mut relay = lock(&self.relay_paths);
+            if self.only_tcp_443() {
+                PongStep::Ignore
+            } else if let Some(path) =
+                relay.get_for_inbound_pong_mut(&path_owner, &sender, &tx_id, from, vni)
+            {
+                let server_disco = path.endpoint.server_disco;
+                let peer_disco = path.peer_disco;
+                // Gate on `(tx_id, from)` BEFORE committing `record_disco_nonce` so a mirrored
+                // `Pong` arriving on the incumbent port cannot poison the nonce of the real `Pong`
+                // arriving on a newly probed alternate ECMP port (`F1`).
+                if !path.accepts_pong_for_tx(&tx_id, from) {
+                    tracing::debug!(
+                        %from,
+                        vni,
+                        "dropping relayed pong: source does not match handshake or probed ECMP port"
+                    );
+                    PongStep::Ignore
+                } else if self.record_disco_nonce_by_cid(replay_cid, rx_nonce) {
+                    PongStep::Ignore
+                } else {
+                    let prev_confirmed_addr = path.confirmed.map(|c| c.addr);
+                    let had_usable = path.usable(now).is_some();
+                    let was_armed = path.has_unanswered_relay_tx();
+                    let slot_addrs = path.endpoint.addr_ports.clone();
+                    let matched = path
+                        .note_pong_from(tx_id, from, now)
+                        .map(|(to, latency)| (to, latency, path.usable(now)));
+                    if let Some((to, latency, usable)) = matched {
+                        m.disco_pong_recv_solicited.inc();
+                        if let Some((addr, _)) = usable {
+                            if to != addr {
+                                tracing::trace!(
+                                    rival = %to,
+                                    confirmed = %addr,
+                                    vni,
+                                    "relayed pong from a rival relay address that did not win; attribution unchanged"
+                                );
+                                PongStep::WaiterOnly {
+                                    server_disco,
+                                    to,
+                                    latency,
+                                }
+                            } else {
+                                let port_changed =
+                                    prev_confirmed_addr.is_some_and(|old| old != addr);
+                                let rebind =
+                                    port_changed.then_some(crate::relay::RelayPortRebind {
+                                        peer: path_owner,
+                                        peer_disco,
+                                        server_disco,
+                                        addr,
+                                        vni,
+                                    });
+                                relay.set_confirmed_addrs(
+                                    path_owner,
+                                    server_disco,
+                                    slot_addrs.into_iter().chain([addr, from]),
+                                    vni,
+                                );
+                                relay.mark_usable(path_owner);
+                                let mut notify_fast_idle = false;
+                                if was_armed
+                                    && self.has_unanswered_relay_tx.load(Ordering::Acquire)
+                                    && !relay.has_any_unanswered_relay_tx()
+                                {
+                                    self.has_unanswered_relay_tx.store(false, Ordering::Release);
+                                    notify_fast_idle = !self.has_fast_work();
+                                }
+                                PongStep::Confirmed {
+                                    server_disco,
+                                    addr,
+                                    latency,
+                                    had_usable,
+                                    port_changed,
+                                    notify_fast_idle,
+                                    rebind,
+                                }
+                            }
+                        } else {
+                            tracing::trace!(
+                                rival = %to,
+                                vni,
+                                latency_ms = latency.as_millis(),
+                                "relayed pong matched no trusted address; attribution unchanged"
+                            );
+                            PongStep::WaiterOnly {
+                                server_disco,
+                                to,
+                                latency,
+                            }
+                        }
+                    } else {
+                        PongStep::Ignore
+                    }
+                }
+            } else {
+                PongStep::Ignore
+            }
         };
-        let server_disco = path.endpoint.server_disco;
-        // Gate on the source before the transaction id, not after: a pong that is not this
-        // handshake's must not consume the in-flight record of a ping that is still waiting for
-        // its real answer.
-        if !path.accepts_pong_from(from) {
-            tracing::debug!(
-                %from,
-                vni,
-                "dropping relayed pong: no outstanding handshake bound to this source"
-            );
-            return;
+
+        match step {
+            PongStep::Ignore => {}
+            PongStep::WaiterOnly {
+                server_disco,
+                to,
+                latency,
+            } => {
+                self.notify_relay_ping_waiter(server_disco, to, vni, tx_id, latency);
+            }
+            PongStep::Confirmed {
+                server_disco,
+                addr,
+                latency,
+                had_usable,
+                port_changed,
+                notify_fast_idle,
+                rebind,
+            } => {
+                if let Some(rb) = rebind {
+                    self.send_relay_port_rebind(rb).await;
+                }
+                if notify_fast_idle {
+                    self.fast_idle_notify.notify_one();
+                }
+                self.notify_relay_ping_waiter(server_disco, addr, vni, tx_id, latency);
+                m.peer_relay_bound.inc();
+                if !had_usable || port_changed {
+                    self.path_confirmed_notify.notify_one();
+                }
+                tracing::debug!(
+                    %addr,
+                    vni,
+                    latency_ms = latency.as_millis(),
+                    "peer-relay path confirmed"
+                );
+            }
         }
-        if self.record_disco_nonce_by_cid(replay_cid, rx_nonce) {
-            return;
-        }
-        // Take the match and the usability separately. Whether the pong was *solicited* is
-        // decided by `note_pong` alone — the transaction id matched a ping we sent through this
-        // endpoint — and folding `usable` into that match would silently reclassify a solicited
-        // pong as an unknown one whenever the endpoint happens to hold no trusted address.
-        let had_usable = path.usable(now).is_some();
-        let was_armed = path.has_unanswered_relay_tx();
-        let slot_addrs = path.endpoint.addr_ports.clone();
-        let matched = path
-            .note_pong(tx_id, now)
-            .map(|(to, latency)| (to, latency, path.usable(now)));
-        let Some((to, latency, usable)) = matched else {
-            return;
-        };
-        // Solicited: we sent this ping and this is its answer. Counted before anything is asked
-        // about the endpoint's state, exactly like the direct path counts it — the counter feeds
-        // the direct-vs-relay-vs-DERP ratio, so a pong that arrives and matches must appear in it
-        // whether or not it changes which address is in use.
-        m.disco_pong_recv_solicited.inc();
-        let Some((addr, _)) = usable else {
-            // Matched, but the endpoint has no trusted address to attribute it to: the incumbent's
-            // trust lapsed and `note_pong` kept it anyway because this rival was no faster. The
-            // same rule as the losing rival below applies — the pong's source describes the
-            // rival's leg, which carries no data — and there is not even an incumbent mapping to
-            // leave alone, so nothing is written.
-            tracing::trace!(
-                rival = %to,
-                vni,
-                latency_ms = latency.as_millis(),
-                "relayed pong matched no trusted address; attribution unchanged"
-            );
-            drop(relay);
-            self.notify_relay_ping_waiter(server_disco, to, vni, tx_id, latency);
-            return;
-        };
-        if to != addr {
-            // A rival address of the same endpoint answered, and lost: `addr` is still the
-            // incumbent this pong says nothing about, and `from` is the rival's source, which
-            // carries no data. Rewriting the attribution here would evict the *incumbent's* own
-            // observed source, so relayed WireGuard arriving on the path actually in use would go
-            // unattributed until its next refresh pong restored the mapping.
-            tracing::trace!(
-                rival = %to,
-                confirmed = %addr,
-                vni,
-                "relayed pong from a rival relay address that did not win; attribution unchanged"
-            );
-            drop(relay);
-            self.notify_relay_ping_waiter(server_disco, to, vni, tx_id, latency);
-            return;
-        }
-        // Attribute all bounded advertised `addr_ports` of this multi-port VNI slot plus the
-        // confirmed send target and observed source so inbound relayed WireGuard frames arriving
-        // from any port in the server pool attribute seamlessly without accumulating unbounded
-        // ephemeral source ports across refresh pongs.
-        relay.set_confirmed_addrs(
-            path_owner,
-            server_disco,
-            slot_addrs.into_iter().chain([addr, from]),
-            vni,
-        );
-        relay.mark_usable(path_owner);
-        let mut notify_fast_idle = false;
-        if was_armed
-            && self.has_unanswered_relay_tx.load(Ordering::Acquire)
-            && !relay.has_any_unanswered_relay_tx()
-        {
-            self.has_unanswered_relay_tx.store(false, Ordering::Release);
-            notify_fast_idle = !self.has_fast_work();
-        }
-        drop(relay);
-        if notify_fast_idle {
-            self.fast_idle_notify.notify_one();
-        }
-        self.notify_relay_ping_waiter(server_disco, addr, vni, tx_id, latency);
-        m.peer_relay_bound.inc();
-        if !had_usable {
-            self.path_confirmed_notify.notify_one();
-        }
-        tracing::debug!(
-            %addr,
-            vni,
-            latency_ms = latency.as_millis(),
-            "peer-relay path confirmed"
-        );
     }
 
     /// Seal and send one disco ping to `peer` through the relay endpoint at `addr`/`vni`.
     ///
     /// Returns `false` without sending when the endpoint already has the maximum number of pings
     /// outstanding — the anti-amplification bound, since an inbound relayed ping makes us send one.
-    pub(super) async fn send_relay_ping_for_slot(
+    pub(crate) async fn send_relay_ping_for_slot(
         &self,
         path_owner: DiscoPublicKey,
         server_disco: DiscoPublicKey,
@@ -1025,6 +1091,7 @@ impl MagicSock {
             let mut relay = lock(&self.relay_paths);
             let had = relay.best_usable(peer, now).is_some();
             relay.remove(peer);
+            self.clear_relay_rx_cache();
             let drained = self.has_unanswered_relay_tx.load(Ordering::Acquire)
                 && !relay.has_any_unanswered_relay_tx();
             if drained {

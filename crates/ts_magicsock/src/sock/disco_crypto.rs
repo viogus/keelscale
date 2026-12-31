@@ -309,30 +309,30 @@ impl MagicSock {
     }
 
     pub(super) fn clear_udp_state_for_only_tcp_443(&self) {
-        let notify_idle = {
+        let had_fast_before = self.only_tcp_443() && self.has_fast_work();
+        {
             let mut paths = lock(&self.paths);
             if self.only_tcp_443() {
-                let had = self.has_fast_work();
                 paths.disarm_all_transient_probe_state();
                 self.has_unanswered_direct_tx
                     .store(false, Ordering::Release);
-                self.has_unanswered_relay_tx
-                    .store(false, Ordering::Release);
                 self.has_probe_maintenance.store(false, Ordering::Release);
-                had
-            } else {
-                false
             }
-        };
-        if notify_idle {
-            self.fast_idle_notify.notify_one();
         }
         lock(&self.reflexive).clear();
         *lock(&self.portmapped) = None;
         lock(&self.relay_alloc).clear();
         *lock(&self.cached_dynamic_relay_ips) = None;
         lock(&self.stun_in_flight).clear();
-        lock(&self.relay_paths).clear();
+        {
+            let mut relay = lock(&self.relay_paths);
+            relay.clear();
+            self.has_unanswered_relay_tx.store(false, Ordering::Release);
+            self.clear_relay_rx_cache();
+        }
+        if had_fast_before && !self.has_fast_work() {
+            self.fast_idle_notify.notify_one();
+        }
         self.leg_memory_epoch.fetch_add(1, Ordering::AcqRel);
         {
             let mut legs = lock(&self.udp_legs);

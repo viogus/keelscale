@@ -15097,6 +15097,169 @@ async fn active_relay_dead_hub_fails_over_to_warm_standby_under_450ms() {
     assert_eq!(got_kind, GeneveKind::WireGuard);
 }
 
+#[tokio::test(start_paused = true)]
+async fn relay_fast_failover_disarms_on_direct_takeover_and_isolates_relay_rx_metadata() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(1131);
+    let peer = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+    a.set_path_policy(crate::PathPolicy::Auto);
+
+    // Confirm `PeerRelay` slot (`35 ms` RTT) and advance past `RELAY_RX_FRESH_WINDOW` (`100 ms`).
+    let generation = begin_handshake(&a, &fx, &our_disco, &mut sends).await;
+    let mut chal = fx.challenge(our_disco.public_key(), fx.vni, generation, 1);
+    a.handle_relay_disco(&mut chal, fx.addr, fx.vni, true).await;
+    drop(sends.recv().await.expect("bind answer 1"));
+    let (_, ping_wire) = sends.recv().await.expect("initial ping");
+    let mut ping_inner = expect_relay_frame(&ping_wire, fx.vni, false);
+    let Inbound::Ping { tx_id, .. } = disco::open(&fx.peer, &mut ping_inner).unwrap() else {
+        panic!("expected Ping");
+    };
+    tokio::time::advance(Duration::from_millis(35)).await;
+    let mut pong = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, fx.addr).unwrap();
+    a.handle_relay_disco(&mut pong, fx.addr, fx.vni, false).await;
+    while sends.try_recv().is_ok() {}
+
+    // --- Part 1 (F2): Explicit `is_relay` RX metadata isolation & `relay_rx_slots` lifecycle resets ---
+    tokio::time::advance(Duration::from_millis(150)).await;
+    assert_eq!(
+        a.select_udp_leg_for_send(&peer, MagicSock::clock_now()),
+        Some(SelectedUdpLeg::PeerRelay {
+            addr: fx.addr,
+            vni: fx.vni,
+        })
+    );
+    assert!(
+        a.has_unanswered_relay_tx.load(Ordering::Acquire),
+        "outbound PeerRelay TX must arm unanswered_relay_tx_since"
+    );
+    // Artificially populate `addr_to_disco` with `fx.addr` to prove `is_relay = true` still takes
+    // the relay RX branch rather than being blocked by `!is_direct_a2d` or falling into direct RX!
+    lock(&a.addr_to_disco).insert(fx.addr, peer);
+    a.confirm_authenticated_udp_rx_from(&peer, fx.addr, None, true);
+    assert!(
+        !a.has_unanswered_relay_tx.load(Ordering::Acquire),
+        "is_relay=true AEAD RX must disarm unanswered_relay_tx_since even if addr_to_disco contains src"
+    );
+    assert!(
+        a.relay_rx_slots
+            .iter()
+            .any(|s| s[0].load(Ordering::Relaxed) != 0 || s[1].load(Ordering::Relaxed) != 0),
+        "authenticated relay RX must populate relay_rx_slots cache"
+    );
+    lock(&a.addr_to_disco).remove(&fx.addr);
+
+    // Lifecycle reset (`forget_relay_path`) must zero all `relay_rx_slots` entries.
+    a.forget_relay_path(&peer);
+    assert!(
+        a.relay_rx_slots
+            .iter()
+            .all(|s| s[0].load(Ordering::Relaxed) == 0 && s[1].load(Ordering::Relaxed) == 0),
+        "forget_relay_path must clear relay_rx_slots cache"
+    );
+
+    // --- Part 2 (F4): `PeerRelay -> Direct` takeover disarms `unanswered_relay_tx_since` ---
+    let fx2 = RelayFixture::new(1132);
+    let peer2 = fx2.peer.public_key();
+    let generation2 = begin_handshake(&a, &fx2, &our_disco, &mut sends).await;
+    let mut chal2 = fx2.challenge(our_disco.public_key(), fx2.vni, generation2, 1);
+    a.handle_relay_disco(&mut chal2, fx2.addr, fx2.vni, true)
+        .await;
+    drop(sends.recv().await.expect("bind answer 2"));
+    let (_, ping_wire2) = sends.recv().await.expect("initial ping 2");
+    let mut ping_inner2 = expect_relay_frame(&ping_wire2, fx2.vni, false);
+    let Inbound::Ping { tx_id: tx2, .. } = disco::open(&fx2.peer, &mut ping_inner2).unwrap() else {
+        panic!("expected Ping");
+    };
+    tokio::time::advance(Duration::from_millis(40)).await;
+    let mut pong2 = disco::seal_pong(&fx2.peer, &our_disco.public_key(), tx2, fx2.addr).unwrap();
+    a.handle_relay_disco(&mut pong2, fx2.addr, fx2.vni, false)
+        .await;
+    while sends.try_recv().is_ok() {}
+
+    // Arm `unanswered_relay_tx_since` on `peer2` over `PeerRelay`.
+    tokio::time::advance(Duration::from_millis(150)).await;
+    assert_eq!(
+        a.select_udp_leg_for_send(&peer2, MagicSock::clock_now()),
+        Some(SelectedUdpLeg::PeerRelay {
+            addr: fx2.addr,
+            vni: fx2.vni,
+        })
+    );
+    assert!(a.has_unanswered_relay_tx.load(Ordering::Acquire));
+
+    // Direct UDP (`10 ms` RTT) confirms before suspect silence elapses (`PeerRelay -> Direct` cutover).
+    let direct_ep: SocketAddr = "198.51.100.44:41641".parse().unwrap();
+    a.add_peer_endpoints(peer2, [direct_ep]);
+    {
+        let now = MagicSock::clock_now();
+        let tx_d = [0x42; 12];
+        let mut paths = lock(&a.paths);
+        let pp = paths.get_mut(&peer2).unwrap();
+        pp.note_ping_sent(tx_d, direct_ep, now - Duration::from_millis(10));
+        pp.note_pong(tx_d, direct_ep, now);
+    }
+    assert!(matches!(
+        a.peek_udp_leg(&peer2, MagicSock::clock_now()),
+        Some(SelectedUdpLeg::Direct { .. })
+    ));
+
+    // (c) `drive_fast_failover_at` with no further packets must disarm `peer2`'s relay fast
+    //     failover (`0` rapid relay probes) and leave `fx2` trusted!
+    tokio::time::advance(Duration::from_millis(500)).await;
+    let wait = a
+        .drive_fast_failover_at(MagicSock::clock_now())
+        .await
+        .unwrap();
+    assert_eq!(wait, None);
+    assert!(!a.has_unanswered_relay_tx.load(Ordering::Acquire));
+    assert!(
+        sends.try_recv().is_err(),
+        "Direct takeover must suppress rapid 2-hop relay dead-hub probes"
+    );
+    assert_eq!(
+        a.relay_path(&peer2),
+        Some((fx2.addr, fx2.vni)),
+        "incumbent PeerRelay slot must remain trusted as warm backup after Direct takeover"
+    );
+
+    // (a) Outbound TX selecting `Direct` immediately disarms an armed relay TX window.
+    {
+        let now = MagicSock::clock_now();
+        let mut relay = lock(&a.relay_paths);
+        let slot = relay
+            .get_slot_mut(&peer2, &fx2.server.public_key(), fx2.vni)
+            .unwrap();
+        assert!(slot.note_relay_tx(now, false));
+        a.has_unanswered_relay_tx.store(true, Ordering::Release);
+    }
+    assert!(matches!(
+        a.select_udp_leg_for_send(&peer2, MagicSock::clock_now()),
+        Some(SelectedUdpLeg::Direct { .. })
+    ));
+    assert!(
+        !a.has_unanswered_relay_tx.load(Ordering::Acquire),
+        "select_udp_leg_for_send choosing Direct must disarm unanswered_relay_tx_since"
+    );
+
+    // (b) Inbound Direct AEAD RX (`is_relay = false`) immediately disarms an armed relay TX window.
+    {
+        let now = MagicSock::clock_now();
+        let mut relay = lock(&a.relay_paths);
+        let slot = relay
+            .get_slot_mut(&peer2, &fx2.server.public_key(), fx2.vni)
+            .unwrap();
+        assert!(slot.note_relay_tx(now, false));
+        a.has_unanswered_relay_tx.store(true, Ordering::Release);
+    }
+    a.confirm_authenticated_udp_rx_from(&peer2, direct_ep, None, false);
+    assert!(
+        !a.has_unanswered_relay_tx.load(Ordering::Acquire),
+        "Direct AEAD RX (is_relay=false) must disarm unanswered_relay_tx_since"
+    );
+}
+
+
 
 
 

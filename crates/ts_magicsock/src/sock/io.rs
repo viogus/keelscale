@@ -471,7 +471,7 @@ impl MagicSock {
                                     let canonical_rx_ip = self.sanitize_local_ip(dgram.local_ip);
                                     dgram
                                         .data
-                                        .set_direct_udp_src(Some((canon_from, canonical_rx_ip)));
+                                        .set_udp_rx_src(Some((canon_from, canonical_rx_ip, true)));
                                 }
                                 relay_pkts += 1;
                                 relay_bytes += dgram.data.len() as i64;
@@ -525,7 +525,7 @@ impl MagicSock {
                         let canonical_rx_ip = self.sanitize_local_ip(dgram.local_ip);
                         dgram
                             .data
-                            .set_direct_udp_src(Some((canon_from, canonical_rx_ip)));
+                            .set_udp_rx_src(Some((canon_from, canonical_rx_ip, false)));
                         let activity = (from_disco, canon_from, canonical_rx_ip);
                         if deferred_activity != Some(activity)
                             && let Some((prev_peer, prev_from, prev_ip)) =
@@ -980,7 +980,7 @@ impl MagicSock {
                     if looks_like_wireguard_datagram(buf.as_ref()) {
                         let canon_from = canonical_socket_addr(from);
                         let canonical_rx_ip = self.sanitize_local_ip(local_ip);
-                        buf.set_direct_udp_src(Some((canon_from, canonical_rx_ip)));
+                        buf.set_udp_rx_src(Some((canon_from, canonical_rx_ip, true)));
                     }
                     return Ok(Some(ReceivedData {
                         from_disco,
@@ -1074,7 +1074,7 @@ impl MagicSock {
             }
 
             if is_wg {
-                buf.set_direct_udp_src(Some((canon_from, canonical_rx_ip)));
+                buf.set_udp_rx_src(Some((canon_from, canonical_rx_ip, false)));
             }
             let m = crate::metrics::metrics();
             m.recv_data_udp.inc();

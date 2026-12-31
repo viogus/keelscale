@@ -1118,7 +1118,7 @@ trait RecvSink: QueueToPeer {
     fn note_authenticated_peer(
         &mut self,
         peer: PeerId,
-        direct_udp_src: Option<(core::net::SocketAddr, Option<core::net::IpAddr>)>,
+        udp_rx_src: Option<(core::net::SocketAddr, Option<core::net::IpAddr>, bool)>,
     );
 }
 
@@ -1127,8 +1127,8 @@ trait RecvSink: QueueToPeer {
 pub struct FastRecvResult {
     /// Single-peer decrypted local batch on the homogeneous transport-data fast path.
     pub single_local: Option<(PeerId, Vec<PacketMut>)>,
-    /// Single direct-UDP `(peer, src, local_ip)` tuple when at most one distinct tuple was seen.
-    pub single_auth_peer: Option<(PeerId, core::net::SocketAddr, Option<core::net::IpAddr>)>,
+    /// Single UDP `(peer, src, local_ip, is_relay)` tuple when at most one distinct tuple was seen.
+    pub single_auth_peer: Option<(PeerId, core::net::SocketAddr, Option<core::net::IpAddr>, bool)>,
     /// Fallback/auxiliary multi-peer or control fields.
     pub rest: RecvResult,
 }
@@ -1154,11 +1154,11 @@ impl FastRecvResult {
         for peer in rest.sessions_established {
             self.note_session_established(peer);
         }
-        if let Some((peer, src, lip)) = single_auth_peer {
-            self.note_authenticated_peer(peer, Some((src, lip)));
+        if let Some((peer, src, lip, is_relay)) = single_auth_peer {
+            self.note_authenticated_peer(peer, Some((src, lip, is_relay)));
         }
-        for (peer, src, lip) in rest.authenticated_peers {
-            self.note_authenticated_peer(peer, Some((src, lip)));
+        for (peer, src, lip, is_relay) in rest.authenticated_peers {
+            self.note_authenticated_peer(peer, Some((src, lip, is_relay)));
         }
     }
 }
@@ -1208,12 +1208,12 @@ impl RecvSink for FastRecvResult {
     fn note_authenticated_peer(
         &mut self,
         peer: PeerId,
-        direct_udp_src: Option<(core::net::SocketAddr, Option<core::net::IpAddr>)>,
+        udp_rx_src: Option<(core::net::SocketAddr, Option<core::net::IpAddr>, bool)>,
     ) {
-        let Some((src, lip)) = direct_udp_src else {
+        let Some((src, lip, is_relay)) = udp_rx_src else {
             return;
         };
-        let tuple = (peer, src, lip);
+        let tuple = (peer, src, lip, is_relay);
         if self.rest.authenticated_peers.is_empty() {
             match self.single_auth_peer {
                 None => self.single_auth_peer = Some(tuple),
@@ -1248,8 +1248,8 @@ pub struct RecvResult {
     /// Empty for the overwhelmingly common batch that establishes nothing. The caller decides what
     /// (if anything) to send on the fresh session — see [`Endpoint::send_priority_message`].
     pub sessions_established: Vec<PeerId>,
-    /// Distinct `(peer, direct_udp_src, local_ip)` tuples authenticated via direct-UDP WireGuard.
-    pub authenticated_peers: Vec<(PeerId, core::net::SocketAddr, Option<core::net::IpAddr>)>,
+    /// Distinct `(peer, udp_src, local_ip, is_relay)` tuples authenticated via UDP WireGuard.
+    pub authenticated_peers: Vec<(PeerId, core::net::SocketAddr, Option<core::net::IpAddr>, bool)>,
 }
 
 impl RecvSink for RecvResult {
@@ -1264,12 +1264,14 @@ impl RecvSink for RecvResult {
     fn note_authenticated_peer(
         &mut self,
         peer: PeerId,
-        direct_udp_src: Option<(core::net::SocketAddr, Option<core::net::IpAddr>)>,
+        udp_rx_src: Option<(core::net::SocketAddr, Option<core::net::IpAddr>, bool)>,
     ) {
-        if let Some((src, lip)) = direct_udp_src
-            && !self.authenticated_peers.contains(&(peer, src, lip))
+        if let Some((src, lip, is_relay)) = udp_rx_src
+            && !self
+                .authenticated_peers
+                .contains(&(peer, src, lip, is_relay))
         {
-            self.authenticated_peers.push((peer, src, lip));
+            self.authenticated_peers.push((peer, src, lip, is_relay));
         }
     }
 }

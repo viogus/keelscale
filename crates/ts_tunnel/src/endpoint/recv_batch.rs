@@ -537,8 +537,9 @@ impl Endpoint {
         if let Some((peer, pkts)) = fast.single_local {
             fast.rest.push_to_local_vec(peer, pkts);
         }
-        if let Some((peer, src, lip)) = fast.single_auth_peer {
-            fast.rest.note_authenticated_peer(peer, Some((src, lip)));
+        if let Some((peer, src, lip, is_relay)) = fast.single_auth_peer {
+            fast.rest
+                .note_authenticated_peer(peer, Some((src, lip, is_relay)));
         }
         fast.rest
     }
@@ -792,7 +793,7 @@ impl Endpoint {
                 ts_packet::pool::recycle_batch(packets.drain(write..));
             }
             for pkt in resp_packets {
-                let direct_udp_src = pkt.direct_udp_src();
+                let udp_rx_src = pkt.udp_rx_src();
                 let Ok(Message::HandshakeResponse(resp)) = Message::try_from(pkt.as_ref()) else {
                     continue;
                 };
@@ -800,7 +801,7 @@ impl Endpoint {
                     target_peer_id,
                     from,
                     authenticated_origin,
-                    direct_udp_src,
+                    udp_rx_src,
                     now,
                     handshakes_processed,
                     max_handshakes,
@@ -1126,7 +1127,7 @@ impl Endpoint {
             }
         });
         for pkt in resp_packets {
-            let direct_udp_src = pkt.direct_udp_src();
+            let udp_rx_src = pkt.udp_rx_src();
             let Ok(Message::HandshakeResponse(resp)) = Message::try_from(pkt.as_ref()) else {
                 continue;
             };
@@ -1134,7 +1135,7 @@ impl Endpoint {
                 target_peer_id,
                 from,
                 authenticated_origin,
-                direct_udp_src,
+                udp_rx_src,
                 now,
                 handshakes_processed,
                 max_handshakes,
@@ -1159,7 +1160,7 @@ impl Endpoint {
         target_peer_id: PeerId,
         from: Option<PeerId>,
         authenticated_origin: bool,
-        direct_udp_src: Option<(core::net::SocketAddr, Option<core::net::IpAddr>)>,
+        udp_rx_src: Option<(core::net::SocketAddr, Option<core::net::IpAddr>, bool)>,
         now: Instant,
         handshakes_processed: &mut usize,
         max_handshakes: usize,
@@ -1309,7 +1310,7 @@ impl Endpoint {
             .get_mut(&target_peer_id)
             .is_some_and(|p| p.finish_handshake_response(&mut self.state, packet, now, out));
         if completed {
-            out.note_authenticated_peer(target_peer_id, direct_udp_src);
+            out.note_authenticated_peer(target_peer_id, udp_rx_src);
         }
         if !completed {
             match from {
@@ -1347,7 +1348,7 @@ impl Endpoint {
         {
             return false;
         }
-        let direct_udp_src = packet.direct_udp_src();
+        let udp_rx_src = packet.udp_rx_src();
         let Ok(Message::HandshakeInitiation(init)) = Message::try_from(packet.as_ref()) else {
             tracing::debug!("message parsing failed");
             return false;
@@ -1530,7 +1531,7 @@ impl Endpoint {
 
         let was_replay = peer.respond_to_handshake(&mut self.state, handshake, now, out);
         if !was_replay {
-            out.note_authenticated_peer(peer_id, direct_udp_src);
+            out.note_authenticated_peer(peer_id, udp_rx_src);
         }
         if was_replay {
             match from {

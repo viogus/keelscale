@@ -37,7 +37,7 @@ use crate::{
 };
 
 mod failover;
-pub(crate) use failover::RELAY_RX_STAMP_THROTTLE;
+pub(crate) use failover::{RELAY_RX_STAMP_THROTTLE, RelayPortRebind};
 
 /// Maximum concurrent `RelayPath` slots tracked per target peer across *distinct* relay servers
 /// (`server_disco`), allowing parallel Top-2 2-hop end-to-end RTT/loss racing without tearing down
@@ -227,6 +227,9 @@ pub(crate) struct RelayPath {
     pub(crate) generation: u32,
     /// How far the handshake has got.
     pub(crate) state: HandshakeState,
+    /// In-flight authenticated `0x04 -> 0x05 -> 0x06` port re-bind `(generation, target_addr)`
+    /// after an in-place ECMP port promotion on an already-confirmed VNI (`F1`).
+    pub(crate) rebind_pending: Option<(u32, SocketAddr)>,
     /// Relayed pings awaiting a pong: transaction id → (address sent to, when, track_loss).
     pub(super) in_flight: HashMap<TxId, (SocketAddr, Instant, bool)>,
     /// The confirmed relay address, if a pong has come back and its trust has not lapsed.
@@ -297,6 +300,7 @@ impl RelayPath {
             peer_disco,
             generation,
             state: HandshakeState::BindSent,
+            rebind_pending: None,
             in_flight: HashMap::new(),
             confirmed: None,
             answered_addr: None,
@@ -322,12 +326,25 @@ impl RelayPath {
     /// also the point the handshake becomes bound to `addr`.
     pub(crate) fn note_answered(&mut self, addr: SocketAddr) {
         self.state = HandshakeState::AnswerSent;
+        self.rebind_pending = None;
         self.answered_addr = Some(crate::sock::canonical_socket_addr(addr));
     }
 
     pub(crate) fn note_answered_with_wire(&mut self, addr: SocketAddr, wire: Vec<u8>) {
         self.note_answered(addr);
-        self.cached_bind_answer = Some(wire);
+        if self.confirmed.is_none() {
+            self.cached_bind_answer = Some(wire);
+        }
+    }
+
+    /// Arm an authenticated in-place `0x04 -> 0x05 -> 0x06` re-bind targeting `addr` with a fresh
+    /// non-zero `generation` while keeping `self.confirmed` and `self.state` live (`F1`).
+    pub(crate) fn begin_rebind(&mut self, generation: u32, addr: SocketAddr) {
+        let canon = crate::sock::canonical_socket_addr(addr);
+        self.generation = generation;
+        self.rebind_pending = Some((generation, canon));
+        self.answered_addr = Some(canon);
+        self.cached_bind_answer = None;
     }
 
     pub(crate) fn unconfirmed_bind_answer(&self) -> Option<&[u8]> {
@@ -366,9 +383,54 @@ impl RelayPath {
     pub(crate) fn accepts_pong_from(&self, from: SocketAddr) -> bool {
         match self.binding() {
             RelayBinding::Confirmed => true,
-            RelayBinding::Handshake(addr) => addr == from,
+            RelayBinding::Handshake(addr) => {
+                crate::sock::canonical_socket_addr(addr) == crate::sock::canonical_socket_addr(from)
+            }
             RelayBinding::Unanswered => false,
         }
+    }
+
+    pub(crate) fn has_multiple_addr_ports(&self) -> bool {
+        let Some(&first) = self.endpoint.addr_ports.first() else {
+            return false;
+        };
+        let first = crate::sock::canonical_socket_addr(first);
+        self.endpoint
+            .addr_ports
+            .iter()
+            .skip(1)
+            .any(|&a| crate::sock::canonical_socket_addr(a) != first)
+    }
+
+    /// Verify both handshake binding and per-`tx_id` multi-port ECMP source matching (`F1`).
+    ///
+    /// When `endpoint.addr_ports` advertises `> 1` distinct `SocketAddr`s and `tx_id` targeted an
+    /// advertised `addr_port` (or an address differing from `confirmed.addr`), `from` must equal
+    /// `to` so a mirrored `Pong` arriving on the incumbent port cannot burn `rx_nonce` or falsely
+    /// credit/promote a blackholed challenger port, while preserving single-`addr_port` NAT port
+    /// remapping when `endpoint.addr_ports` has `<= 1` address.
+    pub(crate) fn accepts_pong_for_tx(&self, tx_id: &TxId, from: SocketAddr) -> bool {
+        let Some(&(to, _, _)) = self.in_flight.get(tx_id) else {
+            return false;
+        };
+        let from = crate::sock::canonical_socket_addr(from);
+        if !self.accepts_pong_from(from) {
+            return false;
+        }
+        if self.binding() == RelayBinding::Confirmed && self.has_multiple_addr_ports() {
+            let to_is_advertised = self
+                .endpoint
+                .addr_ports
+                .iter()
+                .any(|&a| crate::sock::canonical_socket_addr(a) == to);
+            let differs_from_confirmed = self
+                .confirmed
+                .is_some_and(|c| crate::sock::canonical_socket_addr(c.addr) != to);
+            if (to_is_advertised || differs_from_confirmed) && from != to {
+                return false;
+            }
+        }
+        true
     }
 
     /// Record a relayed ping we just sent, so its pong is recognized as solicited.
@@ -489,6 +551,18 @@ impl RelayPath {
     /// and the incumbent was kept. A latency alone cannot express that, and the caller acts on the
     /// difference — the pong's source only describes the path it came over, so it must not be
     /// attributed to a path that is not the one carrying data.
+    pub(crate) fn note_pong_from(
+        &mut self,
+        tx_id: TxId,
+        from: SocketAddr,
+        now: Instant,
+    ) -> Option<(SocketAddr, Duration)> {
+        if !self.accepts_pong_for_tx(&tx_id, from) {
+            return None;
+        }
+        self.note_pong(tx_id, now)
+    }
+
     pub(crate) fn note_pong(
         &mut self,
         tx_id: TxId,
@@ -1140,15 +1214,14 @@ impl RelayPaths {
             slots.iter().any(|p| {
                 p.endpoint.vni == vni
                     && p.peer_disco == *peer_disco
-                    && p.in_flight.contains_key(tx_id)
-                    && p.accepts_pong_from(from)
+                    && p.accepts_pong_for_tx(tx_id, from)
             })
         })
     }
 
     /// Disambiguated mutable slot lookup for an inbound relayed `Pong` with `tx_id` from `from` on
-    /// `vni`: matches the exact slot holding `tx_id` in `in_flight` first so colliding VNIs across
-    /// two distinct relay servers can never steal or discard each other's pongs.
+    /// `vni`: matches the exact slot accepting `(tx_id, from)` first so colliding VNIs or mirrored
+    /// multi-port pongs never steal or discard valid pongs.
     pub(crate) fn get_for_inbound_pong_mut(
         &mut self,
         path_owner: &DiscoPublicKey,
@@ -1163,7 +1236,14 @@ impl RelayPaths {
             .position(|p| {
                 p.endpoint.vni == vni
                     && p.peer_disco == *peer_disco
-                    && p.in_flight.contains_key(tx_id)
+                    && p.accepts_pong_for_tx(tx_id, from)
+            })
+            .or_else(|| {
+                slots.iter().position(|p| {
+                    p.endpoint.vni == vni
+                        && p.peer_disco == *peer_disco
+                        && p.in_flight.contains_key(tx_id)
+                })
             })
             .or_else(|| {
                 slots.iter().position(|p| {

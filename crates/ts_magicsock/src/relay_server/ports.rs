@@ -111,13 +111,9 @@ pub(super) struct RelaySocketSlot {
     pub(super) udp_gro: bool,
 }
 
-/// Deduplicate non-zero ports while preserving any `0` (OS-ephemeral) entries for unit tests,
-/// binding all sockets sequentially and dropping all already-bound sockets cleanly if any port
-/// fails to bind.
-pub(super) fn bind_relay_socket_pool(
-    ports: &[u16],
-    enable_ipv6: bool,
-) -> std::io::Result<Vec<UdpSocket>> {
+/// Validate and deduplicate a requested `UdpRelayServer` port slice (`1..=MAX_RELAY_ADDR_PORTS`),
+/// preserving any `0` (OS-ephemeral) entries used in unit tests.
+pub(super) fn normalize_target_ports(ports: &[u16]) -> std::io::Result<Vec<u16>> {
     if ports.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -138,6 +134,16 @@ pub(super) fn bind_relay_socket_pool(
             target_ports.push(port);
         }
     }
+    Ok(target_ports)
+}
+
+/// Bind all ports in `ports` sequentially, rolling back all already-bound sockets if any port
+/// fails to bind.
+pub(super) fn bind_relay_socket_pool(
+    ports: &[u16],
+    enable_ipv6: bool,
+) -> std::io::Result<Vec<UdpSocket>> {
+    let target_ports = normalize_target_ports(ports)?;
     let mut bound = Vec::with_capacity(target_ports.len());
     for port in target_ports {
         match super::bind_relay_socket(port, enable_ipv6) {
@@ -149,6 +155,56 @@ pub(super) fn bind_relay_socket_pool(
         }
     }
     Ok(bound)
+}
+
+/// Pre-bind only the newly added ports (`port == 0` or `!existing_ports.contains(&port)`) before
+/// shutting down an existing `UdpRelayServer`. Rolls back all pre-bound sockets cleanly if any
+/// newly added port fails to bind, leaving the existing server running untouched (`F3`).
+pub(super) fn prebind_added_ports(
+    target_ports: &[u16],
+    existing_ports: &[u16],
+    enable_ipv6: bool,
+) -> std::io::Result<Vec<(u16, UdpSocket)>> {
+    let mut prebound = Vec::new();
+    for &port in target_ports {
+        if port != 0 && existing_ports.contains(&port) {
+            continue;
+        }
+        match super::bind_relay_socket(port, enable_ipv6) {
+            Ok(sock) => prebound.push((port, sock)),
+            Err(err) => {
+                drop(prebound);
+                return Err(err);
+            }
+        }
+    }
+    Ok(prebound)
+}
+
+/// Assemble the ordered socket vector for `target_ports` after the previous `UdpRelayServer` has
+/// released its overlapping ports, consuming `prebound` for newly added ports and binding the
+/// overlapping ports in `target_ports` order.
+pub(super) fn finish_overlapping_port_binds(
+    target_ports: &[u16],
+    mut prebound: Vec<(u16, UdpSocket)>,
+    enable_ipv6: bool,
+) -> std::io::Result<Vec<UdpSocket>> {
+    let mut ordered = Vec::with_capacity(target_ports.len());
+    for &port in target_ports {
+        if let Some(pos) = prebound.iter().position(|(p, _)| *p == port) {
+            ordered.push(prebound.remove(pos).1);
+            continue;
+        }
+        match super::bind_relay_socket(port, enable_ipv6) {
+            Ok(sock) => ordered.push(sock),
+            Err(err) => {
+                drop(ordered);
+                drop(prebound);
+                return Err(err);
+            }
+        }
+    }
+    Ok(ordered)
 }
 
 /// Configure kernel socket buffers, `IP_PKTINFO`/`IPV6_RECVPKTINFO`, and optional `UDP_GRO` on

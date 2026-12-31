@@ -188,9 +188,9 @@ pub struct PacketMut {
     /// `[headroom..]` holds the active payload bytes.
     contents: BytesMut,
     headroom: usize,
-    /// Underlay source address (and canonical `local_ip`) when received as a naked direct-UDP datagram
-    /// under `silent_disco` (never set on Geneve peer-relay frames or DERP traffic).
-    direct_udp_src: Option<(core::net::SocketAddr, Option<core::net::IpAddr>)>,
+    /// Underlay UDP `(source, local_ip, is_relay)` tagged on inbound direct-UDP (`is_relay = false`)
+    /// or Geneve `PeerRelay` (`is_relay = true`) datagrams for post-AEAD confirmation.
+    udp_rx_src: Option<(core::net::SocketAddr, Option<core::net::IpAddr>, bool)>,
 }
 
 impl PacketMut {
@@ -210,7 +210,7 @@ impl PacketMut {
         Self {
             contents: BytesMut::zeroed(size),
             headroom: 0,
-            direct_udp_src: None,
+            udp_rx_src: None,
         }
     }
 
@@ -222,7 +222,7 @@ impl PacketMut {
         Self {
             contents,
             headroom,
-            direct_udp_src: None,
+            udp_rx_src: None,
         }
     }
 
@@ -231,7 +231,7 @@ impl PacketMut {
         Self {
             contents,
             headroom: 0,
-            direct_udp_src: None,
+            udp_rx_src: None,
         }
     }
 
@@ -250,14 +250,31 @@ impl PacketMut {
         Self {
             contents,
             headroom,
-            direct_udp_src: None,
+            udp_rx_src: None,
         }
+    }
+
+    /// Returns the underlay UDP `(source, local_ip, is_relay)` tagged on inbound packets, if any.
+    #[inline]
+    pub fn udp_rx_src(&self) -> Option<(core::net::SocketAddr, Option<core::net::IpAddr>, bool)> {
+        self.udp_rx_src
+    }
+
+    /// Tags (or clears) the underlay UDP `(source, local_ip, is_relay)` for post-AEAD confirmation.
+    #[inline]
+    pub fn set_udp_rx_src(
+        &mut self,
+        src: Option<(core::net::SocketAddr, Option<core::net::IpAddr>, bool)>,
+    ) {
+        self.udp_rx_src = src;
     }
 
     /// Returns the direct-UDP `(source, local_ip)` tagged on inbound `silent_disco` packets, if any.
     #[inline]
     pub fn direct_udp_src(&self) -> Option<(core::net::SocketAddr, Option<core::net::IpAddr>)> {
-        self.direct_udp_src
+        self.udp_rx_src
+            .filter(|&(_, _, is_relay)| !is_relay)
+            .map(|(src, lip, _)| (src, lip))
     }
 
     /// Tags (or clears) the direct-UDP `(source, local_ip)` for inbound `silent_disco` confirmation.
@@ -266,7 +283,7 @@ impl PacketMut {
         &mut self,
         src: Option<(core::net::SocketAddr, Option<core::net::IpAddr>)>,
     ) {
-        self.direct_udp_src = src;
+        self.udp_rx_src = src.map(|(s, l)| (s, l, false));
     }
 
     /// Returns the number of reserved leading headroom bytes currently available ahead of the
@@ -297,7 +314,7 @@ impl PacketMut {
         Self {
             contents: BytesMut::with_capacity(size),
             headroom: 0,
-            direct_udp_src: None,
+            udp_rx_src: None,
         }
     }
 
@@ -550,7 +567,7 @@ impl PacketMut {
         Self {
             contents: self.contents.split_off(self.headroom + at),
             headroom: 0,
-            direct_udp_src: None,
+            udp_rx_src: None,
         }
     }
 
@@ -585,7 +602,7 @@ impl PacketMut {
         Self {
             contents: self.contents.split_to(at),
             headroom: 0,
-            direct_udp_src: None,
+            udp_rx_src: None,
         }
     }
 
@@ -722,7 +739,7 @@ impl From<&[u8]> for PacketMut {
         Self {
             contents: BytesMut::from(value),
             headroom: 0,
-            direct_udp_src: None,
+            udp_rx_src: None,
         }
     }
 }
@@ -732,7 +749,7 @@ impl<const N: usize> From<&[u8; N]> for PacketMut {
         Self {
             contents: BytesMut::from(value.as_ref()),
             headroom: 0,
-            direct_udp_src: None,
+            udp_rx_src: None,
         }
     }
 }
@@ -742,7 +759,7 @@ impl From<Vec<u8>> for PacketMut {
         Self {
             contents: BytesMut::from(value.as_slice()),
             headroom: 0,
-            direct_udp_src: None,
+            udp_rx_src: None,
         }
     }
 }
@@ -752,7 +769,7 @@ impl From<BytesMut> for PacketMut {
         Self {
             contents: value,
             headroom: 0,
-            direct_udp_src: None,
+            udp_rx_src: None,
         }
     }
 }

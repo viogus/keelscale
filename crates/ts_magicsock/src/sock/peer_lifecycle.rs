@@ -166,6 +166,7 @@ impl MagicSock {
         if relay_fast_drained {
             self.has_unanswered_relay_tx.store(false, Ordering::Release);
         }
+        self.clear_relay_rx_cache();
         drop(relay);
         if relay_fast_drained && !self.has_fast_work() {
             self.fast_idle_notify.notify_one();

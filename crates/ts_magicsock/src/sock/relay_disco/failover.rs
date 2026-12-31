@@ -29,6 +29,73 @@ impl MagicSock {
         raw.max(1)
     }
 
+    /// Zero the lock-free `relay_rx_slots` cache across socket/peer lifecycle resets (`F2`).
+    pub(in crate::sock) fn clear_relay_rx_cache(&self) {
+        for set in &self.relay_rx_slots {
+            set[0].store(0, Ordering::Relaxed);
+            set[1].store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Disarm `peer`'s relay fast-failover state when routing or inbound traffic cuts over from
+    /// `PeerRelay` to `Direct` UDP or `None` (`F4`).
+    pub(in crate::sock) fn disarm_peer_relay_fast_failover(&self, peer: &DiscoPublicKey) {
+        if !self.has_unanswered_relay_tx.load(Ordering::Acquire) {
+            return;
+        }
+        let notify_idle = {
+            let mut relay = lock(&self.relay_paths);
+            if relay.disarm_peer_fast_failover(peer)
+                && self.has_unanswered_relay_tx.load(Ordering::Acquire)
+                && !relay.has_any_unanswered_relay_tx()
+            {
+                self.has_unanswered_relay_tx.store(false, Ordering::Release);
+                !self.has_fast_work()
+            } else {
+                false
+            }
+        };
+        if notify_idle {
+            self.fast_idle_notify.notify_one();
+        }
+    }
+
+    /// Emit an authenticated in-place `0x04` `BindUdpRelayEndpoint` (`generation = next_handshake_generation()`)
+    /// targeting a newly promoted ECMP `addr_port` on `vni` while keeping `confirmed` live (`F1`).
+    pub(in crate::sock) async fn send_relay_port_rebind(&self, rb: crate::relay::RelayPortRebind) {
+        if self.only_tcp_443() || !self.relay_addr_allowed(&rb.addr) {
+            return;
+        }
+        let Some(bx) = self.get_or_cache_disco_box(rb.server_disco, false, None) else {
+            return;
+        };
+        let generation = self.next_handshake_generation();
+        {
+            let mut relay = lock(&self.relay_paths);
+            if self.only_tcp_443() {
+                return;
+            }
+            let Some(path) = relay.get_slot_mut(&rb.peer, &rb.server_disco, rb.vni) else {
+                return;
+            };
+            if !path.confirmed.is_some_and(|c| c.addr == rb.addr) {
+                return;
+            }
+            path.begin_rebind(generation, rb.addr);
+        }
+        let common = RelayHandshakeCommon {
+            vni: rb.vni,
+            generation,
+            remote_key: rb.peer_disco,
+            challenge: [0u8; ts_disco_protocol::BIND_UDP_RELAY_CHALLENGE_LEN],
+        };
+        let Ok(frame) = disco::seal_relay_bind_with_box(self.our_disco_pub, &bx, common) else {
+            return;
+        };
+        let wire = disco::geneve_encap_disco(rb.vni, true, &frame);
+        drop(self.send_relay_datagram(&wire, rb.addr).await);
+    }
+
     /// Lock-free fast-path check returning `true` when `(peer, confirmed_src)` was already stamped
     /// as an authenticated relay RX source within `RELAY_RX_STAMP_THROTTLE` (`50 ms`) and no peer
     /// currently has an unanswered outbound relay TX armed.
@@ -166,14 +233,40 @@ impl MagicSock {
             return Ok(None);
         }
 
-        let batch = {
+        // Disarm any peer whose current leg is no longer `PeerRelay` (e.g. Direct UDP took over,
+        // `F4`) outside `relay_paths` so lock ordering stays strictly disjoint.
+        let armed_peers = lock(&self.relay_paths).armed_fast_failover_peers();
+        let non_relay_peers: Vec<DiscoPublicKey> = armed_peers
+            .into_iter()
+            .filter(|peer| {
+                !matches!(
+                    self.peek_udp_leg(peer, now),
+                    Some(SelectedUdpLeg::PeerRelay { .. })
+                )
+            })
+            .collect();
+
+        let (batch, notify_idle) = {
             let mut relay = lock(&self.relay_paths);
-            let step = relay.step_all_fast_failover(now);
-            if !step.any_armed {
-                self.has_unanswered_relay_tx.store(false, Ordering::Release);
+            for peer in &non_relay_peers {
+                let _ = relay.disarm_peer_fast_failover(peer);
             }
-            step
+            let step = relay.step_all_fast_failover(now);
+            let drained = if !step.any_armed {
+                let had = self.has_unanswered_relay_tx.swap(false, Ordering::AcqRel);
+                had && !self.has_fast_work()
+            } else {
+                false
+            };
+            (step, drained)
         };
+        if notify_idle {
+            self.fast_idle_notify.notify_one();
+        }
+
+        for rb in batch.rebinds {
+            self.send_relay_port_rebind(rb).await;
+        }
 
         for probe in batch.fast_probes {
             match self
@@ -236,7 +329,7 @@ impl MagicSock {
                 .add(i64::try_from(prewoke_count).unwrap_or(i64::MAX));
         }
 
-        if batch.any_expired || batch.any_lapsed_all_relay {
+        if batch.any_expired || batch.any_lapsed_all_relay || batch.any_promoted_port {
             self.path_confirmed_notify.notify_one();
         }
         if batch.any_lapsed_all_relay {

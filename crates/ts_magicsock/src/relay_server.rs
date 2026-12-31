@@ -33,8 +33,9 @@ use crate::{
 mod ports;
 pub use ports::parse_relay_ports_spec;
 use ports::{
-    RelaySocketSlot, bind_relay_socket_pool, compute_advertised_addrs_multi, prepare_socket_slots,
-    select_egress_socket,
+    RelaySocketSlot, bind_relay_socket_pool, compute_advertised_addrs_multi,
+    finish_overlapping_port_binds, normalize_target_ports, prebind_added_ports,
+    prepare_socket_slots, select_egress_socket,
 };
 
 /// Maximum concurrent VNI relay sessions held by one `UdpRelayServer`.
@@ -113,11 +114,22 @@ struct BoundPeer {
     gso_disabled: bool,
 }
 
+/// Retention window (`2s`) for mirroring non-control relayed Disco frames (`Pong`s) onto an
+/// alternate server port from which a bound client recently emitted an exploratory ECMP `Ping`,
+/// without mutating `BoundPeer.socket_idx` used for steady-state `WireGuard` egress (`F1`).
+const RECENT_ALT_DISCO_TTL: Duration = Duration::from_secs(2);
+
+#[inline]
+fn is_newer_generation(cand: u32, cur: u32) -> bool {
+    cand != 0 && cand != cur && cand.wrapping_sub(cur) < 0x8000_0000
+}
+
 #[derive(Debug, Clone)]
 struct ClientSlot {
     disco: DiscoPublicKey,
     remote_disco: DiscoPublicKey,
     bound: Option<BoundPeer>,
+    recent_alt_disco: Option<(usize, Option<IpAddr>, Instant)>,
     pending: [Option<PendingChallenge>; MAX_PENDING_CHALLENGES_PER_SLOT],
     pending_cursor: usize,
     ctrl_bucket: TokenBucket,
@@ -132,6 +144,7 @@ impl ClientSlot {
             disco,
             remote_disco,
             bound: None,
+            recent_alt_disco: None,
             pending: [None; MAX_PENDING_CHALLENGES_PER_SLOT],
             pending_cursor: 0,
             ctrl_bucket: TokenBucket::new(SLOT_CTRL_BURST, SLOT_CTRL_REFILL_PER_SEC, now),
@@ -173,6 +186,7 @@ impl ClientSlot {
         let preserve_gso_disabled = self.bound.is_some_and(|prev| {
             prev.addr == addr && prev.socket_idx == socket_idx && prev.gso_disabled
         });
+        self.recent_alt_disco = None;
         self.bound = Some(BoundPeer {
             socket_idx,
             addr,
@@ -499,7 +513,95 @@ impl UdpRelayServer {
         dynamic_ips: DynamicRelayIps,
     ) -> std::io::Result<Arc<Self>> {
         let socks = bind_relay_socket_pool(ports, enable_ipv6)?;
-        Self::from_bound_sockets(socks, our_disco, static_endpoints, dynamic_ips)
+        Self::from_bound_sockets_with_state(socks, our_disco, static_endpoints, dynamic_ips, None)
+    }
+
+    /// Reconfigure a live `UdpRelayServer` onto `ports` without `EADDRINUSE` when `prev.ports()`
+    /// and `ports` overlap (`F3`).
+    ///
+    /// Newly added ports are pre-bound first; if any newly added port fails to bind, `prev` stays
+    /// running untouched and `before_release` is never invoked. Once all added ports are bound,
+    /// `before_release` detaches external `Arc<Self>` references, `prev` shuts down and closes its
+    /// sockets, the overlapping ports are rebound in `ports` order, and surviving VNI sessions
+    /// have their `socket_idx` remapped to the new socket pool.
+    pub async fn reconfigure_ports(
+        prev: Arc<Self>,
+        ports: &[u16],
+        enable_ipv6: bool,
+        our_disco: DiscoPrivateKey,
+        static_endpoints: Vec<SocketAddr>,
+        dynamic_ips: DynamicRelayIps,
+        before_release: impl FnOnce(),
+    ) -> std::io::Result<Arc<Self>> {
+        let target_ports = normalize_target_ports(ports)?;
+        let old_ports = prev.ports();
+        let prebound = prebind_added_ports(&target_ports, &old_ports, enable_ipv6)?;
+
+        let preserved_state = Arc::clone(&prev.inner.state);
+        let preserved_local_self_ips = prev
+            .inner
+            .local_self_ips
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let allow_private = prev.inner.allow_private_addrs.load(Ordering::Relaxed);
+        let allow_loopback = prev.inner.allow_loopback.load(Ordering::Relaxed);
+        let only_tcp_443 = prev.inner.only_tcp_443.load(Ordering::Acquire);
+
+        before_release();
+        prev.shutdown().await;
+        drop(prev);
+
+        let socks = finish_overlapping_port_binds(&target_ports, prebound, enable_ipv6)?;
+        {
+            let mut st = lock_state(&preserved_state);
+            st.static_endpoint_ips = static_endpoints
+                .iter()
+                .map(|ep| ep.ip().to_canonical())
+                .collect();
+            st.static_endpoints = static_endpoints.clone();
+            for sess in st.sessions_by_vni.values_mut() {
+                for slot in &mut sess.slots {
+                    slot.recent_alt_disco = None;
+                    for p_opt in &mut slot.pending {
+                        let mapped = p_opt.as_ref().and_then(|p| {
+                            let old_p = *old_ports.get(p.socket_idx)?;
+                            target_ports.iter().position(|&tp| tp == old_p)
+                        });
+                        match (p_opt.as_mut(), mapped) {
+                            (Some(p), Some(new_idx)) => p.socket_idx = new_idx,
+                            _ => *p_opt = None,
+                        }
+                    }
+                    let mapped_bound = slot.bound.and_then(|b| {
+                        let old_p = *old_ports.get(b.socket_idx)?;
+                        target_ports.iter().position(|&tp| tp == old_p)
+                    });
+                    match (&mut slot.bound, mapped_bound) {
+                        (Some(b), Some(new_idx)) => b.socket_idx = new_idx,
+                        _ => slot.bound = None,
+                    }
+                }
+            }
+        }
+        let srv = Self::from_bound_sockets_with_state(
+            socks,
+            our_disco,
+            static_endpoints,
+            dynamic_ips,
+            Some(preserved_state),
+        )?;
+        if let Some(provider) = preserved_local_self_ips {
+            srv.set_local_self_ips(provider);
+        }
+        srv.set_allow_private_addrs(allow_private);
+        if allow_loopback {
+            srv.inner.allow_loopback.store(true, Ordering::Relaxed);
+        }
+        if only_tcp_443 {
+            srv.set_only_tcp_443(true);
+        }
+        Ok(srv)
     }
 
     /// Bind a UDP relay server on an explicit `bind_addr` (used by localhost unit tests).
@@ -510,14 +612,21 @@ impl UdpRelayServer {
         dynamic_ips: DynamicRelayIps,
     ) -> std::io::Result<Arc<Self>> {
         let sock = bind_exact_relay_socket(bind_addr)?;
-        Self::from_bound_sockets(vec![sock], our_disco, static_endpoints, dynamic_ips)
+        Self::from_bound_sockets_with_state(
+            vec![sock],
+            our_disco,
+            static_endpoints,
+            dynamic_ips,
+            None,
+        )
     }
 
-    fn from_bound_sockets(
+    fn from_bound_sockets_with_state(
         socks: Vec<UdpSocket>,
         our_disco: DiscoPrivateKey,
         static_endpoints: Vec<SocketAddr>,
         dynamic_ips: DynamicRelayIps,
+        existing_state: Option<Arc<Mutex<RelayServerState>>>,
     ) -> std::io::Result<Arc<Self>> {
         let should_gro = UdpRelayServerInner::should_enable_udp_gro(crate::receive_batch::enabled());
         let sockets = prepare_socket_slots(socks, should_gro)?;
@@ -541,7 +650,8 @@ impl UdpRelayServer {
             allow_private_addrs: AtomicBool::new(false),
             only_tcp_443: AtomicBool::new(false),
             has_private_static_endpoints: AtomicBool::new(has_private_static),
-            state: Arc::new(Mutex::new(RelayServerState::new(static_endpoints))),
+            state: existing_state
+                .unwrap_or_else(|| Arc::new(Mutex::new(RelayServerState::new(static_endpoints)))),
         });
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let mut handles = Vec::with_capacity(num_sockets);
@@ -1328,10 +1438,38 @@ impl UdpRelayServerInner {
                     now = Instant::now();
                     ts_packet::pool::recycle_packet(dgram.data);
                 }
-                GeneveKind::Disco { control: false } | GeneveKind::WireGuard => {
-                    if matches!(kind, GeneveKind::WireGuard)
-                        && dgram.data.as_ref().get(1).is_none_or(|b| (b & 0xC0) != 0)
+                GeneveKind::Disco { control: false } => {
+                    if let Some((rvni, rpeer_idx, rsock_idx, rdst, rlip, rgso)) = active_run.take()
                     {
+                        self.flush_relay_fwd_run(
+                            rvni, rpeer_idx, rsock_idx, rdst, rlip, rgso, &mut fwd_pkts,
+                        )
+                        .await;
+                    }
+                    cached_route = None;
+                    last_addr_allowed = None;
+                    now = Instant::now();
+                    if self.only_tcp_443.load(Ordering::Acquire)
+                        || !self.client_addr_allowed_on(rx_socket_idx, &from)
+                    {
+                        ts_packet::pool::recycle_packet(dgram.data);
+                        continue;
+                    }
+                    self.forward_steady_state_on(
+                        rx_socket_idx,
+                        true,
+                        dgram.data.as_ref(),
+                        from,
+                        local_ip,
+                        vni,
+                        now,
+                    )
+                    .await;
+                    now = Instant::now();
+                    ts_packet::pool::recycle_packet(dgram.data);
+                }
+                GeneveKind::WireGuard => {
+                    if dgram.data.as_ref().get(1).is_none_or(|b| (b & 0xC0) != 0) {
                         ts_packet::pool::recycle_packet(dgram.data);
                         continue;
                     }
@@ -1366,6 +1504,7 @@ impl UdpRelayServerInner {
                     } else {
                         let target = self.resolve_steady_state_target(
                             rx_socket_idx,
+                            false,
                             from,
                             local_ip,
                             vni,
@@ -1414,6 +1553,7 @@ impl UdpRelayServerInner {
                         }
                         let fresh = self.resolve_steady_state_target(
                             rx_socket_idx,
+                            false,
                             from,
                             local_ip,
                             vni,
@@ -1478,16 +1618,32 @@ impl UdpRelayServerInner {
                 .await;
             }
             GeneveKind::Disco { control: false } => {
-                self.forward_steady_state_on(rx_socket_idx, datagram, from, local_ip, vni, now)
-                    .await;
+                self.forward_steady_state_on(
+                    rx_socket_idx,
+                    true,
+                    datagram,
+                    from,
+                    local_ip,
+                    vni,
+                    now,
+                )
+                .await;
             }
             GeneveKind::WireGuard => {
                 // Geneve control (`0x80`) and critical (`0x40`) bits must NEVER be set on forwarded data.
                 if datagram.get(1).is_none_or(|b| (b & 0xC0) != 0) {
                     return;
                 }
-                self.forward_steady_state_on(rx_socket_idx, datagram, from, local_ip, vni, now)
-                    .await;
+                self.forward_steady_state_on(
+                    rx_socket_idx,
+                    false,
+                    datagram,
+                    from,
+                    local_ip,
+                    vni,
+                    now,
+                )
+                .await;
             }
         }
     }
@@ -1649,7 +1805,7 @@ impl UdpRelayServerInner {
                             return;
                         }
                         if let Some(bound) = slot.bound
-                            && common.generation <= bound.generation
+                            && !is_newer_generation(common.generation, bound.generation)
                         {
                             return;
                         }
@@ -1785,9 +1941,10 @@ impl UdpRelayServerInner {
                         return;
                     }
                     if let Some(bound) = slot.bound
-                        && (common.generation < bound.generation
-                            || (common.generation == bound.generation
-                                && (bound.addr != from || bound.socket_idx != rx_socket_idx)))
+                        && !is_newer_generation(common.generation, bound.generation)
+                        && !(common.generation == bound.generation
+                            && bound.addr == from
+                            && bound.socket_idx == rx_socket_idx)
                     {
                         return;
                     }
@@ -1836,11 +1993,42 @@ impl UdpRelayServerInner {
     fn resolve_steady_state_target(
         &self,
         rx_socket_idx: usize,
+        is_disco: bool,
         from: SocketAddr,
         rx_local_ip: Option<IpAddr>,
         vni: u32,
         now: Instant,
     ) -> Option<(usize, usize, SocketAddr, Option<IpAddr>, bool)> {
+        self.resolve_steady_state_target_full(
+            rx_socket_idx,
+            is_disco,
+            from,
+            rx_local_ip,
+            vni,
+            now,
+        )
+        .map(|(peer_idx, peer_sock_idx, peer_addr, peer_lip, allow_gso, _)| {
+            (peer_idx, peer_sock_idx, peer_addr, peer_lip, allow_gso)
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn resolve_steady_state_target_full(
+        &self,
+        rx_socket_idx: usize,
+        is_disco: bool,
+        from: SocketAddr,
+        rx_local_ip: Option<IpAddr>,
+        vni: u32,
+        now: Instant,
+    ) -> Option<(
+        usize,
+        usize,
+        SocketAddr,
+        Option<IpAddr>,
+        bool,
+        Option<(usize, Option<IpAddr>)>,
+    )> {
         let mut st = lock_state(&self.state);
         let sess = st.sessions_by_vni.get_mut(&vni)?;
         if sess.expires_at <= now {
@@ -1855,21 +2043,47 @@ impl UdpRelayServerInner {
         } else {
             return None;
         };
-        if let Some(ref mut b) = sess.slots[src_idx].bound {
-            if b.socket_idx != rx_socket_idx {
-                b.socket_idx = rx_socket_idx;
-                b.local_ip = rx_local_ip;
-            } else if let Some(lip) = rx_local_ip
-                && b.local_ip.is_none()
-            {
-                b.local_ip = Some(lip);
-            }
+        // `BoundPeer` (`socket_idx`, `addr`, `local_ip`, `gso_disabled`) is NEVER mutated by
+        // unauthenticated steady-state frames (`F1`); record only an ephemeral `recent_alt_disco`
+        // mirror hint when a bound client probes an alternate server port with non-control Disco.
+        if is_disco
+            && rx_socket_idx < self.sockets.len()
+            && sess.slots[src_idx]
+                .bound
+                .is_some_and(|b| b.socket_idx != rx_socket_idx)
+        {
+            sess.slots[src_idx].recent_alt_disco = Some((rx_socket_idx, rx_local_ip, now));
         }
         let peer_idx = 1 - src_idx;
         let (peer_sock_idx, peer_addr, peer_lip, allow_gso) =
             sess.slots[peer_idx].bound_socket_target_with_gso()?;
+        let alt_disco = if is_disco {
+            match sess.slots[peer_idx].recent_alt_disco {
+                Some((alt_idx, alt_lip, ts))
+                    if alt_idx != peer_sock_idx
+                        && alt_idx < self.sockets.len()
+                        && now.saturating_duration_since(ts) <= RECENT_ALT_DISCO_TTL =>
+                {
+                    Some((alt_idx, alt_lip))
+                }
+                Some(_) => {
+                    sess.slots[peer_idx].recent_alt_disco = None;
+                    None
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         sess.expires_at = now + sess.steady_state_lifetime;
-        Some((peer_idx, peer_sock_idx, peer_addr, peer_lip, allow_gso))
+        Some((
+            peer_idx,
+            peer_sock_idx,
+            peer_addr,
+            peer_lip,
+            allow_gso,
+            alt_disco,
+        ))
     }
 
     #[cfg(test)]
@@ -1881,13 +2095,19 @@ impl UdpRelayServerInner {
         vni: u32,
         now: Instant,
     ) {
-        self.forward_steady_state_on(0, datagram, from, rx_local_ip, vni, now)
+        let is_disco = matches!(
+            disco::geneve_prefix(datagram),
+            Some((_, GeneveKind::Disco { control: false }, _))
+        );
+        self.forward_steady_state_on(0, is_disco, datagram, from, rx_local_ip, vni, now)
             .await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn forward_steady_state_on(
         &self,
         rx_socket_idx: usize,
+        is_disco: bool,
         datagram: &[u8],
         from: SocketAddr,
         rx_local_ip: Option<IpAddr>,
@@ -1897,8 +2117,8 @@ impl UdpRelayServerInner {
         if self.only_tcp_443.load(Ordering::Acquire) {
             return;
         }
-        let Some((peer_idx, dst_socket_idx, dst, dst_local_ip, _)) =
-            self.resolve_steady_state_target(rx_socket_idx, from, rx_local_ip, vni, now)
+        let Some((peer_idx, dst_socket_idx, dst, dst_local_ip, _, alt_disco)) = self
+            .resolve_steady_state_target_full(rx_socket_idx, is_disco, from, rx_local_ip, vni, now)
         else {
             return;
         };
@@ -1924,6 +2144,24 @@ impl UdpRelayServerInner {
             let mut st = lock_state(&self.state);
             if let Some(sess) = st.sessions_by_vni.get_mut(&vni) {
                 sess.slots[peer_idx].clear_bound_local_ip(dst);
+            }
+        }
+        if let Some((alt_idx, alt_lip)) = alt_disco
+            && !self.only_tcp_443.load(Ordering::Acquire)
+        {
+            let (chosen_alt, alt_egress) = select_egress_socket(&self.sockets, alt_idx, dst);
+            if chosen_alt != chosen_idx {
+                let eff_alt_lip = if chosen_alt == alt_idx { alt_lip } else { None };
+                drop(
+                    crate::pktinfo::send_to_from(
+                        &alt_egress.sock,
+                        datagram,
+                        dst,
+                        eff_alt_lip,
+                        alt_egress.bound_addr,
+                    )
+                    .await,
+                );
             }
         }
     }

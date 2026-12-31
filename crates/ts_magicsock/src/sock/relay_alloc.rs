@@ -254,7 +254,11 @@ impl MagicSock {
         previous: &DiscoPublicKey,
         current: &DiscoPublicKey,
     ) {
-        lock(&self.relay_paths).rekey_peer(previous, current);
+        {
+            let mut relay = lock(&self.relay_paths);
+            relay.rekey_peer(previous, current);
+            self.clear_relay_rx_cache();
+        }
         self.leg_memory_epoch.fetch_add(1, Ordering::AcqRel);
         {
             let mut legs = lock(&self.udp_legs);
@@ -659,8 +663,18 @@ impl MagicSock {
             chosen
         };
 
-        match chosen? {
+        let Some(chosen_leg) = chosen else {
+            if self.has_unanswered_relay_tx.load(Ordering::Acquire) {
+                self.disarm_peer_relay_fast_failover(peer);
+            }
+            return None;
+        };
+
+        match chosen_leg {
             ActiveUdpLeg::Direct => {
+                if self.has_unanswered_relay_tx.load(Ordering::Acquire) {
+                    self.disarm_peer_relay_fast_failover(peer);
+                }
                 if self.only_tcp_443() || !self.path_policy().allows_direct() {
                     return None;
                 }

@@ -889,11 +889,11 @@ impl DataPlane {
             InlineAuthUdpPeers::Many(
                 authenticated_peers
                     .into_iter()
-                    .map(|(p, src, lip)| (PeerId(p.0), src, lip))
+                    .map(|(p, src, lip, is_relay)| (PeerId(p.0), src, lip, is_relay))
                     .collect(),
             )
-        } else if let Some((p, src, lip)) = single_auth_peer {
-            InlineAuthUdpPeers::One((PeerId(p.0), src, lip))
+        } else if let Some((p, src, lip, is_relay)) = single_auth_peer {
+            InlineAuthUdpPeers::One((PeerId(p.0), src, lip, is_relay))
         } else {
             InlineAuthUdpPeers::Empty
         };
@@ -1223,10 +1223,10 @@ pub struct InboundResult {
     /// routing drops unroutable peers (so cold-start discovery can probe the initiator even with no
     /// reachable DERP, mirroring [`OutboundResult::active_peers`]). Empty on transport data.
     pub handshake_responded_peers: Vec<PeerId>,
-    /// Peers and verified direct-UDP source addresses for which at least one
-    /// unauthenticated-underlay (UDP) WireGuard packet verified AEAD in this batch (used to
-    /// confirm silent-disco path trust post-AEAD).
-    pub authenticated_udp_peers: Vec<(PeerId, core::net::SocketAddr, Option<core::net::IpAddr>)>,
+    /// Peers and verified UDP `(src, local_ip, is_relay)` tuples for which at least one
+    /// unauthenticated-underlay (UDP) WireGuard packet verified AEAD in this batch.
+    pub authenticated_udp_peers:
+        Vec<(PeerId, core::net::SocketAddr, Option<core::net::IpAddr>, bool)>,
 }
 
 /// The result of processing an event.
@@ -1309,13 +1309,15 @@ impl InlinePeers {
 
 pub(crate) enum InlineAuthUdpPeers {
     Empty,
-    One((PeerId, core::net::SocketAddr, Option<core::net::IpAddr>)),
-    Many(Vec<(PeerId, core::net::SocketAddr, Option<core::net::IpAddr>)>),
+    One((PeerId, core::net::SocketAddr, Option<core::net::IpAddr>, bool)),
+    Many(Vec<(PeerId, core::net::SocketAddr, Option<core::net::IpAddr>, bool)>),
 }
 
 impl InlineAuthUdpPeers {
     #[inline]
-    pub(crate) fn as_slice(&self) -> &[(PeerId, core::net::SocketAddr, Option<core::net::IpAddr>)] {
+    pub(crate) fn as_slice(
+        &self,
+    ) -> &[(PeerId, core::net::SocketAddr, Option<core::net::IpAddr>, bool)] {
         match self {
             Self::Empty => &[],
             Self::One(item) => core::slice::from_ref(item),
@@ -1323,7 +1325,7 @@ impl InlineAuthUdpPeers {
         }
     }
 
-    fn into_vec(self) -> Vec<(PeerId, core::net::SocketAddr, Option<core::net::IpAddr>)> {
+    fn into_vec(self) -> Vec<(PeerId, core::net::SocketAddr, Option<core::net::IpAddr>, bool)> {
         match self {
             Self::Empty => Vec::new(),
             Self::One(item) => vec![item],
@@ -1511,11 +1513,11 @@ impl DataplaneSnap {
             InlineAuthUdpPeers::Many(
                 authenticated_peers
                     .into_iter()
-                    .map(|(p, src, lip)| (PeerId(p.0), src, lip))
+                    .map(|(p, src, lip, is_relay)| (PeerId(p.0), src, lip, is_relay))
                     .collect(),
             )
-        } else if let Some((p, src, lip)) = single_auth_peer {
-            InlineAuthUdpPeers::One((PeerId(p.0), src, lip))
+        } else if let Some((p, src, lip, is_relay)) = single_auth_peer {
+            InlineAuthUdpPeers::One((PeerId(p.0), src, lip, is_relay))
         } else {
             InlineAuthUdpPeers::Empty
         };

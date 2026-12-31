@@ -190,9 +190,9 @@ pub type OutboundActivityHook = Arc<dyn Fn(&[PeerId]) + Send + Sync>;
 pub type HandshakeResponseHook = Arc<dyn Fn(&[PeerId]) + Send + Sync>;
 
 /// Callback invoked when unauthenticated-underlay (UDP) WireGuard packets authenticate via AEAD,
-/// carrying each `(PeerId, direct_udp_src, local_ip)` tuple.
+/// carrying each `(PeerId, udp_src, local_ip, is_relay)` tuple.
 pub type AuthenticatedUdpRxHook =
-    Arc<dyn Fn(&[(PeerId, std::net::SocketAddr, Option<std::net::IpAddr>)]) + Send + Sync>;
+    Arc<dyn Fn(&[(PeerId, std::net::SocketAddr, Option<std::net::IpAddr>, bool)]) + Send + Sync>;
 
 #[derive(Clone)]
 struct AsyncDataplaneSnap {

@@ -302,14 +302,32 @@ pub(super) async fn apply_relay_server_config(
             .map(|s| s.local_non_loopback_ips())
             .unwrap_or_default()
     });
-    let srv = UdpRelayServer::bind_ports(
-        &target_ports,
-        enable_ipv6,
-        our_disco.clone(),
-        static_endpoints,
-        dyn_ips,
-    )
-    .await?;
+    let allow_priv = sock.allow_private_relay_addrs();
+    let srv = match previous {
+        Some(prev) => {
+            UdpRelayServer::reconfigure_ports(
+                prev,
+                &target_ports,
+                enable_ipv6,
+                our_disco.clone(),
+                static_endpoints,
+                dyn_ips,
+                || sock.set_relay_server(None),
+            )
+            .await?
+        }
+        None => {
+            UdpRelayServer::bind_ports(
+                &target_ports,
+                enable_ipv6,
+                our_disco.clone(),
+                static_endpoints,
+                dyn_ips,
+            )
+            .await?
+        }
+    };
+    srv.set_allow_private_addrs(allow_priv);
     srv.set_local_self_ips(local_ips);
     tracing::info!(
         addr = %srv.local_addr(),
@@ -317,9 +335,6 @@ pub(super) async fn apply_relay_server_config(
         "built-in UDP peer relay server listening"
     );
     sock.set_relay_server(Some(srv));
-    if let Some(prev) = previous {
-        prev.shutdown().await;
-    }
     Ok(())
 }
 
@@ -1485,5 +1500,54 @@ mod tests {
             collect_relay_server_candidates(&sock, &db, Some(&me_node), &grants, Instant::now());
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].node_key, granted.node_key);
+    }
+
+    #[tokio::test]
+    async fn apply_relay_server_config_reconfigures_overlapping_ports_without_eaddrinuse() {
+        let our_disco = DiscoPrivateKey::random();
+        let me_key = NodePrivateKey::random().public_key();
+        let sock = Arc::new(
+            MagicSock::bind("127.0.0.1:0".parse().unwrap(), our_disco.clone(), me_key)
+                .await
+                .unwrap(),
+        );
+
+        let reserve_1 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let reserve_2 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let busy_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let p1 = reserve_1.local_addr().unwrap().port();
+        let p2 = reserve_2.local_addr().unwrap().port();
+        let p_busy = busy_sock.local_addr().unwrap().port();
+        drop(reserve_1);
+        drop(reserve_2);
+
+        apply_relay_server_config(&sock, &our_disco, false, &[p1], vec![])
+            .await
+            .expect("initial [p1] bind");
+        assert_eq!(sock.relay_server().unwrap().ports(), vec![p1]);
+
+        let err = apply_relay_server_config(&sock, &our_disco, false, &[p1, p_busy], vec![]).await;
+        assert!(err.is_err(), "conflicting new port must fail cleanly");
+        assert_eq!(
+            sock.relay_server().unwrap().ports(),
+            vec![p1],
+            "existing [p1] relay server must stay attached and running on failed expansion"
+        );
+        drop(busy_sock);
+
+        apply_relay_server_config(&sock, &our_disco, false, &[p1, p2], vec![])
+            .await
+            .expect("overlapping [p1] -> [p1, p2] expansion must not EADDRINUSE");
+        assert_eq!(sock.relay_server().unwrap().ports(), vec![p1, p2]);
+
+        apply_relay_server_config(&sock, &our_disco, false, &[p2], vec![])
+            .await
+            .expect("overlapping [p1, p2] -> [p2] shrink must not EADDRINUSE");
+        assert_eq!(sock.relay_server().unwrap().ports(), vec![p2]);
+
+        apply_relay_server_config(&sock, &our_disco, false, &[], vec![])
+            .await
+            .expect("disable [] shuts down relay server");
+        assert!(sock.relay_server().is_none());
     }
 }
