@@ -1073,6 +1073,17 @@ def iter_selector_spans(expr: str):
         i += 1
 
 
+HOST_IDENTITY_LABEL_KEYS = {
+    "instance",
+    "host",
+    "hostname",
+    "domain",
+    "server_name",
+    "target",
+    "targets",
+}
+
+
 def validate_promql_selectors(expr: str, alert_name: str) -> None:
     for _, _, metric_name, inner in iter_selector_spans(expr):
         matchers = split_top_level_commas(inner)
@@ -1117,6 +1128,8 @@ def validate_promql_selectors(expr: str, alert_name: str) -> None:
                         raise ValueError(
                             f"alert {alert_name}: metric {target_metric!r} regex {lkey}{op}{lval!r} matches 0 exported enum values {sorted(enum_vals)}"
                         )
+            elif lkey.lower() in HOST_IDENTITY_LABEL_KEYS:
+                audit_strict_host_label_value(f"alert {alert_name} selector {lkey}", lval)
 
 
 def mask_selectors_and_strings(expr: str) -> str:
@@ -1423,6 +1436,13 @@ def validate_rules_doc(doc) -> tuple:
             sev = labels.get("severity")
             if sev not in ("warning", "critical"):
                 raise ValueError(f"alert {alert}: labels.severity must be 'warning' or 'critical' (got {sev!r})")
+            for lk, lv in labels.items():
+                if not isinstance(lk, str) or not LABEL_NAME_RE.fullmatch(lk) or not isinstance(lv, str):
+                    raise ValueError(f"alert {alert}: invalid label entry {lk!r}: {lv!r}")
+                if lk.lower() in HOST_IDENTITY_LABEL_KEYS:
+                    audit_strict_host_label_value(f"alert {alert} labels.{lk}", lv)
+                else:
+                    audit_zero_pii_text(f"alert {alert} labels.{lk}", lv)
 
             ann = rule.get("annotations")
             if not isinstance(ann, dict):
@@ -1569,6 +1589,17 @@ def validate_prom_cfg_doc(doc) -> set:
         for st in st_list:
             if not isinstance(st, dict) or not isinstance(st.get("targets"), list) or not st["targets"]:
                 raise ValueError(f"job {jname}: each static_config must have non-empty targets list")
+            if "labels" in st:
+                st_labels = st["labels"]
+                if not isinstance(st_labels, dict):
+                    raise ValueError(f"job {jname}: static_configs.labels must be a mapping")
+                for lk, lv in st_labels.items():
+                    if not isinstance(lk, str) or not LABEL_NAME_RE.fullmatch(lk) or not isinstance(lv, str):
+                        raise ValueError(f"job {jname}: invalid static_configs.labels entry {lk!r}: {lv!r}")
+                    if lk.lower() in HOST_IDENTITY_LABEL_KEYS:
+                        audit_strict_host_label_value(f"job {jname} static_configs.labels.{lk}", lv)
+                    else:
+                        audit_zero_pii_text(f"job {jname} static_configs.labels.{lk}", lv)
             for tgt in st["targets"]:
                 if not isinstance(tgt, str):
                     raise ValueError(f"job {jname}: non-string target {tgt!r}")
@@ -1657,44 +1688,161 @@ NON_DOMAIN_SUFFIXES = (
     ".pid",
 )
 # `.sh`, `.rs`, and `.md` are real two-letter ccTLDs; allow them strictly as 2-label bare filenames
-# (`foo.sh`, `bar.rs`, `README.md`) outside URL authorities and `host:port` / `host/path` targets.
+# (`foo.sh`, `bar.rs`, `README.md`) outside URL authorities, host/instance/target fields, and
+# `host:port` / `host/path` / `host?query` targets.
 CCTLD_FILE_SUFFIXES = (".sh", ".rs", ".md")
 URL_AUTHORITY_PREFIX_RE = re.compile(r"(?:://|(?<!:)//)[^/\s'\"`()\[\]<>]*$")
 AT_HOST_PREFIX_RE = re.compile(r"@[^/\s'\"`()\[\]<>]*$")
-HOST_KEY_LINE_PREFIX_RE = re.compile(
-    r"(?:\b(?:server_name|host|hostname|domain)['\"`]?\s*:\s*['\"`]?|\btargets?['\"`]?\s*:\s*\[[^\]\n]*['\"`]?)$",
+HOST_KEY_NAMES_PAT = r"(?:server_name|server-name|host|hostname|domain|instance|targets?)"
+HOST_INLINE_PREFIX_RE = re.compile(
+    rf"(?:"
+    rf"(?<![.\w-])['\"`]?{HOST_KEY_NAMES_PAT}['\"`]?\s*:(?!//)[^,}}\n]*"
+    rf"|(?:(?<![.\w-])|--)['\"`]?{HOST_KEY_NAMES_PAT}['\"`]?\s*(?:=~|!~|!=|=)\s*"
+    rf"(?:\"(?:\\.|[^\"\\\n])*|'(?:\\.|[^'\\\n])*|`[^`\n]*|[^\s,'\"`}}\])\n]*)"
+    rf"|--{HOST_KEY_NAMES_PAT}\s+['\"`]?"
+    rf")$",
     re.IGNORECASE,
 )
-BLOCK_HOST_KEY_PREV_LINE_RE = re.compile(
-    r"\b(?:server_name|host|hostname|domain)['\"`]?\s*:\s*(?:[|>][-+]?\s*)?(?:#.*)?$",
+HOST_FLOW_SEQ_PREFIX_RE = re.compile(
+    rf"(?:(?<![.\w-])|--)['\"`]?{HOST_KEY_NAMES_PAT}['\"`]?\s*(?::|=~|!~|!=|=)\s*$",
     re.IGNORECASE,
 )
-BLOCK_TARGETS_KEY_PREV_LINE_RE = re.compile(
-    r"\btargets?['\"`]?\s*:\s*(?:#.*)?$",
+ANCESTOR_HOST_KEY_RE = re.compile(
+    rf"^(?:-\s+)?['\"`]?{HOST_KEY_NAMES_PAT}['\"`]?\s*:"
+    r"(?:\s*[|>](?:[1-9][-+]?|[-+][1-9]?)?)?\s*(?:#.*)?$",
     re.IGNORECASE,
 )
 
 
-def is_under_multiline_host_key(text: str, line_start: int, cur_line_prefix: str) -> bool:
-    stripped_cur = cur_line_prefix.strip()
-    is_blank_indent = stripped_cur == ""
-    is_seq_item = stripped_cur.startswith("-") and stripped_cur[1:].lstrip().strip("'\"`") == ""
-    if not (is_blank_indent or is_seq_item):
+def strip_unquoted_line_comment(line: str) -> str:
+    in_sq = in_dq = in_bt = esc = False
+    for idx, ch in enumerate(line):
+        if esc:
+            esc = False
+            continue
+        if in_dq:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_dq = False
+        elif in_sq:
+            if ch == "'":
+                in_sq = False
+        elif in_bt:
+            if ch == "`":
+                in_bt = False
+        else:
+            if ch == '"':
+                in_dq = True
+            elif ch == "'":
+                in_sq = True
+            elif ch == "`":
+                in_bt = True
+            elif ch == "#" and (idx == 0 or line[idx - 1].isspace()):
+                return line[:idx]
+    return line
+
+
+def is_in_host_flow_or_quoted_value(text: str, start: int) -> bool:
+    """Return True if `start` lies inside an open `[...]` flow sequence or quoted value of a host/targets key."""
+    raw_prefix = text[:start]
+    lines = raw_prefix.split("\n")
+    cleaned_lines = [strip_unquoted_line_comment(ln) for ln in lines[:-1]]
+    cleaned_lines.append(lines[-1])
+    cleaned = "\n".join(cleaned_lines)
+
+    bracket_stack = []
+    in_sq = in_dq = in_bt = esc = False
+    quote_open_idx = None
+    for idx, ch in enumerate(cleaned):
+        if esc:
+            esc = False
+            continue
+        if in_dq:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_dq = False
+                quote_open_idx = None
+        elif in_sq:
+            if ch == "'":
+                in_sq = False
+                quote_open_idx = None
+        elif in_bt:
+            if ch == "`":
+                in_bt = False
+                quote_open_idx = None
+        else:
+            if ch == '"':
+                in_dq = True
+                quote_open_idx = idx
+            elif ch == "'":
+                in_sq = True
+                quote_open_idx = idx
+            elif ch == "`":
+                in_bt = True
+                quote_open_idx = idx
+            elif ch == "[":
+                is_host_seq = bool(HOST_FLOW_SEQ_PREFIX_RE.search(cleaned[:idx]))
+                bracket_stack.append(is_host_seq)
+            elif ch == "]" and bracket_stack:
+                bracket_stack.pop()
+    if any(bracket_stack):
+        return True
+    if quote_open_idx is not None and HOST_FLOW_SEQ_PREFIX_RE.search(cleaned[:quote_open_idx]):
+        return True
+    return False
+
+
+def has_enclosing_host_key(text: str, line_start: int, cur_line: str) -> bool:
+    """Walk upward across YAML block sequences and indented block/folded/multiline scalars."""
+    cur_stripped = cur_line.lstrip(" \t")
+    cur_indent = len(cur_line) - len(cur_stripped)
+    is_cur_seq = (
+        cur_stripped == "-" or cur_stripped.startswith("- ") or cur_stripped.startswith("-\t")
+    )
+    if cur_indent == 0 and not is_cur_seq:
         return False
-    cur_indent = len(cur_line_prefix) - len(cur_line_prefix.lstrip(" \t"))
+
+    ceiling_indent = cur_indent
+    in_seq_at_indent = cur_indent if is_cur_seq else None
     pos = line_start - 1
     while pos >= 0:
         prev_start = text.rfind("\n", 0, pos) + 1
         prev_line = text[prev_start:pos]
-        prev_stripped = prev_line.strip()
-        if prev_stripped and not prev_stripped.startswith("#"):
-            prev_indent = len(prev_line) - len(prev_line.lstrip(" \t"))
-            if is_blank_indent and prev_indent < cur_indent and BLOCK_HOST_KEY_PREV_LINE_RE.search(prev_line):
-                return True
-            if is_seq_item and BLOCK_TARGETS_KEY_PREV_LINE_RE.search(prev_line):
-                return True
-            return False
         pos = prev_start - 1
+        prev_stripped = prev_line.lstrip(" \t")
+        if not prev_stripped or prev_stripped.startswith("#"):
+            continue
+        prev_indent = len(prev_line) - len(prev_stripped)
+        prev_is_seq = (
+            prev_stripped == "-"
+            or prev_stripped.startswith("- ")
+            or prev_stripped.startswith("-\t")
+        )
+        if in_seq_at_indent is not None:
+            if prev_indent > in_seq_at_indent:
+                continue
+            if prev_indent == in_seq_at_indent and prev_is_seq:
+                continue
+            if ANCESTOR_HOST_KEY_RE.match(prev_stripped):
+                return True
+            ceiling_indent = prev_indent
+            in_seq_at_indent = prev_indent if prev_is_seq else None
+            if ceiling_indent == 0 and in_seq_at_indent is None:
+                break
+            continue
+
+        if ceiling_indent == 0:
+            break
+        if prev_indent >= ceiling_indent:
+            continue
+        if ANCESTOR_HOST_KEY_RE.match(prev_stripped):
+            return True
+        ceiling_indent = prev_indent
+        in_seq_at_indent = prev_indent if prev_is_seq else None
+        if ceiling_indent == 0 and in_seq_at_indent is None:
+            break
     return False
 
 
@@ -1707,10 +1855,16 @@ def is_bare_cctld_filename(text: str, start: int, end: int, parts: list, dom: st
     if URL_AUTHORITY_PREFIX_RE.search(prefix) or AT_HOST_PREFIX_RE.search(prefix):
         return False
     line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", start)
+    if line_end == -1:
+        line_end = len(text)
+    cur_line = text[line_start:line_end]
     cur_line_prefix = text[line_start:start]
-    if HOST_KEY_LINE_PREFIX_RE.search(cur_line_prefix):
+    if HOST_INLINE_PREFIX_RE.search(cur_line_prefix):
         return False
-    if is_under_multiline_host_key(text, line_start, cur_line_prefix):
+    if is_in_host_flow_or_quoted_value(text, start):
+        return False
+    if has_enclosing_host_key(text, line_start, cur_line):
         return False
     suffix = text[end:]
     if re.match(r"\.?:\d", suffix) or re.match(r"\.?/", suffix) or re.match(r"\.?\?", suffix):
@@ -1718,7 +1872,7 @@ def is_bare_cctld_filename(text: str, start: int, end: int, parts: list, dom: st
     return True
 
 
-def audit_zero_pii_text(name: str, text: str) -> None:
+def audit_ip_literals(name: str, text: str) -> None:
     for m in IPV4_RE.finditer(text):
         cand = m.group(1)
         try:
@@ -1737,6 +1891,27 @@ def audit_zero_pii_text(name: str, text: str) -> None:
         if not any(ip6 in net for net in ALLOWED_V6_NETS):
             raise ValueError(f"{name}: non-RFC3849/loopback/ULA IPv6 literal forbidden: {cand6}")
 
+
+def audit_strict_host_label_value(name: str, text: str) -> None:
+    """Audit a host/instance/server_name value with zero filename or ccTLD exemptions."""
+    audit_ip_literals(name, text)
+    for m in DOMAIN_RE.finditer(text):
+        dom = m.group(1).lower()
+        parts = dom.split(".")
+        if all(part.isdigit() for part in parts):
+            continue
+        tld = parts[-1]
+        if tld.isdigit() or len(tld) < 2:
+            continue
+        if not (
+            dom in ("example.com", "example.net", "example.org", "localhost")
+            or dom.endswith((".example.com", ".example.net", ".example.org", ".example", ".localhost"))
+        ):
+            raise ValueError(f"{name}: non-RFC2606 domain identifier forbidden in host/instance field: {dom!r}")
+
+
+def audit_zero_pii_text(name: str, text: str) -> None:
+    audit_ip_literals(name, text)
     for m in DOMAIN_RE.finditer(text):
         dom = m.group(1).lower()
         parts = dom.split(".")
@@ -1833,6 +2008,30 @@ NEGATIVE_RULE_CASES = [
         "nonexistent annotation label",
         make_single_rule_yaml("keelscaled_up == 0", description="bad {{ $labels.nonexistent }}"),
         "$labels.nonexistent",
+    ),
+    (
+        "private ccTLD instance= matcher in PromQL expr",
+        make_single_rule_yaml('up{instance="corp.sh"} == 0'),
+        "corp.sh",
+    ),
+    (
+        "private ccTLD instance=~ regex matcher in PromQL expr",
+        make_single_rule_yaml('up{instance=~"foo|corp.rs"} == 0'),
+        "corp.rs",
+    ),
+    (
+        "private ccTLD rule labels.instance",
+        make_single_rule_yaml("keelscaled_up == 0").replace(
+            "severity: critical", "severity: critical\n          instance: corp.sh"
+        ),
+        "corp.sh",
+    ),
+    (
+        "private ccTLD rule labels.host folded scalar",
+        make_single_rule_yaml("keelscaled_up == 0").replace(
+            "severity: critical", "severity: critical\n          host: >-\n            relay\n            corp.sh"
+        ),
+        "corp.sh",
     ),
 ]
 
@@ -1957,10 +2156,35 @@ for neg_cctld_case in (
     '"server_name": corp.sh',
     '\'server_name\': "corp.rs"',
     "server_name: |-\n  corp.sh",
+    "server_name: |2-\n  corp.sh",
+    "server_name: |-2\n  corp.sh",
+    "server_name: >2+\n  corp.sh",
     "server_name:\n  corp.rs",
+    'server_name:\n  "corp.rs"',
+    "server_name:\n  'corp.sh'",
+    'labels:\n  host: |-\n    "corp.sh"',
+    "labels:\n  host: >-\n    relay\n    corp.sh",
+    "labels:\n  host: >-\n    relay corp.sh",
+    "labels:\n  instance: corp.sh",
     'targets: ["corp.sh"]',
     'targets: ["127.0.0.1:9091", "corp.rs"]',
+    'targets: [\n  "127.0.0.1:9091",\n  "corp.rs"\n]',
+    'targets:\n  ["127.0.0.1:9091", "corp.rs"]',
     "targets:\n  - corp.md",
+    'targets:\n  - "127.0.0.1:9091"\n  - corp.md',
+    'targets:\n  - "127.0.0.1:9091"\n  - "corp.rs"',
+    'targets:\n- "127.0.0.1:9091"\n- corp.sh',
+    "static_configs:\n  - targets:\n      - '127.0.0.1:9091'\n      - corp.md",
+    "expr: 'up{instance=\"corp.sh\"} == 0'",
+    "expr: 'up{instance=~\"foo|corp.rs\"} == 0'",
+    "expr: 'up{instance!=\"corp.sh\"} == 0'",
+    "expr: 'up{instance!~\"foo|corp.md\"} == 0'",
+    'up{\ninstance=~\n"foo|corp.rs"\n} == 0',
+    'labels: {\nhost:\n"corp.sh"\n}',
+    "--host=corp.sh",
+    "--host corp.sh",
+    'HOST="corp.sh"',
+    'INSTANCE="corp.rs"',
     "https://api_1.corp.rs",
     "https://node_1.foo.sh?x=1",
     "ssh root@node_1.corp.sh",
@@ -2036,6 +2260,20 @@ for bad_prom_host_cfg, expected_err in (
     (
         base_valid_prom_cfg.replace('targets: ["derp1.example.com.:9093"]', 'targets: ["corp.rs:9093"]'),
         "non-RFC2606 hostname",
+    ),
+    (
+        base_valid_prom_cfg.replace(
+            'targets: ["127.0.0.1:9100"]',
+            'targets: ["127.0.0.1:9100"]\n        labels:\n          host: corp.sh',
+        ),
+        "static_configs.labels.host",
+    ),
+    (
+        base_valid_prom_cfg.replace(
+            'targets: ["127.0.0.1:9100"]',
+            'targets: ["127.0.0.1:9100"]\n        labels:\n          instance: corp.rs',
+        ),
+        "static_configs.labels.instance",
     ),
 ):
     try:
