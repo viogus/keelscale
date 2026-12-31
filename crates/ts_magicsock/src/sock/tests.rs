@@ -18572,6 +18572,104 @@ async fn full_payload_mtu_probe_catches_1360b_blackhole_that_passes_1200b() {
         ),
         "Auto policy must shift from 1400 B-blackholed Direct onto PeerRelay"
     );
+
+    // T5-F3: If the direct endpoint dies completely (small 124 B Pings also stop answering past
+    // `TRUST_DURATION = 6.5s`), `has_active_mtu_blackhole` must drop to `false` immediately once
+    // `trust_until` expires rather than lingering for 60s `REMEMBERED_QUALITY_MAX_AGE`.
+    tokio::time::advance(Duration::from_secs(7)).await;
+    assert!(
+        !a.has_active_mtu_blackhole(&peer, MagicSock::clock_now()),
+        "dead direct endpoint whose trust_until expired must immediately report has_active_mtu_blackhole=false"
+    );
+}
+
+#[tokio::test]
+async fn t5_f3_same_disco_netmap_roam_clears_learned_endpoint_mtu_blackhole_and_trust() {
+    tokio::time::pause();
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(1013);
+    let peer = fx.peer.public_key();
+    let (a, _sends) = relay_client(&our_disco).await;
+    a.set_expected_tun_mtu(1360);
+
+    // Peer initially advertises old WAN netmap endpoint `203.0.113.10:41641`, while its actual
+    // confirmed direct `best` is a NAT-port-translated `Learned` endpoint (`direct_ep`).
+    let old_netmap_ep: SocketAddr = "203.0.113.10:41641".parse().unwrap();
+    a.set_netmap_endpoints(peer, [old_netmap_ep]);
+
+    let peer_sock = std::net::UdpSocket::bind(localhost()).unwrap();
+    peer_sock.set_nonblocking(true).unwrap();
+    let direct_ep = peer_sock.local_addr().unwrap();
+    a.add_peer_endpoints_unfiltered(peer, [direct_ep]);
+
+    let t0 = MagicSock::clock_now();
+    a.note_peer_activity(&peer, t0);
+    a.send_pings_at(t0).await.unwrap();
+    let mut frames = Vec::new();
+    recv_nonblock_async(&peer_sock, &mut frames).await;
+    let tx0 = match disco::open(&fx.peer, &mut frames[0]).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected Ping, got {other:?}"),
+    };
+    tokio::time::advance(Duration::from_millis(5)).await;
+    let pong0 = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx0, direct_ep).unwrap();
+    a.demux_datagram(crate::receive_batch::Datagram::plain(
+        PacketMut::from(pong0.as_slice()),
+        direct_ep,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(a.best_addr(&peer), Some(direct_ep));
+
+    // Induce 3-probe 1400 B differential PMTU blackhole on `Learned` `direct_ep`.
+    a.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
+    recv_nonblock_async(&peer_sock, &mut frames).await;
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let now = MagicSock::clock_now();
+        a.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
+        a.send_pings_at(now).await.unwrap();
+        recv_nonblock_async(&peer_sock, &mut frames).await;
+        for mut frame in frames.drain(..) {
+            if frame.len() < 1350
+                && let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx.peer, &mut frame)
+            {
+                tokio::time::advance(Duration::from_millis(5)).await;
+                let pong =
+                    disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, direct_ep).unwrap();
+                a.demux_datagram(crate::receive_batch::Datagram::plain(
+                    PacketMut::from(pong.as_slice()),
+                    direct_ep,
+                ))
+                .await
+                .unwrap();
+            }
+        }
+    }
+    tokio::time::advance(Duration::from_secs(2)).await;
+    a.send_pings_at(MagicSock::clock_now()).await.unwrap();
+    assert!(a.has_active_mtu_blackhole(&peer, MagicSock::clock_now()));
+
+    // Same-`disco_key` netmap roam to `198.51.100.88:41641` must preserve `direct_ep` in the
+    // learned candidate table while immediately resetting its `mtu.blackhole` and `trust_until`!
+    let new_netmap_ep: SocketAddr = "198.51.100.88:41641".parse().unwrap();
+    a.set_netmap_endpoints(peer, [new_netmap_ep]);
+    assert!(
+        !a.has_active_mtu_blackhole(&peer, MagicSock::clock_now()),
+        "same-disco netmap roam must immediately clear Learned endpoint mtu_blackhole"
+    );
+    assert_eq!(
+        a.best_addr(&peer),
+        None,
+        "blackholed Learned best on old network must drop trust_until on netmap roam"
+    );
+    let diag = a.peer_path_diagnostic(&peer);
+    assert!(
+        diag.direct_candidates
+            .iter()
+            .any(|c| c.addr == direct_ep && !c.mtu_blackhole),
+        "learned candidate remains retained with cleared mtu_blackhole"
+    );
 }
 
 

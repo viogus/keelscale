@@ -5082,16 +5082,20 @@ async fn path_health_counts_distinguishes_idle_from_active_derp_and_clears_black
         let s = sock_p2.clone();
         async move { while let Ok(Some(_)) = s.recv_data().await {} }
     });
-    // Raw socket for Peer 2's direct endpoint that answers 124 B Pings but drops >= 1200 B Pings!
+    // Raw socket for Peer 2's direct endpoint: answers 124 B Pings always, and answers padded
+    // `>= 1200 B` MTU probes only while `p2_allow_padded` is `true` (to test recovery pongs!).
+    let p2_allow_padded = Arc::new(AtomicBool::new(false));
     let p2_direct_raw = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let p2_direct_ep = p2_direct_raw.local_addr().unwrap();
     let p2_disco_for_raw = p2_disco.clone();
+    let p2_allow_cl = Arc::clone(&p2_allow_padded);
     let p2_raw_task = tokio::spawn({
         let s = Arc::clone(&p2_direct_raw);
         async move {
             let mut buf = [0u8; 2048];
             while let Ok((len, from)) = s.recv_from(&mut buf).await {
-                if len == 124
+                let admit = len == 124 || p2_allow_cl.load(Ordering::Acquire);
+                if admit
                     && let Ok(ts_magicsock::Inbound::Ping { sender, tx_id, .. }) =
                         ts_magicsock::open(&p2_disco_for_raw, &mut buf[..len])
                     && sender == a_pub
@@ -5128,7 +5132,9 @@ async fn path_health_counts_distinguishes_idle_from_active_derp_and_clears_black
         n
     };
     let n1 = mk_peer(10, "peer-1", "100.64.0.10", p1_pub, p1_node);
-    let n2 = mk_peer(20, "peer-2", "100.64.0.20", p2_pub, p2_node);
+    let mut n2 = mk_peer(20, "peer-2", "100.64.0.20", p2_pub, p2_node);
+    // Initial WAN netmap endpoint for Peer 2 while `p2_direct_ep` is confirmed as a `Learned` NAT endpoint.
+    n2.underlay_addresses = vec!["203.0.113.20:41641".parse().unwrap()];
     let n3 = mk_peer(30, "peer-3", "100.64.0.30", p3_pub, p3_node);
     let n4 = mk_peer(40, "peer-4", "100.64.0.40", p4_pub, p4_node);
     let n5 = mk_peer(50, "peer-5", "100.64.0.50", p5_pub, p5_node);
@@ -5192,19 +5198,23 @@ async fn path_health_counts_distinguishes_idle_from_active_derp_and_clears_black
     );
 
     let induce_blackhole = async |sock: Arc<MagicSock>, peer: DiscoPublicKey| {
-        tokio::time::pause();
         for _ in 0..3 {
+            tokio::time::pause();
             tokio::time::advance(Duration::from_secs(2)).await;
+            tokio::time::resume();
             sock.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
             sock.send_pings().await.unwrap();
-            for _ in 0..10 {
-                tokio::task::yield_now().await;
-                std::thread::sleep(Duration::from_millis(2));
-            }
+            assert!(
+                sock.ping_now(&peer, Duration::from_secs(1))
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
         }
+        tokio::time::pause();
         tokio::time::advance(Duration::from_secs(2)).await;
-        sock.send_pings().await.unwrap();
         tokio::time::resume();
+        sock.send_pings().await.unwrap();
     };
 
     // 2. Confirm Peer 2 on Direct UDP first, induce 3-probe PMTU blackhole, and attach PeerRelay.
@@ -5277,11 +5287,93 @@ async fn path_health_counts_distinguishes_idle_from_active_derp_and_clears_black
         "idle peers (4, 5, hub) must not inflate derp_fallback_active while active DERP peer 3 reports 1"
     );
 
-    // 4. Netmap roam (Peer 2 rotates disco key / roams endpoint in netmap) clears `mtu_blackhole_active` to 0!
+    // 4a. Recovery padded Pongs (`2` consecutive padded Pongs) clear `mtu_blackhole_active` `1 -> 0`!
+    p2_allow_padded.store(true, Ordering::Release);
+    for _ in 0..20 {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        sock_a.send_wireguard(&p2_pub, &[4u8; 64]).await.unwrap();
+        sock_a.send_pings().await.unwrap();
+        for _ in 0..10 {
+            if !sock_a.has_active_mtu_blackhole(&p2_pub, super::discovery_now()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        if !sock_a.has_active_mtu_blackhole(&p2_pub, super::discovery_now()) {
+            break;
+        }
+    }
+    assert!(
+        sock_a
+            .ping_now(&p1_pub, Duration::from_secs(1))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    env.peer_activity.note_peers(&[pid3]);
+    assert_eq!(
+        snap.snapshot(),
+        PathHealthCounts {
+            udp_direct_active: 2,
+            peer_relay_active: 0,
+            derp_fallback_active: 1,
+            mtu_blackhole_active: 0,
+        },
+        "2 consecutive recovery padded Pongs must heal Peer 2 back to Direct and clear mtu_blackhole_active to 0"
+    );
+
+    // 4b. Re-induce PMTU blackhole on Peer 2's NAT-translated `Learned` `best` endpoint (`p2_direct_ep`),
+    // then roam `n2.underlay_addresses` under the EXACT SAME `p2_pub` `disco_key` (`T5-F3`)!
+    p2_allow_padded.store(false, Ordering::Release);
+    induce_blackhole(sock_a.clone(), p2_pub).await;
+    assert_eq!(snap.snapshot().mtu_blackhole_active, 1);
+
+    let mut n2_same_disco_roam = n2.clone();
+    n2_same_disco_roam.underlay_addresses = vec!["198.51.100.88:41641".parse().unwrap()];
+    env.publish(Arc::new(ts_control::StateUpdate {
+        node: Some(me.clone()),
+        peer_update: Some(ts_control::PeerUpdate::Full(vec![
+            n1.clone(),
+            n2_same_disco_roam.clone(),
+            n3.clone(),
+            n4.clone(),
+            n5.clone(),
+            hub.clone(),
+        ])),
+        new_map_session: false,
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    for _ in 0..40 {
+        if snap.snapshot().mtu_blackhole_active == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        snap.snapshot().mtu_blackhole_active,
+        0,
+        "same-disco_key netmap underlay_addresses roam must immediately clear Learned mtu_blackhole_active"
+    );
+
+    // 4c. Re-induce blackhole on Peer 2 and verify `disco_key` rotation also clears `mtu_blackhole_active` to 0!
+    assert!(
+        sock_a
+            .ping_now(&p2_pub, Duration::from_secs(1))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    induce_blackhole(sock_a.clone(), p2_pub).await;
+    assert_eq!(snap.snapshot().mtu_blackhole_active, 1);
+
     let p2_roamed_pub = DiscoPrivateKey::random().public_key();
-    let mut n2_roamed = n2.clone();
+    let mut n2_roamed = n2_same_disco_roam;
     n2_roamed.disco_key = Some(p2_roamed_pub);
-    n2_roamed.underlay_addresses = vec!["198.51.100.88:41641".parse().unwrap()];
+    n2_roamed.underlay_addresses = vec!["198.51.100.89:41641".parse().unwrap()];
     env.publish(Arc::new(ts_control::StateUpdate {
         node: Some(me.clone()),
         peer_update: Some(ts_control::PeerUpdate::Full(vec![
@@ -5306,7 +5398,7 @@ async fn path_health_counts_distinguishes_idle_from_active_derp_and_clears_black
     assert_eq!(
         snap.snapshot().mtu_blackhole_active,
         0,
-        "netmap roam must immediately clear stale mtu_blackhole_active"
+        "disco_key rotation must immediately clear stale mtu_blackhole_active"
     );
 
     // 5. Induce PMTU blackhole on Peer 1 via unanswered padded probes, then verify `rebind()` clears it!
@@ -5411,5 +5503,435 @@ async fn path_health_counts_distinguishes_idle_from_active_derp_and_clears_black
     pump_p1.abort();
     pump_p2.abort();
     p6_task.abort();
+}
+
+#[tokio::test]
+async fn t5_f1_f2_inspect_peer_path_delegates_off_mailbox_bounds_filtered_hub_and_guards_split_rtt()
+{
+    use super::path_diag::InspectPeerPath;
+    use crate::{
+        actor::Spawn as _, dataplane::DataplaneActor, multiderp::Multiderp,
+        peer_tracker::PeerTracker,
+    };
+    use ts_magicsock::{DerpSource, PathPolicy, relay_server::UdpRelayServer};
+
+    // Hub 1: direct `:41641` is FILTERED (drops all packets), while `:443` `UdpRelayServer` works (~15 ms).
+    let srv1_disco = DiscoPrivateKey::random();
+    let srv1_pub = srv1_disco.public_key();
+    let srv1_node_key = NodePrivateKey::random().public_key();
+    let srv1 = UdpRelayServer::bind_on(
+        "127.0.0.1:0".parse().unwrap(),
+        srv1_disco,
+        vec![],
+        Arc::new(|| vec![std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+    )
+    .await
+    .unwrap();
+    srv1.allow_loopback_for_test();
+    let srv1_addr = srv1.local_addr();
+    let hub1_filtered_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let hub1_filtered_addr = hub1_filtered_sock.local_addr().unwrap();
+    let hub1_direct_pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hub1_sink = tokio::spawn({
+        let s = Arc::clone(&hub1_filtered_sock);
+        let cnt = Arc::clone(&hub1_direct_pings);
+        async move {
+            let mut buf = [0u8; 2048];
+            while s.recv_from(&mut buf).await.is_ok() {
+                cnt.fetch_add(1, Ordering::Relaxed);
+                // Silently drop all 1-hop direct Pings to Hub 1 (`:41641` filtered)!
+            }
+        }
+    });
+
+    // Hub 2: faster 2nd relay server whose 1-hop direct AND 2-hop relay both respond quickly (~5 ms).
+    let srv2_disco = DiscoPrivateKey::random();
+    let srv2_pub = srv2_disco.public_key();
+    let srv2_node_key = NodePrivateKey::random().public_key();
+    let srv2 = UdpRelayServer::bind_on(
+        "127.0.0.1:0".parse().unwrap(),
+        srv2_disco.clone(),
+        vec![],
+        Arc::new(|| vec![std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+    )
+    .await
+    .unwrap();
+    srv2.allow_loopback_for_test();
+    let srv2_addr = srv2.local_addr();
+    let hub2_direct_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let hub2_direct_addr = hub2_direct_sock.local_addr().unwrap();
+    let hub2_direct_pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hub2_task = tokio::spawn({
+        let s = Arc::clone(&hub2_direct_sock);
+        let cnt = Arc::clone(&hub2_direct_pings);
+        let d = srv2_disco.clone();
+        async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((len, from)) = s.recv_from(&mut buf).await {
+                cnt.fetch_add(1, Ordering::Relaxed);
+                if let Ok(ts_magicsock::Inbound::Ping { sender, tx_id, .. }) =
+                    ts_magicsock::open(&d, &mut buf[..len])
+                {
+                    let pong = ts_magicsock::seal_pong(&d, &sender, tx_id, from).unwrap();
+                    drop(s.send_to(&pong, from).await);
+                }
+            }
+        }
+    });
+
+    // Delay proxy (60 ms) in front of `srv1_addr` so Hub 2 (`~5 ms`) beats Hub 1 (`~60 ms`) in a Top-2 race.
+    let p1_client = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let p1_up = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let p1_proxy_addr = p1_client.local_addr().unwrap();
+    let p1_last = Arc::new(std::sync::Mutex::new(None::<SocketAddr>));
+    let p1_c2u = tokio::spawn({
+        let c = Arc::clone(&p1_client);
+        let u = Arc::clone(&p1_up);
+        let last = Arc::clone(&p1_last);
+        async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((len, from)) = c.recv_from(&mut buf).await {
+                *last.lock().unwrap() = Some(from);
+                let u2 = Arc::clone(&u);
+                let pkt = buf[..len].to_vec();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    drop(u2.send_to(&pkt, srv1_addr).await);
+                });
+            }
+        }
+    });
+    let p1_u2c = tokio::spawn({
+        let c = Arc::clone(&p1_client);
+        let u = Arc::clone(&p1_up);
+        let last = Arc::clone(&p1_last);
+        async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((len, _)) = u.recv_from(&mut buf).await {
+                let dst = *last.lock().unwrap();
+                if let Some(dst) = dst {
+                    drop(c.send_to(&buf[..len], dst).await);
+                }
+            }
+        }
+    });
+
+    let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+    let keys_a = ts_keys::NodeState::generate();
+    let a_disco = keys_a.disco_keys.private.clone();
+    let a_pub = keys_a.disco_keys.public;
+    let a_node = keys_a.node_keys.public;
+    let env = crate::env::Env::new(
+        keys_a,
+        sd_rx,
+        crate::env::ForwarderConfig {
+            accept_routes: false,
+            snat_subnet_routes: true,
+            accept_dns: false,
+            exit_node: None,
+            forward_routes: vec![],
+            forward_tcp_ports: vec![],
+            forward_udp_ports: vec![],
+            forward_all_ports: false,
+            forward_exit_egress: false,
+            block_incoming: false,
+            exit_proxy: None,
+            exit_node_dns: None,
+            peerapi_port: None,
+            enable_ipv6: false,
+            wireguard_listen_port: None,
+            wireguard_port_pinned: false,
+            network_monitor: false,
+            port_mapper: None,
+            persistent_keepalive_interval: None,
+        },
+    );
+    env.bus.wait_for_startup_result().await.unwrap();
+    let dataplane = DataplaneActor::spawn(env.clone());
+    dataplane.wait_for_startup_result().await.unwrap();
+    let (_home_tx, home_rx) = tokio::sync::watch::channel(None);
+    let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
+    multiderp.wait_for_startup_result().await.unwrap();
+    let direct = DirectManager::spawn((env.clone(), dataplane.clone(), multiderp.clone()));
+    direct.wait_for_startup_result().await.unwrap();
+    let peer_tracker = PeerTracker::spawn(env.clone());
+    peer_tracker.wait_for_startup_result().await.unwrap();
+
+    // Peer B (live, supports both Direct and PeerRelay)
+    let b_disco = DiscoPrivateKey::random();
+    let b_pub = b_disco.public_key();
+    let b_node = NodePrivateKey::random().public_key();
+    let sock_b = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), b_disco.clone(), b_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true))
+            .with_relay_server_verifier(Arc::new(|_| true))
+            .with_peer_cap_version(Arc::new(|_| Some(ts_capability::CapabilityVersion::CURRENT))),
+    );
+    sock_b.allow_loopback_relay();
+    let b_direct_addr = sock_b.local_addr().unwrap();
+    let pump_b = tokio::spawn({
+        let s = sock_b.clone();
+        async move { while let Ok(Some(_)) = s.recv_data().await {} }
+    });
+
+    // Offline Peer C (drops all direct UDP probes so `wake_probe: true` takes ~1.2s)
+    let c_pub = DiscoPrivateKey::random().public_key();
+    let c_node = NodePrivateKey::random().public_key();
+    let c_blackhole_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let c_dead_addr = c_blackhole_sock.local_addr().unwrap();
+
+    let mk_node = |id: i64, name: &str, ip: &str, disco: DiscoPublicKey, nk: NodePublicKey| {
+        let mut n = node_with_keys(disco, nk, name);
+        n.id = id;
+        n.hostname = name.into();
+        n.addresses = vec![format!("{ip}/32").parse().unwrap()];
+        n.tailnet_address.ipv4 = format!("{ip}/32").parse().unwrap();
+        n.cap = ts_capability::CapabilityVersion::CURRENT;
+        n
+    };
+    let me = mk_node(1, "self-a", "100.64.0.1", a_pub, a_node);
+    let peer_b = mk_node(2, "peer-b", "100.64.0.2", b_pub, b_node);
+    let peer_c = mk_node(3, "peer-c", "100.64.0.3", c_pub, c_node);
+    let mut hub1 = mk_node(4, "hub-1", "100.64.0.4", srv1_pub, srv1_node_key);
+    hub1.peer_relay = true;
+    let mut hub2 = mk_node(5, "hub-2", "100.64.0.5", srv2_pub, srv2_node_key);
+    hub2.peer_relay = true;
+
+    env.publish(Arc::new(ts_control::StateUpdate {
+        node: Some(me),
+        peer_update: Some(ts_control::PeerUpdate::Full(vec![
+            peer_b, peer_c, hub1, hub2,
+        ])),
+        new_map_session: true,
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    drop(peer_tracker);
+
+    for _ in 0..40 {
+        if direct
+            .ask(InspectPeerPath {
+                target: "100.64.0.2".into(),
+                wake_probe: false,
+            })
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    direct
+        .ask(super::ConfigurePathPolicy {
+            policy: PathPolicy::Auto,
+            relay_cost_permille: None,
+            allow_private_relay_addrs: true,
+        })
+        .await
+        .unwrap();
+    let sock_a = direct.ask(super::SockHandle).await.unwrap().unwrap();
+    sock_a.allow_loopback_relay();
+    sock_a.add_peer_endpoints_unfiltered(srv1_pub, [hub1_filtered_addr]);
+    sock_a.add_peer_endpoints_unfiltered(srv2_pub, [hub2_direct_addr]);
+    sock_a.add_peer_endpoints_unfiltered(c_pub, [c_dead_addr]);
+
+    // 1. T5-F1 (#1): Launch `InspectPeerPath(wake_probe: true)` on offline Peer C (~1.2s timeout),
+    //    and prove `DirectManager`'s actor mailbox answers concurrent queries in < 100 ms!
+    let direct_for_offline = direct.clone();
+    let offline_probe_task = tokio::spawn(async move {
+        direct_for_offline
+            .ask(InspectPeerPath {
+                target: "100.64.0.3".into(),
+                wake_probe: true,
+            })
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let t_concurrent = std::time::Instant::now();
+    let fast_sock = direct.ask(super::SockHandle).await.unwrap();
+    let fast_diag = direct
+        .ask(InspectPeerPath {
+            target: "100.64.0.2".into(),
+            wake_probe: false,
+        })
+        .await
+        .unwrap();
+    assert!(fast_sock.is_some());
+    assert_eq!(fast_diag.hostname, "peer-b");
+    assert!(
+        t_concurrent.elapsed() < Duration::from_millis(150),
+        "InspectPeerPath(wake_probe: true) must delegate off DirectManager's mailbox without HOL blocking, took {:?}",
+        t_concurrent.elapsed()
+    );
+    let offline_rep = offline_probe_task.await.unwrap();
+    assert_eq!(offline_rep.active_relay_first_hop_rtt_ms, None);
+    assert_eq!(offline_rep.active_relay_two_hop_rtt_ms, None);
+
+    // 2. T5-F1 (#2): Confirm Hub 1 PeerRelay (~60 ms 2-hop) while Hub 1's direct `:41641` is filtered.
+    //    `InspectPeerPath(wake_probe: true)` must bound the post-2-hop wait on `hop1` to <= 450 ms
+    //    instead of stalling the full 1,200 ms `SPLIT_PROBE_TIMEOUT`!
+    let ep1_real = srv1.allocate_endpoint([a_pub, b_pub]).unwrap();
+    let vni1 = ep1_real.vni;
+    let mut ep1_b = ep1_real.clone();
+    ep1_b.addr_ports = vec![srv1_addr];
+    let mut ep1_a = ep1_real;
+    ep1_a.addr_ports = vec![p1_proxy_addr];
+    let mut via1_b = ts_magicsock::seal_call_me_maybe_via(&a_disco, &b_pub, &ep1_b).unwrap();
+    let mut via1_a = ts_magicsock::seal_call_me_maybe_via(&b_disco, &a_pub, &ep1_a).unwrap();
+    sock_b
+        .handle_relayed_disco(
+            &mut via1_b,
+            DerpSource {
+                node_key: a_node,
+                region_id: 1,
+            },
+        )
+        .await;
+    sock_a
+        .handle_relayed_disco(
+            &mut via1_a,
+            DerpSource {
+                node_key: b_node,
+                region_id: 1,
+            },
+        )
+        .await;
+    for _ in 0..60 {
+        if sock_a.relay_path(&b_pub) == Some((p1_proxy_addr, vni1)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(sock_a.relay_path(&b_pub), Some((p1_proxy_addr, vni1)));
+
+    let t_filtered = std::time::Instant::now();
+    let rep_filtered = direct
+        .ask(InspectPeerPath {
+            target: "100.64.0.2".into(),
+            wake_probe: true,
+        })
+        .await
+        .unwrap();
+    let filtered_elapsed = t_filtered.elapsed();
+    assert!(
+        filtered_elapsed < Duration::from_millis(850),
+        "filtered 1-hop hub wait after 2-hop Pong must be bounded (<= ~450ms post-hop2, not 1200ms), took {filtered_elapsed:?}"
+    );
+    assert!(rep_filtered.active_relay_two_hop_rtt_ms.is_some());
+    assert_eq!(rep_filtered.active_relay_first_hop_rtt_ms, None);
+    assert!(sock_a.ping_waiters_is_empty());
+
+    // 3. T5-F2 (#2 / #3b): Attach faster Hub 2 (`vni2`, ~5 ms 1-hop & 2-hop) so Top-2 relay race
+    //    switches winner `vni1 -> vni2`; `InspectPeerPath(wake_probe: true)` must report `vni2`'s
+    //    fast SplitRTT (with `active_relay_first_hop_rtt_ms == Some(...)`) rather than `vni1`'s!
+    let mut ep2 = srv2.allocate_endpoint([a_pub, b_pub]).unwrap();
+    ep2.addr_ports = vec![srv2_addr];
+    let vni2 = ep2.vni;
+    let mut via2_b = ts_magicsock::seal_call_me_maybe_via(&a_disco, &b_pub, &ep2).unwrap();
+    let mut via2_a = ts_magicsock::seal_call_me_maybe_via(&b_disco, &a_pub, &ep2).unwrap();
+    sock_b
+        .handle_relayed_disco(
+            &mut via2_b,
+            DerpSource {
+                node_key: a_node,
+                region_id: 1,
+            },
+        )
+        .await;
+    sock_a
+        .handle_relayed_disco(
+            &mut via2_a,
+            DerpSource {
+                node_key: b_node,
+                region_id: 1,
+            },
+        )
+        .await;
+    for _ in 0..60 {
+        if sock_a.relay_path(&b_pub) == Some((srv2_addr, vni2)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(sock_a.relay_path(&b_pub), Some((srv2_addr, vni2)));
+
+    let rep_vni2 = direct
+        .ask(InspectPeerPath {
+            target: "100.64.0.2".into(),
+            wake_probe: true,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            rep_vni2.diag.as_ref().and_then(|d| d.selected_leg),
+            Some(ts_magicsock::SelectedUdpLeg::PeerRelay { vni, .. }) if vni == vni2
+        )
+    );
+    assert!(
+        rep_vni2.active_relay_first_hop_rtt_ms.is_some(),
+        "winning Hub 2 VNI must report its own live 1-hop RTT"
+    );
+    assert!(
+        rep_vni2
+            .active_relay_two_hop_rtt_ms
+            .is_some_and(|ms| ms < 45),
+        "winning Hub 2 VNI must report its fast <45ms 2-hop RTT rather than losing Hub 1's >=60ms RTT: {:?}",
+        rep_vni2.active_relay_two_hop_rtt_ms
+    );
+
+    // 4. T5-F2 (#1 / #3a): Confirm healthy Direct leg to Peer B while both standby RelayPath slots
+    //    remain active; `InspectPeerPath(wake_probe: true)` must NOT send speculative 1-hop pings
+    //    to Hub 1 / Hub 2 and must report `(None, None)` for SplitRTT!
+    sock_a.add_peer_endpoints_unfiltered(b_pub, [b_direct_addr]);
+    assert!(
+        sock_a
+            .ping_now(&b_pub, Duration::from_secs(1))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(matches!(
+        sock_a.peek_udp_leg(&b_pub, super::discovery_now()),
+        Some(ts_magicsock::SelectedUdpLeg::Direct { .. })
+    ));
+    let before_h1 = hub1_direct_pings.load(Ordering::Relaxed);
+    let before_h2 = hub2_direct_pings.load(Ordering::Relaxed);
+    let rep_direct = direct
+        .ask(InspectPeerPath {
+            target: "100.64.0.2".into(),
+            wake_probe: true,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep_direct.diag.as_ref().and_then(|d| d.selected_leg),
+        Some(ts_magicsock::SelectedUdpLeg::Direct { .. })
+    ));
+    assert_eq!(rep_direct.active_relay_first_hop_rtt_ms, None);
+    assert_eq!(rep_direct.active_relay_two_hop_rtt_ms, None);
+    assert_eq!(
+        hub1_direct_pings.load(Ordering::Relaxed),
+        before_h1,
+        "healthy Direct leg must not speculatively 1-hop probe standby Hub 1"
+    );
+    assert_eq!(
+        hub2_direct_pings.load(Ordering::Relaxed),
+        before_h2,
+        "healthy Direct leg must not speculatively 1-hop probe standby Hub 2"
+    );
+
+    let _ = sd_tx.send(true);
+    pump_b.abort();
+    hub1_sink.abort();
+    hub2_task.abort();
+    p1_c2u.abort();
+    p1_u2c.abort();
 }
 

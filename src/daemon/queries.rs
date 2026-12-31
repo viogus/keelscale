@@ -1069,6 +1069,37 @@ fn is_probed_direct_leg_ready(diag: &ts_magicsock::PeerPathDiag) -> bool {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbedSplitRttAction {
+    Clear,
+    Preserve {
+        first_hop_ms: Option<u64>,
+        two_hop_ms: Option<u64>,
+    },
+    ReprobeWinningRelay,
+}
+
+fn decide_probed_split_rtt_action(
+    saved_vni: Option<u32>,
+    saved_hop1: Option<u64>,
+    saved_hop2: Option<u64>,
+    final_leg: Option<keelscale_engine::SelectedUdpLeg>,
+) -> ProbedSplitRttAction {
+    match final_leg {
+        Some(keelscale_engine::SelectedUdpLeg::PeerRelay { vni: final_vni, .. }) => {
+            if saved_hop2.is_none() || saved_vni != Some(final_vni) {
+                ProbedSplitRttAction::ReprobeWinningRelay
+            } else {
+                ProbedSplitRttAction::Preserve {
+                    first_hop_ms: saved_hop1,
+                    two_hop_ms: saved_hop2,
+                }
+            }
+        }
+        _ => ProbedSplitRttAction::Clear,
+    }
+}
+
 pub(super) async fn handle_path_diag(
     ctx: &Arc<DaemonCtx>,
     target: &str,
@@ -1088,8 +1119,12 @@ pub(super) async fn handle_path_diag(
 
     let mut report = qh.inspect_peer_path(trimmed.to_string(), probe).await?;
     if probe {
-        let mut saved_hop1 = report.active_relay_first_hop_rtt_ms;
-        let mut saved_hop2 = report.active_relay_two_hop_rtt_ms;
+        let saved_hop1 = report.active_relay_first_hop_rtt_ms;
+        let saved_hop2 = report.active_relay_two_hop_rtt_ms;
+        let saved_vni = match report.diag.as_ref().and_then(|d| d.selected_leg) {
+            Some(keelscale_engine::SelectedUdpLeg::PeerRelay { vni, .. }) => Some(vni),
+            _ => None,
+        };
         let already_settled = report.diag.as_ref().is_some_and(|diag| match diag.selected_leg {
             Some(keelscale_engine::SelectedUdpLeg::Direct { .. }) => {
                 is_probed_direct_leg_ready(diag)
@@ -1131,24 +1166,26 @@ pub(super) async fn handle_path_diag(
                     None => {}
                 }
             }
-            if matches!(
-                report.diag.as_ref().and_then(|d| d.selected_leg),
-                Some(keelscale_engine::SelectedUdpLeg::PeerRelay { .. })
-            ) {
-                if saved_hop2.is_none() {
+            let final_leg = report.diag.as_ref().and_then(|d| d.selected_leg);
+            match decide_probed_split_rtt_action(saved_vni, saved_hop1, saved_hop2, final_leg) {
+                ProbedSplitRttAction::ReprobeWinningRelay => {
                     if let Ok(measured) = qh.inspect_peer_path(trimmed.to_string(), true).await {
                         report = measured;
                     }
-                } else {
-                    report.active_relay_first_hop_rtt_ms =
-                        report.active_relay_first_hop_rtt_ms.or(saved_hop1);
-                    report.active_relay_two_hop_rtt_ms =
-                        report.active_relay_two_hop_rtt_ms.or(saved_hop2);
                 }
-            } else {
-                saved_hop1 = None;
-                saved_hop2 = None;
-                let _ = (saved_hop1, saved_hop2);
+                ProbedSplitRttAction::Preserve {
+                    first_hop_ms,
+                    two_hop_ms,
+                } => {
+                    report.active_relay_first_hop_rtt_ms =
+                        report.active_relay_first_hop_rtt_ms.or(first_hop_ms);
+                    report.active_relay_two_hop_rtt_ms =
+                        report.active_relay_two_hop_rtt_ms.or(two_hop_ms);
+                }
+                ProbedSplitRttAction::Clear => {
+                    report.active_relay_first_hop_rtt_ms = None;
+                    report.active_relay_two_hop_rtt_ms = None;
+                }
             }
         }
     }
@@ -1404,5 +1441,64 @@ mod tests {
         );
         diag.direct_candidates[0].mtu_blackhole = false;
         assert!(is_probed_direct_leg_ready(&diag));
+    }
+
+    #[test]
+    fn decide_probed_split_rtt_action_reprobes_on_top2_vni_switch_and_clears_non_relay() {
+        let addr = "198.51.100.10:40000".parse().unwrap();
+        // Same winning VNI with measured 2-hop RTT preserves initial SplitRTT.
+        assert_eq!(
+            decide_probed_split_rtt_action(
+                Some(101),
+                Some(15),
+                Some(55),
+                Some(SelectedUdpLeg::PeerRelay { addr, vni: 101 }),
+            ),
+            ProbedSplitRttAction::Preserve {
+                first_hop_ms: Some(15),
+                two_hop_ms: Some(55),
+            }
+        );
+
+        // Top-2 race winner switch (`101 -> 202`) must re-probe winning VNI instead of keeping 101's RTTs.
+        assert_eq!(
+            decide_probed_split_rtt_action(
+                Some(101),
+                Some(15),
+                Some(55),
+                Some(SelectedUdpLeg::PeerRelay { addr, vni: 202 }),
+            ),
+            ProbedSplitRttAction::ReprobeWinningRelay
+        );
+
+        // Cold-wake relay (`saved_hop2 == None`) must also probe the newly confirmed relay leg.
+        assert_eq!(
+            decide_probed_split_rtt_action(
+                None,
+                None,
+                None,
+                Some(SelectedUdpLeg::PeerRelay { addr, vni: 202 }),
+            ),
+            ProbedSplitRttAction::ReprobeWinningRelay
+        );
+
+        // Settling on Direct or DERP must clear both SplitRTT fields.
+        assert_eq!(
+            decide_probed_split_rtt_action(
+                Some(101),
+                Some(15),
+                Some(55),
+                Some(SelectedUdpLeg::Direct {
+                    addr,
+                    local_ip: None,
+                    allow_gso: true,
+                }),
+            ),
+            ProbedSplitRttAction::Clear
+        );
+        assert_eq!(
+            decide_probed_split_rtt_action(Some(101), Some(15), Some(55), None),
+            ProbedSplitRttAction::Clear
+        );
     }
 }

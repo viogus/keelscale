@@ -96,6 +96,19 @@ impl CandidateMtuState {
     }
 
     #[inline]
+    pub(super) fn is_default(&self) -> bool {
+        !self.verified
+            && !self.blackhole
+            && self.probe_failures == 0
+            && self.recovery_successes == 0
+            && self.last_recovery_pong_at.is_none()
+            && self.blackhole_episodes == 0
+            && self.verified_streak == 0
+            && self.last_probe_at.is_none()
+            && self.last_small_pong_sent_at.is_none()
+    }
+
+    #[inline]
     pub(super) fn clear_transient(&mut self) {
         self.probe_failures = 0;
         self.recovery_successes = 0;

@@ -20,7 +20,7 @@ use super::{
 };
 use crate::{
     Error, ErrorKind,
-    actor::{Context, Message, WeakActorRef},
+    actor::{Context, DelegatedReply, Message, WeakActorRef},
     peer_tracker::{self, PeerDb, PeerTracker},
 };
 
@@ -315,22 +315,313 @@ fn match_peer_target<'a>(
     partial
 }
 
+#[inline]
+fn bounded_first_hop_wait_after_two_hop(two_hop_rtt: Duration) -> Duration {
+    two_hop_rtt
+        .saturating_mul(2)
+        .saturating_add(Duration::from_millis(150))
+        .clamp(Duration::from_millis(250), Duration::from_millis(450))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_peer_path_report(
+    sock: Option<&ts_magicsock::MagicSock>,
+    db: &PeerDb,
+    me: Option<&ts_control::Node>,
+    grants: &crate::packetfilter::CapGrants,
+    target_node: ts_control::Node,
+    was_wake_probe: bool,
+    probed_srv: Option<DiscoPublicKey>,
+    mut active_relay_first_hop_rtt_ms: Option<u64>,
+    mut active_relay_two_hop_rtt_ms: Option<u64>,
+) -> PeerPathReport {
+    let now = discovery_now();
+    let my_key = me.map(|n| n.node_key);
+    let (mtu_probe_payload_bytes, local_underlay_port) = match sock {
+        Some(s) if s.is_bound() => (
+            u16::try_from(s.mtu_probe_udp_payload_len()).ok(),
+            s.local_port(),
+        ),
+        _ => (None, None),
+    };
+
+    let mut tailscale_ips = Vec::new();
+    if ts_control::is_valid_self_v4_prefix(target_node.tailnet_address.ipv4) {
+        tailscale_ips.push(IpAddr::V4(target_node.tailnet_address.ipv4.addr()));
+    }
+    if ts_control::is_valid_self_v6_prefix(target_node.tailnet_address.ipv6) {
+        tailscale_ips.push(IpAddr::V6(target_node.tailnet_address.ipv6.addr()));
+    }
+    let dns_name = match target_node.tailnet.as_deref() {
+        Some(sfx) if !sfx.is_empty() && !target_node.hostname.contains('.') => {
+            format!("{}.{sfx}", target_node.hostname)
+        }
+        _ => target_node.hostname.clone(),
+    };
+
+    let relay_server_names: Vec<(DiscoPublicKey, String, Option<u32>)> = db
+        .peers()
+        .iter()
+        .filter(|(id, p)| !p.expired && !p.unsigned_peer_api_only && db.is_tunnel_peer_owner(**id))
+        .filter_map(|(_, p)| {
+            Some((
+                p.disco_key?,
+                p.hostname.clone(),
+                p.derp_region.map(|r| r.0.get()),
+            ))
+        })
+        .collect();
+
+    let (candidate_relays, diag) = match (sock, target_node.disco_key) {
+        (Some(sock), Some(target_disco)) => {
+            let (servers, _) = collect_relay_server_candidates(sock, db, me, grants, now);
+            let (healthy_or_inflight, degraded_for_target) =
+                sock.relay_server_health_for_target(&target_disco, now);
+
+            let mut ordered: Vec<&RelayServerCandidate> = servers
+                .iter()
+                .filter(|s| s.node_key != target_node.node_key && s.disco != target_disco)
+                .collect();
+            ordered.sort_by_key(|s| {
+                (
+                    degraded_for_target.contains(&s.disco),
+                    s.score_ms,
+                    relay_tiebreak_hash(my_key.as_ref(), &target_disco, &s.node_key),
+                )
+            });
+
+            let race_discos: Vec<DiscoPublicKey> = pick_relay_race_pair(
+                &ordered,
+                &degraded_for_target,
+                target_node.derp_region,
+                0,
+            )
+            .into_iter()
+            .map(|c| c.disco)
+            .collect();
+
+            let diag = sock.peer_path_diagnostic(&target_disco);
+            let active_relay_vni = match diag.selected_leg {
+                Some(SelectedUdpLeg::PeerRelay { vni, .. }) => Some(vni),
+                _ => None,
+            };
+            let winning_srv_disco = active_relay_vni.and_then(|vni| {
+                diag.relay_slots
+                    .iter()
+                    .find(|s| s.is_winner && s.vni == vni)
+                    .or_else(|| diag.relay_slots.iter().find(|s| s.vni == vni))
+                    .map(|s| s.server_disco)
+            });
+
+            if !was_wake_probe {
+                active_relay_first_hop_rtt_ms = None;
+                active_relay_two_hop_rtt_ms = None;
+            } else {
+                match (diag.selected_leg, winning_srv_disco) {
+                    (Some(SelectedUdpLeg::PeerRelay { .. }), Some(win_srv)) => {
+                        if probed_srv != Some(win_srv) {
+                            active_relay_two_hop_rtt_ms = None;
+                            active_relay_first_hop_rtt_ms = sock
+                                .best_addr_and_latency(&win_srv)
+                                .map(|(_, rtt)| dur_to_ms(rtt));
+                        }
+                    }
+                    (Some(SelectedUdpLeg::PeerRelay { .. }), None) => {}
+                    _ => {
+                        active_relay_first_hop_rtt_ms = None;
+                        active_relay_two_hop_rtt_ms = None;
+                    }
+                }
+            }
+
+            let ranked = ordered
+                .iter()
+                .enumerate()
+                .map(|(idx, c)| {
+                    let first_hop_score_ms = (c.score_source == "live-direct"
+                        || c.score_source == "remembered-direct")
+                        .then_some(c.score_ms);
+                    let status = if winning_srv_disco == Some(c.disco) {
+                        "selected"
+                    } else if healthy_or_inflight.contains(&c.disco) {
+                        "active-slot"
+                    } else if degraded_for_target.contains(&c.disco) {
+                        "degraded"
+                    } else {
+                        "standby"
+                    };
+                    RelayCandidateRankReport {
+                        rank: idx + 1,
+                        in_initial_race: race_discos.contains(&c.disco),
+                        node_id: c.id.clone(),
+                        hostname: c.hostname.clone(),
+                        derp_region: c.derp_region.map(|r| r.0.get()),
+                        first_hop_source: c.score_source,
+                        first_hop_score_ms,
+                        status,
+                    }
+                })
+                .collect();
+
+            (ranked, Some(diag))
+        }
+        _ => {
+            active_relay_first_hop_rtt_ms = None;
+            active_relay_two_hop_rtt_ms = None;
+            (Vec::new(), None)
+        }
+    };
+
+    PeerPathReport {
+        node_id: target_node.stable_id.0,
+        hostname: target_node.hostname,
+        dns_name,
+        tailscale_ips,
+        online: target_node.online,
+        peer_derp_region: target_node.derp_region.map(|r| r.0.get()),
+        relay_server_names,
+        candidate_relays,
+        diag,
+        active_relay_first_hop_rtt_ms,
+        active_relay_two_hop_rtt_ms,
+        mtu_probe_payload_bytes,
+        local_underlay_port,
+    }
+}
+
+async fn run_wake_probe_split_rtts(
+    sock: &ts_magicsock::MagicSock,
+    disco: DiscoPublicKey,
+) -> (Option<DiscoPublicKey>, Option<u64>, Option<u64>) {
+    if sock.only_tcp_443() {
+        return (None, None, None);
+    }
+    let now = discovery_now();
+    sock.note_peer_activity(&disco, now);
+    let woke = sock.wake_dormant_relay_paths(&disco, now).await.unwrap_or(0);
+    if woke == 0 && sock.wants_relay_standby(&disco, now) {
+        sock.relay_standby_notify().notify_one();
+    }
+
+    let pre_diag = sock.peer_path_diagnostic(&disco);
+    let healthy_direct_selected =
+        matches!(pre_diag.selected_leg, Some(SelectedUdpLeg::Direct { .. }))
+            && pre_diag
+                .direct_candidates
+                .iter()
+                .any(|c| c.is_best_trusted && !c.is_degraded && !c.mtu_blackhole);
+
+    let candidate_srv_disco = if healthy_direct_selected {
+        None
+    } else {
+        match pre_diag.selected_leg {
+            Some(SelectedUdpLeg::PeerRelay { vni, .. }) => pre_diag
+                .relay_slots
+                .iter()
+                .find(|s| s.is_winner && s.vni == vni)
+                .or_else(|| pre_diag.relay_slots.iter().find(|s| s.vni == vni))
+                .map(|s| s.server_disco),
+            _ => pre_diag
+                .relay_slots
+                .iter()
+                .find(|s| s.is_winner)
+                .or_else(|| pre_diag.relay_slots.iter().find(|s| s.trusted))
+                .or_else(|| pre_diag.relay_slots.first())
+                .map(|s| s.server_disco),
+        }
+    };
+
+    let Some(srv_disco) = candidate_srv_disco else {
+        let hop2_res = sock.ping_active_now(&disco, SPLIT_PROBE_TIMEOUT).await;
+        if let Ok(Some(pong)) = hop2_res
+            && let DiscoPingLeg::PeerRelay {
+                server_disco: ans_srv,
+                ..
+            } = pong.leg
+        {
+            let hop2_ms = Some(dur_to_ms(pong.rtt));
+            let hop1_cap = bounded_first_hop_wait_after_two_hop(pong.rtt);
+            let hop1_ms = match sock.ping_now(&ans_srv, hop1_cap).await {
+                Ok(Some((_, rtt1))) => Some(dur_to_ms(rtt1)),
+                _ => sock
+                    .best_addr_and_latency(&ans_srv)
+                    .map(|(_, rtt)| dur_to_ms(rtt)),
+            };
+            return (Some(ans_srv), hop1_ms, hop2_ms);
+        }
+        return (None, None, None);
+    };
+
+    let hop1_fut = sock.ping_now(&srv_disco, SPLIT_PROBE_TIMEOUT);
+    let hop2_fut = sock.ping_active_now(&disco, SPLIT_PROBE_TIMEOUT);
+    tokio::pin!(hop1_fut);
+    tokio::pin!(hop2_fut);
+
+    let mut hop1_done: Option<Result<Option<(SocketAddr, Duration)>, ts_magicsock::Error>> = None;
+    let hop2_res = loop {
+        tokio::select! {
+            res2 = &mut hop2_fut => break res2,
+            res1 = &mut hop1_fut, if hop1_done.is_none() => {
+                hop1_done = Some(res1);
+            }
+        }
+    };
+
+    let Ok(Some(pong)) = hop2_res else {
+        return (None, None, None);
+    };
+    let DiscoPingLeg::PeerRelay {
+        server_disco: ans_srv,
+        ..
+    } = pong.leg
+    else {
+        return (None, None, None);
+    };
+
+    let hop2_ms = Some(dur_to_ms(pong.rtt));
+    let hop1_rem_cap = bounded_first_hop_wait_after_two_hop(pong.rtt);
+    let hop1_ms = if ans_srv == srv_disco {
+        let final_hop1 = match hop1_done {
+            Some(res1) => Some(res1),
+            None => tokio::time::timeout(hop1_rem_cap, &mut hop1_fut).await.ok(),
+        };
+        match final_hop1 {
+            Some(Ok(Some((_, rtt1)))) => Some(dur_to_ms(rtt1)),
+            _ => sock
+                .best_addr_and_latency(&ans_srv)
+                .map(|(_, rtt)| dur_to_ms(rtt)),
+        }
+    } else {
+        match sock.ping_now(&ans_srv, hop1_rem_cap).await {
+            Ok(Some((_, rtt1))) => Some(dur_to_ms(rtt1)),
+            _ => sock
+                .best_addr_and_latency(&ans_srv)
+                .map(|(_, rtt)| dur_to_ms(rtt)),
+        }
+    };
+    (Some(ans_srv), hop1_ms, hop2_ms)
+}
+
 impl Message<InspectPeerPath> for DirectManager {
-    type Reply = Result<PeerPathReport, String>;
+    type Reply = DelegatedReply<Result<PeerPathReport, String>>;
 
     async fn handle(
         &mut self,
         msg: InspectPeerPath,
-        _ctx: &mut Context<Self, Self::Reply>,
+        ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        let now = discovery_now();
+        while self.tasks.try_join_next().is_some() {}
+        let (deleg, replier) = ctx.reply_sender();
+        let Some(replier) = replier else {
+            return deleg;
+        };
+
         let grants = self.cap_grants_rx.borrow().clone();
         let me = poisoned_read(&self.self_node).clone();
-        let my_key = me.as_ref().map(|n| n.node_key);
-
         let db_guard = poisoned_read(&self.peer_db).clone();
         let Some(db) = db_guard else {
-            return Err("netmap not loaded yet".to_string());
+            replier.send(Err("netmap not loaded yet".to_string()));
+            return deleg;
         };
 
         // Reject self target with a clear message before searching peers.
@@ -344,208 +635,77 @@ impl Message<InspectPeerPath> for DirectManager {
             });
             if self_ip_match || me_node.matches_name(q) || me_node.hostname.eq_ignore_ascii_case(q)
             {
-                return Err(format!("'{}' refers to this local node", msg.target.trim()));
+                replier.send(Err(format!(
+                    "'{}' refers to this local node",
+                    msg.target.trim()
+                )));
+                return deleg;
             }
         }
 
         let Some((peer_id, target_node)) = match_peer_target(&db, &msg.target) else {
-            return Err(format!("unknown tailnet peer '{}'", msg.target.trim()));
+            replier.send(Err(format!("unknown tailnet peer '{}'", msg.target.trim())));
+            return deleg;
         };
         let target_node = target_node.clone();
 
-        let (mtu_probe_payload_bytes, local_underlay_port) = match self.sock.as_ref() {
-            Some(sock) if sock.is_bound() => (
-                u16::try_from(sock.mtu_probe_udp_payload_len()).ok(),
-                sock.local_port(),
-            ),
-            _ => (None, None),
-        };
-        let mut active_relay_first_hop_rtt_ms: Option<u64> = None;
-        let mut active_relay_two_hop_rtt_ms: Option<u64> = None;
+        if !msg.wake_probe {
+            let report = assemble_peer_path_report(
+                self.sock.as_deref(),
+                &db,
+                me.as_ref(),
+                &grants,
+                target_node,
+                false,
+                None,
+                None,
+                None,
+            );
+            replier.send(Ok(report));
+            return deleg;
+        }
 
-        if msg.wake_probe && self.live_self_node_seen.load(std::sync::atomic::Ordering::Acquire) {
-            self.peer_activity.note_peers(&[peer_id]);
-            if let Some(ref sock) = self.sock
-                && !sock.only_tcp_443()
-                && let Some(disco) = target_node.disco_key
-            {
-                sock.note_peer_activity(&disco, now);
-                let woke = sock.wake_dormant_relay_paths(&disco, now).await.unwrap_or(0);
-                if woke == 0 && sock.wants_relay_standby(&disco, now) {
-                    sock.relay_standby_notify().notify_one();
+        let sock = self.sock.clone();
+        let live_seen = self
+            .live_self_node_seen
+            .load(std::sync::atomic::Ordering::Acquire);
+        let peer_activity = self.peer_activity.clone();
+        let peer_db_cell = self.peer_db.clone();
+        let self_node_cell = self.self_node.clone();
+        let cap_grants_rx = self.cap_grants_rx.clone();
+
+        self.tasks.spawn(async move {
+            let (probed_srv, hop1_ms, hop2_ms) = if live_seen {
+                peer_activity.note_peers(&[peer_id]);
+                match (sock.as_deref(), target_node.disco_key) {
+                    (Some(s), Some(disco)) => run_wake_probe_split_rtts(s, disco).await,
+                    _ => (None, None, None),
                 }
+            } else {
+                (None, None, None)
+            };
 
-                let pre_diag = sock.peer_path_diagnostic(&disco);
-                let candidate_srv_disco = match pre_diag.selected_leg {
-                    Some(SelectedUdpLeg::PeerRelay { vni, .. }) => pre_diag
-                        .relay_slots
-                        .iter()
-                        .find(|s| s.is_winner && s.vni == vni)
-                        .or_else(|| pre_diag.relay_slots.iter().find(|s| s.vni == vni))
-                        .map(|s| s.server_disco),
-                    _ => pre_diag
-                        .relay_slots
-                        .iter()
-                        .find(|s| s.is_winner)
-                        .or_else(|| pre_diag.relay_slots.iter().find(|s| s.trusted))
-                        .or_else(|| pre_diag.relay_slots.first())
-                        .map(|s| s.server_disco),
-                };
+            let latest_db = poisoned_read(&peer_db_cell).clone().unwrap_or(db);
+            let latest_me = poisoned_read(&self_node_cell).clone().or(me);
+            let latest_grants = cap_grants_rx.borrow().clone();
+            let refreshed_target = latest_db
+                .get(&peer_id)
+                .map(|(_, n)| n.clone())
+                .unwrap_or(target_node);
 
-                if let Some(srv_disco) = candidate_srv_disco {
-                    let (hop1_res, hop2_res) = tokio::join!(
-                        sock.ping_now(&srv_disco, SPLIT_PROBE_TIMEOUT),
-                        sock.ping_active_now(&disco, SPLIT_PROBE_TIMEOUT),
-                    );
-                    let mut effective_srv = srv_disco;
-                    if let Ok(Some(pong)) = hop2_res
-                        && let DiscoPingLeg::PeerRelay {
-                            server_disco: ans_srv,
-                            ..
-                        } = pong.leg
-                    {
-                        active_relay_two_hop_rtt_ms = Some(dur_to_ms(pong.rtt));
-                        effective_srv = ans_srv;
-                    }
-                    if effective_srv == srv_disco
-                        && let Ok(Some((_, rtt1))) = hop1_res
-                    {
-                        active_relay_first_hop_rtt_ms = Some(dur_to_ms(rtt1));
-                    } else if effective_srv != srv_disco
-                        && let Ok(Some((_, rtt1))) =
-                            sock.ping_now(&effective_srv, Duration::from_millis(500)).await
-                    {
-                        active_relay_first_hop_rtt_ms = Some(dur_to_ms(rtt1));
-                    } else if let Some((_, cached_rtt)) = sock.best_addr_and_latency(&effective_srv)
-                    {
-                        active_relay_first_hop_rtt_ms = Some(dur_to_ms(cached_rtt));
-                    }
-                }
-            }
-        }
-        let now = discovery_now();
-
-        let mut tailscale_ips = Vec::new();
-        if ts_control::is_valid_self_v4_prefix(target_node.tailnet_address.ipv4) {
-            tailscale_ips.push(IpAddr::V4(target_node.tailnet_address.ipv4.addr()));
-        }
-        if ts_control::is_valid_self_v6_prefix(target_node.tailnet_address.ipv6) {
-            tailscale_ips.push(IpAddr::V6(target_node.tailnet_address.ipv6.addr()));
-        }
-        let dns_name = match target_node.tailnet.as_deref() {
-            Some(sfx) if !sfx.is_empty() && !target_node.hostname.contains('.') => {
-                format!("{}.{sfx}", target_node.hostname)
-            }
-            _ => target_node.hostname.clone(),
-        };
-
-        let relay_server_names: Vec<(DiscoPublicKey, String, Option<u32>)> = db
-            .peers()
-            .iter()
-            .filter(|(id, p)| {
-                !p.expired && !p.unsigned_peer_api_only && db.is_tunnel_peer_owner(**id)
-            })
-            .filter_map(|(_, p)| {
-                Some((
-                    p.disco_key?,
-                    p.hostname.clone(),
-                    p.derp_region.map(|r| r.0.get()),
-                ))
-            })
-            .collect();
-
-        let (candidate_relays, diag) = match (&self.sock, target_node.disco_key) {
-            (Some(sock), Some(target_disco)) => {
-                let (servers, _) =
-                    collect_relay_server_candidates(sock, &db, me.as_ref(), &grants, now);
-                let (healthy_or_inflight, degraded_for_target) =
-                    sock.relay_server_health_for_target(&target_disco, now);
-
-                let mut ordered: Vec<&RelayServerCandidate> = servers
-                    .iter()
-                    .filter(|s| s.node_key != target_node.node_key && s.disco != target_disco)
-                    .collect();
-                ordered.sort_by_key(|s| {
-                    (
-                        degraded_for_target.contains(&s.disco),
-                        s.score_ms,
-                        relay_tiebreak_hash(my_key.as_ref(), &target_disco, &s.node_key),
-                    )
-                });
-
-                // Compute the initial Top-2 race pair against the full candidate list (ignoring
-                // currently active slots so the table consistently marks the Top-2 race pair).
-                let race_discos: Vec<DiscoPublicKey> = pick_relay_race_pair(
-                    &ordered,
-                    &degraded_for_target,
-                    target_node.derp_region,
-                    0,
-                )
-                .into_iter()
-                .map(|c| c.disco)
-                .collect();
-
-                let diag = sock.peer_path_diagnostic(&target_disco);
-                let active_relay_vni = match diag.selected_leg {
-                    Some(SelectedUdpLeg::PeerRelay { vni, .. }) => Some(vni),
-                    _ => None,
-                };
-                let winning_srv_disco = active_relay_vni.and_then(|vni| {
-                    diag.relay_slots
-                        .iter()
-                        .find(|s| s.is_winner && s.vni == vni)
-                        .or_else(|| diag.relay_slots.iter().find(|s| s.vni == vni))
-                        .map(|s| s.server_disco)
-                });
-
-                let ranked = ordered
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, c)| {
-                        let first_hop_score_ms = (c.score_source == "live-direct"
-                            || c.score_source == "remembered-direct")
-                            .then_some(c.score_ms);
-                        let status = if winning_srv_disco == Some(c.disco) {
-                            "selected"
-                        } else if healthy_or_inflight.contains(&c.disco) {
-                            "active-slot"
-                        } else if degraded_for_target.contains(&c.disco) {
-                            "degraded"
-                        } else {
-                            "standby"
-                        };
-                        RelayCandidateRankReport {
-                            rank: idx + 1,
-                            in_initial_race: race_discos.contains(&c.disco),
-                            node_id: c.id.clone(),
-                            hostname: c.hostname.clone(),
-                            derp_region: c.derp_region.map(|r| r.0.get()),
-                            first_hop_source: c.score_source,
-                            first_hop_score_ms,
-                            status,
-                        }
-                    })
-                    .collect();
-
-                (ranked, Some(diag))
-            }
-            _ => (Vec::new(), None),
-        };
-
-        Ok(PeerPathReport {
-            node_id: target_node.stable_id.0,
-            hostname: target_node.hostname,
-            dns_name,
-            tailscale_ips,
-            online: target_node.online,
-            peer_derp_region: target_node.derp_region.map(|r| r.0.get()),
-            relay_server_names,
-            candidate_relays,
-            diag,
-            active_relay_first_hop_rtt_ms,
-            active_relay_two_hop_rtt_ms,
-            mtu_probe_payload_bytes,
-            local_underlay_port,
-        })
+            let report = assemble_peer_path_report(
+                sock.as_deref(),
+                &latest_db,
+                latest_me.as_ref(),
+                &latest_grants,
+                refreshed_target,
+                true,
+                probed_srv,
+                hop1_ms,
+                hop2_ms,
+            );
+            replier.send(Ok(report));
+        });
+        deleg
     }
 }

@@ -1433,7 +1433,9 @@ impl MagicSock {
             return false;
         }
         lock(&self.paths).get(peer).is_some_and(|pp| {
-            pp.is_best_mtu_blackholed(now) || pp.remembered_direct_mtu_blackholed(now)
+            pp.is_active(now)
+                && (pp.is_best_mtu_blackholed(now)
+                    || (pp.is_heartbeat_disabled() && pp.remembered_direct_mtu_blackholed(now)))
         })
     }
 

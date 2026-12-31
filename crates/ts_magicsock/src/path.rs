@@ -1438,6 +1438,7 @@ impl PeerPaths {
             keep
         });
 
+        let mut netmap_changed = !removed.is_empty();
         // Existing netmap entries that remain already occupy slots. Promote learned entries and
         // add new endpoints only while the control-authoritative cap has room; never let a
         // reconcile grow the netmap set past `MAX_NETMAP_CANDIDATES_PER_PEER`.
@@ -1449,6 +1450,7 @@ impl PeerPaths {
                 {
                     cand.source = CandidateSource::Netmap;
                     netmap_count += 1;
+                    netmap_changed = true;
                 }
                 continue;
             }
@@ -1465,6 +1467,36 @@ impl PeerPaths {
             }
             cand.source = CandidateSource::Netmap;
             netmap_count += 1;
+            netmap_changed = true;
+        }
+
+        // When the authoritative netmap endpoint set changes (same-`disco_key` network roam),
+        // preserve non-`Netmap` learned candidates in `self.candidates`, but clear any stale PMTU
+        // blackhole/probe state on learned endpoints whose canonical IP is no longer present in
+        // `wanted_set`, dropping `trust_until` if the blackholed learned endpoint was `self.best`.
+        let mut reset_mtu_addrs = HashSet::new();
+        if netmap_changed {
+            let wanted_ips: HashSet<core::net::IpAddr> =
+                wanted_set.iter().map(|a| a.ip().to_canonical()).collect();
+            let mut drop_blackholed_best_trust = false;
+            for (&addr, cand) in &mut self.candidates {
+                if cand.source != CandidateSource::Netmap
+                    && !wanted_ips.contains(&addr.ip().to_canonical())
+                    && !cand.mtu.is_default()
+                {
+                    let was_blackholed = cand.mtu.blackhole;
+                    cand.mtu.reset();
+                    reset_mtu_addrs.insert(addr);
+                    if was_blackholed && self.best == Some(addr) {
+                        drop_blackholed_best_trust = true;
+                    }
+                }
+            }
+            if drop_blackholed_best_trust {
+                self.trust_until = None;
+                self.was_trusted_on_last_tick = false;
+                self.last_mtu_recovery_probe_at = None;
+            }
         }
 
         if let Some(best) = self.best
@@ -1484,11 +1516,13 @@ impl PeerPaths {
             self.quality_degraded_changed = false;
         }
 
-        // Drop any in-flight pings aimed at removed addresses so a late pong can't resurrect a
-        // pruned path.
+        // Drop any in-flight pings aimed at removed addresses (and stale MTU probes aimed at
+        // roamed-away learned IPs) so a late pong/timeout can't resurrect stale path state.
         let candidates = &self.candidates;
-        self.in_flight
-            .retain(|_, inflight| candidates.contains_key(&inflight.to));
+        self.in_flight.retain(|_, inflight| {
+            candidates.contains_key(&inflight.to)
+                && !(inflight.is_mtu_probe && reset_mtu_addrs.contains(&inflight.to))
+        });
 
         removed
     }
