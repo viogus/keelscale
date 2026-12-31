@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "keelscale_portmapper"
-version = "0.9.11"
+version = "0.9.12"
 dependencies = [
  "getrandom",
  "if-addrs",

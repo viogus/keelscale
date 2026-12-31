@@ -147,7 +147,7 @@ impl MagicSock {
         Arc::clone(&self.port_hopped_notify)
     }
 
-    /// Notifier signalled whenever [`Self::note_reflexive_at`] or [`Self::set_portmapped`] learns
+    /// Notifier signalled whenever `Self::note_reflexive_at` or [`Self::set_portmapped`] learns
     /// a reflexive or port-mapped endpoint on the active socket.
     pub fn reflexive_notify(&self) -> Arc<Notify> {
         Arc::clone(&self.reflexive_notify)

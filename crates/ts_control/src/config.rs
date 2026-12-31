@@ -657,7 +657,7 @@ pub struct Config {
     pub relay_server_port: Option<u16>,
 
     /// Multi-port UDP listener pool for the built-in Geneve Peer Relay server
-    /// (`--relay-server-ports`). When non-empty, supersedes single-port [`relay_server_port`]
+    /// (`--relay-server-ports`). When non-empty, supersedes single-port [`Self::relay_server_port`]
     /// while keeping `relay_server_port` synchronized to the first configured port.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relay_server_ports: Vec<u16>,

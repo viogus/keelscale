@@ -47,7 +47,7 @@ pub const MAX_RELAY_SLOTS_PER_PEER: usize = 2;
 /// Maximum number of relay `addr:port`s accepted from one `CallMeMaybeVia`.
 ///
 /// Anti-amplification, the relay-path analogue of
-/// [`MAX_INBOUND_CALLMEMAYBE_ENDPOINTS`][crate::disco::MAX_INBOUND_CALLMEMAYBE_ENDPOINTS]: every
+/// `MAX_INBOUND_CALLMEMAYBE_ENDPOINTS`: every
 /// accepted address gets a bind message emitted from the real host socket, so an authenticated
 /// peer that stuffed a `CallMeMaybeVia` with thousands of addresses could otherwise turn this node
 /// into a host-sourced scanner. A real relay server advertises a handful of addresses (one per
