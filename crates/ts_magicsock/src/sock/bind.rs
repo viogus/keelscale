@@ -694,7 +694,7 @@ fn probe_exclusive_udp_port(addr: SocketAddr) -> std::io::Result<()> {
 
 /// Bind an underlay socket; with `reuse_port` (connected sockets enabled) it is created
 /// `SO_REUSEPORT` so connected per-path sockets can share its port. Returns `(socket, udp_gro)`.
-pub(super) async fn bind_underlay(
+pub(super) fn bind_underlay_sync(
     addr: SocketAddr,
     reuse_port: bool,
 ) -> std::io::Result<(UdpSocket, bool)> {
@@ -716,6 +716,14 @@ pub(super) async fn bind_underlay(
     let udp_gro =
         !reuse_port && crate::receive_batch::enabled() && crate::pktinfo::enable_udp_gro(&udp);
     Ok((udp, udp_gro))
+}
+
+#[allow(dead_code)]
+pub(super) async fn bind_underlay(
+    addr: SocketAddr,
+    reuse_port: bool,
+) -> std::io::Result<(UdpSocket, bool)> {
+    bind_underlay_sync(addr, reuse_port)
 }
 
 /// Create a Linux `SO_REUSEPORT` UDP socket WITHOUT `SO_REUSEADDR` (avoiding address-stealing
@@ -766,7 +774,7 @@ fn is_reuseport_unsupported_err(err: &std::io::Error) -> bool {
 /// `connected_reuse_port` is active, or if the kernel/sandbox rejects `SO_REUSEPORT`).
 /// Every socket in the group receives `SO_MARK`, `IP_PKTINFO`/`IPV6_PKTINFO`, `UDP_GRO`, and
 /// queue-partitioned [`per_socket_buffer_size`] tuning.
-pub(super) async fn bind_underlay_group(
+pub(super) fn bind_underlay_group_sync(
     addr: SocketAddr,
     connected_reuse_port: bool,
     requested_queues: usize,
@@ -777,7 +785,7 @@ pub(super) async fn bind_underlay_group(
         1
     };
     if effective_queues <= 1 {
-        let (sock, gro) = bind_underlay(addr, connected_reuse_port).await?;
+        let (sock, gro) = bind_underlay_sync(addr, connected_reuse_port)?;
         tune_socket_buffers_for_queues(&sock, 1);
         return Ok((vec![(sock, gro)], None));
     }
@@ -802,7 +810,7 @@ pub(super) async fn bind_underlay_group(
                         error = %err,
                         "magicsock: SO_REUSEPORT unavailable; falling back to single underlay UDP socket"
                     );
-                    let (sock, gro) = bind_underlay(addr, false).await?;
+                    let (sock, gro) = bind_underlay_sync(addr, false)?;
                     tune_socket_buffers_for_queues(&sock, 1);
                     return Ok((vec![(sock, gro)], None));
                 }
@@ -832,7 +840,7 @@ pub(super) async fn bind_underlay_group(
                         error = %err,
                         "magicsock: ephemeral port lock contested; falling back to single underlay UDP socket"
                     );
-                    let (sock, gro) = bind_underlay(addr, false).await?;
+                    let (sock, gro) = bind_underlay_sync(addr, false)?;
                     tune_socket_buffers_for_queues(&sock, 1);
                     return Ok((vec![(sock, gro)], None));
                 }
@@ -881,6 +889,193 @@ pub(super) async fn bind_underlay_group(
         tune_socket_buffers_for_queues(sock, actual_queues);
     }
     Ok((raw_socks, port_lock))
+}
+
+pub(super) async fn bind_underlay_group(
+    addr: SocketAddr,
+    connected_reuse_port: bool,
+    requested_queues: usize,
+) -> std::io::Result<BoundUnderlayGroup> {
+    bind_underlay_group_sync(addr, connected_reuse_port, requested_queues)
+}
+
+/// Synchronously bind a fresh ephemeral socket group (`port = 0`) matching `old_addr`'s family/IP,
+/// retrying up to 2 times (3 attempts total) while holding rejected same-port sockets open if the
+/// OS hands back `old_addr.port()`.
+pub(super) fn bind_ephemeral_hop_group(
+    old_addr: SocketAddr,
+    connected_reuse_port: bool,
+    queues: usize,
+) -> std::io::Result<Option<(BoundUnderlayGroup, SocketAddr)>> {
+    let target = SocketAddr::new(old_addr.ip(), 0);
+    let mut held_same_port: Vec<BoundUnderlayGroup> = Vec::new();
+    for _ in 0..3 {
+        let group = match bind_underlay_group_sync(target, connected_reuse_port, queues) {
+            Ok(g) => g,
+            Err(_) if old_addr.is_ipv6() && old_addr.ip().is_unspecified() => {
+                bind_underlay_group_sync(
+                    SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+                    connected_reuse_port,
+                    queues,
+                )?
+            }
+            Err(e) => return Err(e),
+        };
+        let bound_addr = group.0[0].0.local_addr()?;
+        if bound_addr.port() != 0 && bound_addr.port() != old_addr.port() {
+            drop(held_same_port);
+            return Ok(Some((group, bound_addr)));
+        }
+        held_same_port.push(group);
+    }
+    drop(held_same_port);
+    Ok(None)
+}
+
+impl MagicSock {
+    /// Re-bind the underlay UDP socket after a network/link change (Wi-Fi switch, sleep/wake), and
+    /// invalidate the now-stale local NAT mapping. Mirrors Go magicsock's
+    /// `Conn.Rebind()` + `resetEndpointStates`.
+    pub async fn rebind(&self) -> Result<(), Error> {
+        let _one_at_a_time = self.rebinding.lock().await;
+        // Abort any in-flight make-before-break retiring socket drains before closing/rebinding.
+        self.abort_retiring_drains();
+        let current_port = lock(&self.bound_addr).port();
+        let want_v6 = self.enable_ipv6;
+        let reuse_port = lock(&self.connected).enabled();
+        let desired_queues = self.udp_queue_count();
+        struct RebindGapGuard<'a>(&'a MagicSock);
+        impl Drop for RebindGapGuard<'_> {
+            fn drop(&mut self) {
+                self.0.rebind_gap.send_replace(false);
+            }
+        }
+        let mut gap_guard: Option<RebindGapGuard<'_>> = None;
+        let (mut new_group, new_port_lock) = if reuse_port {
+            match rebind_socket_group(current_port, want_v6, true, 1).await {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(error = %e, "rebind: re-bind failed, keeping existing socket");
+                    return Err(e.into());
+                }
+            }
+        } else {
+            self.rebind_gap.send_replace(true);
+            gap_guard = Some(RebindGapGuard(self));
+            let mut old_socks = Vec::with_capacity(desired_queues);
+            if let Some(old0) = self.sock.send_replace(None) {
+                old_socks.push(old0);
+            }
+            for tx in &self.extra_socks {
+                if let Some(old_q) = tx.send_replace(None) {
+                    old_socks.push(old_q);
+                }
+            }
+            let old_lock = lock(&self.port_lock).take();
+            self.wait_for_release_all(old_socks).await;
+            drop(old_lock);
+            match rebind_socket_group(current_port, want_v6, false, desired_queues).await {
+                Ok(s) => s,
+                Err(e) => {
+                    self.invalidate_on_rebind();
+                    tracing::warn!(
+                        error = %e,
+                        "rebind: re-bind failed; nothing is bound until the next rebind succeeds"
+                    );
+                    return Err(e.into());
+                }
+            }
+        };
+
+        let (new_sock, udp_gro) = new_group.remove(0);
+
+        // Invalidate stale pre-rebind NAT/path/`local_ip` state BEFORE publishing any socket in
+        // the new group (`[RT-M1]`), and publish the new group BEFORE clearing `rebind_gap` (`[D-H02]`).
+        *lock(&self.port_lock) = new_port_lock;
+        if let Ok(addr) = new_sock.local_addr() {
+            *lock(&self.bound_addr) = addr;
+        }
+        self.invalidate_on_rebind();
+        self.udp_gro_active.store(udp_gro, Ordering::Release);
+        let mut sib_iter = new_group.into_iter();
+        for (idx, tx) in self.extra_socks.iter().enumerate() {
+            if let Some((sib_sock, sib_gro)) = sib_iter.next() {
+                self.extra_gro_active[idx].store(sib_gro, Ordering::Release);
+                tx.send_replace(Some(Arc::new(sib_sock)));
+            } else {
+                self.extra_gro_active[idx].store(false, Ordering::Release);
+                tx.send_replace(None);
+            }
+        }
+        self.sock.send_replace(Some(Arc::new(new_sock)));
+        drop(gap_guard);
+
+        tracing::info!("magicsock rebound underlay socket (link change)");
+        Ok(())
+    }
+
+    fn invalidate_on_rebind(&self) {
+        self.abort_retiring_drains();
+        self.reset_port_hop_cooldown_at(Self::clock_now());
+        lock(&self.connected).clear();
+        lock(&self.reflexive).clear();
+        *lock(&self.portmapped) = None;
+        *lock(&self.cached_dynamic_relay_ips) = None;
+        let had_direct = {
+            let mut paths = lock(&self.paths);
+            let had = paths.invalidate_all_best();
+            self.has_pending_udp_rx.store(false, Ordering::Release);
+            self.has_unanswered_direct_tx.store(false, Ordering::Release);
+            self.has_probe_maintenance.store(false, Ordering::Release);
+            had
+        };
+        lock(&self.stun_in_flight).clear();
+        let had_relay = {
+            let mut relay = lock(&self.relay_paths);
+            let had = relay.clear_on_rebind();
+            self.has_unanswered_relay_tx.store(false, Ordering::Release);
+            self.clear_relay_rx_cache();
+            had
+        };
+        self.fast_idle_notify.notify_one();
+        lock(&self.relay_ping_waiters).clear();
+        self.leg_memory_epoch.fetch_add(1, Ordering::AcqRel);
+        let had_selected_leg = {
+            let mut legs = lock(&self.udp_legs);
+            let non_empty = !legs.active.is_empty();
+            legs.active.clear();
+            legs.remembered.clear();
+            non_empty
+        };
+        self.refresh_cached_self_ips_from_ifaces(None, &[]);
+        if had_direct || had_relay || had_selected_leg {
+            self.path_confirmed_notify.notify_one();
+        }
+        if had_relay {
+            self.relay_standby_notify.notify_one();
+        }
+    }
+
+    async fn wait_for_release_all(&self, mut old_socks: Vec<Arc<UdpSocket>>) {
+        if old_socks.is_empty() {
+            return;
+        }
+        let deadline = Instant::now() + REBIND_RELEASE_WAIT;
+        loop {
+            old_socks.retain(|s| Arc::strong_count(s) > 1);
+            if old_socks.is_empty() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                tracing::warn!(
+                    remaining = old_socks.len(),
+                    "rebind: old socket(s) still in use after {REBIND_RELEASE_WAIT:?}; port cannot be kept"
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
 }
 
 /// Underlay socket buffer size, both directions (Go magicsock's `socketBufferSize`).

@@ -10,7 +10,7 @@ use super::DaemonCtx;
 use crate::{
     ipc::{
         AclDropEntryPayload, AclDropsPayload, DirectCandPayload, NetcheckPayload, PathDiagPayload,
-        PingPayload, RegionLatencyPayload, RelayCandidatePayload, RelaySlotPayload,
+        PingPayload, PortHopPayload, RegionLatencyPayload, RelayCandidatePayload, RelaySlotPayload,
         StatusNodePayload, StatusPayload, WhoIsCapPayload, WhoIsPayload, WhoIsUserPayload,
     },
     state::DEFAULT_TUN_MTU,
@@ -158,6 +158,7 @@ pub(super) async fn build_status(ctx: &Arc<DaemonCtx>) -> Result<StatusPayload, 
                     .unwrap_or_else(|| "auto".to_string()),
                 relay_cost_permille: prefs_snapshot.relay_cost_permille,
                 allow_private_relay_addrs: prefs_snapshot.allow_private_relay_addrs,
+                port_hop_interval_secs: prefs_snapshot.port_hop_interval_secs,
             });
         };
         (
@@ -220,6 +221,7 @@ pub(super) async fn build_status(ctx: &Arc<DaemonCtx>) -> Result<StatusPayload, 
             .unwrap_or_else(|| "auto".to_string()),
         relay_cost_permille: prefs_snapshot.relay_cost_permille,
         allow_private_relay_addrs: prefs_snapshot.allow_private_relay_addrs,
+        port_hop_interval_secs: prefs_snapshot.port_hop_interval_secs,
     })
 }
 
@@ -313,6 +315,161 @@ pub(super) fn validate_relay_cost_permille(val: u32) -> Result<u32, String> {
         Err(format!(
             "invalid --relay-cost '{val}': expected permille in 100..=10000 (1000 = 1.00x)"
         ))
+    }
+}
+
+pub(super) fn validate_port_hop_interval_ipc(val: Option<u64>) -> Result<Option<u64>, String> {
+    const MIN_SECS: u64 = 30;
+    const MAX_SECS: u64 = 86_400 * 365;
+    match val {
+        None => Ok(None),
+        Some(0) => Ok(Some(0)),
+        Some(secs) if (MIN_SECS..=MAX_SECS).contains(&secs) => Ok(Some(secs)),
+        Some(secs) => Err(format!(
+            "invalid --port-hop-interval '{secs}': expected 0 (off) or an integer in {MIN_SECS}..={MAX_SECS} seconds"
+        )),
+    }
+}
+
+pub(super) fn parse_validated_control_url(raw: &str) -> Result<url::Url, String> {
+    let parsed = raw.trim().parse::<url::Url>().map_err(|e| e.to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || parsed.path() != "/"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(
+            "expected origin http:// or https:// URL with host and no subpath, credentials, query, or fragment"
+                .to_string(),
+        );
+    }
+    Ok(parsed)
+}
+
+pub(super) fn same_control_url(a: &str, b: &str) -> bool {
+    match (a.trim().parse::<url::Url>(), b.trim().parse::<url::Url>()) {
+        (Ok(ua), Ok(ub)) => ua == ub,
+        _ => a.trim() == b.trim(),
+    }
+}
+
+pub(super) fn parse_advertise_tags_arg(raw_tags: &[String]) -> Result<Vec<String>, String> {
+    let trimmed: Vec<&str> = raw_tags
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if trimmed.len() == 1 && trimmed[0].eq_ignore_ascii_case("none") {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for tag in trimmed {
+        let Some(name) = tag.strip_prefix("tag:") else {
+            return Err(format!(
+                "invalid --advertise-tags entry '{tag}': tags must start with 'tag:'"
+            ));
+        };
+        let mut chars = name.chars();
+        let Some(first) = chars.next() else {
+            return Err(format!(
+                "invalid --advertise-tags entry '{tag}': tag name must not be empty"
+            ));
+        };
+        if !first.is_ascii_alphabetic() || !chars.all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(format!(
+                "invalid --advertise-tags entry '{tag}': tag name must start with an ASCII letter and contain only ASCII letters, digits, or '-'"
+            ));
+        }
+        if !out.iter().any(|existing| existing == tag) {
+            out.push(tag.to_string());
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn parse_advertise_routes_arg(
+    raw_routes: &[String],
+) -> Result<(Vec<ipnet::IpNet>, bool), String> {
+    let trimmed: Vec<&str> = raw_routes
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if trimmed.len() == 1 && trimmed[0].eq_ignore_ascii_case("none") {
+        return Ok((Vec::new(), false));
+    }
+    let mut nets = Vec::new();
+    let mut exit = false;
+    for entry in trimmed {
+        let net: ipnet::IpNet = entry
+            .parse()
+            .map_err(|e| format!("invalid --advertise-routes CIDR '{entry}': {e}"))?;
+        if net.prefix_len() == 0 {
+            exit = true;
+        } else if net.prefix_len() == 1 {
+            return Err(format!(
+                "invalid --advertise-routes CIDR '{entry}': use --advertise-exit-node instead of split-default /1 route"
+            ));
+        } else if ts_control::is_forbidden_non_exit_prefix(&net) {
+            return Err(format!(
+                "invalid --advertise-routes CIDR '{entry}': overlaps reserved/host-local address space"
+            ));
+        } else {
+            nets.push(net.trunc());
+        }
+    }
+    Ok((nets, exit))
+}
+
+pub(super) async fn handle_debug_port_hop(ctx: &Arc<DaemonCtx>) -> Result<PortHopPayload, String> {
+    let guard = ctx.device.read().await;
+    let running = guard
+        .as_ref()
+        .ok_or_else(|| "device is stopped; run `keel up` first".to_string())?;
+    match running
+        .device
+        .hop_ephemeral_port()
+        .await
+        .map_err(|e| format!("ephemeral port hop failed: {e}"))?
+    {
+        Some((old_port, new_port)) => Ok(PortHopPayload {
+            hopped: true,
+            old_port: Some(old_port),
+            new_port: Some(new_port),
+            current_port: Some(new_port),
+            reason: None,
+        }),
+        None => {
+            let (current_port, allowed, only_tcp_443) = running
+                .device
+                .underlay_port_hop_state()
+                .await
+                .unwrap_or((None, false, false));
+            let reason = if only_tcp_443 {
+                "only-tcp-443 mode is active".to_string()
+            } else if !allowed {
+                format!(
+                    "fixed UDP listen port {} is pinned (start keelscaled with --port 0 to enable ephemeral port hopping)",
+                    ctx.args.wg_port
+                )
+            } else if current_port.is_none() {
+                "underlay UDP socket is unbound (DERP-only mode)".to_string()
+            } else {
+                "ephemeral port hopping returned no distinct port".to_string()
+            };
+            Ok(PortHopPayload {
+                hopped: false,
+                old_port: None,
+                new_port: None,
+                current_port,
+                reason: Some(reason),
+            })
+        }
     }
 }
 

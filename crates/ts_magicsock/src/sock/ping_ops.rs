@@ -170,6 +170,7 @@ impl MagicSock {
             } else {
                 self.notify_standby_if_degraded(&degraded_peers, now);
             }
+            self.maybe_hop_on_degradation_at(&degraded_peers, &[], now);
             let mut sent = self.emit_disco_pings_with_padding(to_ping, 0).await?;
             if !to_mtu_ping.is_empty() {
                 sent += self
@@ -364,6 +365,7 @@ impl MagicSock {
         } else {
             self.notify_standby_if_degraded(&degraded_peers, now);
         }
+        self.maybe_hop_on_degradation_at(&degraded_peers, &[], now);
         if !to_ping.is_empty() {
             self.emit_disco_pings(to_ping).await?;
         }

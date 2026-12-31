@@ -281,6 +281,8 @@ pub(crate) struct RelayPath {
     pub(super) last_fast_probe_at: Option<Instant>,
     /// `TxId` of the currently pending rapid dead-hub probe on `confirmed.addr`.
     pub(super) pending_fast_probe_txid: Option<TxId>,
+    /// Most recent outbound non-keepalive WireGuard data send timestamp (`250 ms` throttled).
+    pub(super) last_data_tx_at: Option<Instant>,
 }
 
 impl RelayPath {
@@ -329,6 +331,7 @@ impl RelayPath {
             fast_probes_sent: 0,
             last_fast_probe_at: None,
             pending_fast_probe_txid: None,
+            last_data_tx_at: None,
         }
     }
 
@@ -408,6 +411,35 @@ impl RelayPath {
             return None;
         }
         self.cached_bind_answer.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn clear_cached_bind_answer(&mut self) {
+        self.cached_bind_answer = None;
+    }
+
+    #[inline]
+    pub(crate) fn note_data_tx(&mut self, now: Instant) {
+        const RELAY_DATA_TX_THROTTLE: Duration = Duration::from_millis(250);
+        if let Some(prev) = self.last_data_tx_at
+            && now.saturating_duration_since(prev) < RELAY_DATA_TX_THROTTLE
+        {
+            return;
+        }
+        self.last_data_tx_at = Some(self.last_data_tx_at.map_or(now, |t| t.max(now)));
+    }
+
+    #[inline]
+    pub(crate) fn has_recent_data_tx_within(&self, now: Instant, window: Duration) -> bool {
+        self.last_data_tx_at
+            .is_some_and(|t| now.saturating_duration_since(t) <= window)
+    }
+
+    #[inline]
+    pub(crate) fn confirmed_consecutive_losses(&self) -> u8 {
+        self.confirmed
+            .and_then(|c| self.addr_consecutive_losses.get(&c.addr).copied())
+            .unwrap_or(0)
     }
 
     /// What this endpoint's handshake is bound to right now.
@@ -1179,6 +1211,16 @@ impl RelayPaths {
     /// Read-only access to all tracked relay slots for `peer`.
     pub(crate) fn slots(&self, peer: &DiscoPublicKey) -> &[RelayPath] {
         self.by_peer.get(peer).map_or(&[], Vec::as_slice)
+    }
+
+    /// Record outbound WireGuard application data activity across `peer`'s tracked relay slots.
+    #[inline]
+    pub(crate) fn note_peer_data_tx(&mut self, peer: &DiscoPublicKey, now: Instant) {
+        if let Some(slots) = self.by_peer.get_mut(peer) {
+            for slot in slots {
+                slot.note_data_tx(now);
+            }
+        }
     }
 
     /// Whether `UDP_SEGMENT` (UDP GSO) has been disabled for `(peer, vni, addr)`.

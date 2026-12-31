@@ -940,6 +940,7 @@ impl MagicSock {
             self.path_confirmed_notify.notify_one();
             self.relay_standby_notify.notify_one();
         }
+        self.maybe_hop_on_degradation_at(&[], &[], now);
         for (peer, action) in rebind_retries {
             if self.is_peer_active(&peer, now) {
                 self.execute_relay_rebind_action(action).await;
@@ -1015,12 +1016,37 @@ impl MagicSock {
         if self.only_tcp_443() || !self.is_valid_peer_disco_key(peer) {
             return Ok(0);
         }
-        let (due, relay_lapsed) = lock(&self.relay_paths).dormant_slots_for_wake(peer, now);
+        let (due, rebinds, relay_lapsed) = {
+            let mut relay = lock(&self.relay_paths);
+            let (due, lapsed) = relay.dormant_slots_for_wake(peer, now);
+            let mut rebinds = Vec::new();
+            for cand in &due {
+                if let Some(path) = relay.get_slot_mut(peer, &cand.server_disco, cand.vni)
+                    && let Some(addr) = path.needs_port_rebind()
+                {
+                    let generation = self.next_handshake_generation();
+                    let peer_disco = path.peer_disco;
+                    path.begin_rebind(generation, addr);
+                    rebinds.push(crate::relay::RelayPortRebind {
+                        peer: *peer,
+                        peer_disco,
+                        server_disco: cand.server_disco,
+                        addr,
+                        vni: cand.vni,
+                        existing_generation: Some(generation),
+                    });
+                }
+            }
+            (due, rebinds, lapsed)
+        };
         if relay_lapsed {
             self.path_confirmed_notify.notify_one();
             if notify_allocator {
                 self.relay_standby_notify.notify_one();
             }
+        }
+        for rb in rebinds {
+            self.send_relay_port_rebind(rb).await;
         }
         let mut sent = 0usize;
         for cand in due {

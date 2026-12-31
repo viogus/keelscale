@@ -85,6 +85,7 @@ pub(crate) struct Datagram {
     pub(crate) from: SocketAddr,
     pub(crate) local_ip: Option<IpAddr>,
     pub(crate) cmsg_truncated: bool,
+    pub(crate) from_retiring: bool,
 }
 
 impl Datagram {
@@ -98,6 +99,21 @@ impl Datagram {
             from,
             local_ip,
             cmsg_truncated: false,
+            from_retiring: false,
+        }
+    }
+
+    pub(crate) fn new_retiring(
+        data: ts_packet::PacketMut,
+        from: SocketAddr,
+        local_ip: Option<IpAddr>,
+    ) -> Self {
+        Self {
+            data,
+            from,
+            local_ip,
+            cmsg_truncated: false,
+            from_retiring: true,
         }
     }
 
@@ -112,6 +128,7 @@ impl Datagram {
             from,
             local_ip,
             cmsg_truncated,
+            from_retiring: false,
         }
     }
 

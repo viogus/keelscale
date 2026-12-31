@@ -1233,6 +1233,31 @@ impl Device {
             .map_err(Into::into)
     }
 
+    /// Update the periodic Make-Before-Break ephemeral UDP source-port hop interval in seconds
+    /// (`0` disables periodic hopping; non-zero values `>= 30` fire on jittered `[0.8T, 1.2T)`
+    /// intervals while peers have active traffic).
+    pub async fn set_port_hop_interval(&self, interval_secs: u64) -> Result<(), Error> {
+        self.runtime
+            .set_port_hop_interval(interval_secs)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Trigger an immediate Make-Before-Break ephemeral UDP source-port hop (`keel debug port-hop`),
+    /// returning `Ok(Some((old_port, new_port)))` when hopped or `Ok(None)` when hopping is disabled
+    /// (pinned non-zero `--port`, `only-tcp-443`, or DERP-only unbound underlay).
+    pub async fn hop_ephemeral_port(&self) -> Result<Option<(u16, u16)>, Error> {
+        self.runtime.hop_ephemeral_port().await.map_err(Into::into)
+    }
+
+    /// Query `(current_local_port, ephemeral_port_hopping_allowed, only_tcp_443)` on the underlay.
+    pub async fn underlay_port_hop_state(&self) -> Result<(Option<u16>, bool, bool), Error> {
+        self.runtime
+            .underlay_port_hop_state()
+            .await
+            .map_err(Into::into)
+    }
+
     /// Toggle whether this node accepts peer-advertised subnet routes at runtime, without recreating
     /// the [`Device`] — the equivalent of Go `tsnet`'s `LocalClient.EditPrefs(RouteAll)` /
     /// `tailscale set --accept-routes`.

@@ -198,6 +198,7 @@ Options:
       --allow-private-relay-addrs [BOOL]
       --path-policy <auto|direct-first|relay-preferred|relay-only>
       --relay-cost <PERMILLE|auto>
+      --port-hop-interval <SECS|0>
       --force-reauth [BOOL]
       --socket <SOCKET>
   -h, --help
@@ -226,6 +227,7 @@ Options:
       --allow-private-relay-addrs [BOOL]
       --path-policy <auto|direct-first|relay-preferred|relay-only>
       --relay-cost <PERMILLE|auto>
+      --port-hop-interval <SECS|0>
       --shields-up [BOOL]
       --socket <SOCKET>
   -h, --help
@@ -289,8 +291,9 @@ Inspect runtime debugging counters and ring buffers
 Usage: keel debug <COMMAND>
 
 Commands:
-  drops    Inspect inbound ACL / shields-up packet drop records
-  metrics  Export lock-free node and magicsock counters in Prometheus 0.0.4 text format
+  drops     Inspect inbound ACL / shields-up packet drop records
+  metrics   Export lock-free node and magicsock counters in Prometheus 0.0.4 text format
+  port-hop  Trigger an immediate Make-Before-Break ephemeral UDP source-port hop
 
 Options:
       --socket <SOCKET>
@@ -317,6 +320,18 @@ Export lock-free node and magicsock counters in Prometheus 0.0.4 text format
 Usage: keel debug metrics [OPTIONS]
 
 Options:
+      --socket <SOCKET>
+  -h, --help
+"
+        }
+        "debug port-hop" => {
+            "\
+Trigger an immediate Make-Before-Break ephemeral UDP source-port hop
+
+Usage: keel debug port-hop [OPTIONS]
+
+Options:
+      --json             Output machine-readable JSON
       --socket <SOCKET>
   -h, --help
 "
@@ -451,6 +466,11 @@ pub enum CliCommand {
     },
     /// Export lock-free runtime and datapath counters in Prometheus 0.0.4 text format.
     DebugMetrics,
+    /// Trigger an immediate Make-Before-Break ephemeral UDP source-port hop.
+    DebugPortHop {
+        /// Output machine-readable JSON.
+        json: bool,
+    },
     /// Probe DERP latencies and STUN reflexive endpoints.
     Netcheck {
         /// Output machine-readable JSON.
@@ -527,6 +547,8 @@ pub struct UpCliArgs {
     pub path_policy: Option<String>,
     /// Relay cost multiplier in permille (`1000` = `1.0x`, or `auto` to reset).
     pub relay_cost: Option<String>,
+    /// Periodic Make-Before-Break ephemeral UDP source-port hop interval in seconds (`0` = off, else `>= 30`).
+    pub port_hop_interval: Option<String>,
     /// Force node-key rotation and re-registration using `KEEL_AUTHKEY` / `TS_AUTHKEY`.
     pub force_reauth: Option<bool>,
 }
@@ -564,6 +586,8 @@ pub struct SetCliArgs {
     pub path_policy: Option<String>,
     /// Relay cost multiplier in permille (`1000` = `1.0x`, or `auto` to reset).
     pub relay_cost: Option<String>,
+    /// Periodic Make-Before-Break ephemeral UDP source-port hop interval in seconds (`0` = off, else `>= 30`).
+    pub port_hop_interval: Option<String>,
     /// Drop all non-self incoming tailnet connections (`shields-up`).
     pub shields_up: Option<bool>,
 }
@@ -729,6 +753,11 @@ fn parse_help_subcommand(args: &[String], idx: &mut usize, socket: &mut PathBuf)
         }
         if topic == Some("debug") && tok == "metrics" {
             topic = Some("debug metrics");
+            *idx += 1;
+            continue;
+        }
+        if topic == Some("debug") && tok == "port-hop" {
+            topic = Some("debug port-hop");
             *idx += 1;
             continue;
         }
@@ -1072,6 +1101,7 @@ fn parse_up(
             allow_private_relay_addrs: &mut up.allow_private_relay_addrs,
             path_policy: &mut up.path_policy,
             relay_cost: &mut up.relay_cost,
+            port_hop_interval: &mut up.port_hop_interval,
         };
         if !try_parse_common_pref_flag(flag, inline, args, idx, &mut common)? {
             match flag {
@@ -1132,6 +1162,7 @@ fn parse_set(
             allow_private_relay_addrs: &mut set.allow_private_relay_addrs,
             path_policy: &mut set.path_policy,
             relay_cost: &mut set.relay_cost,
+            port_hop_interval: &mut set.port_hop_interval,
         };
         if try_parse_common_pref_flag(flag, inline, args, idx, &mut common)? {
             any_flag = true;
@@ -1324,6 +1355,7 @@ fn parse_debug(
         sub = Some(match tok.as_str() {
             "drops" => "drops",
             "metrics" => "metrics",
+            "port-hop" => "port-hop",
             other => {
                 return Err(CliParseError::invalid(format!(
                     "error: unrecognized debug subcommand '{other}'\n\n{}",
@@ -1369,6 +1401,26 @@ fn parse_debug(
         "metrics" => {
             parse_no_args(args, idx, socket, "debug metrics")?;
             Ok(CliCommand::DebugMetrics)
+        }
+        "port-hop" => {
+            let mut json = false;
+            while *idx < args.len() {
+                if check_global_or_help(args, idx, socket, "debug port-hop")? {
+                    *idx += 1;
+                    continue;
+                }
+                let (flag, inline) = split_opt(&args[*idx]);
+                if flag == "--json" {
+                    json = parse_bool_flag("--json", inline)?;
+                } else {
+                    return Err(CliParseError::invalid(format!(
+                        "error: unexpected argument '{}' found\n",
+                        args[*idx]
+                    )));
+                }
+                *idx += 1;
+            }
+            Ok(CliCommand::DebugPortHop { json })
         }
         _ => unreachable!(),
     }
@@ -1545,6 +1597,7 @@ pub async fn run_cli(argv: Vec<String>) -> Result<(), String> {
         } => path_cmd::run_path(&socket, &target, probe, json).await,
         CliCommand::DebugDrops { json, clear } => run_debug_drops(&socket, json, clear).await,
         CliCommand::DebugMetrics => run_debug_metrics(&socket).await,
+        CliCommand::DebugPortHop { json } => run_debug_port_hop(&socket, json).await,
     }
 }
 
@@ -1553,6 +1606,7 @@ async fn run_up(socket: &Path, up: UpCliArgs) -> Result<(), String> {
     let (relay_server_port, relay_server_ports) =
         parse_relay_ports_cli(up.relay_server_port.as_deref())?;
     let relay_cost_permille = parse_relay_cost_cli(up.relay_cost.as_deref())?;
+    let port_hop_interval_secs = parse_port_hop_interval_cli(up.port_hop_interval.as_deref())?;
     let advertise_tags = normalize_advertise_tags_cli(up.advertise_tags);
     let exit_node = parse_exit_node_cli(up.exit_node.as_deref());
 
@@ -1575,6 +1629,7 @@ async fn run_up(socket: &Path, up: UpCliArgs) -> Result<(), String> {
         allow_private_relay_addrs: up.allow_private_relay_addrs,
         path_policy: up.path_policy,
         relay_cost_permille,
+        port_hop_interval_secs,
         force_reauth: up.force_reauth,
         auth_key: auth_key.take(),
     };
@@ -1599,6 +1654,7 @@ async fn run_set(socket: &Path, set: SetCliArgs) -> Result<(), String> {
     let (relay_server_port, relay_server_ports) =
         parse_relay_ports_cli(set.relay_server_port.as_deref())?;
     let relay_cost_permille = parse_relay_cost_cli(set.relay_cost.as_deref())?;
+    let port_hop_interval_secs = parse_port_hop_interval_cli(set.port_hop_interval.as_deref())?;
     let advertise_tags = normalize_advertise_tags_cli(set.advertise_tags);
     let exit_node = parse_exit_node_cli(set.exit_node.as_deref());
 
@@ -1620,6 +1676,7 @@ async fn run_set(socket: &Path, set: SetCliArgs) -> Result<(), String> {
         allow_private_relay_addrs: set.allow_private_relay_addrs,
         path_policy: set.path_policy,
         relay_cost_permille,
+        port_hop_interval_secs,
     };
     if params.is_empty() {
         return Err(
@@ -1865,6 +1922,42 @@ async fn run_debug_metrics(socket: &Path) -> Result<(), String> {
         print!("{safe}");
     } else {
         println!("{safe}");
+    }
+    Ok(())
+}
+
+async fn run_debug_port_hop(socket: &Path, json: bool) -> Result<(), String> {
+    let payload = expect_ok(send_request(socket, &IpcRequest::DebugPortHop).await?)?;
+    let ResponsePayload::PortHop(res) = payload else {
+        return Err("unexpected IPC response payload for debug port-hop".to_string());
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&res)
+                .map_err(|e| format!("format debug port-hop JSON: {e}"))?
+        );
+    } else if res.hopped {
+        println!(
+            "port hopped: {} -> {}",
+            res.old_port
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "?".to_string()),
+            res.new_port
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "?".to_string()),
+        );
+    } else {
+        let cur = res
+            .current_port
+            .map(|p| format!(" (current_port={p})"))
+            .unwrap_or_default();
+        let why = res
+            .reason
+            .as_deref()
+            .map(clean_term)
+            .unwrap_or_else(|| "ephemeral port hopping is disabled".to_string());
+        println!("port hop skipped{cur}: {why}");
     }
     Ok(())
 }

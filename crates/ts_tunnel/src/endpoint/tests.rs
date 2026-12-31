@@ -5276,3 +5276,48 @@ fn tentative_responder_confirm_runs_two_phase_outside_endpoint_lock() {
     assert_eq!(&delivered[0].as_ref()[..b"confirm-data".len()], b"confirm-data");
     assert_eq!(committed.rest.sessions_established, vec![pid]);
 }
+
+#[test]
+fn keepalive_and_ping_intervals_apply_bounded_twenty_percent_jitter() {
+    let mut delays_25 = Vec::with_capacity(128);
+    let mut delays_custom = Vec::with_capacity(128);
+
+    for _ in 0..128 {
+        let before_25 = Instant::now();
+        let (a_25, _, _, _) = establish_session(Some(Duration::from_secs(25)), b"hi");
+        let after_25 = Instant::now();
+        let tr25 = a_25.next_event().expect("25s persistent keepalive armed");
+        assert!(
+            tr25.start() >= before_25 + Duration::from_secs(20)
+                && tr25.end() < after_25 + Duration::from_secs(30),
+            "25s persistent keepalive range {:?}..={:?} must lie in [20s, 30s)",
+            tr25.start().saturating_duration_since(after_25),
+            tr25.end().saturating_duration_since(before_25),
+        );
+        delays_25.push(tr25.end().saturating_duration_since(before_25));
+
+        let before_40 = Instant::now();
+        let (a_40, _, _, _) = establish_session(Some(Duration::from_secs(40)), b"hi");
+        let after_40 = Instant::now();
+        let tr40 = a_40.next_event().expect("40s persistent keepalive armed");
+        assert!(
+            tr40.start() >= before_40 + Duration::from_secs(32)
+                && tr40.end() < after_40 + Duration::from_secs(48),
+            "40s persistent keepalive range must lie in [32s, 48s)"
+        );
+        delays_custom.push(tr40.end().saturating_duration_since(before_40));
+    }
+
+    let min_25 = *delays_25.iter().min().unwrap();
+    let max_25 = *delays_25.iter().max().unwrap();
+    assert!(
+        max_25.saturating_sub(min_25) > Duration::from_secs(1),
+        "25s persistent keepalive jitter must exhibit non-zero variance (min={min_25:?}, max={max_25:?})"
+    );
+    let min_40 = *delays_custom.iter().min().unwrap();
+    let max_40 = *delays_custom.iter().max().unwrap();
+    assert!(
+        max_40.saturating_sub(min_40) > Duration::from_secs(2),
+        "custom persistent keepalive jitter must exhibit non-zero variance (min={min_40:?}, max={max_40:?})"
+    );
+}

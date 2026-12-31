@@ -74,6 +74,8 @@ pub struct PersistedPrefs {
     pub path_policy: Option<String>,
     #[serde(default)]
     pub relay_cost_permille: Option<u32>,
+    #[serde(default, skip_serializing_if = "crate::ipc::is_zero_u64")]
+    pub port_hop_interval_secs: u64,
 }
 
 #[derive(Deserialize)]
@@ -122,6 +124,8 @@ struct PersistedPrefsWire {
     path_policy: Option<String>,
     #[serde(default)]
     relay_cost_permille: Option<u32>,
+    #[serde(default)]
+    port_hop_interval_secs: u64,
 }
 
 impl From<PersistedPrefsWire> for PersistedPrefs {
@@ -153,6 +157,7 @@ impl From<PersistedPrefsWire> for PersistedPrefs {
             allow_private_relay_addrs: w.allow_private_relay_addrs,
             path_policy: w.path_policy,
             relay_cost_permille: w.relay_cost_permille,
+            port_hop_interval_secs: w.port_hop_interval_secs,
         }
     }
 }
@@ -214,6 +219,7 @@ impl Default for PersistedPrefs {
             allow_private_relay_addrs: false,
             path_policy: None,
             relay_cost_permille: None,
+            port_hop_interval_secs: 0,
         }
     }
 }

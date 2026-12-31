@@ -3428,9 +3428,10 @@ async fn v0910_inbound_pong_draining_last_inflight_clears_probe_maintenance_and_
     );
     let polls_after_pong = polls.load(std::sync::atomic::Ordering::SeqCst);
 
-    // Advance +1,800 ms across the +600 ms expiry window (staying before the +2,000 ms periodic tick):
+    // Advance +1,400 ms across the +600 ms expiry window (staying strictly before the +1,600 ms
+    // `[0.8 * PING_INTERVAL, 1.2 * PING_INTERVAL)` jittered periodic tick lower bound):
     // `run_pinger` must experience ZERO timer wakeups/polls at +600 ms!
-    for _ in 0..36 {
+    for _ in 0..28 {
         tokio::time::advance(Duration::from_millis(50)).await;
         for _ in 0..4 {
             tokio::task::yield_now().await;
@@ -3585,10 +3586,12 @@ async fn v0910_multi_peer_partial_pong_preserves_other_peer_probe_maintenance() 
         "Peer A's early Pong must preserve probe maintenance so Peer B attributes loss at ~960 ms"
     );
 
-    // Phase 2: Heal Peer B (`drop_c = false`, `80 ms` reply) and advance to a fresh 2s periodic tick
+    // Phase 2: Heal Peer B (`drop_c = false`, `80 ms` reply) and start a fresh periodic tick
     // where both Peer A (`+20 ms`) and Peer B (`+80 ms`) answer staggered Pongs. Once Peer B's `+80 ms`
     // Pong drains the LAST remaining in-flight probe, `next_fast_wait` must be cancelled (`0` wakeups
-    // across `+100 ms .. +1,850 ms`).
+    // across `+110 ms .. +1,410 ms`, strictly before the `+1,600 ms` jittered periodic tick lower bound).
+    stop.send(true).unwrap();
+    pinger.await.unwrap();
     drop_c.store(false, std::sync::atomic::Ordering::Release);
     rtt_c.store(80, std::sync::atomic::Ordering::Release);
     assert!(
@@ -3597,24 +3600,17 @@ async fn v0910_multi_peer_partial_pong_preserves_other_peer_probe_maintenance() 
             .unwrap()
             .is_some()
     );
-    // Advance onto the next 2s interval boundary where both peers' `needs_refresh` windows are open.
-    // Current offset from `T_ping` is `1,020 ms + ~82 ms = ~1,102 ms`; advance cleanly across `T_ping + 2s`
-    // and `T_ping + 4s`, then arm activity right before `T_ping + 6,000 ms`.
-    let rem_to_6s = Duration::from_millis(6000).saturating_sub(
-        Duration::from_millis(1020)
-            + sock_a.peer_path_diagnostic(&c_pub).direct_candidates[0]
-                .last_rtt
-                .unwrap_or(Duration::from_millis(82))
-            + Duration::from_millis(20),
-    );
-    tokio::time::advance(rem_to_6s).await;
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::advance(Duration::from_millis(3600)).await;
     sock_a.note_peer_activity(&b_pub, discovery_now());
     sock_a.note_peer_activity(&c_pub, discovery_now());
-    // Step across the `T_ping + 6,000 ms` tick and `+100 ms` so both `+20 ms` and `+80 ms` Pongs arrive.
-    step_paused_ms(130).await;
+    let polls2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (stop2, stopped2) = tokio::sync::watch::channel(false);
+    let pinger2 = tokio::spawn(CountPolls {
+        inner: Box::pin(run_pinger(sock_a.clone(), stopped2)),
+        polls: polls2.clone(),
+    });
+    // Step `+110 ms` so both `+20 ms` and `+80 ms` Pongs arrive on the immediate periodic tick.
+    step_paused_ms(110).await;
     assert!(
         sock_a.peer_path_diagnostic(&c_pub).direct_candidates[0]
             .last_rtt
@@ -3625,16 +3621,16 @@ async fn v0910_multi_peer_partial_pong_preserves_other_peer_probe_maintenance() 
         !sock_a.has_probe_maintenance(),
         "once final peer's Pong arrives, has_probe_maintenance must clear to false"
     );
-    let polls_after_both = polls.load(std::sync::atomic::Ordering::SeqCst);
+    let polls_after_both = polls2.load(std::sync::atomic::Ordering::SeqCst);
 
-    for _ in 0..30 {
+    for _ in 0..26 {
         tokio::time::advance(Duration::from_millis(50)).await;
         for _ in 0..4 {
             tokio::task::yield_now().await;
         }
     }
     assert_eq!(
-        polls.load(std::sync::atomic::Ordering::SeqCst),
+        polls2.load(std::sync::atomic::Ordering::SeqCst),
         polls_after_both,
         "once final multi-peer Pong drains all probe maintenance, run_pinger must cancel next_fast_wait"
     );
@@ -3642,8 +3638,8 @@ async fn v0910_multi_peer_partial_pong_preserves_other_peer_probe_maintenance() 
     // Phase 3: When another active peer (`d_pub`) has an active `degraded_verify` episode
     // (`sample_count == 1 < 4` at ~195 ms, `0` probes currently in flight), Peer A's (`b_pub`)
     // healthy Pong must STILL preserve `has_probe_maintenance == true` without firing `fast_idle_notify`.
-    stop.send(true).unwrap();
-    pinger.await.unwrap();
+    stop2.send(true).unwrap();
+    pinger2.await.unwrap();
 
     let d_disco = DiscoPrivateKey::random();
     let d_pub = d_disco.public_key();
@@ -4275,4 +4271,99 @@ async fn relay_short_hostname_rejects_unsafe_or_expired_relay_nodes() {
     let _ = sd_tx.send(true);
     pump_b.abort();
     srv.shutdown().await;
+}
+
+#[test]
+fn keepalive_and_ping_intervals_apply_bounded_twenty_percent_jitter() {
+    let mut ping_samples = Vec::with_capacity(256);
+    let mut adv_samples = Vec::with_capacity(256);
+    let mut hop_samples = Vec::with_capacity(256);
+    for _ in 0..256 {
+        let p = ping_interval_delay();
+        assert!(
+            p >= Duration::from_millis(1600) && p < Duration::from_millis(2400),
+            "Disco ping delay {p:?} must lie strictly in [1600ms, 2400ms)"
+        );
+        ping_samples.push(p);
+
+        let a = advertise_interval_delay();
+        assert!(
+            a >= Duration::from_millis(4000) && a < Duration::from_millis(6000),
+            "Advertise delay {a:?} must lie strictly in [4000ms, 6000ms)"
+        );
+        adv_samples.push(a);
+
+        let h = port_hop_interval_delay(300);
+        assert!(
+            h >= Duration::from_secs(240) && h < Duration::from_secs(360),
+            "Port-hop delay {h:?} for T=300s must lie strictly in [240s, 360s)"
+        );
+        hop_samples.push(h);
+    }
+    let spread = |xs: &[Duration]| -> Duration {
+        let min = *xs.iter().min().unwrap();
+        let max = *xs.iter().max().unwrap();
+        max.saturating_sub(min)
+    };
+    assert!(
+        spread(&ping_samples) > Duration::from_millis(100),
+        "Disco ping jitter must exhibit non-zero variance across draws"
+    );
+    assert!(
+        spread(&adv_samples) > Duration::from_millis(250),
+        "Advertise jitter must exhibit non-zero variance across draws"
+    );
+    assert!(
+        spread(&hop_samples) > Duration::from_secs(10),
+        "Port-hop interval jitter must exhibit non-zero variance across draws"
+    );
+
+    // WireGuard persistent keepalive deadlines (default 25s -> [20s, 30s)) must also lie strictly
+    // inside [0.8 * k, 1.2 * k) with non-zero variance across draws.
+    let mut wg_deadlines = Vec::with_capacity(128);
+    for _ in 0..128 {
+        let a_keys = ts_keys::NodeKeyPair::new();
+        let b_keys = ts_keys::NodeKeyPair::new();
+        let mut a_ep = ts_tunnel::Endpoint::new(a_keys.clone());
+        let mut b_ep = ts_tunnel::Endpoint::new(b_keys.clone());
+        let pid = ts_tunnel::PeerId(1);
+        a_ep.upsert_peer(
+            pid,
+            ts_tunnel::PeerConfig {
+                key: b_keys.public,
+                psk: [0u8; 32].into(),
+                persistent_keepalive_interval: Some(Duration::from_secs(25)),
+            },
+        );
+        b_ep.upsert_peer(
+            pid,
+            ts_tunnel::PeerConfig {
+                key: a_keys.public,
+                psk: [0u8; 32].into(),
+                persistent_keepalive_interval: None,
+            },
+        );
+        let init = a_ep.send_single(pid, vec![ts_packet::PacketMut::from(&b"hi"[..])]);
+        let resp = b_ep
+            .recv(init)
+            .to_peers
+            .remove(&pid)
+            .expect("handshake resp");
+        let before_arm = std::time::Instant::now();
+        drop(a_ep.recv(resp));
+        let after_arm = std::time::Instant::now();
+        let range = a_ep.next_event().expect("persistent keepalive armed");
+        let start_delay = range.start().saturating_duration_since(after_arm);
+        let end_delay = range.end().saturating_duration_since(before_arm);
+        assert!(
+            range.start() >= before_arm + Duration::from_secs(20)
+                && range.end() < after_arm + Duration::from_secs(30),
+            "WireGuard persistent keepalive range ({start_delay:?}..={end_delay:?}) must lie in [20s, 30s)"
+        );
+        wg_deadlines.push(range.end().saturating_duration_since(before_arm));
+    }
+    assert!(
+        spread(&wg_deadlines) > Duration::from_secs(1),
+        "WireGuard persistent keepalive deadlines must exhibit non-zero variance across draws"
+    );
 }

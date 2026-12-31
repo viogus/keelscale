@@ -436,6 +436,7 @@ async fn run_cli_executes_set_ip_whois_and_debug_drops_over_socket() {
                         path_policy: "auto".into(),
                         relay_cost_permille: None,
                         allow_private_relay_addrs: false,
+                        port_hop_interval_secs: 0,
                     }))
                 }
                 IpcRequest::Status => ResponsePayload::Status(Box::new(StatusPayload {
@@ -491,6 +492,7 @@ async fn run_cli_executes_set_ip_whois_and_debug_drops_over_socket() {
                     path_policy: "auto".into(),
                     relay_cost_permille: None,
                     allow_private_relay_addrs: false,
+                    port_hop_interval_secs: 0,
                 })),
                 IpcRequest::WhoIs { target } => {
                     assert_eq!(target, "100.64.0.2");
@@ -1053,6 +1055,7 @@ fn print_status_formats_peer_relay_hub_name_with_raw_vni_and_legacy_fallback() {
         path_policy: "auto".into(),
         relay_cost_permille: None,
         allow_private_relay_addrs: false,
+        port_hop_interval_secs: 0,
     };
 
     let rendered = super::format_status_table(&status);
@@ -1167,4 +1170,86 @@ fn parse_relay_ports_spec_validates_lists_ranges_dedup_and_cap() {
         parsed_multi,
         (RelayPortUpdate::Port(443), vec![443, 8443, 40000, 40001])
     );
+}
+
+#[test]
+fn cli_parses_port_hop_interval_and_debug_port_hop() {
+    // `keel up --port-hop-interval 300` and `0` / `off` / `>= 30`.
+    let up_300 = CliArgs::try_parse_from(["keel", "up", "--port-hop-interval", "300"]).unwrap();
+    match up_300.command {
+        CliCommand::Up(args) => {
+            assert_eq!(args.port_hop_interval.as_deref(), Some("300"));
+            assert_eq!(
+                super::parse_port_hop_interval_cli(args.port_hop_interval.as_deref()).unwrap(),
+                Some(300)
+            );
+        }
+        _ => panic!("expected Up subcommand"),
+    }
+
+    let set_30 = CliArgs::try_parse_from(["keel", "set", "--port-hop-interval=30"]).unwrap();
+    match set_30.command {
+        CliCommand::Set(args) => {
+            assert_eq!(args.port_hop_interval.as_deref(), Some("30"));
+            assert_eq!(
+                super::parse_port_hop_interval_cli(args.port_hop_interval.as_deref()).unwrap(),
+                Some(30)
+            );
+        }
+        _ => panic!("expected Set subcommand"),
+    }
+
+    for off_val in ["0", "off", "none", "false"] {
+        let set_off =
+            CliArgs::try_parse_from(["keel", "set", "--port-hop-interval", off_val]).unwrap();
+        match set_off.command {
+            CliCommand::Set(args) => {
+                assert_eq!(
+                    super::parse_port_hop_interval_cli(args.port_hop_interval.as_deref()).unwrap(),
+                    Some(0)
+                );
+            }
+            _ => panic!("expected Set subcommand"),
+        }
+    }
+
+    // Reject `1..=29` and malformed values.
+    for invalid in ["1", "15", "29", "-5", "abc"] {
+        assert!(
+            super::parse_port_hop_interval_cli(Some(invalid)).is_err(),
+            "port-hop-interval '{invalid}' must be rejected"
+        );
+    }
+
+    // `keel debug port-hop` and `keel debug port-hop --json`.
+    let dbg = CliArgs::try_parse_from(["keel", "debug", "port-hop"]).unwrap();
+    assert!(matches!(dbg.command, CliCommand::DebugPortHop { json: false }));
+
+    let dbg_json = CliArgs::try_parse_from(["keel", "debug", "port-hop", "--json"]).unwrap();
+    assert!(matches!(
+        dbg_json.command,
+        CliCommand::DebugPortHop { json: true }
+    ));
+
+    // Backward-compatible IPC & state serde roundtrip for `port_hop_interval_secs` and `DebugPortHop`.
+    let mut set_params = SetParams::default();
+    assert!(set_params.is_empty());
+    set_params.port_hop_interval_secs = Some(300);
+    assert!(!set_params.is_empty());
+    let set_json = serde_json::to_string(&set_params).unwrap();
+    let set_dec: SetParams = serde_json::from_str(&set_json).unwrap();
+    assert_eq!(set_dec.port_hop_interval_secs, Some(300));
+
+    let legacy_prefs: crate::state::PersistedPrefs = serde_json::from_str("{}").unwrap();
+    assert_eq!(legacy_prefs.port_hop_interval_secs, 0);
+    let default_prefs_json = serde_json::to_string(&legacy_prefs).unwrap();
+    assert!(
+        !default_prefs_json.contains("port_hop_interval_secs"),
+        "zero port_hop_interval_secs must be omitted from serialized state JSON"
+    );
+
+    let req = IpcRequest::DebugPortHop;
+    let req_dec: IpcRequest =
+        serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+    assert!(matches!(req_dec, IpcRequest::DebugPortHop));
 }

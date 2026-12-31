@@ -481,6 +481,10 @@ pub struct Config {
 
     /// Optional relay cost multiplier override in permille (`1000` = `1.0x`).
     pub relay_cost_permille: Option<u32>,
+
+    /// Periodic Make-Before-Break ephemeral UDP source-port hop interval in seconds (`0` = off,
+    /// else `>= 30`, fired on jittered `[0.8 * T, 1.2 * T)` intervals while traffic is active).
+    pub port_hop_interval_secs: u64,
 }
 
 impl Config {
@@ -715,6 +719,7 @@ impl From<&Config> for ts_control::Config {
             allow_private_relay_addrs: value.allow_private_relay_addrs,
             path_policy: value.path_policy.clone(),
             relay_cost_permille: value.relay_cost_permille,
+            port_hop_interval_secs: value.port_hop_interval_secs,
             live_exit_node_configured: None,
         }
     }
@@ -775,6 +780,7 @@ impl Default for Config {
             allow_private_relay_addrs: false,
             path_policy: None,
             relay_cost_permille: None,
+            port_hop_interval_secs: 0,
         }
     }
 }
@@ -839,6 +845,7 @@ mod tests {
             allow_private_relay_addrs: true,
             path_policy: Some("relay-preferred".to_owned()),
             relay_cost_permille: Some(1250),
+            port_hop_interval_secs: 300,
             ..Default::default()
         };
 
@@ -924,6 +931,7 @@ mod tests {
         assert!(control.allow_private_relay_addrs);
         assert_eq!(control.path_policy.as_deref(), Some("relay-preferred"));
         assert_eq!(control.relay_cost_permille, Some(1250));
+        assert_eq!(control.port_hop_interval_secs, 300);
     }
 
     /// A [`ts_control::LocalApi`] that serves nothing, used to prove the hook itself crosses the

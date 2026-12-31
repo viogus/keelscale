@@ -594,6 +594,9 @@ impl MagicSock {
         let silent = self.silent_disco.load(Ordering::Relaxed);
         let relay_snap: Option<(DiscoPublicKey, SocketAddr, u32, bool, ProbeQuality)> = {
             let mut relay = lock(&self.relay_paths);
+            if mark_mtu_data {
+                relay.note_peer_data_tx(peer, now);
+            }
             relay.select_best_usable(peer, now).and_then(|rp| {
                 let (addr, vni) = rp.usable(now)?;
                 let allow_gso = !rp.confirmed_gso_disabled(addr);

@@ -1054,6 +1054,23 @@ impl PeerPaths {
         Some(now.saturating_duration_since(start))
     }
 
+    /// Whether outbound WireGuard application data was sent to this peer within `window` of `now`.
+    #[inline]
+    pub fn has_recent_data_tx_within(&self, now: Instant, window: Duration) -> bool {
+        self.last_data_tx_at
+            .is_some_and(|t| now.saturating_duration_since(t) <= window)
+    }
+
+    /// Whether the currently trusted (or stored) `best` direct candidate has accumulated at least
+    /// `min_losses` consecutive unanswered small-probe timeouts.
+    #[inline]
+    pub fn best_has_consecutive_probe_losses(&self, now: Instant, min_losses: u8) -> bool {
+        let target = self.best_addr(now).or(self.best);
+        target
+            .and_then(|addr| self.candidates.get(&addr))
+            .is_some_and(|cand| cand.consecutive_small_probe_losses >= min_losses)
+    }
+
     /// Whether at least one direct candidate endpoint is known for this peer.
     pub fn has_candidates(&self) -> bool {
         !self.candidates.is_empty()

@@ -472,6 +472,10 @@ async fn dispatch_request(ctx: &Arc<DaemonCtx>, req: IpcRequest) -> IpcResponse 
             Ok(payload) => IpcResponse::Ok(Box::new(ResponsePayload::AclDrops(payload))),
             Err(message) => IpcResponse::Error { message },
         },
+        IpcRequest::DebugPortHop => match handle_debug_port_hop(ctx).await {
+            Ok(payload) => IpcResponse::Ok(Box::new(ResponsePayload::PortHop(payload))),
+            Err(message) => IpcResponse::Error { message },
+        },
         IpcRequest::Metrics => IpcResponse::Ok(Box::new(ResponsePayload::Metrics {
             text: build_daemon_prometheus_metrics(ctx),
         })),
@@ -543,99 +547,6 @@ async fn dispatch_request(ctx: &Arc<DaemonCtx>, req: IpcRequest) -> IpcResponse 
     }
 }
 
-fn parse_advertise_tags_arg(raw_tags: &[String]) -> Result<Vec<String>, String> {
-    let trimmed: Vec<&str> = raw_tags
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .collect();
-    if trimmed.len() == 1 && trimmed[0].eq_ignore_ascii_case("none") {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    for tag in trimmed {
-        let Some(name) = tag.strip_prefix("tag:") else {
-            return Err(format!(
-                "invalid --advertise-tags entry '{tag}': tags must start with 'tag:'"
-            ));
-        };
-        let mut chars = name.chars();
-        let Some(first) = chars.next() else {
-            return Err(format!(
-                "invalid --advertise-tags entry '{tag}': tag name must not be empty"
-            ));
-        };
-        if !first.is_ascii_alphabetic() || !chars.all(|c| c.is_ascii_alphanumeric() || c == '-') {
-            return Err(format!(
-                "invalid --advertise-tags entry '{tag}': tag name must start with an ASCII letter and contain only ASCII letters, digits, or '-'"
-            ));
-        }
-        if !out.iter().any(|existing| existing == tag) {
-            out.push(tag.to_string());
-        }
-    }
-    Ok(out)
-}
-
-fn parse_advertise_routes_arg(raw_routes: &[String]) -> Result<(Vec<ipnet::IpNet>, bool), String> {
-    let trimmed: Vec<&str> = raw_routes
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if trimmed.len() == 1 && trimmed[0].eq_ignore_ascii_case("none") {
-        return Ok((Vec::new(), false));
-    }
-    let mut nets = Vec::new();
-    let mut exit = false;
-    for entry in trimmed {
-        let net: ipnet::IpNet = entry
-            .parse()
-            .map_err(|e| format!("invalid --advertise-routes CIDR '{entry}': {e}"))?;
-        if net.prefix_len() == 0 {
-            exit = true;
-        } else if net.prefix_len() == 1 {
-            return Err(format!(
-                "invalid --advertise-routes CIDR '{entry}': use --advertise-exit-node instead of split-default /1 route"
-            ));
-        } else if ts_control::is_forbidden_non_exit_prefix(&net) {
-            return Err(format!(
-                "invalid --advertise-routes CIDR '{entry}': overlaps reserved/host-local address space"
-            ));
-        } else {
-            nets.push(net.trunc());
-        }
-    }
-    Ok((nets, exit))
-}
-
-fn parse_validated_control_url(raw: &str) -> Result<url::Url, String> {
-    let parsed = raw.trim().parse::<url::Url>().map_err(|e| e.to_string())?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || parsed.host_str().is_none()
-        || parsed.path() != "/"
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return Err(
-            "expected origin http:// or https:// URL with host and no subpath, credentials, query, or fragment"
-                .to_string(),
-        );
-    }
-    Ok(parsed)
-}
-
-fn same_control_url(a: &str, b: &str) -> bool {
-    match (a.trim().parse::<url::Url>(), b.trim().parse::<url::Url>()) {
-        (Ok(ua), Ok(ub)) => ua == ub,
-        _ => a.trim() == b.trim(),
-    }
-}
-
 struct UpReauthPlan {
     auth: Option<SecretString>,
     explicit_reauth: bool,
@@ -700,6 +611,7 @@ struct ParsedPrefInputs {
     relay_static_endpoints: Option<Vec<SocketAddr>>,
     path_policy: Option<keelscale_engine::PathPolicy>,
     relay_cost_permille: Option<Option<u32>>,
+    port_hop_interval_secs: Option<u64>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -712,6 +624,7 @@ async fn parse_pref_inputs(
     relay_static_endpoints: Option<&[String]>,
     path_policy: Option<&str>,
     relay_cost: RelayCostUpdate,
+    port_hop_interval_secs: Option<u64>,
 ) -> Result<ParsedPrefInputs, String> {
     let tags = advertise_tags.map(parse_advertise_tags_arg).transpose()?;
     let mut routes = None;
@@ -732,6 +645,7 @@ async fn parse_pref_inputs(
         RelayCostUpdate::Auto => Some(None),
         RelayCostUpdate::Permille(v) => Some(Some(validate_relay_cost_permille(v)?)),
     };
+    let port_hop_interval_secs = validate_port_hop_interval_ipc(port_hop_interval_secs)?;
     Ok(ParsedPrefInputs {
         tags,
         routes,
@@ -741,6 +655,7 @@ async fn parse_pref_inputs(
         relay_static_endpoints,
         path_policy,
         relay_cost_permille,
+        port_hop_interval_secs,
     })
 }
 
@@ -868,6 +783,9 @@ fn apply_common_pref_patch(
     }
     if let Some(cost_opt) = parsed.relay_cost_permille {
         next.relay_cost_permille = cost_opt;
+    }
+    if let Some(hop_secs) = parsed.port_hop_interval_secs {
+        next.port_hop_interval_secs = hop_secs;
     }
     if next.advertise_exit_node && next.exit_node.is_some() {
         return Err(
@@ -1122,6 +1040,7 @@ async fn handle_up(
         params.relay_server_static_endpoints.as_deref(),
         params.path_policy.as_deref(),
         params.relay_cost_permille,
+        params.port_hop_interval_secs,
     )
     .await?;
 
@@ -1208,6 +1127,7 @@ async fn handle_set(ctx: &Arc<DaemonCtx>, params: &SetParams) -> Result<StatusPa
         params.relay_server_static_endpoints.as_deref(),
         params.path_policy.as_deref(),
         params.relay_cost_permille,
+        params.port_hop_interval_secs,
     )
     .await?;
 
@@ -1334,6 +1254,7 @@ async fn apply_live_prefs_update(
 ) -> Result<(), String> {
     let mut changed_relay_srv = false;
     let mut changed_path_policy = false;
+    let mut changed_port_hop = false;
     let mut changed_allow_lan = false;
     let mut changed_exit = false;
     let mut changed_routes = false;
@@ -1389,12 +1310,56 @@ async fn apply_live_prefs_update(
         changed_path_policy = true;
     }
 
+    if prev.port_hop_interval_secs != next.port_hop_interval_secs {
+        if let Err(e) = running
+            .device
+            .set_port_hop_interval(next.port_hop_interval_secs)
+            .await
+        {
+            if changed_path_policy {
+                let prev_pol = prev
+                    .path_policy
+                    .as_deref()
+                    .and_then(|s| parse_path_policy_arg(s).ok())
+                    .unwrap_or_default();
+                let _ = running
+                    .device
+                    .set_path_policy(
+                        prev_pol,
+                        prev.relay_cost_permille,
+                        prev.allow_private_relay_addrs,
+                    )
+                    .await;
+            }
+            if changed_relay_srv {
+                drop(
+                    running
+                        .device
+                        .set_relay_server_ports(
+                            prev.effective_relay_server_ports(),
+                            prev.relay_server_static_endpoints.clone(),
+                        )
+                        .await,
+                );
+            }
+            return Err(format!("apply --port-hop-interval: {e}"));
+        }
+        changed_port_hop = true;
+    }
+
     async fn revert_relay_and_policy(
         running: &mut RunningDevice,
         prev: &PersistedPrefs,
         changed_relay_srv: bool,
         changed_path_policy: bool,
+        changed_port_hop: bool,
     ) {
+        if changed_port_hop {
+            let _ = running
+                .device
+                .set_port_hop_interval(prev.port_hop_interval_secs)
+                .await;
+        }
         if changed_path_policy {
             let prev_pol = prev
                 .path_policy
@@ -1429,7 +1394,14 @@ async fn apply_live_prefs_update(
             .set_exit_node_allow_lan_access(next.exit_node_allow_lan_access)
             .await
         {
-            revert_relay_and_policy(running, prev, changed_relay_srv, changed_path_policy).await;
+            revert_relay_and_policy(
+                running,
+                prev,
+                changed_relay_srv,
+                changed_path_policy,
+                changed_port_hop,
+            )
+            .await;
             return Err(format!("apply --exit-node-allow-lan-access: {e}"));
         }
         running.exit_node_allow_lan_access = next.exit_node_allow_lan_access;
@@ -1446,7 +1418,14 @@ async fn apply_live_prefs_update(
             {
                 running.exit_node_allow_lan_access = prev.exit_node_allow_lan_access;
             }
-            revert_relay_and_policy(running, prev, changed_relay_srv, changed_path_policy).await;
+            revert_relay_and_policy(
+                running,
+                prev,
+                changed_relay_srv,
+                changed_path_policy,
+                changed_port_hop,
+            )
+            .await;
             return Err(format!("apply --exit-node: {e}"));
         }
         running.exit_node = next.exit_node.clone();
@@ -1472,7 +1451,14 @@ async fn apply_live_prefs_update(
             {
                 running.exit_node_allow_lan_access = prev.exit_node_allow_lan_access;
             }
-            revert_relay_and_policy(running, prev, changed_relay_srv, changed_path_policy).await;
+            revert_relay_and_policy(
+                running,
+                prev,
+                changed_relay_srv,
+                changed_path_policy,
+                changed_port_hop,
+            )
+            .await;
             return Err(format!("apply --accept-routes: {e}"));
         }
         running.accept_routes = next.accept_routes;
@@ -1512,7 +1498,14 @@ async fn apply_live_prefs_update(
             {
                 running.exit_node_allow_lan_access = prev.exit_node_allow_lan_access;
             }
-            revert_relay_and_policy(running, prev, changed_relay_srv, changed_path_policy).await;
+            revert_relay_and_policy(
+                running,
+                prev,
+                changed_relay_srv,
+                changed_path_policy,
+                changed_port_hop,
+            )
+            .await;
             return Err(format!("apply --accept-dns: {e}"));
         }
         running.accept_dns = next.accept_dns;
@@ -2243,6 +2236,7 @@ fn build_engine_config(
         allow_private_relay_addrs: prefs.allow_private_relay_addrs,
         path_policy: prefs.path_policy.clone(),
         relay_cost_permille: prefs.relay_cost_permille,
+        port_hop_interval_secs: prefs.port_hop_interval_secs,
         ..Config::default()
     })
 }

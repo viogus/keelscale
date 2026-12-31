@@ -673,6 +673,11 @@ pub struct Config {
     #[serde(default)]
     pub relay_cost_permille: Option<u32>,
 
+    /// Periodic Make-Before-Break ephemeral UDP source-port hop interval in seconds (`0` = off,
+    /// else `>= 30`, fired on jittered `[0.8 * T, 1.2 * T)` intervals while traffic is active).
+    #[serde(default)]
+    pub port_hop_interval_secs: u64,
+
     /// Live callback reporting whether an exit node is currently configured at runtime (including
     /// dynamic `Device::set_exit_node` updates after startup, `[M-04]`). When `None`, falls back
     /// to `self.exit_node.is_some()`.
@@ -984,6 +989,7 @@ impl Default for Config {
             allow_private_relay_addrs: false,
             path_policy: None,
             relay_cost_permille: None,
+            port_hop_interval_secs: 0,
             live_exit_node_configured: None,
         }
     }

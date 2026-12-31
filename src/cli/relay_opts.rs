@@ -19,6 +19,7 @@ pub(super) struct CommonPrefFields<'a> {
     pub(super) allow_private_relay_addrs: &'a mut Option<bool>,
     pub(super) path_policy: &'a mut Option<String>,
     pub(super) relay_cost: &'a mut Option<String>,
+    pub(super) port_hop_interval: &'a mut Option<String>,
 }
 
 pub(super) fn try_parse_common_pref_flag(
@@ -97,6 +98,10 @@ pub(super) fn try_parse_common_pref_flag(
         }
         "--relay-cost" => {
             *fields.relay_cost = Some(take_value(args, idx, "--relay-cost", inline)?);
+        }
+        "--port-hop-interval" => {
+            *fields.port_hop_interval =
+                Some(take_value(args, idx, "--port-hop-interval", inline)?);
         }
         _ => return Ok(false),
     }
@@ -191,6 +196,35 @@ pub(super) fn parse_relay_cost_cli(raw: Option<&str>) -> Result<RelayCostUpdate,
                 ));
             }
             Ok(RelayCostUpdate::Permille(permille))
+        }
+    }
+}
+
+pub(super) fn parse_port_hop_interval_cli(raw: Option<&str>) -> Result<Option<u64>, String> {
+    const MIN_SECS: u64 = 30;
+    const MAX_SECS: u64 = 86_400 * 365;
+
+    match raw.map(str::trim) {
+        None => Ok(None),
+        Some(v)
+            if v.is_empty()
+                || v == "0"
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("none")
+                || v.eq_ignore_ascii_case("false") =>
+        {
+            Ok(Some(0))
+        }
+        Some(v) => {
+            let secs: u64 = v
+                .parse()
+                .map_err(|e| format!("invalid --port-hop-interval '{v}': {e}"))?;
+            if !(MIN_SECS..=MAX_SECS).contains(&secs) {
+                return Err(format!(
+                    "invalid --port-hop-interval '{secs}': expected 0 (off) or an integer in {MIN_SECS}..={MAX_SECS} seconds"
+                ));
+            }
+            Ok(Some(secs))
         }
     }
 }

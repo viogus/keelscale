@@ -379,6 +379,7 @@ impl MagicSock {
                 }
             }
         }
+        self.maybe_hop_on_degradation_at(&[], &batch.degraded_peers, now);
 
         Ok(batch.next_wait)
     }

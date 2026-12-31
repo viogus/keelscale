@@ -394,6 +394,13 @@ impl Runtime {
                 allow_private_relay_addrs: config.allow_private_relay_addrs,
             })
             .await?;
+        if config.port_hop_interval_secs >= direct::MIN_PORT_HOP_INTERVAL_SECS {
+            direct
+                .ask(direct::ConfigurePortHopInterval {
+                    interval_secs: config.port_hop_interval_secs,
+                })
+                .await?;
+        }
         let initial_relay_ports = config.effective_relay_server_ports();
         if !initial_relay_ports.is_empty()
             && let Err(e) = direct
@@ -893,6 +900,23 @@ impl Runtime {
     /// round-trip.
     pub async fn re_stun(&self) -> Result<(), Error> {
         self.direct.ask(direct::ReStun).await.map_err(Error::from)
+    }
+
+    /// Trigger an immediate Make-Before-Break ephemeral UDP source-port hop (`keel debug port-hop`),
+    /// returning `Ok(Some((old_port, new_port)))` when hopped or `Ok(None)` when hopping is disabled.
+    pub async fn hop_ephemeral_port(&self) -> Result<Option<(u16, u16)>, Error> {
+        self.direct
+            .ask(direct::PortHopNow)
+            .await
+            .map_err(Error::from)
+    }
+
+    /// Query `(current_local_port, ephemeral_port_hopping_allowed, only_tcp_443)` on the underlay.
+    pub async fn underlay_port_hop_state(&self) -> Result<(Option<u16>, bool, bool), Error> {
+        self.direct
+            .ask(direct::PortHopState)
+            .await
+            .map_err(Error::from)
     }
 }
 
@@ -1667,6 +1691,16 @@ impl Runtime {
             })
             .await?;
         self.env.direct_path_changed.notify_one();
+        Ok(())
+    }
+
+    /// Update the periodic Make-Before-Break ephemeral UDP source-port hop interval in seconds
+    /// (`0` disables periodic hopping; non-zero values `>= 30` fire on jittered `[0.8T, 1.2T)`
+    /// intervals while peers have active traffic).
+    pub async fn set_port_hop_interval(&self, interval_secs: u64) -> Result<(), Error> {
+        self.direct
+            .ask(direct::ConfigurePortHopInterval { interval_secs })
+            .await?;
         Ok(())
     }
 

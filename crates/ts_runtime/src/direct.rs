@@ -42,16 +42,21 @@ use crate::{
 
 mod disco_observer;
 mod path_diag;
+mod port_hop;
 mod relay_driver;
 #[cfg(test)]
 use self::disco_observer::DiscoKeyObservedRx;
 use self::disco_observer::{DiscoKeyObserver, disco_key_observer_channel, run_disco_key_observer};
 pub(crate) use self::path_diag::{ping_active_disco_with, relay_node_short_hostname};
+pub(crate) use self::port_hop::{advertise_interval_delay, ping_interval_delay};
+#[cfg(test)]
+use self::port_hop::port_hop_interval_delay;
 pub use self::{
     disco_observer::DiscoKeyObserved,
     path_diag::{
         ActiveDiscoPingResult, InspectPeerPath, PeerPathReport, RelayCandidateRankReport,
     },
+    port_hop::{ConfigurePortHopInterval, MIN_PORT_HOP_INTERVAL_SECS, PortHopNow, PortHopState},
     relay_driver::{ConfigurePathPolicy, ConfigureRelayServer, PeerUdpPaths},
 };
 
@@ -371,6 +376,7 @@ pub struct DirectManager {
     cap_grants_rx: tokio::sync::watch::Receiver<crate::packetfilter::CapGrants>,
     disco_private: ts_keys::DiscoPrivateKey,
     enable_ipv6: bool,
+    port_hop_interval_tx: tokio::sync::watch::Sender<u64>,
     /// The NAT port-mapper driver's handle, when the port mapper runs (see [`crate::portmap`]).
     /// Rebinds invalidate through it synchronously; `re_stun`, the first peer and a lifted
     /// `only-tcp-443` kick it.
@@ -1005,10 +1011,7 @@ fn discovery_now() -> std::time::Instant {
 /// peers with recent traffic are pinged; see [`MagicSock::send_pings_at`] and
 /// [`MagicSock::drive_fast_failover_at`].
 async fn run_pinger(sock: Arc<MagicSock>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
-    let mut interval = tokio::time::interval(PING_INTERVAL);
-    // If a tick is missed (e.g. send_pings ran long under load), space the next tick a full period
-    // out rather than firing a burst of catch-up ticks back-to-back.
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut next_tick = tokio::time::Instant::now();
     let fast_notify = sock.fast_failover_notify();
     let fast_idle_notify = sock.fast_idle_notify();
     let mut next_fast_wait: Option<Duration> = None;
@@ -1029,7 +1032,10 @@ async fn run_pinger(sock: Arc<MagicSock>, mut shutdown: tokio::sync::watch::Rece
                         }
                         true
                     }
-                    _ = interval.tick() => false,
+                    () = tokio::time::sleep_until(next_tick) => {
+                        next_tick = tokio::time::Instant::now() + ping_interval_delay();
+                        false
+                    }
                 }
             }
             None => {
@@ -1037,7 +1043,10 @@ async fn run_pinger(sock: Arc<MagicSock>, mut shutdown: tokio::sync::watch::Rece
                     biased;
                     _ = shutdown.changed() => break,
                     _ = fast_notify.notified() => true,
-                    _ = interval.tick() => false,
+                    () = tokio::time::sleep_until(next_tick) => {
+                        next_tick = tokio::time::Instant::now() + ping_interval_delay();
+                        false
+                    }
                 }
             }
         };
@@ -1334,8 +1343,7 @@ async fn run_advertiser<F, Fut>(
     F: Fn(EndpointAdvertisement) -> Fut,
     Fut: core::future::Future<Output = ()>,
 {
-    let mut interval = tokio::time::interval(ADVERTISE_INTERVAL);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut next_tick = tokio::time::Instant::now();
     let mut last: Option<EndpointAdvertisement> = None;
     let mut port_map_open = true;
 
@@ -1343,7 +1351,9 @@ async fn run_advertiser<F, Fut>(
         tokio::select! {
             _ = shutdown.changed() => break,
             _ = adv_wake.notified() => {}
-            _ = interval.tick() => {}
+            () = tokio::time::sleep_until(next_tick) => {
+                next_tick = tokio::time::Instant::now() + advertise_interval_delay();
+            }
             r = port_map_rx.changed(), if port_map_open => {
                 // The driver is gone (port mapper off or stopped): keep the tick only.
                 port_map_open = r.is_ok();
@@ -1494,13 +1504,13 @@ async fn run_call_me_maybe(
     relay: impl DiscoRelay,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    let mut interval = tokio::time::interval(ADVERTISE_INTERVAL);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut next_tick = tokio::time::Instant::now();
 
     while !*shutdown.borrow() {
         tokio::select! {
             _ = shutdown.changed() => break,
-            _ = interval.tick() => {
+            () = tokio::time::sleep_until(next_tick) => {
+                next_tick = tokio::time::Instant::now() + advertise_interval_delay();
                 // Skip direct DERP `CallMeMaybe` endpoint advertisements when `relay-only`
                 // forbids direct UDP paths or before we have a reflexive/port-mapped candidate.
                 if !live_self_node_seen.load(Ordering::Acquire)
@@ -1752,6 +1762,7 @@ impl Actor for DirectManager {
         // two advance through the derp map's STUN servers together instead of each restarting at
         // the head (see `probe_stun_servers_once`).
         let stun_cursor: Arc<Mutex<usize>> = Default::default();
+        let (port_hop_interval_tx, port_hop_interval_rx) = tokio::sync::watch::channel(0u64);
         let mut tasks = JoinSet::new();
 
         // The disco<->node-key binding verifier: an inbound disco ping must present the node key
@@ -1834,12 +1845,13 @@ impl Actor for DirectManager {
         // [`bind_underlay_addr`].
         let mut node_key_rx = env.watch_node_keys();
         let initial_node_pub = node_key_rx.borrow_and_update().public;
+        let configured_listen_port = env.wireguard_listen_port.unwrap_or(0);
         let sock = match bind_underlay_addr(
             env.enable_ipv6,
             // The pinned WireGuard/disco port (`Config::wireguard_listen_port`), or `0` for an
             // OS-chosen ephemeral port (today's default). A pinned-but-taken port falls back to
             // ephemeral inside `bind_underlay_addr` so a collision never fails bring-up.
-            env.wireguard_listen_port.unwrap_or(0),
+            configured_listen_port,
             // `.clone()`: the disco private key is no longer `Copy` and `env` is shared (`Arc`),
             // so clone it out for the bind. `node_keys.public` is a `Copy` public key.
             env.keys.disco_keys.private.clone(),
@@ -1847,14 +1859,17 @@ impl Actor for DirectManager {
         )
         .await
         {
-            Ok(sock) => Arc::new(
-                sock.with_enable_ipv6(env.enable_ipv6)
-                    .with_binding_verifier(binding_verifier)
-                    .with_member_verifier(member_verifier)
-                    .with_peer_cap_version(peer_cap_version)
-                    .with_relay_server_verifier(relay_server_verifier)
-                    .with_relay_alloc_authorizer(relay_alloc_authorizer),
-            ),
+            Ok(sock) => {
+                sock.set_ephemeral_port_hopping_allowed(configured_listen_port == 0);
+                Arc::new(
+                    sock.with_enable_ipv6(env.enable_ipv6)
+                        .with_binding_verifier(binding_verifier)
+                        .with_member_verifier(member_verifier)
+                        .with_peer_cap_version(peer_cap_version)
+                        .with_relay_server_verifier(relay_server_verifier)
+                        .with_relay_alloc_authorizer(relay_alloc_authorizer),
+                )
+            }
             Err(e) => {
                 tracing::error!(
                     error = %e,
@@ -1876,6 +1891,7 @@ impl Actor for DirectManager {
                     cap_grants_rx: env.cap_grants_rx.clone(),
                     disco_private,
                     enable_ipv6,
+                    port_hop_interval_tx,
                     #[cfg(feature = "portmapper")]
                     portmap: None,
                     tasks,
@@ -2083,6 +2099,20 @@ impl Actor for DirectManager {
         #[cfg(not(feature = "portmapper"))]
         drop(port_map_tx);
 
+        tasks.spawn(port_hop::run_port_hopper(
+            sock.clone(),
+            peer_db.clone(),
+            multiderp_for_field.clone(),
+            stun_cursor.clone(),
+            env.datapath_activity.clone(),
+            live_self_node_seen.clone(),
+            adv_wake.clone(),
+            port_hop_interval_rx,
+            #[cfg(feature = "portmapper")]
+            portmap.clone(),
+            env.shutdown.clone(),
+        ));
+
         Ok(Self {
             sock: Some(sock),
             transport_id: Some(transport_id),
@@ -2098,6 +2128,7 @@ impl Actor for DirectManager {
             cap_grants_rx: env.cap_grants_rx.clone(),
             disco_private,
             enable_ipv6,
+            port_hop_interval_tx,
             #[cfg(feature = "portmapper")]
             portmap,
             tasks,

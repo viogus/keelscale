@@ -278,13 +278,34 @@ impl Peer {
     }
 
     #[inline]
+    fn jitter_keepalive_delay(interval: Duration) -> (Duration, Duration) {
+        let nanos = interval.as_nanos();
+        let min_ns = nanos.saturating_mul(4) / 5;
+        let max_ns = nanos.saturating_mul(6) / 5;
+        let from_ns = |ns: u128| -> Duration {
+            let secs = u64::try_from(ns / 1_000_000_000).unwrap_or(u64::MAX);
+            let sub = (ns % 1_000_000_000) as u32;
+            Duration::new(secs, sub)
+        };
+        let min_d = from_ns(min_ns);
+        let max_d = from_ns(max_ns);
+        if min_d >= max_d {
+            return (min_d, min_d);
+        }
+        (min_d, rand::random_range(min_d..max_d))
+    }
+
+    #[inline]
     fn persistent_keepalive_range(arm_at: Instant, interval: Duration) -> TimeRange {
-        let deadline = arm_at + interval;
-        let lead = Duration::from_secs(1).min(interval / 4);
-        TimeRange::new(
-            deadline.checked_sub(lead).unwrap_or(arm_at).max(arm_at),
-            deadline,
-        )
+        let (min_delay, delay) = Self::jitter_keepalive_delay(interval);
+        let min_target = arm_at + min_delay;
+        let deadline = arm_at + delay;
+        let coalesce = HANDSHAKE_RETRANSMIT_COALESCE.min(interval / 20);
+        let start = deadline
+            .checked_sub(coalesce)
+            .unwrap_or(min_target)
+            .max(min_target);
+        TimeRange::new(start, deadline)
     }
 
     /// (Re)arm the persistent-keepalive timer for this peer's configured interval, deferring

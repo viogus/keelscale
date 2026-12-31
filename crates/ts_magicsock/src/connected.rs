@@ -161,6 +161,10 @@ impl ConnectedSockets {
         self.settings.connected_sockets
     }
 
+    pub(crate) fn demux_sender(&self) -> mpsc::Sender<Received> {
+        self.to_demux.clone()
+    }
+
     /// Whether sends on connected sockets may be batched (`sendmsg_x`).
     pub(crate) fn batched_io(&self) -> bool {
         self.settings.connected_sockets && self.settings.batched_io && crate::batch::usable()

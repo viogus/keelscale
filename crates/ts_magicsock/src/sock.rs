@@ -37,6 +37,7 @@ mod io;
 mod path_diag;
 mod peer_lifecycle;
 mod ping_ops;
+mod port_hop;
 mod relay_alloc;
 mod relay_disco;
 mod replay;
@@ -186,6 +187,17 @@ pub struct MagicSock {
     extra_gro_active: Vec<Arc<AtomicBool>>,
     /// Netns-scoped port lock held across the active `SO_REUSEPORT` socket group's lifetime.
     port_lock: Mutex<Option<PortLockGuard>>,
+    /// Whether ephemeral source-port hopping is permitted (`true` iff no fixed non-zero `--port` was pinned).
+    ephemeral_port_hopping_allowed: AtomicBool,
+    /// Fast-path flag set while at least one `5s` retiring-socket inbound drain task is active.
+    has_retiring_drain: Arc<AtomicBool>,
+    /// Bounded (`<= 2`) active `5s` retiring socket drain groups spawned by `hop_ephemeral_port`.
+    retiring_drains: Arc<Mutex<VecDeque<port_hop::RetiringDrainGroup>>>,
+    next_retiring_group_id: std::sync::atomic::AtomicU64,
+    /// Cooldown deadline (`now + 60s` at startup and after every hop) gating automatic degradation hops.
+    port_hop_cooldown_until: Mutex<Instant>,
+    /// Signalled whenever `hop_ephemeral_port` swaps `(old_port, new_port)`.
+    port_hopped_notify: Arc<Notify>,
     our_disco: DiscoPrivateKey,
     our_disco_pub: DiscoPublicKey,
     our_disco_cofactor_id: Option<[u8; 32]>,
@@ -634,6 +646,12 @@ impl MagicSock {
             udp_gro_active,
             extra_gro_active,
             port_lock: Mutex::new(port_lock),
+            ephemeral_port_hopping_allowed: AtomicBool::new(bind_addr.port() == 0),
+            has_retiring_drain: Arc::new(AtomicBool::new(false)),
+            retiring_drains: Arc::new(Mutex::new(VecDeque::new())),
+            next_retiring_group_id: std::sync::atomic::AtomicU64::new(1),
+            port_hop_cooldown_until: Mutex::new(now_init + port_hop::PORT_HOP_COOLDOWN),
+            port_hopped_notify: Arc::new(Notify::new()),
             our_disco,
             our_disco_pub,
             our_disco_cofactor_id,
@@ -1073,190 +1091,9 @@ impl MagicSock {
             self.path_confirmed_notify.notify_one();
         }
         if self.only_tcp_443() {
+            self.abort_retiring_drains();
             self.clear_udp_state_for_only_tcp_443();
             lock(&self.relay_ping_waiters).clear();
-        }
-    }
-
-    /// Re-bind the underlay UDP socket after a network/link change (Wi-Fi switch, sleep/wake), and
-    /// invalidate the now-stale local NAT mapping. The daemon calls this from its own link-change
-    /// monitor (it owns OS netmon; the engine owns the socket). Mirrors Go magicsock's
-    /// `Conn.Rebind()` + `resetEndpointStates`.
-    ///
-    /// What it does, and deliberately does NOT do:
-    /// - **Re-binds the UDP socket on the same port** (the new mapping keeps our advertised port)
-    ///   with an ephemeral fallback if the port can't be re-bound. In the default mode this is
-    ///   two-phase, as Go's `bindSocket`: the parked receive loop is told to let go of the old
-    ///   socket, the socket is dropped (closed) so its port is free, the same port is bound again,
-    ///   and the new socket is published. Sends and receives that land in the gap wait for the new
-    ///   socket; datagrams that arrive in the gap are lost, as in Go. With connected sockets on,
-    ///   `SO_REUSEPORT` lets the same port bind beside the old socket, so there is no gap and the
-    ///   old socket serves until the new one is published. IPv4-only unless `enable_ipv6` (then
-    ///   dual-stack `[::]:0` with an inert IPv4 fallback) — byte-for-byte the `bind` family rule,
-    ///   so the sacred IPv4-only invariant is preserved.
-    /// - **Clears the reflexive (STUN-learned) set and every peer's confirmed best path** (keeping
-    ///   candidate endpoints): the old reflexive addresses and direct paths were valid only for the
-    ///   old NAT mapping. Peers fail closed back to DERP until a candidate re-confirms over the new
-    ///   socket (the disco pinger + STUN prober loops re-derive on their next tick; the caller may
-    ///   nudge them). Anti-leak holds throughout: a peer with no confirmed path relays over DERP,
-    ///   never a host dial, so the re-derivation window cannot leak.
-    /// - Does **NOT** touch peers, disco keys, the netmap, or DERP — only the socket + the
-    ///   mapping-derived state. WireGuard sessions survive (they ride whatever underlay carries them).
-    ///
-    /// On a bind error with connected sockets on, the existing socket is kept (we do not tear down
-    /// connectivity to chase a rebind that failed). In the default mode the old socket is already
-    /// closed by then, and `rebind_socket` has tried the same port and an ephemeral one; if both
-    /// failed nothing is bound, sends and receives wait, and the next link change tries again, as
-    /// in Go. Either way the error is returned so the caller can log/retry.
-    pub async fn rebind(&self) -> Result<(), Error> {
-        let _one_at_a_time = self.rebinding.lock().await;
-        // Re-bind the same local port so our advertised endpoint stays stable; fall back to an
-        // ephemeral port if it can't be. Honor the IPv4-only-by-default invariant via the same
-        // family choice `bind` uses.
-        let current_port = lock(&self.bound_addr).port();
-        let want_v6 = self.enable_ipv6;
-        let reuse_port = lock(&self.connected).enabled();
-        let desired_queues = self.udp_queue_count();
-        struct RebindGapGuard<'a>(&'a MagicSock);
-        impl Drop for RebindGapGuard<'_> {
-            fn drop(&mut self) {
-                self.0.rebind_gap.send_replace(false);
-            }
-        }
-        let mut gap_guard: Option<RebindGapGuard<'_>> = None;
-        let (mut new_group, new_port_lock) = if reuse_port {
-            // `SO_REUSEPORT` (Apple connected sockets, 1 shared socket): the same port binds beside
-            // the old socket, so the swap needs no gap and the old socket keeps serving until the
-            // new one is published.
-            match rebind_socket_group(current_port, want_v6, true, 1).await {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!(error = %e, "rebind: re-bind failed, keeping existing socket");
-                    return Err(e.into());
-                }
-            }
-        } else {
-            self.rebind_gap.send_replace(true);
-            gap_guard = Some(RebindGapGuard(self));
-            // Two-phase, as Go's `bindSocket`: close all old queue sockets and drop the old port
-            // lock first under one shared release deadline so the port is completely free before
-            // binding the new group.
-            let mut old_socks = Vec::with_capacity(desired_queues);
-            if let Some(old0) = self.sock.send_replace(None) {
-                old_socks.push(old0);
-            }
-            for tx in &self.extra_socks {
-                if let Some(old_q) = tx.send_replace(None) {
-                    old_socks.push(old_q);
-                }
-            }
-            let old_lock = lock(&self.port_lock).take();
-            self.wait_for_release_all(old_socks).await;
-            drop(old_lock);
-            match rebind_socket_group(current_port, want_v6, false, desired_queues).await {
-                Ok(s) => s,
-                Err(e) => {
-                    // All old sockets are already closed (`self.sock == None`): invalidate stale NAT
-                    // mappings and confirmed direct/relay paths immediately so peers fail closed to
-                    // DERP instead of stranding traffic on an unbound socket (`[M-13]`).
-                    self.invalidate_on_rebind();
-                    tracing::warn!(
-                        error = %e,
-                        "rebind: re-bind failed; nothing is bound until the next rebind succeeds"
-                    );
-                    return Err(e.into());
-                }
-            }
-        };
-
-        let (new_sock, udp_gro) = new_group.remove(0);
-
-        // Invalidate stale pre-rebind NAT/path/`local_ip` state BEFORE publishing any socket in
-        // the new group (`[RT-M1]`), and publish the new group BEFORE clearing `rebind_gap` (`[D-H02]`).
-        *lock(&self.port_lock) = new_port_lock;
-        if let Ok(addr) = new_sock.local_addr() {
-            *lock(&self.bound_addr) = addr;
-        }
-        self.invalidate_on_rebind();
-        self.udp_gro_active.store(udp_gro, Ordering::Release);
-        let mut sib_iter = new_group.into_iter();
-        for (idx, tx) in self.extra_socks.iter().enumerate() {
-            if let Some((sib_sock, sib_gro)) = sib_iter.next() {
-                self.extra_gro_active[idx].store(sib_gro, Ordering::Release);
-                tx.send_replace(Some(Arc::new(sib_sock)));
-            } else {
-                self.extra_gro_active[idx].store(false, Ordering::Release);
-                tx.send_replace(None);
-            }
-        }
-        self.sock.send_replace(Some(Arc::new(new_sock)));
-        drop(gap_guard);
-
-        tracing::info!("magicsock rebound underlay socket (link change)");
-        Ok(())
-    }
-
-    fn invalidate_on_rebind(&self) {
-        lock(&self.connected).clear();
-        lock(&self.reflexive).clear();
-        *lock(&self.portmapped) = None;
-        *lock(&self.cached_dynamic_relay_ips) = None;
-        let had_direct = {
-            let mut paths = lock(&self.paths);
-            let had = paths.invalidate_all_best();
-            self.has_pending_udp_rx.store(false, Ordering::Release);
-            self.has_unanswered_direct_tx.store(false, Ordering::Release);
-            self.has_probe_maintenance.store(false, Ordering::Release);
-            had
-        };
-        lock(&self.stun_in_flight).clear();
-        let had_relay = {
-            let mut relay = lock(&self.relay_paths);
-            let had = relay.clear_on_rebind();
-            self.has_unanswered_relay_tx.store(false, Ordering::Release);
-            self.clear_relay_rx_cache();
-            had
-        };
-        self.fast_idle_notify.notify_one();
-        lock(&self.relay_ping_waiters).clear();
-        self.leg_memory_epoch.fetch_add(1, Ordering::AcqRel);
-        let had_selected_leg = {
-            let mut legs = lock(&self.udp_legs);
-            let non_empty = !legs.active.is_empty();
-            legs.active.clear();
-            legs.remembered.clear();
-            non_empty
-        };
-        self.refresh_cached_self_ips_from_ifaces(None, &[]);
-        if had_direct || had_relay || had_selected_leg {
-            self.path_confirmed_notify.notify_one();
-        }
-        if had_relay {
-            self.relay_standby_notify.notify_one();
-        }
-    }
-
-    /// Wait until every old socket taken out of the watch channels by [`rebind`](Self::rebind) is
-    /// the last `Arc` clone, using one shared [`REBIND_RELEASE_WAIT`] deadline across all queues
-    /// so multi-queue rebind never scales its release timeout by `N`.
-    async fn wait_for_release_all(&self, mut old_socks: Vec<Arc<UdpSocket>>) {
-        if old_socks.is_empty() {
-            return;
-        }
-        let deadline = Instant::now() + REBIND_RELEASE_WAIT;
-        loop {
-            old_socks.retain(|s| Arc::strong_count(s) > 1);
-            if old_socks.is_empty() {
-                return;
-            }
-            if Instant::now() >= deadline {
-                tracing::warn!(
-                    remaining = old_socks.len(),
-                    "rebind: old socket(s) still in use after {REBIND_RELEASE_WAIT:?}; port cannot be kept"
-                );
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
 

@@ -422,8 +422,13 @@ impl MagicSock {
                         continue;
                     }
                     dgram.data.truncate(RECV_BUF);
+                    let from_retiring = dgram.from_retiring;
                     let bytes = dgram.data.as_ref();
                     if crate::stun::looks_like_stun_success(bytes) {
+                        if from_retiring {
+                            ts_packet::pool::recycle_packet(dgram.data);
+                            continue;
+                        }
                         pending.reserve(1 + drain.len());
                         pending.push_back(dgram);
                         hit_control = true;
@@ -432,6 +437,10 @@ impl MagicSock {
                     if let Some((vni, kind, offset)) = disco::geneve_prefix(bytes) {
                         match kind {
                             GeneveKind::Disco { .. } => {
+                                if from_retiring {
+                                    ts_packet::pool::recycle_packet(dgram.data);
+                                    continue;
+                                }
                                 pending.reserve(1 + drain.len());
                                 pending.push_back(dgram);
                                 hit_control = true;
@@ -466,7 +475,9 @@ impl MagicSock {
                                     continue;
                                 };
                                 dgram.data.truncate_front(offset);
-                                if looks_like_wireguard_datagram(dgram.data.as_ref()) {
+                                if !from_retiring
+                                    && looks_like_wireguard_datagram(dgram.data.as_ref())
+                                {
                                     let canon_from = canonical_socket_addr(from);
                                     let canonical_rx_ip = self.sanitize_local_ip(dgram.local_ip);
                                     dgram
@@ -485,6 +496,10 @@ impl MagicSock {
                         }
                     }
                     if disco::looks_like_disco(bytes) {
+                        if from_retiring {
+                            ts_packet::pool::recycle_packet(dgram.data);
+                            continue;
+                        }
                         // Control frame: stage this frame and the remaining tail into
                         // `pending` in exact FIFO order without exceeding `MAX_DEMUX_BATCH`.
                         pending.reserve(1 + drain.len());
@@ -519,7 +534,7 @@ impl MagicSock {
                     };
 
                     let bytes_len = bytes.len();
-                    let is_wg = looks_like_wireguard_datagram(bytes);
+                    let is_wg = !from_retiring && looks_like_wireguard_datagram(bytes);
                     if is_wg {
                         let canon_from = canonical_socket_addr(from);
                         let canonical_rx_ip = self.sanitize_local_ip(dgram.local_ip);
@@ -646,7 +661,9 @@ impl MagicSock {
         #[cfg(any(target_vendor = "apple", target_os = "linux"))]
         if state.receiver.is_some() {
             loop {
-                if self.connected_sockets
+                let check_aux_rx =
+                    self.connected_sockets || self.has_retiring_drain.load(Ordering::Relaxed);
+                if check_aux_rx
                     && state.connected_streak < MAX_CONNECTED_STREAK
                     && let Some(conn_rx) = state.connected.as_mut()
                     && let Ok(batch) = conn_rx.try_recv()
@@ -699,7 +716,7 @@ impl MagicSock {
                     state.connected_streak = 0;
                     return Ok(());
                 }
-                if self.connected_sockets
+                if (self.connected_sockets || self.has_retiring_drain.load(Ordering::Relaxed))
                     && let Some(conn_rx) = state.connected.as_mut()
                     && let Ok(batch) = conn_rx.try_recv()
                 {
@@ -904,6 +921,7 @@ impl MagicSock {
             from,
             local_ip,
             cmsg_truncated,
+            from_retiring,
         }: crate::receive_batch::Datagram,
         last_peer: &mut Option<(SocketAddr, DiscoPublicKey)>,
         deferred_activity: Option<&mut Option<(DiscoPublicKey, SocketAddr, Option<IpAddr>)>>,
@@ -915,6 +933,17 @@ impl MagicSock {
         }
         buf.truncate(RECV_BUF);
         let datagram = &mut buf[..];
+        if from_retiring
+            && (crate::stun::looks_like_stun_success(datagram)
+                || disco::looks_like_disco(datagram)
+                || matches!(
+                    disco::geneve_prefix(datagram),
+                    Some((_, GeneveKind::Disco { .. }, _))
+                ))
+        {
+            ts_packet::pool::recycle_packet(buf);
+            return Ok(None);
+        }
         // Active-STUN demux: a Binding Success Response to a request we sent on this same
         // socket. Checked before the disco demux because STUN and disco share this one socket;
         // only a response matching an in-flight transaction id is consumed here (fail-closed),
@@ -977,7 +1006,7 @@ impl MagicSock {
                     m.recv_data_peer_relay.inc();
                     buf.truncate_front(offset);
                     m.recv_data_peer_relay_bytes.add(buf.len() as i64);
-                    if looks_like_wireguard_datagram(buf.as_ref()) {
+                    if !from_retiring && looks_like_wireguard_datagram(buf.as_ref()) {
                         let canon_from = canonical_socket_addr(from);
                         let canonical_rx_ip = self.sanitize_local_ip(local_ip);
                         buf.set_udp_rx_src(Some((canon_from, canonical_rx_ip, true)));
@@ -1029,7 +1058,7 @@ impl MagicSock {
             // Gate on exact WireGuard packet framing and canonical `local_ip` match so
             // short/malformed UDP datagrams and wrong-WAN packets cannot pin a dead path.
             let datagram_len = datagram.len();
-            let is_wg = looks_like_wireguard_datagram(datagram);
+            let is_wg = !from_retiring && looks_like_wireguard_datagram(datagram);
             let canon_from = canonical_socket_addr(from);
             let canonical_rx_ip = if is_wg {
                 self.sanitize_local_ip(local_ip)

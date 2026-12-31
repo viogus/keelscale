@@ -1941,3 +1941,102 @@ async fn v098_daemon_ipc_metrics_zero_pii_and_metrics_http_policy() {
     srv.await.unwrap();
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[tokio::test]
+async fn daemon_ipc_validates_port_hop_interval_and_handles_debug_port_hop() {
+    let dir = std::env::temp_dir().join(format!(
+        "keelscale_daemon_port_hop_ipc_{}",
+        std::process::id()
+    ));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let state = load_or_init_state(&dir).unwrap();
+    let (_sd_tx, sd_rx) = watch::channel(false);
+    let ctx = Arc::new(DaemonCtx {
+        args: DaemonArgs {
+            state_dir: dir.clone(),
+            socket_path: dir.join("keelscaled.sock"),
+            tun_name: None,
+            tun_mtu: DEFAULT_TUN_MTU,
+            wg_port: 0,
+            preferred_derp: None,
+            metrics_listen: None,
+            metrics_token_file: None,
+            allow_insecure_metrics_http: false,
+        },
+        started_at: Instant::now(),
+        state: Mutex::new(state),
+        state_write_lock: Arc::new(AsyncMutex::new(())),
+        device: RwLock::new(None),
+        metrics_state: StdRwLock::new(DaemonMetricsState::default()),
+        lifecycle_lock: AsyncMutex::new(()),
+        starting: AtomicBool::new(false),
+        auto_boot_cancelled: AtomicBool::new(false),
+        env_auto_boot_active: AtomicBool::new(false),
+        ipc_sem: Arc::new(Semaphore::new(64)),
+        exit_guard: crate::daemon_exit_guard::DaemonExitGuard::default(),
+        shutdown_rx: sd_rx,
+    });
+
+    // Daemon IPC validation MUST reject `1..=29` even over raw IPC requests.
+    for bad in [1u64, 15, 29] {
+        let resp = dispatch_request(
+            &ctx,
+            IpcRequest::Set(SetParams {
+                port_hop_interval_secs: Some(bad),
+                ..SetParams::default()
+            }),
+        )
+        .await;
+        assert!(
+            matches!(resp, IpcResponse::Error { ref message } if message.contains("--port-hop-interval")),
+            "daemon IPC must reject port_hop_interval_secs={bad}, got {resp:?}"
+        );
+    }
+
+    // Valid `>= 30` persists and surfaces in StatusPayload.
+    let ok_resp = dispatch_request(
+        &ctx,
+        IpcRequest::Set(SetParams {
+            port_hop_interval_secs: Some(300),
+            ..SetParams::default()
+        }),
+    )
+    .await;
+    let IpcResponse::Ok(payload) = ok_resp else {
+        panic!("expected Ok status payload, got {ok_resp:?}");
+    };
+    let ResponsePayload::Status(st) = *payload else {
+        panic!("expected Status payload");
+    };
+    assert_eq!(st.port_hop_interval_secs, 300);
+    let disk = load_or_init_state(&dir).unwrap();
+    assert_eq!(disk.prefs.port_hop_interval_secs, 300);
+
+    // `0` disables periodic hopping and omits `port_hop_interval_secs` from `state.json`.
+    let clear_resp = dispatch_request(
+        &ctx,
+        IpcRequest::Set(SetParams {
+            port_hop_interval_secs: Some(0),
+            ..SetParams::default()
+        }),
+    )
+    .await;
+    assert!(matches!(clear_resp, IpcResponse::Ok(_)));
+    let raw_state = std::fs::read_to_string(state_file_path(&dir)).unwrap();
+    assert!(
+        !raw_state.contains("port_hop_interval_secs"),
+        "zero port_hop_interval_secs must be omitted from state.json: {raw_state}"
+    );
+
+    // `DebugPortHop` when stopped returns a clean error instead of panicking.
+    let stopped_hop = dispatch_request(&ctx, IpcRequest::DebugPortHop).await;
+    assert!(matches!(
+        stopped_hop,
+        IpcResponse::Error { ref message } if message.contains("device is stopped")
+    ));
+
+    drop(std::fs::remove_dir_all(&dir));
+}
