@@ -348,9 +348,48 @@ impl RelayPath {
         if self.confirmed.is_none() {
             self.cached_bind_answer = Some(wire);
         } else {
+            if self.server_bound_addr != Some(canon) {
+                self.server_bound_addr = None;
+            }
             self.rebind_cached_answer =
                 Some((canon, wire, failover::MAX_REBIND_ANSWER_RETRIES));
         }
+    }
+
+    /// Whether `addr` has completed its server-side `0x04 -> 0x05 -> 0x06` port binding with no
+    /// pending challenge or unsettled `0x06` answer retries (`R3-1`).
+    #[inline]
+    pub(crate) fn is_rebind_settled(&self, addr: SocketAddr) -> bool {
+        let canon = crate::sock::canonical_socket_addr(addr);
+        self.rebind_pending.is_none()
+            && self.rebind_cached_answer.is_none()
+            && self.server_bound_addr == Some(canon)
+    }
+
+    /// Returns `Some(confirmed.addr)` when the confirmed target has no active `0x04` or `0x06`
+    /// re-bind in progress yet `UdpRelayServer` has not settled onto `confirmed.addr` (`R3-1`).
+    #[inline]
+    pub(crate) fn needs_port_rebind(&self) -> Option<SocketAddr> {
+        self.confirmed.map(|c| c.addr).filter(|&addr| {
+            !self.is_rebind_settled(addr)
+                && self.rebind_pending.is_none()
+                && self.rebind_cached_answer.is_none()
+        })
+    }
+
+    /// Whether `from` differs from `target` AND matches another advertised `addr_port` of this VNI
+    /// (identifying a cross-port `recent_alt_disco` mirror or old server port rather than a
+    /// single-port NAT port remap, `R2-2`, `R3-2`).
+    #[inline]
+    pub(crate) fn is_sibling_advertised_addr(&self, target: SocketAddr, from: SocketAddr) -> bool {
+        let target = crate::sock::canonical_socket_addr(target);
+        let from = crate::sock::canonical_socket_addr(from);
+        from != target
+            && self
+                .endpoint
+                .addr_ports
+                .iter()
+                .any(|&a| crate::sock::canonical_socket_addr(a) == from)
     }
 
     /// Arm an authenticated in-place `0x04 -> 0x05 -> 0x06` re-bind targeting `addr` with a fresh
@@ -434,14 +473,8 @@ impl RelayPath {
                 if from != to {
                     return false;
                 }
-            } else if from != to {
-                let from_is_sibling_advertised = self.endpoint.addr_ports.iter().any(|&a| {
-                    let canon = crate::sock::canonical_socket_addr(a);
-                    canon == from && canon != to
-                });
-                if from_is_sibling_advertised {
-                    return false;
-                }
+            } else if self.is_sibling_advertised_addr(to, from) {
+                return false;
             }
         }
         true
@@ -657,14 +690,13 @@ impl RelayPath {
             self.last_probe_timed_out = false;
             self.last_wake_attempt_at = None;
             self.quality = to_quality;
-            // R2-1: Do NOT disarm `unanswered_relay_tx_since` on mirrored Disco `Pong`s while an
-            // in-place port re-bind is still pending or `server_bound_addr` has not yet switched to
-            // `to`; only authenticated inbound WireGuard RX confirms `BoundPeer.socket_idx` moved.
-            // When `note_pong` promotes a new ECMP port mid-episode (`port_changed`), reset the
-            // rapid-probe counter for `to`'s rebind window so `to` never inherits `old_addr`'s
-            // `fast_probes_sent` count.
-            if self.rebind_pending.is_none() && self.server_bound_addr == Some(to) {
+            // R2-1 / R3-1: Only disarm `unanswered_relay_tx_since` on Disco `Pong`s when this was
+            // not a port switch AND `is_rebind_settled(to)` holds (or all spaced `0x06` retries
+            // just finished draining with `0` probe losses via `try_settle_rebind_after_answers`).
+            if !port_changed && self.is_rebind_settled(to) {
                 self.note_relay_rx(now);
+            } else if !port_changed && self.try_settle_rebind_after_answers(now) {
+                // Settled cleanly after spaced `0x06` retries + healthy 2-hop Pong (`R3-1.4`).
             } else if port_changed && self.unanswered_relay_tx_since.is_some() {
                 self.unanswered_relay_tx_since = Some(now);
                 self.fast_probes_sent = 0;

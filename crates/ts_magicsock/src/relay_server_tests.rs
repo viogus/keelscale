@@ -2432,6 +2432,7 @@ async fn reconfigure_overlapping_relay_ports_avoids_eaddrinuse_and_rolls_back_fa
 
 #[tokio::test]
 async fn ecmp_rebind_retransmits_dropped_0x04_and_0x06_and_bounds_alt_disco_mirrors() {
+    let _guard = crate::sock::tests::counter_test_guard().await;
     let r_disco = DiscoPrivateKey::random();
     let r_node = NodePrivateKey::random().public_key();
     let a_disco = DiscoPrivateKey::random();
@@ -2858,6 +2859,7 @@ async fn ecmp_rebind_retransmits_dropped_0x04_and_0x06_and_bounds_alt_disco_mirr
 #[tokio::test]
 async fn ecmp_blackholed_challenger_never_disrupts_incumbent_and_equal_rtt_failover_rebinds_downlink()
 {
+    let _guard = crate::sock::tests::counter_test_guard().await;
     let r_disco = DiscoPrivateKey::random();
     let r_node = NodePrivateKey::random().public_key();
     let a_disco = DiscoPrivateKey::random();
@@ -3183,6 +3185,39 @@ async fn ecmp_blackholed_challenger_never_disrupts_incumbent_and_equal_rtt_failo
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+
+    // R3-1: Keep driving `drive_fast_failover_at` under continuous unidirectional A -> B upload
+    // (ZERO B -> A WireGuard packets!) for >= 550 ms after port 2 promotion: `proxy_2_addr` MUST
+    // settle cleanly (`has_fast_work() == false`) and remain `usable()` without self-expiring!
+    let unidir_start = tokio::time::Instant::now();
+    let mut saw_settled_idle = false;
+    while unidir_start.elapsed() < Duration::from_millis(550) {
+        sock_a.send_wireguard(&b_pub, &[0xC9; 64]).await.unwrap();
+        drop(
+            tokio::time::timeout(Duration::from_secs(2), b_rx.recv())
+                .await
+                .expect("B continues receiving unidirectional upload on rebound port 2")
+                .unwrap(),
+        );
+        let wait = sock_a
+            .drive_fast_failover_at(MagicSock::clock_now())
+            .await
+            .unwrap();
+        if wait.is_none() && !sock_a.has_fast_work() {
+            saw_settled_idle = true;
+        }
+        assert_eq!(
+            sock_a.relay_path(&b_pub),
+            Some((proxy_2_addr, vni)),
+            "healthy rebound port 2 must never self-expire during unidirectional TX without downlink WG"
+        );
+        tokio::time::sleep(wait.unwrap_or(Duration::from_millis(30)).min(Duration::from_millis(30)))
+            .await;
+    }
+    assert!(
+        saw_settled_idle,
+        "unidirectional rebound port 2 must settle server_bound_addr and disarm fast-failover"
+    );
 
     // Downlink WireGuard traffic from Client B to Client A must now arrive via `proxy_2_addr`!
     sock_b.send_wireguard(&a_pub, &[0xD2; 64]).await.unwrap();

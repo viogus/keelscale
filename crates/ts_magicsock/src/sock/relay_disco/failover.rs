@@ -207,12 +207,9 @@ impl MagicSock {
                 )
             {
                 let accept = match path.binding() {
-                    RelayBinding::Confirmed => {
-                        path.rebind_pending.is_none()
-                            && path
-                                .confirmed
-                                .is_none_or(|c| path.server_bound_addr == Some(c.addr))
-                    }
+                    RelayBinding::Confirmed => path
+                        .confirmed
+                        .is_some_and(|c| path.is_rebind_settled(c.addr)),
                     RelayBinding::Handshake(addr) => addr == from,
                     RelayBinding::Unanswered => false,
                 };

@@ -42,9 +42,10 @@ const RELAY_FAST_PROBE_RTT_PAD: Duration = Duration::from_millis(60);
 /// `trust_until` is immediately expired even when no alternate standby relay is usable yet.
 const RELAY_FAST_MAX_UNANSWERED: u8 = 2;
 
-/// Piggybacked `0x06` `BindUdpRelayEndpointAnswer` retransmission count (`3`) after receiving `0x05`
-/// during an in-place ECMP port re-bind (`R2-1`).
-pub(crate) const MAX_REBIND_ANSWER_RETRIES: u8 = 3;
+/// Piggybacked `0x06` `BindUdpRelayEndpointAnswer` retransmission count (`2` retries after the
+/// initial `0x06` = `3` spaced `0x06` transmissions total) during an in-place ECMP port re-bind
+/// (`R2-1`, `R3-1`).
+pub(crate) const MAX_REBIND_ANSWER_RETRIES: u8 = 2;
 
 /// One rapid 2-hop probe scheduled by [`RelayPaths::step_all_fast_failover`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -376,12 +377,12 @@ impl RelayPath {
         self.last_probe_timed_out = false;
         self.last_wake_attempt_at = None;
         self.quality = alt_q;
-        if self.server_bound_addr == Some(alt_addr) && self.rebind_pending.is_none() {
+        if self.is_rebind_settled(alt_addr) {
             self.last_relay_rx_at = Some(self.last_relay_rx_at.map_or(alt_at, |t| t.max(alt_at)));
             self.clear_fast_failover_state();
         } else {
             // Keep fast-failover armed across the 1-hop `0x04 -> 0x05 -> 0x06` rebind until
-            // authenticated inbound WireGuard RX confirms `BoundPeer.socket_idx` switched (`R2-1`).
+            // inbound WireGuard RX or completed `0x06` retries settle the server binding (`R3-1`).
             self.unanswered_relay_tx_since = Some(now);
             self.fast_probes_sent = 0;
             self.last_fast_probe_at = Some(now);
@@ -389,7 +390,32 @@ impl RelayPath {
         }
     }
 
-    /// Produce any due `0x04` or `0x06` retransmission for an in-flight ECMP port re-bind (`R2-1`).
+    /// Settle `server_bound_addr = Some(c.addr)` and disarm `unanswered_relay_tx_since` once `0x05`
+    /// was answered (`rebind_pending.is_none()`), all spaced `0x06` retries have been transmitted
+    /// (`left == 0`), and `c.addr` has `0` consecutive probe losses with no unanswered fast probe
+    /// (`R3-1.4`).
+    pub(crate) fn try_settle_rebind_after_answers(&mut self, now: Instant) -> bool {
+        let Some(c) = self.confirmed.filter(|c| c.trust_until > now) else {
+            return false;
+        };
+        let ready = self.rebind_pending.is_none()
+            && self
+                .rebind_cached_answer
+                .as_ref()
+                .is_some_and(|(target, _, left)| *target == c.addr && *left == 0)
+            && self.addr_consecutive_losses.get(&c.addr).copied().unwrap_or(0) == 0
+            && self.pending_fast_probe_txid.is_none();
+        if ready {
+            self.server_bound_addr = Some(c.addr);
+            self.rebind_cached_answer = None;
+            self.note_relay_rx(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Produce any due `0x04` or `0x06` retransmission for an in-flight ECMP port re-bind (`R2-1`, `R3-1`).
     pub(crate) fn take_due_rebind_retry(
         &mut self,
         peer: DiscoPublicKey,
@@ -405,8 +431,7 @@ impl RelayPath {
             self.rebind_cached_answer = None;
             return None;
         }
-        if self.server_bound_addr == Some(c.addr) && self.rebind_pending.is_none() {
-            self.rebind_cached_answer = None;
+        if self.is_rebind_settled(c.addr) {
             return None;
         }
         if let Some((generation, target)) = self.rebind_pending {
@@ -422,6 +447,8 @@ impl RelayPath {
             }
             self.rebind_pending = None;
         }
+        let mut resend = None;
+        let mut check_settle = false;
         if let Some((target, ref wire, ref mut left)) = self.rebind_cached_answer {
             if target != c.addr {
                 self.rebind_cached_answer = None;
@@ -429,22 +456,21 @@ impl RelayPath {
             }
             if *left > 0 {
                 *left -= 1;
-                let wire_copy = wire.clone();
-                if *left == 0 && !self.has_unanswered_relay_tx() {
-                    self.rebind_cached_answer = None;
-                    self.server_bound_addr = Some(target);
-                }
-                return Some(RelayRebindAction::ResendAnswer {
+                resend = Some(RelayRebindAction::ResendAnswer {
                     addr: target,
-                    wire: wire_copy,
+                    wire: wire.clone(),
                 });
-            }
-            if !self.has_unanswered_relay_tx() {
-                self.rebind_cached_answer = None;
-                self.server_bound_addr = Some(target);
+                if *left == 0 && !self.has_unanswered_relay_tx() {
+                    check_settle = true;
+                }
+            } else {
+                check_settle = true;
             }
         }
-        None
+        if check_settle {
+            let _ = self.try_settle_rebind_after_answers(now);
+        }
+        resend
     }
 }
 
@@ -537,21 +563,31 @@ impl RelayPaths {
             if owns_addr {
                 matched = true;
                 let matches_active_target = match slot.confirmed {
-                    Some(c) => c.addr == from || slot.endpoint.addr_ports.len() <= 1,
+                    Some(c) => !slot.is_sibling_advertised_addr(c.addr, from),
                     None => true,
                 };
                 if matches_active_target {
-                    slot.server_bound_addr = Some(slot.confirmed.map_or(from, |c| c.addr));
-                    slot.rebind_pending = None;
-                    slot.rebind_cached_answer = None;
-                    disarmed |= slot.has_unanswered_relay_tx();
-                    slot.note_relay_rx(now);
-                } else {
-                    slot.server_bound_addr = Some(from);
-                    if slot.rebind_pending.is_none() && slot.rebind_cached_answer.is_none() {
+                    let bound_target = slot.confirmed.map_or(from, |c| c.addr);
+                    slot.server_bound_addr = Some(bound_target);
+                    if slot
+                        .rebind_pending
+                        .is_some_and(|(_, target)| target == bound_target)
+                    {
+                        slot.rebind_pending = None;
+                    }
+                    if slot
+                        .rebind_cached_answer
+                        .as_ref()
+                        .is_some_and(|(target, _, _)| *target == bound_target)
+                    {
+                        slot.rebind_cached_answer = None;
+                    }
+                    if slot.is_rebind_settled(bound_target) {
                         disarmed |= slot.has_unanswered_relay_tx();
                         slot.note_relay_rx(now);
                     }
+                } else if slot.rebind_pending.is_none() && slot.rebind_cached_answer.is_none() {
+                    slot.server_bound_addr = Some(from);
                 }
             }
         }
@@ -670,10 +706,9 @@ impl RelayPaths {
             let Some(tx_since) = slot.unanswered_relay_tx_since else {
                 continue;
             };
-            let awaiting_rebind = slot.rebind_pending.is_some()
-                || slot
-                    .usable(now)
-                    .is_some_and(|(a, _)| slot.server_bound_addr != Some(a));
+            let awaiting_rebind = slot
+                .usable(now)
+                .is_some_and(|(a, _)| !slot.is_rebind_settled(a));
             if now.saturating_duration_since(tx_since) > SESSION_ACTIVE_TIMEOUT
                 || slot.usable(now).is_none()
                 || (!awaiting_rebind && slot.last_relay_rx_at.is_some_and(|rx| rx >= tx_since))
@@ -709,8 +744,7 @@ impl RelayPaths {
             )
         };
         let (suspect_silence, probe_spacing) = slots[idx].fast_failover_timings(now);
-        let awaiting_rebind = slots[idx].rebind_pending.is_some()
-            || slots[idx].server_bound_addr != Some(cur_addr);
+        let awaiting_rebind = !slots[idx].is_rebind_settled(cur_addr);
 
         if probes_sent == 0 {
             let target_wait = if awaiting_rebind {
@@ -770,6 +804,9 @@ impl RelayPaths {
         // Rapid probe went unanswered across `probe_spacing`: attribute loss immediately and disarm
         // `track_loss` in `in_flight` so 5s pruning never double-counts it.
         slots[idx].attribute_unanswered_fast_probe(now);
+        if slots[idx].try_settle_rebind_after_answers(now) {
+            return;
+        }
 
         let best_alt_slot_score = slots
             .iter()
@@ -779,15 +816,23 @@ impl RelayPaths {
             .min();
         let has_usable_alternate = best_alt_slot_score.is_some();
 
-        let needs_first_answer_retry = slots[idx]
-            .rebind_cached_answer
-            .as_ref()
-            .is_some_and(|(target, _, left)| {
-                *target == cur_addr && *left == MAX_REBIND_ANSWER_RETRIES
-            })
-            && probes_sent < RELAY_FAST_MAX_UNANSWERED;
+        // R3-1.4: While `0x05` has been answered (`rebind_pending.is_none()`) and piggybacked
+        // `0x06` retries are still draining for `cur_addr` (`left > 0`) with `0` consecutive probe
+        // losses on `cur_addr`, keep emitting spaced `0x06` retries + rapid probes instead of
+        // expiring `c.trust_until = now` onto a slower backup hub or DERP.
+        let active_healthy_answer_retries = slots[idx].rebind_pending.is_none()
+            && slots[idx]
+                .rebind_cached_answer
+                .as_ref()
+                .is_some_and(|(target, _, left)| *target == cur_addr && *left > 0)
+            && slots[idx]
+                .addr_consecutive_losses
+                .get(&cur_addr)
+                .copied()
+                .unwrap_or(0)
+                == 0;
 
-        if !needs_first_answer_retry
+        if !active_healthy_answer_retries
             && (has_usable_alternate || probes_sent >= RELAY_FAST_MAX_UNANSWERED)
         {
             if let Some((alt_addr, alt_q, alt_at, alt_score)) =
@@ -798,8 +843,7 @@ impl RelayPaths {
                 let peer_disco = slots[idx].peer_disco;
                 let slot_addrs = slots[idx].endpoint.addr_ports.clone();
                 slots[idx].promote_ecmp_port_in_place(alt_addr, alt_q, alt_at, now);
-                let already_bound = slots[idx].server_bound_addr == Some(alt_addr)
-                    && slots[idx].rebind_pending.is_none();
+                let already_bound = slots[idx].is_rebind_settled(alt_addr);
                 self.set_confirmed_addrs(
                     peer,
                     srv_disco,
@@ -826,6 +870,19 @@ impl RelayPaths {
                         }));
                 }
                 return;
+            }
+            if slots[idx].rebind_pending.is_some() || !slots[idx].is_rebind_settled(cur_addr) {
+                // R3-1.3: Prune in-flight probes targeting `cur_addr` and increment consecutive
+                // losses so late mirrored pongs from an expired wedged re-bind cannot resurrect it.
+                slots[idx].in_flight.retain(|_, (to, _, _)| *to != cur_addr);
+                if slots[idx]
+                    .pending_fast_probe_txid
+                    .is_some_and(|tx| !slots[idx].in_flight.contains_key(&tx))
+                {
+                    slots[idx].pending_fast_probe_txid = None;
+                }
+                let losses = slots[idx].addr_consecutive_losses.entry(cur_addr).or_insert(0);
+                *losses = losses.saturating_add(1);
             }
             if let Some(ref mut c) = slots[idx].confirmed {
                 c.trust_until = now;

@@ -11978,6 +11978,7 @@ async fn confirmed_refresh_diag_rival_addr_wake_and_local_send_err_failover_beha
         disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_periodic, addr_b).unwrap();
     a.handle_relay_disco(&mut periodic_pong, addr_b, fx.vni, false)
         .await;
+    while sends.try_recv().is_ok() {}
 
     tokio::time::advance(Duration::from_secs(90)).await;
     let t_wake2 = MagicSock::clock_now();
@@ -14914,6 +14915,7 @@ async fn probe_relay_targets_now_preserves_first_pong_across_first_wait_to_retry
 
 #[tokio::test]
 async fn active_relay_dead_hub_fails_over_to_warm_standby_under_450ms() {
+    let _guard = counter_test_guard().await;
     tokio::time::pause();
     let our_disco = DiscoPrivateKey::random();
     let mut fx_a = RelayFixture::new(9101);
@@ -15259,8 +15261,10 @@ async fn relay_fast_failover_disarms_on_direct_takeover_and_isolates_relay_rx_me
     );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn wedged_ecmp_port_rebind_not_disarmed_by_mirrored_pongs_and_expires_cleanly() {
+    let _guard = counter_test_guard().await;
+    tokio::time::pause();
     let our_disco = DiscoPrivateKey::random();
     let fx = RelayFixture::new(1133);
     let port_1: SocketAddr = "127.0.0.1:42001".parse().unwrap();
@@ -15374,10 +15378,12 @@ async fn wedged_ecmp_port_rebind_not_disarmed_by_mirrored_pongs_and_expires_clea
     );
     let rebind_gen = first_rebind_gen.expect("must emit 0x04 rebind upon promoting port_2");
 
-    // Advance across `RELAY_FAST_MAX_UNANSWERED` (`2`) rebind ticks while answering EVERY Disco
-    // `Ping` to `port_2` with a mirrored `Pong`, NEVER delivering `0x05` or inbound WireGuard RX!
+    // Advance across `RELAY_FAST_MAX_UNANSWERED` (`2`) rebind ticks while answering Tick 1's
+    // Disco `Ping` with a mirrored `Pong` and holding Tick 2's Disco `Ping` as a late mirrored
+    // `Pong` delivered *after* expiry (`R3-1` anti-zombie test), NEVER delivering `0x05` or WG RX!
     let mut saw_0x04_retransmit = false;
-    for _ in 0..4 {
+    let mut held_late_tx = None;
+    for step_idx in 0..4 {
         tokio::time::advance(Duration::from_millis(125)).await;
         let _ = a
             .drive_fast_failover_at(MagicSock::clock_now())
@@ -15403,11 +15409,15 @@ async fn wedged_ecmp_port_rebind_not_disarmed_by_mirrored_pongs_and_expires_clea
                 Some((_, GeneveKind::Disco { control: false }, off)) => {
                     let mut body = wire[off..].to_vec();
                     if let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx.peer, &mut body) {
-                        let mut mirror_pong =
-                            disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, port_2)
-                                .unwrap();
-                        a.handle_relay_disco(&mut mirror_pong, port_2, fx.vni, false)
-                            .await;
+                        if step_idx == 0 {
+                            let mut mirror_pong =
+                                disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, port_2)
+                                    .unwrap();
+                            a.handle_relay_disco(&mut mirror_pong, port_2, fx.vni, false)
+                                .await;
+                        } else {
+                            held_late_tx = Some(tx_id);
+                        }
                     }
                 }
                 _ => {}
@@ -15428,7 +15438,527 @@ async fn wedged_ecmp_port_rebind_not_disarmed_by_mirrored_pongs_and_expires_clea
         None,
         "wedged ECMP port whose 0x04/0x05/0x06 rebind never switches downlink WG must expire cleanly"
     );
+
+    // R3-1.3 (Anti-zombie #1): Delivering a late mirrored `Pong` from the expired wedged attempt
+    // MUST NOT resurrect `port_2`!
+    let late_tx = held_late_tx.expect("captured in-flight rapid probe tx_id before wedged expiry");
+    let mut late_mirror_pong =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), late_tx, port_2).unwrap();
+    a.handle_relay_disco(&mut late_mirror_pong, port_2, fx.vni, false)
+        .await;
+    assert_eq!(
+        a.relay_path(&peer),
+        None,
+        "late mirrored Pong from expired wedged re-bind attempt must never resurrect port_2"
+    );
+
+    // R3-1.3 (Anti-zombie #2): When the next `2s` periodic tick probes `port_2` and receives a
+    // `Pong`, `MagicSock` MUST immediately initiate a fresh `0x04` re-bind (`rebind_pending.is_some()`)
+    // rather than resurrecting `port_2` with `rebind_pending == None`!
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let now_periodic = MagicSock::clock_now();
+    a.note_peer_activity(&peer, now_periodic);
+    assert!(a.send_relay_pings_at(now_periodic).await.unwrap() >= 1);
+    let mut periodic_p2_tx = None;
+    while let Ok((dst, wire)) = sends.try_recv() {
+        if dst == port_2
+            && let Some((_, GeneveKind::Disco { control: false }, off)) =
+                disco::geneve_prefix(&wire)
+        {
+            let mut body = wire[off..].to_vec();
+            if let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx.peer, &mut body) {
+                periodic_p2_tx = Some(tx_id);
+            }
+        }
+    }
+    let periodic_tx = periodic_p2_tx.expect("periodic 2s tick probes lapsed port_2");
+    tokio::time::advance(Duration::from_millis(20)).await;
+    let mut periodic_p2_pong =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), periodic_tx, port_2).unwrap();
+    a.handle_relay_disco(&mut periodic_p2_pong, port_2, fx.vni, false)
+        .await;
+
+    let mut recovery_rebind_gen = None;
+    while let Ok((dst, wire)) = sends.try_recv() {
+        if dst == port_2
+            && let Some((_, GeneveKind::Disco { control: true }, off)) = disco::geneve_prefix(&wire)
+        {
+            let mut body = wire[off..].to_vec();
+            if let Ok(Inbound::BindUdpRelayEndpoint { common, .. }) =
+                disco::open(&fx.server, &mut body)
+            {
+                recovery_rebind_gen = Some(common.generation);
+            }
+        }
+    }
+    let new_gen = recovery_rebind_gen
+        .expect("resurrecting an un-rebound port on periodic pong MUST emit a fresh 0x04 re-bind");
+    assert_ne!(new_gen, rebind_gen);
+    let pending_after = lock(&a.relay_paths)
+        .get_slot(&peer, &fx.server.public_key(), fx.vni)
+        .unwrap()
+        .rebind_pending;
+    assert_eq!(pending_after, Some((new_gen, port_2)));
 }
+
+#[tokio::test]
+async fn unidirectional_ecmp_rebind_settles_with_and_without_backup_hub_and_fails_back_to_port1_with_fresh_0x04()
+{
+    let _guard = counter_test_guard().await;
+    tokio::time::pause();
+    for with_backup_hub in [false, true] {
+        let our_disco = DiscoPrivateKey::random();
+        let fx = RelayFixture::new(if with_backup_hub { 1141 } else { 1140 });
+        let mut fx_backup = RelayFixture::new(1142);
+        fx_backup.peer = fx.peer.clone();
+        fx_backup.peer_node = fx.peer_node;
+        let port_1: SocketAddr = "127.0.0.1:42101".parse().unwrap();
+        let port_2: SocketAddr = "127.0.0.1:42102".parse().unwrap();
+        let backup_port: SocketAddr = "127.0.0.1:42199".parse().unwrap();
+        let peer = fx.peer.public_key();
+        let (a, mut sends) = relay_client(&our_disco).await;
+        a.set_path_policy(crate::PathPolicy::RelayOnly);
+
+        // 1. Bind & confirm primary 2-port VNI `[port_1, port_2]` on `port_1` (`25 ms` RTT).
+        let mut ep = fx.endpoint(our_disco.public_key());
+        ep.addr_ports = vec![port_1, port_2];
+        let mut via = disco::seal_call_me_maybe_via(&fx.peer, &our_disco.public_key(), &ep).unwrap();
+        assert_eq!(
+            a.handle_relayed_disco(&mut via, derp_src()).await,
+            RelayedDisco::Consumed
+        );
+        let (_, bind1_wire) = sends.recv().await.expect("initial 0x04");
+        while sends.try_recv().is_ok() {}
+        let mut bind1_inner = expect_relay_frame(&bind1_wire, fx.vni, true);
+        let Inbound::BindUdpRelayEndpoint { common: c1, .. } =
+            disco::open(&fx.server, &mut bind1_inner).unwrap()
+        else {
+            panic!("expected 0x04");
+        };
+        let mut chal1 = fx.challenge(our_disco.public_key(), fx.vni, c1.generation, 1);
+        a.handle_relay_disco(&mut chal1, port_1, fx.vni, true).await;
+        drop(sends.recv().await.expect("initial 0x06"));
+        let (_, ping1_wire) = sends.recv().await.expect("initial ping");
+        let mut ping1_inner = expect_relay_frame(&ping1_wire, fx.vni, false);
+        let Inbound::Ping { tx_id: tx1, .. } = disco::open(&fx.peer, &mut ping1_inner).unwrap()
+        else {
+            panic!("expected Ping");
+        };
+        tokio::time::advance(Duration::from_millis(25)).await;
+        let mut pong1 = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx1, port_1).unwrap();
+        a.handle_relay_disco(&mut pong1, port_1, fx.vni, false).await;
+        while sends.try_recv().is_ok() {}
+
+        // Optionally bind & confirm slower `180 ms` backup relay Hub B so `has_usable_alternate == true`.
+        if with_backup_hub {
+            let mut ep_b = fx_backup.endpoint(our_disco.public_key());
+            ep_b.addr_ports = vec![backup_port];
+            let mut via_b =
+                disco::seal_call_me_maybe_via(&fx_backup.peer, &our_disco.public_key(), &ep_b)
+                    .unwrap();
+            assert_eq!(
+                a.handle_relayed_disco(&mut via_b, derp_src()).await,
+                RelayedDisco::Consumed
+            );
+            let (_, bind_b_wire) = sends.recv().await.expect("backup 0x04");
+            let mut bind_b_inner = expect_relay_frame(&bind_b_wire, fx_backup.vni, true);
+            let Inbound::BindUdpRelayEndpoint { common: cb, .. } =
+                disco::open(&fx_backup.server, &mut bind_b_inner).unwrap()
+            else {
+                panic!("expected backup 0x04");
+            };
+            let mut chal_b =
+                fx_backup.challenge(our_disco.public_key(), fx_backup.vni, cb.generation, 2);
+            a.handle_relay_disco(&mut chal_b, backup_port, fx_backup.vni, true)
+                .await;
+            drop(sends.recv().await.expect("backup 0x06"));
+            let (_, ping_b_wire) = sends.recv().await.expect("backup ping");
+            let mut ping_b_inner = expect_relay_frame(&ping_b_wire, fx_backup.vni, false);
+            let Inbound::Ping { tx_id: txb, .. } =
+                disco::open(&fx_backup.peer, &mut ping_b_inner).unwrap()
+            else {
+                panic!("expected backup Ping");
+            };
+            tokio::time::advance(Duration::from_millis(180)).await;
+            let mut pong_b =
+                disco::seal_pong(&fx_backup.peer, &our_disco.public_key(), txb, backup_port)
+                    .unwrap();
+            a.handle_relay_disco(&mut pong_b, backup_port, fx_backup.vni, false)
+                .await;
+            while sends.try_recv().is_ok() {}
+        }
+        assert_eq!(a.relay_path(&peer), Some((port_1, fx.vni)));
+
+        // 2. Blackhole `port_1` and promote `port_1 -> port_2` while completing `0x04 -> 0x05 -> 0x06`
+        //    on `port_2`, with ZERO Peer B -> Client A WireGuard packets across `>= 1,100 ms`!
+        tokio::time::advance(Duration::from_millis(150)).await;
+        let t_start = MagicSock::clock_now();
+        let mut completed_p2_handshake = false;
+        let mut saw_settled_idle = false;
+        let mut p2_0x06_count = 0usize;
+
+        while MagicSock::clock_now().saturating_duration_since(t_start)
+            < Duration::from_millis(1150)
+        {
+            a.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
+            let wait = a
+                .drive_fast_failover_at(MagicSock::clock_now())
+                .await
+                .unwrap();
+
+            // Service server `0x04 -> 0x05` and peer `Ping -> Pong` on `port_2` (and backup Hub B),
+            // while `port_1` stays blackholed and ZERO downlink WireGuard packets ever arrive!
+            let mut outbound = Vec::new();
+            while let Ok(item) = sends.try_recv() {
+                outbound.push(item);
+            }
+            for (dst, wire) in outbound {
+                if dst == port_2 {
+                    match disco::geneve_prefix(&wire) {
+                        Some((_, GeneveKind::Disco { control: true }, off)) => {
+                            let mut body = wire[off..].to_vec();
+                            match disco::open(&fx.server, &mut body) {
+                                Ok(Inbound::BindUdpRelayEndpoint { common, .. }) => {
+                                    let mut chal = fx.challenge(
+                                        our_disco.public_key(),
+                                        fx.vni,
+                                        common.generation,
+                                        3,
+                                    );
+                                    a.handle_relay_disco(&mut chal, port_2, fx.vni, true).await;
+                                    completed_p2_handshake = true;
+                                }
+                                Ok(Inbound::BindUdpRelayEndpointAnswer { .. }) => {
+                                    p2_0x06_count += 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                        Some((_, GeneveKind::Disco { control: false }, off)) => {
+                            let mut body = wire[off..].to_vec();
+                            if let Ok(Inbound::Ping { tx_id, .. }) =
+                                disco::open(&fx.peer, &mut body)
+                            {
+                                tokio::time::advance(Duration::from_millis(10)).await;
+                                let mut pong = disco::seal_pong(
+                                    &fx.peer,
+                                    &our_disco.public_key(),
+                                    tx_id,
+                                    port_2,
+                                )
+                                .unwrap();
+                                a.handle_relay_disco(&mut pong, port_2, fx.vni, false).await;
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if with_backup_hub
+                    && dst == backup_port
+                    && let Some((_, GeneveKind::Disco { control: false }, off)) =
+                        disco::geneve_prefix(&wire)
+                {
+                    let mut body = wire[off..].to_vec();
+                    if let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx_backup.peer, &mut body)
+                    {
+                        let mut pong_b = disco::seal_pong(
+                            &fx_backup.peer,
+                            &our_disco.public_key(),
+                            tx_id,
+                            backup_port,
+                        )
+                        .unwrap();
+                        a.handle_relay_disco(&mut pong_b, backup_port, fx_backup.vni, false)
+                            .await;
+                    }
+                }
+            }
+            // Drain any immediate `0x06` emitted by `handle_relay_disco` above so `p2_0x06_count` sees it.
+            while let Ok((dst, wire)) = sends.try_recv() {
+                if dst == port_2
+                    && let Some((_, GeneveKind::Disco { control: true }, off)) =
+                        disco::geneve_prefix(&wire)
+                {
+                    let mut body = wire[off..].to_vec();
+                    if matches!(
+                        disco::open(&fx.server, &mut body),
+                        Ok(Inbound::BindUdpRelayEndpointAnswer { .. })
+                    ) {
+                        p2_0x06_count += 1;
+                    }
+                }
+            }
+
+            if completed_p2_handshake {
+                assert_eq!(
+                    a.relay_path(&peer),
+                    Some((port_2, fx.vni)),
+                    "with_backup_hub={with_backup_hub}: healthy rebound port_2 must NEVER self-expire or drop to backup hub during unidirectional TX"
+                );
+            }
+            if completed_p2_handshake && !a.has_fast_work() {
+                saw_settled_idle = true;
+            }
+            tokio::time::advance(wait.unwrap_or(Duration::from_millis(40)).min(Duration::from_millis(40)))
+                .await;
+        }
+
+        assert!(completed_p2_handshake, "port_2 0x04 -> 0x05 -> 0x06 handshake completed");
+        assert_eq!(
+            p2_0x06_count, 3,
+            "with_backup_hub={with_backup_hub}: must emit 1 initial 0x06 + 2 spaced piggybacked 0x06 retries"
+        );
+        assert!(
+            saw_settled_idle,
+            "with_backup_hub={with_backup_hub}: unidirectional rebound port_2 must settle has_fast_work() to false"
+        );
+        assert_eq!(
+            lock(&a.relay_paths)
+                .get_slot(&peer, &fx.server.public_key(), fx.vni)
+                .unwrap()
+                .server_bound_addr,
+            Some(port_2)
+        );
+
+        // 3. `port_2 -> port_1` failback: blackhole `port_2` and bring `port_1` back online!
+        //    Promoting `port_1` back MUST emit a fresh `0x04 -> 0x05 -> 0x06` re-bind to `port_1`!
+        tokio::time::advance(Duration::from_millis(150)).await;
+        let t_fb = MagicSock::clock_now();
+        let mut saw_p1_rebind_0x04 = false;
+        let mut saw_p1_rebind_0x06 = false;
+        while MagicSock::clock_now().saturating_duration_since(t_fb) < Duration::from_millis(600) {
+            a.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
+            let wait = a
+                .drive_fast_failover_at(MagicSock::clock_now())
+                .await
+                .unwrap();
+            let mut outbound = Vec::new();
+            while let Ok(item) = sends.try_recv() {
+                outbound.push(item);
+            }
+            for (dst, wire) in outbound {
+                if dst != port_1 {
+                    continue;
+                }
+                match disco::geneve_prefix(&wire) {
+                    Some((_, GeneveKind::Disco { control: true }, off)) => {
+                        let mut body = wire[off..].to_vec();
+                        match disco::open(&fx.server, &mut body) {
+                            Ok(Inbound::BindUdpRelayEndpoint { common, .. }) => {
+                                assert_ne!(common.generation, c1.generation);
+                                saw_p1_rebind_0x04 = true;
+                                let mut chal = fx.challenge(
+                                    our_disco.public_key(),
+                                    fx.vni,
+                                    common.generation,
+                                    4,
+                                );
+                                a.handle_relay_disco(&mut chal, port_1, fx.vni, true).await;
+                            }
+                            Ok(Inbound::BindUdpRelayEndpointAnswer { .. }) => {
+                                saw_p1_rebind_0x06 = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some((_, GeneveKind::Disco { control: false }, off)) => {
+                        let mut body = wire[off..].to_vec();
+                        if let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx.peer, &mut body) {
+                            tokio::time::advance(Duration::from_millis(10)).await;
+                            let mut pong = disco::seal_pong(
+                                &fx.peer,
+                                &our_disco.public_key(),
+                                tx_id,
+                                port_1,
+                            )
+                            .unwrap();
+                            a.handle_relay_disco(&mut pong, port_1, fx.vni, false).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            while let Ok((dst, wire)) = sends.try_recv() {
+                if dst == port_1
+                    && let Some((_, GeneveKind::Disco { control: true }, off)) =
+                        disco::geneve_prefix(&wire)
+                {
+                    let mut body = wire[off..].to_vec();
+                    match disco::open(&fx.server, &mut body) {
+                        Ok(Inbound::BindUdpRelayEndpoint { common, .. }) => {
+                            saw_p1_rebind_0x04 = true;
+                            let mut chal =
+                                fx.challenge(our_disco.public_key(), fx.vni, common.generation, 4);
+                            a.handle_relay_disco(&mut chal, port_1, fx.vni, true).await;
+                        }
+                        Ok(Inbound::BindUdpRelayEndpointAnswer { .. }) => {
+                            saw_p1_rebind_0x06 = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if saw_p1_rebind_0x04
+                && saw_p1_rebind_0x06
+                && a.relay_path(&peer) == Some((port_1, fx.vni))
+            {
+                break;
+            }
+            tokio::time::advance(wait.unwrap_or(Duration::from_millis(40)).min(Duration::from_millis(40)))
+                .await;
+        }
+        assert_eq!(a.relay_path(&peer), Some((port_1, fx.vni)));
+        assert!(
+            saw_p1_rebind_0x04 && saw_p1_rebind_0x06,
+            "with_backup_hub={with_backup_hub}: port_2 -> port_1 failback must execute a fresh 0x04 -> 0x05 -> 0x06 re-bind"
+        );
+    }
+
+    // 4. Also verify `port_1 -> port_2 -> port_1` failback when `port_2` fails IMMEDIATELY after
+    //    `0x05 -> 0x06` (BEFORE any WireGuard packet or `rebind_cached_answer` settlement!):
+    //    `note_answered_with_wire(port_2)` must have cleared `server_bound_addr = None` so
+    //    promoting `port_1` back STILL emits a fresh `0x04` re-bind!
+    {
+        let our_disco = DiscoPrivateKey::random();
+        let fx = RelayFixture::new(1145);
+        let port_1: SocketAddr = "127.0.0.1:42201".parse().unwrap();
+        let port_2: SocketAddr = "127.0.0.1:42202".parse().unwrap();
+        let peer = fx.peer.public_key();
+        let (a, mut sends) = relay_client(&our_disco).await;
+        a.set_path_policy(crate::PathPolicy::RelayOnly);
+
+        let mut ep = fx.endpoint(our_disco.public_key());
+        ep.addr_ports = vec![port_1, port_2];
+        let mut via = disco::seal_call_me_maybe_via(&fx.peer, &our_disco.public_key(), &ep).unwrap();
+        drop(a.handle_relayed_disco(&mut via, derp_src()).await);
+        let (_, bind1_wire) = sends.recv().await.unwrap();
+        while sends.try_recv().is_ok() {}
+        let mut bind1_inner = expect_relay_frame(&bind1_wire, fx.vni, true);
+        let Inbound::BindUdpRelayEndpoint { common: c1, .. } =
+            disco::open(&fx.server, &mut bind1_inner).unwrap()
+        else {
+            panic!("expected 0x04");
+        };
+        let mut chal1 = fx.challenge(our_disco.public_key(), fx.vni, c1.generation, 1);
+        a.handle_relay_disco(&mut chal1, port_1, fx.vni, true).await;
+        drop(sends.recv().await.unwrap());
+        let (_, ping1_wire) = sends.recv().await.unwrap();
+        let mut ping1_inner = expect_relay_frame(&ping1_wire, fx.vni, false);
+        let Inbound::Ping { tx_id: tx1, .. } = disco::open(&fx.peer, &mut ping1_inner).unwrap()
+        else {
+            panic!("expected Ping");
+        };
+        tokio::time::advance(Duration::from_millis(60)).await;
+        let mut pong1 = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx1, port_1).unwrap();
+        a.handle_relay_disco(&mut pong1, port_1, fx.vni, false).await;
+        while sends.try_recv().is_ok() {}
+
+        // Faster `port_2` (`10 ms`) promotes via `handle_relay_pong`, emitting `0x04` and completing `0x05 -> 0x06`.
+        assert!(
+            a.send_relay_ping_for_slot(peer, fx.server.public_key(), port_2, fx.vni)
+                .await
+                .unwrap()
+        );
+        let (_, p2_ping_wire) = sends.recv().await.unwrap();
+        let mut p2_ping_inner = expect_relay_frame(&p2_ping_wire, fx.vni, false);
+        let Inbound::Ping { tx_id: tx2, .. } = disco::open(&fx.peer, &mut p2_ping_inner).unwrap()
+        else {
+            panic!("expected Ping");
+        };
+        tokio::time::advance(Duration::from_millis(10)).await;
+        let mut pong2 = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx2, port_2).unwrap();
+        a.handle_relay_disco(&mut pong2, port_2, fx.vni, false).await;
+        let (_, p2_bind_wire) = sends.recv().await.expect("0x04 to port_2");
+        let mut p2_bind_inner = expect_relay_frame(&p2_bind_wire, fx.vni, true);
+        let Inbound::BindUdpRelayEndpoint { common: c2, .. } =
+            disco::open(&fx.server, &mut p2_bind_inner).unwrap()
+        else {
+            panic!("expected 0x04 to port_2");
+        };
+        let mut chal2 = fx.challenge(our_disco.public_key(), fx.vni, c2.generation, 2);
+        a.handle_relay_disco(&mut chal2, port_2, fx.vni, true).await;
+        while sends.try_recv().is_ok() {}
+        assert_eq!(
+            lock(&a.relay_paths)
+                .get_slot(&peer, &fx.server.public_key(), fx.vni)
+                .unwrap()
+                .server_bound_addr,
+            None,
+            "answering 0x05 on port_2 must immediately clear stale server_bound_addr=Some(port_1)"
+        );
+
+        // Immediately fail `port_2` (2 unanswered fast probes) while `port_1` answers live ->
+        // promoting `port_1` back MUST emit a fresh `0x04` to `port_1`!
+        tokio::time::advance(Duration::from_millis(150)).await;
+        a.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
+        while sends.try_recv().is_ok() {}
+        let mut saw_failback_0x04_to_p1 = false;
+        for _ in 0..5 {
+            let wait = a
+                .drive_fast_failover_at(MagicSock::clock_now())
+                .await
+                .unwrap();
+            let mut outbound = Vec::new();
+            while let Ok(item) = sends.try_recv() {
+                outbound.push(item);
+            }
+            for (dst, wire) in outbound {
+                if dst != port_1 {
+                    continue;
+                }
+                match disco::geneve_prefix(&wire) {
+                    Some((_, GeneveKind::Disco { control: true }, off)) => {
+                        let mut body = wire[off..].to_vec();
+                        if matches!(
+                            disco::open(&fx.server, &mut body),
+                            Ok(Inbound::BindUdpRelayEndpoint { .. })
+                        ) {
+                            saw_failback_0x04_to_p1 = true;
+                        }
+                    }
+                    Some((_, GeneveKind::Disco { control: false }, off)) => {
+                        let mut body = wire[off..].to_vec();
+                        if let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx.peer, &mut body) {
+                            tokio::time::advance(Duration::from_millis(10)).await;
+                            let mut pong = disco::seal_pong(
+                                &fx.peer,
+                                &our_disco.public_key(),
+                                tx_id,
+                                port_1,
+                            )
+                            .unwrap();
+                            a.handle_relay_disco(&mut pong, port_1, fx.vni, false).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            while let Ok((dst, wire)) = sends.try_recv() {
+                if dst == port_1
+                    && let Some((_, GeneveKind::Disco { control: true }, off)) =
+                        disco::geneve_prefix(&wire)
+                {
+                    let mut body = wire[off..].to_vec();
+                    if matches!(
+                        disco::open(&fx.server, &mut body),
+                        Ok(Inbound::BindUdpRelayEndpoint { .. })
+                    ) {
+                        saw_failback_0x04_to_p1 = true;
+                    }
+                }
+            }
+            if saw_failback_0x04_to_p1 && a.relay_path(&peer) == Some((port_1, fx.vni)) {
+                break;
+            }
+            tokio::time::advance(wait.unwrap_or(Duration::from_millis(50))).await;
+        }
+        assert_eq!(a.relay_path(&peer), Some((port_1, fx.vni)));
+        assert!(
+            saw_failback_0x04_to_p1,
+            "failback to port_1 before port_2 delivered WG RX must still emit a fresh 0x04 re-bind"
+        );
+    }
+}
+
 
 
 

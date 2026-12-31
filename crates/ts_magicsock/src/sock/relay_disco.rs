@@ -640,7 +640,9 @@ impl MagicSock {
                             } else {
                                 let port_changed =
                                     prev_confirmed_addr.is_some_and(|old| old != addr);
-                                let rebind = if port_changed {
+                                let should_rebind =
+                                    port_changed || path.needs_port_rebind().is_some();
+                                let rebind = if should_rebind {
                                     let generation = self.next_handshake_generation();
                                     path.begin_rebind(generation, addr);
                                     Some(crate::relay::RelayPortRebind {

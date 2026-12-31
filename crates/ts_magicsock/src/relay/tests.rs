@@ -1026,6 +1026,73 @@ fn dual_stack_single_port_accepts_nat_remapped_refresh_pong_while_multi_port_rej
         mp_path.accepts_pong_for_tx(&[5; 12], p_443),
         "real incumbent refresh pong on p_443 remains consumable after rejecting sibling mirror"
     );
+
+    // 3. R3-2: Authenticated WireGuard RX arriving from NAT-remapped `198.51.100.10:55123` on a
+    //    dual-stack single-port `[v4:40000, v6:40000]` slot confirmed on `v4:40000` MUST record
+    //    canonical `server_bound_addr == Some(v4:40000)` (never overwriting with `v4:55123`) so
+    //    subsequent NAT-remapped refresh `Pong`s continue disarming `unanswered_relay_tx_since`!
+    let peer = key(2);
+    let srv_ds = key(33);
+    let mut paths = RelayPaths::default();
+    assert!(paths.insert_at_for(
+        peer,
+        peer,
+        RelayServerEndpoint {
+            server_disco: srv_ds,
+            client_disco: [key(1), peer],
+            lamport_id: 1,
+            vni: 903,
+            bind_lifetime: Duration::from_secs(30),
+            steady_state_lifetime: Duration::from_secs(300),
+            addr_ports: vec![v4_single, v6_single],
+        },
+        1,
+        true,
+        t0,
+    ));
+    paths.set_confirmed_addrs(peer, srv_ds, [v4_single, v6_single, nat_remapped], 903);
+    {
+        let slot = paths.get_slot_mut(&peer, &srv_ds, 903).unwrap();
+        slot.note_answered(v4_single);
+        assert!(slot.note_ping_sent([6; 12], v4_single, t0));
+        assert!(
+            slot.note_pong_from([6; 12], v4_single, t0 + Duration::from_millis(20))
+                .is_some()
+        );
+        assert_eq!(slot.server_bound_addr, Some(v4_single));
+        let t_tx1 = t0 + Duration::from_millis(300);
+        assert!(slot.note_relay_tx(t_tx1, false));
+    }
+    let t_wg_rx = t0 + Duration::from_millis(330);
+    assert_eq!(
+        paths.note_authenticated_rx_from(&peer, nat_remapped, t_wg_rx),
+        (true, true),
+        "NAT-remapped WG RX on dual-stack single-port relay must match active target and disarm"
+    );
+    {
+        let slot = paths.get_slot_mut(&peer, &srv_ds, 903).unwrap();
+        assert_eq!(
+            slot.server_bound_addr,
+            Some(v4_single),
+            "NAT-remapped WG RX must preserve canonical confirmed server_bound_addr"
+        );
+        assert!(slot.is_rebind_settled(v4_single));
+        assert_eq!(slot.needs_port_rebind(), None);
+
+        // Subsequent outbound TX + NAT-remapped refresh Pong must disarm `unanswered_relay_tx_since`.
+        let t_tx2 = t_wg_rx + Duration::from_millis(300);
+        assert!(slot.note_relay_tx(t_tx2, false));
+        assert!(slot.has_unanswered_relay_tx());
+        assert!(slot.note_ping_sent([7; 12], v4_single, t_tx2 + Duration::from_millis(10)));
+        assert_eq!(
+            slot.note_pong_from([7; 12], nat_remapped, t_tx2 + Duration::from_millis(30)),
+            Some((v4_single, Duration::from_millis(20)))
+        );
+        assert!(
+            !slot.has_unanswered_relay_tx(),
+            "NAT-remapped refresh Pong must disarm unanswered_relay_tx_since when server_bound_addr stayed canonical"
+        );
+    }
 }
 
 #[test]
