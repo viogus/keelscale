@@ -418,6 +418,21 @@ impl ConnectedSockets {
         self.ready = 0;
     }
 
+    /// Detach all open connected sockets (`Entry::Ready`), aborting their primary pumps so
+    /// [`MagicSock::hop_ephemeral_port`] can drain inbound packets on them during the `5s`
+    /// retiring window before closing their fds.
+    pub(crate) fn take_ready_sockets(&mut self) -> Vec<(Arc<UdpSocket>, SocketAddr)> {
+        let mut out = Vec::with_capacity(self.ready);
+        for (addr, e) in self.entries.drain() {
+            if let Entry::Ready { sock, pump, .. } = e {
+                pump.abort();
+                out.push((sock, addr));
+            }
+        }
+        self.ready = 0;
+        out
+    }
+
     #[cfg(test)]
     pub(crate) fn ready_count(&self) -> usize {
         self.ready

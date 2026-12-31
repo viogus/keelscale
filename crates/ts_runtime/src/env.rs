@@ -131,6 +131,10 @@ pub struct ForwarderConfig {
     /// (the IPv4-only-by-default posture is unchanged).
     pub wireguard_listen_port: Option<u16>,
 
+    /// Whether [`wireguard_listen_port`](ForwarderConfig::wireguard_listen_port) was explicitly
+    /// pinned by the operator, disabling make-before-break ephemeral source-port hopping.
+    pub wireguard_port_pinned: bool,
+
     /// Whether to run the internal OS network-link monitor (`NetmonSupervisor`). Defaults to
     /// `false`.
     ///
@@ -178,6 +182,7 @@ impl ForwarderConfig {
             peerapi_port: config.peerapi_port,
             enable_ipv6: config.enable_ipv6,
             wireguard_listen_port: config.wireguard_listen_port,
+            wireguard_port_pinned: config.wireguard_port_pinned,
             network_monitor: config.network_monitor,
             port_mapper: (!config.disable_port_mapper).then(|| PortMapperSettings {
                 options: config.port_mapper.clone(),
@@ -391,6 +396,10 @@ pub struct Env {
     /// See [`ForwarderConfig::wireguard_listen_port`]. Read once by the direct manager at startup to
     /// choose the initial underlay bind port; never re-read at runtime.
     pub wireguard_listen_port: Option<u16>,
+
+    /// Whether [`wireguard_listen_port`](Env::wireguard_listen_port) was explicitly pinned (`true`
+    /// disables ephemeral source-port hopping; `false` allows it even when initial bind preferred `41641`).
+    pub wireguard_port_pinned: bool,
 
     /// Whether the internal OS network-link monitor (`NetmonSupervisor`) is enabled (default
     /// `false`).
@@ -608,6 +617,7 @@ impl Env {
             peerapi_port,
             enable_ipv6,
             wireguard_listen_port,
+            wireguard_port_pinned,
             network_monitor,
             port_mapper,
             persistent_keepalive_interval,
@@ -646,6 +656,7 @@ impl Env {
             peerapi_port,
             enable_ipv6,
             wireguard_listen_port,
+            wireguard_port_pinned,
             network_monitor,
             port_mapper,
             persistent_keepalive_interval,
@@ -738,6 +749,7 @@ mod tests {
             peerapi_port: None,
             enable_ipv6: false,
             wireguard_listen_port: None,
+            wireguard_port_pinned: false,
             network_monitor: false,
             port_mapper: None,
             persistent_keepalive_interval: None,
@@ -806,14 +818,17 @@ mod tests {
             cfg(false),
         );
         assert_eq!(env_none.wireguard_listen_port, None);
+        assert!(!env_none.wireguard_port_pinned);
 
         // Pinned: Some(p) carried verbatim onto the Env.
         let pinned = ForwarderConfig {
             wireguard_listen_port: Some(41641),
+            wireguard_port_pinned: true,
             ..cfg(false)
         };
         let env_pinned = Env::new(ts_keys::NodeState::generate(), shutdown_rx, pinned);
         assert_eq!(env_pinned.wireguard_listen_port, Some(41641));
+        assert!(env_pinned.wireguard_port_pinned);
     }
 
     /// `Env::accept_routes()` reflects the `ForwarderConfig` seed.

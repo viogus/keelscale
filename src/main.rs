@@ -71,6 +71,8 @@ struct DaemonCliArgs {
     userspace_networking: bool,
     /// Fixed WireGuard/magicsock UDP listen port.
     port: u16,
+    /// True iff `--port <N>` with `N != 0` was explicitly passed on argv.
+    port_pinned: bool,
     /// Optional preferred DERP region override (e.g. 901).
     preferred_derp: Option<u16>,
     /// Optional isolated Prometheus `/metrics` TCP listen address.
@@ -120,6 +122,7 @@ impl DaemonCliArgs {
             mtu: None,
             userspace_networking: false,
             port: DEFAULT_WG_PORT,
+            port_pinned: false,
             preferred_derp: None,
             metrics_listen: None,
             metrics_token_file: None,
@@ -188,6 +191,7 @@ impl DaemonCliArgs {
                             "error: invalid value '{raw}' for '--port <PORT>': {e}\n"
                         ))
                     })?;
+                    parsed.port_pinned = parsed.port != 0;
                 }
                 "--preferred-derp" => {
                     let raw = cli::take_value(&args, &mut idx, "--preferred-derp", inline)?;
@@ -793,6 +797,7 @@ fn main() {
                 tun_name,
                 tun_mtu: args.mtu.unwrap_or(DEFAULT_TUN_MTU),
                 wg_port: args.port,
+                wg_port_pinned: args.port_pinned,
                 preferred_derp: args.preferred_derp,
                 metrics_listen: args.metrics_listen,
                 metrics_token_file: args.metrics_token_file,
@@ -1120,8 +1125,29 @@ mod tests {
         assert_eq!(def.mtu, None);
         assert!(!def.userspace_networking);
         assert_eq!(def.port, DEFAULT_WG_PORT);
+        assert!(
+            !def.port_pinned,
+            "omitted --port must keep port_pinned == false so ephemeral port hopping works by default"
+        );
         assert_eq!(def.preferred_derp, None);
         assert_eq!(def.log_level, "info");
+
+        let explicit_zero = DaemonCliArgs::try_parse_from(["keelscaled", "--port", "0"]).unwrap();
+        assert_eq!(explicit_zero.port, 0);
+        assert!(!explicit_zero.port_pinned, "--port 0 must not pin the port");
+
+        let explicit_default =
+            DaemonCliArgs::try_parse_from(["keelscaled", "--port", "41641"]).unwrap();
+        assert_eq!(explicit_default.port, 41641);
+        assert!(
+            explicit_default.port_pinned,
+            "explicit --port 41641 must set port_pinned == true"
+        );
+
+        let override_to_zero =
+            DaemonCliArgs::try_parse_from(["keelscaled", "--port=41641", "--port=0"]).unwrap();
+        assert_eq!(override_to_zero.port, 0);
+        assert!(!override_to_zero.port_pinned);
 
         let custom = DaemonCliArgs::try_parse_from([
             "keelscaled",
@@ -1143,6 +1169,7 @@ mod tests {
         assert_eq!(custom.mtu, None);
         assert!(custom.userspace_networking);
         assert_eq!(custom.port, 41642);
+        assert!(custom.port_pinned);
         assert_eq!(custom.preferred_derp, Some(901));
         assert_eq!(custom.log_level, "debug");
 

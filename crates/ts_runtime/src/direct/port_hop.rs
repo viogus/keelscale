@@ -88,6 +88,12 @@ pub struct ConfigurePortHopInterval {
     pub interval_secs: u64,
 }
 
+/// Maximum wait (`250 ms`) after an ephemeral source-port hop for STUN or portmapper to learn the
+/// new reflexive/mapped endpoint before falling back to publishing a fresh `EndpointAdvertisement`
+/// (prevents transient `working_udp = false` / empty-STUN advertisements on normal STUN networks
+/// while keeping LAN-only / STUN-less setups prompt).
+const PORT_HOP_STUN_WAIT: Duration = Duration::from_millis(250);
+
 impl Message<PortHopNow> for DirectManager {
     type Reply = Result<Option<(u16, u16)>, ts_magicsock::Error>;
 
@@ -102,7 +108,6 @@ impl Message<PortHopNow> for DirectManager {
         let res = sock.hop_ephemeral_port()?;
         if res.is_some() {
             self.portmap_note_rebind(sock);
-            self.adv_wake.notify_one();
         }
         Ok(res)
     }
@@ -216,21 +221,34 @@ pub(super) async fn run_port_hopper(
                         .flatten();
                     pm.note_rebind(port);
                 }
-                adv_wake.notify_one();
                 if live_self_node_seen.load(Ordering::Acquire)
                     && !sock.only_tcp_443()
                     && stun_probe_should_run(&peer_db)
                 {
+                    let refl_notify = sock.reflexive_notify();
+                    let refl_wait = refl_notify.notified();
+                    tokio::pin!(refl_wait);
+                    refl_wait.as_mut().enable();
                     sock.expire_reflexive();
                     let servers: Option<Vec<SocketAddr>> =
                         match multiderp.ask(multiderp::StunServers).await {
                             Ok((s,)) => Some(s),
                             Err(_) => None,
                         };
-                    if let Some(servers) = servers {
+                    if let Some(servers) = servers.filter(|s| !s.is_empty()) {
                         probe_stun_servers_once(&sock, &servers, &stun_cursor).await;
+                        if sock.is_awaiting_post_hop_stun(discovery_now()) {
+                            tokio::select! {
+                                biased;
+                                _ = shutdown.changed() => break,
+                                _ = &mut refl_wait => {}
+                                () = tokio::time::sleep(PORT_HOP_STUN_WAIT) => {}
+                            }
+                        }
                     }
                 }
+                sock.clear_post_hop_stun_grace();
+                adv_wake.notify_one();
                 if current_secs >= MIN_PORT_HOP_INTERVAL_SECS {
                     next_periodic = Some(
                         tokio::time::Instant::now() + port_hop_interval_delay(current_secs),

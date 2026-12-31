@@ -272,6 +272,11 @@ struct Candidate {
     /// listing it) last named this endpoint. Learned candidates only; decides which one is evicted
     /// when the learned set is full.
     last_learned: Option<Instant>,
+    /// When this candidate `(ip, port)` was first inserted into `self.candidates`.
+    first_learned_at: Option<Instant>,
+    /// When an authenticated direct `Inbound::Ping` was most recently received from this exact
+    /// `(ip, port)`, allowing a newly hopped port on the same IP to supersede a retiring `best`.
+    last_inbound_ping_at: Option<Instant>,
     /// The local interface IP on which our wildcard underlay socket observed a response or probe
     /// from this candidate, used via `IP_PKTINFO`/`IPV6_PKTINFO` so multi-homed hosts keep a
     /// symmetric source IP.
@@ -391,6 +396,10 @@ pub struct PeerPaths {
     /// When the currently held best was last confirmed by a matching pong. Used to reject stale
     /// inactive-key pongs that would otherwise clear a newer active-key confirmation.
     best_confirmed_at: Option<Instant>,
+    /// When [`best`](Self::best) first transitioned to the currently held `SocketAddr` (not
+    /// refreshed by routine heartbeats on the same `SocketAddr`, so a newly hopped port on the
+    /// same peer IP supersedes the retiring port even if a heartbeat pong arrived milliseconds ago).
+    best_selected_at: Option<Instant>,
     /// Up to 4 recent pre-AEAD UDP WireGuard-shaped datagrams `(src, local_ip, rx_at)` observed
     /// from `best` under silent-disco so multi-homed forged packets cannot clobber the real slot
     /// before WireGuard AEAD verifies (`RT2 M-3`).
@@ -503,6 +512,9 @@ impl PeerPaths {
             }
             let existed = self.candidates.contains_key(&ep);
             let cand = self.candidates.entry(ep).or_default();
+            if !existed {
+                cand.first_learned_at = Some(now);
+            }
             match source {
                 CandidateSource::Netmap => cand.source = CandidateSource::Netmap,
                 CandidateSource::Learned => {
@@ -522,6 +534,7 @@ impl PeerPaths {
                         cand.source = CandidateSource::InboundPing;
                     }
                     cand.last_learned = Some(now);
+                    cand.last_inbound_ping_at = Some(now);
                 }
                 CandidateSource::CallMeMaybe => {
                     if !existed {
@@ -702,6 +715,7 @@ impl PeerPaths {
                     source: src,
                     source_verified: verified,
                     last_learned: orig_ts,
+                    first_learned_at: orig_ts,
                     ..Candidate::default()
                 },
             );
@@ -1061,14 +1075,73 @@ impl PeerPaths {
             .is_some_and(|t| now.saturating_duration_since(t) <= window)
     }
 
-    /// Whether the currently trusted (or stored) `best` direct candidate has accumulated at least
-    /// `min_losses` consecutive unanswered small-probe timeouts.
+    /// Whether the currently trusted `best` direct candidate (`best_addr(now)`) has accumulated at
+    /// least `min_losses` consecutive unanswered small-probe timeouts.
     #[inline]
     pub fn best_has_consecutive_probe_losses(&self, now: Instant, min_losses: u8) -> bool {
-        let target = self.best_addr(now).or(self.best);
-        target
+        self.best_addr(now)
             .and_then(|addr| self.candidates.get(&addr))
             .is_some_and(|cand| cand.consecutive_small_probe_losses >= min_losses)
+    }
+
+    /// Record an authenticated direct `Inbound::Ping` from `addr` at `now` so a newly hopped port
+    /// on the same peer IP can supersede a retiring `best` without waiting for `best`'s `6.5s` trust.
+    pub(crate) fn note_inbound_ping_at(&mut self, addr: SocketAddr, now: Instant) {
+        if let Some(cand) = self.candidates.get_mut(&addr) {
+            if cand.first_learned_at.is_none() {
+                cand.first_learned_at = Some(now);
+            }
+            cand.last_inbound_ping_at = Some(now);
+            cand.last_learned = Some(now);
+        }
+    }
+
+    /// Whether `addr` is tracked in `self.candidates` and has never been probed (`last_ping.is_none()`).
+    #[inline]
+    pub(crate) fn candidate_needs_initial_probe(&self, addr: SocketAddr) -> bool {
+        self.candidates
+            .get(&addr)
+            .is_some_and(|c| c.last_ping.is_none())
+    }
+
+    /// Whether at least one non-MTU small probe is currently in flight targeting `addr`.
+    #[inline]
+    pub(crate) fn has_small_inflight_to(&self, addr: SocketAddr) -> bool {
+        self.in_flight
+            .values()
+            .any(|i| !i.is_mtu_probe && i.to == addr)
+    }
+
+    /// Reset transient pre-hop probe loss and in-flight state across a local client source-port
+    /// hop so probes emitted from `old_port` cannot attribute false losses or expire `new_port`.
+    pub(crate) fn reset_pre_hop_probe_state(&mut self, now: Instant) {
+        let mtu_txids: Vec<TxId> = self
+            .in_flight
+            .iter()
+            .filter_map(|(&tx, i)| i.is_mtu_probe.then_some(tx))
+            .collect();
+        for tx_id in mtu_txids {
+            self.cancel_inflight_ping(&tx_id, false);
+        }
+        for inflight in self.in_flight.values_mut() {
+            inflight.track_loss = false;
+        }
+        self.pending_fast_probe_txid = None;
+        self.quality_degraded_changed = false;
+        self.mtu_state_changed = false;
+        for cand in self.candidates.values_mut() {
+            cand.consecutive_small_probe_losses = 0;
+            cand.mtu.probe_failures = 0;
+        }
+        if self.unanswered_direct_tx_since.is_some() {
+            if self.best_addr(now).is_some() && !self.heartbeat_disabled {
+                self.unanswered_direct_tx_since = Some(now);
+                self.fast_probes_sent = 0;
+                self.last_fast_probe_at = Some(now);
+            } else {
+                self.clear_fast_failover_state();
+            }
+        }
     }
 
     /// Whether at least one direct candidate endpoint is known for this peer.
@@ -1181,6 +1254,7 @@ impl PeerPaths {
         self.was_trusted_on_last_tick = false;
         self.confirmed_by = None;
         self.best_confirmed_at = None;
+        self.best_selected_at = None;
         self.clear_pending_udp_rx();
         self.clear_fast_failover_state();
         self.clear_degraded_verify_state();
@@ -1255,6 +1329,7 @@ impl PeerPaths {
         self.was_trusted_on_last_tick = false;
         self.confirmed_by = None;
         self.best_confirmed_at = None;
+        self.best_selected_at = None;
         self.best_source_verified = false;
         self.clear_pending_udp_rx();
         self.clear_fast_failover_state();
@@ -1331,6 +1406,9 @@ impl PeerPaths {
                 continue;
             }
             let cand = self.candidates.entry(ep).or_default();
+            if cand.first_learned_at.is_none() {
+                cand.first_learned_at = Some(crate::sock::MagicSock::clock_now());
+            }
             cand.source = CandidateSource::Netmap;
             netmap_count += 1;
         }
@@ -1344,6 +1422,7 @@ impl PeerPaths {
             self.was_trusted_on_last_tick = false;
             self.confirmed_by = None;
             self.best_confirmed_at = None;
+            self.best_selected_at = None;
             self.last_mtu_recovery_probe_at = None;
             self.clear_pending_udp_rx();
             self.clear_fast_failover_state();
@@ -2018,10 +2097,22 @@ impl PeerPaths {
         };
         let previous = self.best;
         let best_untrusted = self.best_addr(now).is_none();
-        let (confirmed_verified, confirmed_blackholed) = self
-            .candidates
-            .get(&confirmed)
-            .map_or((false, false), |c| (c.source_verified, c.mtu.blackhole));
+        let (
+            confirmed_verified,
+            confirmed_blackholed,
+            confirmed_degraded,
+            confirmed_recency,
+        ) = self.candidates.get(&confirmed).map_or(
+            (false, false, false, None),
+            |c| {
+                let recency = match (c.last_inbound_ping_at, c.first_learned_at) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                let degraded = c.quality.sample_count() > 0 && c.quality.is_degraded();
+                (c.source_verified, c.mtu.blackhole, degraded, recency)
+            },
+        );
         let better = self
             .best
             .and_then(|addr| {
@@ -2038,13 +2129,47 @@ impl PeerPaths {
                     better_addr((confirmed, latency), current)
                 }
             });
-        if best_untrusted || better {
+        let supersedes_cur_best = !best_untrusted
+            && confirmed_verified
+            && !confirmed_blackholed
+            && !confirmed_degraded
+            && self.best.is_some_and(|cur_best| {
+                if cur_best == confirmed {
+                    return false;
+                }
+                let cur_cand = self.candidates.get(&cur_best);
+                let cur_has_loss =
+                    cur_cand.is_some_and(|c| c.consecutive_small_probe_losses >= 1);
+                if cur_has_loss {
+                    return true;
+                }
+                if cur_best.ip().to_canonical() != confirmed.ip().to_canonical() {
+                    return false;
+                }
+                let cur_recency = cur_cand.and_then(|c| match (c.last_inbound_ping_at, c.first_learned_at) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                });
+                let baseline = match (self.best_selected_at, cur_recency) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                match (confirmed_recency, baseline) {
+                    (Some(conf_t), Some(base_t)) => conf_t > base_t,
+                    (Some(_), None) => true,
+                    _ => false,
+                }
+            });
+        if best_untrusted || better || supersedes_cur_best {
             self.best = Some(confirmed);
             self.best_source_verified = confirmed_verified;
         }
         // A rival's pong cannot refresh the held best. Once that trust expires, the first
         // matching pong wins even if the dead best had a much faster RTT.
         if self.best == Some(confirmed) {
+            if previous != Some(confirmed) || self.best_selected_at.is_none() {
+                self.best_selected_at = Some(now);
+            }
             self.trust_until = Some(now + TRUST_DURATION);
             self.was_trusted_on_last_tick = true;
             self.best_confirmed_at = Some(now);

@@ -66,7 +66,12 @@ impl MagicSock {
             return;
         }
         let inserted = refl.note(addr, source, now);
+        let has_any = !refl.is_empty();
         drop(refl);
+        if has_any {
+            *lock(&self.post_hop_stun_grace_until) = None;
+            self.reflexive_notify.notify_waiters();
+        }
         if inserted {
             crate::metrics::metrics().reflexive_learned.inc();
         }

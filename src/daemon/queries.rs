@@ -454,7 +454,7 @@ pub(super) async fn handle_debug_port_hop(ctx: &Arc<DaemonCtx>) -> Result<PortHo
                 "only-tcp-443 mode is active".to_string()
             } else if !allowed {
                 format!(
-                    "fixed UDP listen port {} is pinned (start keelscaled with --port 0 to enable ephemeral port hopping)",
+                    "fixed UDP listen port {} is pinned (omit --port or pass --port 0 to enable ephemeral port hopping)",
                     ctx.args.wg_port
                 )
             } else if current_port.is_none() {

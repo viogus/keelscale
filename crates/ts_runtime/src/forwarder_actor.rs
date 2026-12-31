@@ -886,6 +886,7 @@ mod tests {
             peerapi_port: None,
             enable_ipv6: false,
             wireguard_listen_port: None,
+            wireguard_port_pinned: false,
             network_monitor: false,
             port_mapper: None,
             persistent_keepalive_interval: None,

@@ -170,14 +170,20 @@ impl MagicSock {
             } else {
                 self.notify_standby_if_degraded(&degraded_peers, now);
             }
-            self.maybe_hop_on_degradation_at(&degraded_peers, &[], now);
-            let mut sent = self.emit_disco_pings_with_padding(to_ping, 0).await?;
-            if !to_mtu_ping.is_empty() {
-                sent += self
-                    .emit_disco_pings_with_padding(to_mtu_ping, disco::MTU_PROBE_PADDING_LEN)
-                    .await?;
+            if self.maybe_hop_on_degradation_at(&degraded_peers, &[], now) {
+                for (peer, _, _, tx_id) in to_ping {
+                    self.cancel_inflight_for_peer(peer, tx_id, false);
+                }
+                0
+            } else {
+                let mut sent = self.emit_disco_pings_with_padding(to_ping, 0).await?;
+                if !to_mtu_ping.is_empty() {
+                    sent += self
+                        .emit_disco_pings_with_padding(to_mtu_ping, disco::MTU_PROBE_PADDING_LEN)
+                        .await?;
+                }
+                sent
             }
-            sent
         } else {
             0
         };
@@ -365,8 +371,12 @@ impl MagicSock {
         } else {
             self.notify_standby_if_degraded(&degraded_peers, now);
         }
-        self.maybe_hop_on_degradation_at(&degraded_peers, &[], now);
-        if !to_ping.is_empty() {
+        if self.maybe_hop_on_degradation_at(&degraded_peers, &[], now) {
+            for (peer, _, _, tx_id) in to_ping {
+                self.cancel_inflight_for_peer(peer, tx_id, false);
+            }
+            next_wait = self.post_hop_direct_fast_wait(now);
+        } else if !to_ping.is_empty() {
             self.emit_disco_pings(to_ping).await?;
         }
         let relay_wait = self.drive_relay_fast_failover_at(now).await?;
@@ -589,7 +599,7 @@ impl MagicSock {
         self.emit_disco_pings_with_padding(to_ping, 0).await
     }
 
-    fn is_local_emsgsize(err: &Error) -> bool {
+    pub(super) fn is_local_emsgsize(err: &Error) -> bool {
         #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
         {
             matches!(err, Error::Io(io_err) if io_err.raw_os_error() == Some(libc::EMSGSIZE))

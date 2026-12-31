@@ -418,6 +418,12 @@ pub struct Config {
     #[serde(default)]
     pub wireguard_listen_port: Option<u16>,
 
+    /// Whether [`wireguard_listen_port`](Config::wireguard_listen_port) was explicitly pinned by
+    /// the operator (`true` iff `--port <N>` with `N != 0` was passed), disabling ephemeral client
+    /// UDP source-port hopping. Defaults to `false`.
+    #[serde(default)]
+    pub wireguard_port_pinned: bool,
+
     /// Turn the NAT port mapper (NAT-PMP/PCP) off: no client, no driver, no socket, and no
     /// port-mapping NetInfo facets (Go `magicsock.Options.DisablePortMapper`). Defaults to `false`
     /// (on, as in Go). `TS_DISABLE_PORTMAPPER` in the environment has the same effect. Like the
@@ -963,6 +969,7 @@ impl Default for Config {
             enable_ipv6: false,
             network_monitor: false,
             wireguard_listen_port: None,
+            wireguard_port_pinned: false,
             disable_port_mapper: false,
             port_mapper: PortMapperOptions::default(),
             persistent_keepalive_interval: default_persistent_keepalive(),

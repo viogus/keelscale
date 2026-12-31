@@ -194,10 +194,17 @@ pub struct MagicSock {
     /// Bounded (`<= 2`) active `5s` retiring socket drain groups spawned by `hop_ephemeral_port`.
     retiring_drains: Arc<Mutex<VecDeque<port_hop::RetiringDrainGroup>>>,
     next_retiring_group_id: std::sync::atomic::AtomicU64,
+    /// Replaceable abort handle for any deferred post-hop refresh task (`local_ip` / `WouldBlock`).
+    post_hop_refresh_abort: Mutex<Option<tokio::task::AbortHandle>>,
     /// Cooldown deadline (`now + 60s` at startup and after every hop) gating automatic degradation hops.
     port_hop_cooldown_until: Mutex<Instant>,
     /// Signalled whenever `hop_ephemeral_port` swaps `(old_port, new_port)`.
     port_hopped_notify: Arc<Notify>,
+    /// Signalled whenever `note_reflexive_at` or `set_portmapped(Some(_))` learns an endpoint.
+    reflexive_notify: Arc<Notify>,
+    /// Bounded post-hop window (`<= 250 ms`) awaiting STUN/portmap on `new_port` before publishing
+    /// an `EndpointAdvertisement` so transient empty-STUN advertisements are suppressed.
+    post_hop_stun_grace_until: Mutex<Option<Instant>>,
     our_disco: DiscoPrivateKey,
     our_disco_pub: DiscoPublicKey,
     our_disco_cofactor_id: Option<[u8; 32]>,
@@ -344,7 +351,7 @@ pub struct MagicSock {
     /// Fast-path flag indicating at least one peer has armed `unanswered_direct_tx_since`, so the
     /// very first inbound authenticated packet disarms it immediately without waiting for the 50ms
     /// throttle window.
-    has_unanswered_direct_tx: AtomicBool,
+    has_unanswered_direct_tx: Arc<AtomicBool>,
     /// Lock-free 64-set × 2-way cache (`1 KiB`) throttling `RelayPaths::note_authenticated_rx_from`
     /// updates to [`crate::relay::RELAY_RX_STAMP_THROTTLE`] (`50 ms`) during steady-state
     /// bidirectional relayed WireGuard traffic.
@@ -354,7 +361,7 @@ pub struct MagicSock {
     has_unanswered_relay_tx: AtomicBool,
     /// `true` while any peer has a tracked small direct probe in flight or an active bounded
     /// degraded verification episode needing prompt RTT-adaptive timeout/verify wakeups.
-    has_probe_maintenance: AtomicBool,
+    has_probe_maintenance: Arc<AtomicBool>,
     /// Whether control has told this node that its network tolerates nothing but TCP on port 443
     /// (the `only-tcp-443` node attribute on the **self** node, Go magicsock's `Conn.onlyTCP443`).
     ///
@@ -368,7 +375,7 @@ pub struct MagicSock {
     /// withdrawing the attribute restores UDP with no restart (Go's `Conn.SetOnlyTCP443` is live
     /// too). `Relaxed` throughout: it is a single independent bool that orders nothing else, read
     /// on the send path and written on netmap application.
-    only_tcp_443: AtomicBool,
+    only_tcp_443: Arc<AtomicBool>,
     /// Waiters for an **on-demand** disco ping ([`ping_now`](Self::ping_now)): a `tx_id -> (addr, mpsc)`
     /// registry the inbound-pong handler notifies with the answering endpoint and measured RTT.
     /// Each on-demand ping uses a FRESH random `tx_id` distinct from any the periodic prober
@@ -650,8 +657,11 @@ impl MagicSock {
             has_retiring_drain: Arc::new(AtomicBool::new(false)),
             retiring_drains: Arc::new(Mutex::new(VecDeque::new())),
             next_retiring_group_id: std::sync::atomic::AtomicU64::new(1),
+            post_hop_refresh_abort: Mutex::new(None),
             port_hop_cooldown_until: Mutex::new(now_init + port_hop::PORT_HOP_COOLDOWN),
             port_hopped_notify: Arc::new(Notify::new()),
+            reflexive_notify: Arc::new(Notify::new()),
+            post_hop_stun_grace_until: Mutex::new(None),
             our_disco,
             our_disco_pub,
             our_disco_cofactor_id,
@@ -682,7 +692,7 @@ impl MagicSock {
                     std::sync::atomic::AtomicU64::new(0),
                 ]
             })),
-            has_unanswered_direct_tx: AtomicBool::new(false),
+            has_unanswered_direct_tx: Arc::new(AtomicBool::new(false)),
             relay_rx_slots: Box::new(core::array::from_fn(|_| {
                 [
                     std::sync::atomic::AtomicU64::new(0),
@@ -690,8 +700,8 @@ impl MagicSock {
                 ]
             })),
             has_unanswered_relay_tx: AtomicBool::new(false),
-            has_probe_maintenance: AtomicBool::new(false),
-            only_tcp_443: AtomicBool::new(false),
+            has_probe_maintenance: Arc::new(AtomicBool::new(false)),
+            only_tcp_443: Arc::new(AtomicBool::new(false)),
             ping_waiters: Default::default(),
             relay_ping_waiters: Default::default(),
             path_confirmed_notify: Arc::new(Notify::new()),
@@ -1574,11 +1584,17 @@ impl MagicSock {
     /// Install (or with `None`, clear) the port-mapped endpoint and the instant its local trust
     /// ends. The runtime's port-mapper driver calls this on every mapping change.
     pub fn set_portmapped(&self, mapping: Option<(SocketAddr, Instant)>) {
+        let has_mapping = mapping.is_some();
         let mut pm = lock(&self.portmapped);
-        if self.only_tcp_443() && mapping.is_some() {
+        if self.only_tcp_443() && has_mapping {
             return;
         }
         *pm = mapping;
+        drop(pm);
+        if has_mapping {
+            *lock(&self.post_hop_stun_grace_until) = None;
+            self.reflexive_notify.notify_waiters();
+        }
     }
 
     /// The port-mapped endpoint, if one is installed and its trust has not ended.

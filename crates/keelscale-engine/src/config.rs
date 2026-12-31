@@ -278,6 +278,12 @@ pub struct Config {
     /// fail-closed underlay posture (`enable_ipv6` alone widens the family) is unchanged.
     pub wireguard_listen_port: Option<u16>,
 
+    /// Whether [`wireguard_listen_port`](Config::wireguard_listen_port) was explicitly pinned by
+    /// the operator (e.g. `keelscaled --port <N>` with `N != 0`), disabling ephemeral client UDP
+    /// source-port hopping. Defaults to `false` so a default `keelscaled` startup without `--port`
+    /// still prefers initial port `41641` while allowing make-before-break port hopping.
+    pub wireguard_port_pinned: bool,
+
     /// Turn the NAT port mapper off (Go `magicsock.Options.DisablePortMapper`). Defaults to
     /// `false`: like Go, the node asks the LAN gateway for an inbound UDP mapping with NAT-PMP or
     /// PCP, so peers behind a hard NAT can reach it directly. With `true` (or
@@ -696,6 +702,7 @@ impl From<&Config> for ts_control::Config {
             enable_ipv6: value.enable_ipv6,
             network_monitor: value.network_monitor,
             wireguard_listen_port: value.wireguard_listen_port,
+            wireguard_port_pinned: value.wireguard_port_pinned,
             disable_port_mapper: value.disable_port_mapper,
             port_mapper: value.port_mapper.clone(),
             transport_mode: value.transport_mode.clone(),
@@ -756,6 +763,7 @@ impl Default for Config {
             enable_ipv6: false,
             network_monitor: false,
             wireguard_listen_port: None,
+            wireguard_port_pinned: false,
             disable_port_mapper: false,
             port_mapper: ts_control::PortMapperOptions::default(),
             transport_mode: ts_control::TransportMode::default(),
@@ -809,6 +817,7 @@ mod tests {
             enable_ipv6: true,
             network_monitor: true,
             wireguard_listen_port: Some(41641),
+            wireguard_port_pinned: true,
             disable_port_mapper: true,
             port_mapper: ts_control::PortMapperOptions {
                 gateway_override: Some(("192.168.1.1".parse().unwrap(), None)),
@@ -881,6 +890,10 @@ mod tests {
             control.wireguard_listen_port,
             Some(41641),
             "wireguard_listen_port crosses the boundary"
+        );
+        assert!(
+            control.wireguard_port_pinned,
+            "wireguard_port_pinned crosses the boundary"
         );
         assert!(control.disable_port_mapper, "disable_port_mapper crosses");
         assert!(control.port_mapper.renew_while_idle);

@@ -3042,6 +3042,7 @@ async fn v0910_ping_active_disco_resolves_relay_short_hostname_and_direct_only()
             peerapi_port: None,
             enable_ipv6: false,
             wireguard_listen_port: None,
+            wireguard_port_pinned: false,
             network_monitor: false,
             port_mapper: None,
             persistent_keepalive_interval: None,
@@ -3762,6 +3763,7 @@ async fn status_populates_peer_relay_name_while_preserving_raw_peer_relay_endpoi
             peerapi_port: None,
             enable_ipv6: false,
             wireguard_listen_port: None,
+            wireguard_port_pinned: false,
             network_monitor: false,
             port_mapper: None,
             persistent_keepalive_interval: None,
@@ -4025,6 +4027,7 @@ async fn relay_short_hostname_rejects_unsafe_or_expired_relay_nodes() {
             peerapi_port: None,
             enable_ipv6: false,
             wireguard_listen_port: None,
+            wireguard_port_pinned: false,
             network_monitor: false,
             port_mapper: None,
             persistent_keepalive_interval: None,
@@ -4366,4 +4369,340 @@ fn keepalive_and_ping_intervals_apply_bounded_twenty_percent_jitter() {
         spread(&wg_deadlines) > Duration::from_secs(1),
         "WireGuard persistent keepalive deadlines must exhibit non-zero variance across draws"
     );
+}
+
+#[tokio::test]
+async fn t4_f1_direct_manager_allows_port_hop_when_listen_port_is_unpinned_default() {
+    use crate::actor::Spawn;
+
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let preferred_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    // 1. Default `keelscaled` startup without `--port`: `wireguard_listen_port = Some(preferred_port)`,
+    //    `wireguard_port_pinned = false` -> binds `preferred_port` AND allows `PortHopNow`!
+    let (sd_tx1, sd_rx1) = tokio::sync::watch::channel(false);
+    let env1 = crate::env::Env::new(
+        ts_keys::NodeState::generate(),
+        sd_rx1,
+        crate::env::ForwarderConfig {
+            accept_routes: false,
+            snat_subnet_routes: true,
+            accept_dns: false,
+            exit_node: None,
+            forward_routes: vec![],
+            forward_tcp_ports: vec![],
+            forward_udp_ports: vec![],
+            forward_all_ports: false,
+            forward_exit_egress: false,
+            block_incoming: false,
+            exit_proxy: None,
+            exit_node_dns: None,
+            peerapi_port: None,
+            enable_ipv6: false,
+            wireguard_listen_port: Some(preferred_port),
+            wireguard_port_pinned: false,
+            network_monitor: false,
+            port_mapper: None,
+            persistent_keepalive_interval: None,
+        },
+    );
+    env1.bus.wait_for_startup_result().await.unwrap();
+    let dp1 = DataplaneActor::spawn(env1.clone());
+    dp1.wait_for_startup_result().await.unwrap();
+    let (_h1_tx, h1_rx) = tokio::sync::watch::channel(None);
+    let md1 = Multiderp::spawn((env1.clone(), dp1.clone(), h1_rx));
+    md1.wait_for_startup_result().await.unwrap();
+    let dm1 = DirectManager::spawn((env1.clone(), dp1, md1));
+    dm1.wait_for_startup_result().await.unwrap();
+
+    let (cur1, allowed1, only_tcp1) = dm1.ask(super::PortHopState).await.unwrap();
+    assert!(cur1.is_some());
+    assert!(
+        allowed1,
+        "unpinned preferred WireGuard listen port (default 41641) MUST allow ephemeral port hopping"
+    );
+    assert!(!only_tcp1);
+    let hopped1 = dm1.ask(super::PortHopNow).await.unwrap();
+    let Some((old_p, new_p)) = hopped1 else {
+        panic!("expected PortHopNow to succeed when wireguard_port_pinned == false");
+    };
+    assert_ne!(old_p, new_p);
+    let _ = sd_tx1.send(true);
+
+    // 2. Explicit `keelscaled --port <N>`: `wireguard_port_pinned = true` -> disables hopping!
+    let probe2 = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let pinned_port = probe2.local_addr().unwrap().port();
+    drop(probe2);
+
+    let (sd_tx2, sd_rx2) = tokio::sync::watch::channel(false);
+    let env2 = crate::env::Env::new(
+        ts_keys::NodeState::generate(),
+        sd_rx2,
+        crate::env::ForwarderConfig {
+            accept_routes: false,
+            snat_subnet_routes: true,
+            accept_dns: false,
+            exit_node: None,
+            forward_routes: vec![],
+            forward_tcp_ports: vec![],
+            forward_udp_ports: vec![],
+            forward_all_ports: false,
+            forward_exit_egress: false,
+            block_incoming: false,
+            exit_proxy: None,
+            exit_node_dns: None,
+            peerapi_port: None,
+            enable_ipv6: false,
+            wireguard_listen_port: Some(pinned_port),
+            wireguard_port_pinned: true,
+            network_monitor: false,
+            port_mapper: None,
+            persistent_keepalive_interval: None,
+        },
+    );
+    env2.bus.wait_for_startup_result().await.unwrap();
+    let dp2 = DataplaneActor::spawn(env2.clone());
+    dp2.wait_for_startup_result().await.unwrap();
+    let (_h2_tx, h2_rx) = tokio::sync::watch::channel(None);
+    let md2 = Multiderp::spawn((env2.clone(), dp2.clone(), h2_rx));
+    md2.wait_for_startup_result().await.unwrap();
+    let dm2 = DirectManager::spawn((env2.clone(), dp2, md2));
+    dm2.wait_for_startup_result().await.unwrap();
+
+    let (_, allowed2, _) = dm2.ask(super::PortHopState).await.unwrap();
+    assert!(
+        !allowed2,
+        "explicit --port <N> (wireguard_port_pinned == true) must disable ephemeral port hopping"
+    );
+    assert_eq!(dm2.ask(super::PortHopNow).await.unwrap(), None);
+    let _ = sd_tx2.send(true);
+}
+
+#[tokio::test]
+async fn t4_f5_port_hop_waits_for_stun_before_advertising_and_bounds_stunless_fallback() {
+    use crate::actor::Spawn;
+
+    // Live localhost STUN responder that delays 40 ms (simulating WAN STUN RTT) before replying
+    // with `XOR-MAPPED-ADDRESS = 198.51.100.77:<client_port>`, and can be silenced on demand.
+    let stun_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let stun_addr = stun_sock.local_addr().unwrap();
+    let stun_enabled = Arc::new(AtomicBool::new(true));
+    let stun_task = {
+        let sock = Arc::clone(&stun_sock);
+        let enabled = Arc::clone(&stun_enabled);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            while let Ok((n, client_addr)) = sock.recv_from(&mut buf).await {
+                if !enabled.load(Ordering::Acquire) || n < 20 {
+                    continue;
+                }
+                let mut tx_id = [0u8; 12];
+                tx_id.copy_from_slice(&buf[8..20]);
+                let mapped = SocketAddr::new(
+                    core::net::IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)),
+                    client_addr.port(),
+                );
+                let resp = ts_magicsock::stun::encode_binding_response(tx_id, mapped);
+                let sock_reply = Arc::clone(&sock);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    drop(sock_reply.send_to(resp.as_ref(), client_addr).await);
+                });
+            }
+        })
+    };
+
+    let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+    let keys_a = ts_keys::NodeState::generate();
+    let a_node = keys_a.node_keys.public;
+    let a_disco_priv = keys_a.disco_keys.private.clone();
+    let env = crate::env::Env::new(
+        keys_a,
+        sd_rx.clone(),
+        crate::env::ForwarderConfig {
+            accept_routes: false,
+            snat_subnet_routes: true,
+            accept_dns: false,
+            exit_node: None,
+            forward_routes: vec![],
+            forward_tcp_ports: vec![],
+            forward_udp_ports: vec![],
+            forward_all_ports: false,
+            forward_exit_egress: false,
+            block_incoming: false,
+            exit_proxy: None,
+            exit_node_dns: None,
+            peerapi_port: None,
+            enable_ipv6: false,
+            wireguard_listen_port: None,
+            wireguard_port_pinned: false,
+            network_monitor: false,
+            port_mapper: None,
+            persistent_keepalive_interval: None,
+        },
+    );
+    env.bus.wait_for_startup_result().await.unwrap();
+    let dataplane = DataplaneActor::spawn(env.clone());
+    dataplane.wait_for_startup_result().await.unwrap();
+    let (_home_tx, home_rx) = tokio::sync::watch::channel(None);
+    let multiderp = Multiderp::spawn((env.clone(), dataplane, home_rx));
+    multiderp.wait_for_startup_result().await.unwrap();
+
+    // Publish a DERP region pointing STUN at `127.0.0.1:<stun_port>` into `Multiderp`.
+    let mut regions = std::collections::BTreeMap::new();
+    regions.insert(
+        ts_derp::RegionId(core::num::NonZeroU32::new(901).unwrap()),
+        ts_control::DerpRegion {
+            info: ts_derp::RegionInfo {
+                name: "Test".to_string(),
+                code: "tst".to_string(),
+                no_measure_no_home: false,
+            },
+            servers: vec![ts_derp::ServerConnInfo {
+                hostname: "127.0.0.1".to_string(),
+                ipv4: ts_derp::IpUsage::FixedAddr(Ipv4Addr::LOCALHOST),
+                ipv6: ts_derp::IpUsage::Disable,
+                tls_validation_config: ts_derp::TlsValidationConfig::CommonName {
+                    common_name: "derp.example".to_string(),
+                },
+                https_port: 443,
+                stun_port: Some(stun_addr.port()),
+                stun_only: true,
+                supports_port_80: false,
+                allow_loopback_host: true,
+            }],
+        },
+    );
+    env.publish(Arc::new(ts_control::StateUpdate {
+        derp: Some(regions),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    let wait_md = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let (servers,) = multiderp.ask(multiderp::StunServers).await.unwrap();
+        if servers == vec![stun_addr] {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < wait_md, "Multiderp must index STUN server");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Bind `127.0.0.1:0` so `handle_stun_response` admits our localhost STUN responder cleanly.
+    let sock = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), a_disco_priv, a_node)
+            .await
+            .unwrap(),
+    );
+    let rx_pump = {
+        let s = Arc::clone(&sock);
+        tokio::spawn(async move { while let Ok(Some(_)) = s.recv_data().await {} })
+    };
+
+    // Populate initial STUN reflexive mapping for `initial_port`.
+    let initial_port = sock.local_addr().unwrap().port();
+    let stun_cursor = Arc::new(Mutex::new(0usize));
+    probe_stun_servers_once(&sock, &[stun_addr], &stun_cursor).await;
+    let expected_initial_stun =
+        SocketAddr::new("198.51.100.77".parse().unwrap(), initial_port);
+    let wait_init = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !sock.reflexive_addrs().contains(&expected_initial_stun) {
+        assert!(tokio::time::Instant::now() < wait_init, "initial STUN response");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Build a non-empty `PeerDb` so `stun_probe_should_run` returns `true`, then run the
+    // production `run_advertiser` + `run_port_hopper` loops side-by-side!
+    let mut peer_b = node_with_keys(
+        DiscoPrivateKey::random().public_key(),
+        NodePrivateKey::random().public_key(),
+        "peer-b",
+    );
+    peer_b.online = Some(true);
+    let peer_db = db_with(peer_b);
+    let live_seen = Arc::new(AtomicBool::new(true));
+    let adv_wake = Arc::new(tokio::sync::Notify::new());
+    let (_pm_tx, pm_rx) = tokio::sync::watch::channel(None);
+    let (_int_tx, int_rx) = tokio::sync::watch::channel(0u64);
+    let (adv_tx, mut adv_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let adv_task = tokio::spawn(run_advertiser(
+        Arc::clone(&sock),
+        pm_rx,
+        Arc::clone(&live_seen),
+        Arc::clone(&adv_wake),
+        sd_rx.clone(),
+        move |adv| {
+            let tx = adv_tx.clone();
+            async move {
+                drop(tx.send(adv));
+            }
+        },
+    ));
+    let hopper_task = tokio::spawn(port_hop::run_port_hopper(
+        Arc::clone(&sock),
+        peer_db,
+        multiderp,
+        stun_cursor,
+        crate::dataplane::DatapathActivity::new(),
+        live_seen,
+        adv_wake,
+        int_rx,
+        #[cfg(feature = "portmapper")]
+        None,
+        sd_rx,
+    ));
+
+    // Consume initial STUN-backed advertisement.
+    let first_adv = tokio::time::timeout(Duration::from_secs(2), adv_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first_adv.stun.working_udp);
+    assert!(first_adv.endpoints.iter().any(|e| e.addr == expected_initial_stun));
+
+    // 1. Trigger `hop_ephemeral_port` while STUN responder takes 40 ms to reply:
+    //    `run_port_hopper` + `run_advertiser` MUST NEVER publish a transient `working_udp == false`
+    //    advertisement before STUN populates `198.51.100.77:<new_port>`!
+    let (_, new_port) = sock.hop_ephemeral_port().unwrap().expect("hop 1");
+    let expected_new_stun = SocketAddr::new("198.51.100.77".parse().unwrap(), new_port);
+    let next_adv = tokio::time::timeout(Duration::from_secs(2), adv_rx.recv())
+        .await
+        .expect("post-hop STUN EndpointAdvertisement")
+        .unwrap();
+    assert!(
+        next_adv.stun.working_udp,
+        "post-hop EndpointAdvertisement MUST NOT publish transient working_udp=false before STUN responds: {next_adv:?}"
+    );
+    assert!(
+        next_adv.endpoints.iter().any(|e| e.addr == expected_new_stun),
+        "post-hop EndpointAdvertisement must carry new STUN endpoint {expected_new_stun}, got {next_adv:?}"
+    );
+
+    // 2. Silence STUN responder and trigger a second `hop_ephemeral_port`: after the ~250 ms
+    //    bounded fallback grace window, `run_port_hopper` MUST still advertise `third_port`!
+    stun_enabled.store(false, Ordering::Release);
+    while adv_rx.try_recv().is_ok() {}
+    let hop2_started = tokio::time::Instant::now();
+    let (_, third_port) = sock.hop_ephemeral_port().unwrap().expect("hop 2 (STUN silent)");
+    let fallback_adv = tokio::time::timeout(Duration::from_secs(2), adv_rx.recv())
+        .await
+        .expect("STUN-less fallback must still publish EndpointAdvertisement after ~250ms")
+        .unwrap();
+    assert!(
+        hop2_started.elapsed() >= Duration::from_millis(200),
+        "STUN-less fallback must wait out the ~250ms post-hop STUN grace window"
+    );
+    assert!(
+        fallback_adv.endpoints.iter().any(|e| e.addr.port() == third_port),
+        "STUN-less fallback advertisement must publish third_port={third_port}, got {fallback_adv:?}"
+    );
+
+    let _ = sd_tx.send(true);
+    drop(adv_task.await);
+    drop(hopper_task.await);
+    rx_pump.abort();
+    stun_task.abort();
 }

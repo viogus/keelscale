@@ -376,7 +376,8 @@ impl MagicSock {
             None => disco::seal_relay_bind_answer(&self.our_disco, &server, common)?,
         };
         let wire = disco::geneve_encap_disco(vni, true, &frame);
-        {
+        let now = Self::clock_now();
+        let send_post_answer_ping = {
             let mut relay = lock(&self.relay_paths);
             if self.only_tcp_443() {
                 return Ok(());
@@ -392,15 +393,21 @@ impl MagicSock {
             {
                 return Ok(());
             }
+            let was_client_port_rebind = rebind_match && path.client_port_rebind;
             path.note_answered_with_wire(from, wire.clone());
-        }
+            !already_confirmed
+                || was_client_port_rebind
+                || path.confirmed.is_none_or(|c| c.trust_until <= now)
+                || path.wants_ping(now, RELAY_REFRESH_LEAD)
+                || path.has_unanswered_relay_tx()
+        };
         self.send_relay_datagram(&wire, from).await?;
 
         // Pass `owner_peer` (post-rotation active disco key), NOT pre-rotation `challenge.remote_key`
-        // (`[M-04]`). Skip an extra ping when this `0x04 -> 0x05 -> 0x06` completed an in-place
-        // re-bind for an already-confirmed ECMP port promotion (`F1`).
-        if !already_confirmed {
-            self.send_relay_ping_for_slot(owner_peer, server, from, vni)
+        // (`[M-04]`). Emit an immediate 2-hop `Ping` right after `0x06` for initial handshakes,
+        // client source-port rebinds, warm-waking slots, or slots wanting refresh/active-TX proof.
+        if send_post_answer_ping {
+            self.send_relay_ping_for_slot_at(owner_peer, server, from, vni, now)
                 .await?;
         }
         Ok(())
@@ -940,7 +947,9 @@ impl MagicSock {
             self.path_confirmed_notify.notify_one();
             self.relay_standby_notify.notify_one();
         }
-        self.maybe_hop_on_degradation_at(&[], &[], now);
+        if self.maybe_hop_on_degradation_at(&[], &[], now) {
+            return Ok(0);
+        }
         for (peer, action) in rebind_retries {
             if self.is_peer_active(&peer, now) {
                 self.execute_relay_rebind_action(action).await;
@@ -1035,6 +1044,16 @@ impl MagicSock {
                         vni: cand.vni,
                         existing_generation: Some(generation),
                     });
+                }
+            }
+            if let Some(slots) = relay.by_peer.get_mut(peer) {
+                for path in slots {
+                    if path.is_awaiting_client_port_rebind()
+                        && let Some(crate::relay::RelayRebindAction::SendBind(rb)) =
+                            path.take_due_rebind_retry(*peer, now)
+                    {
+                        rebinds.push(rb);
+                    }
                 }
             }
             (due, rebinds, lapsed)
@@ -1815,6 +1834,9 @@ impl MagicSock {
                     let mut notify_idle = false;
                     let mut paths = lock(&self.paths);
                     if let Some(pp) = paths.get_mut(&path_owner) {
+                        if !contested {
+                            pp.note_inbound_ping_at(canon_from, ping_now);
+                        }
                         if let Some(ip) = local_ip {
                             // Do not let an unbest/cross-interface Ping clobber a trusted best path's
                             // validated `local_ip` (prevents sticky RFC1918 LAN IP poisoning on WAN).
@@ -1894,6 +1916,12 @@ impl MagicSock {
                     }
                     Ok(false) => {}
                     Err(e) => self.note_pong_send_failure(&sender, from, &e),
+                }
+                if !contested {
+                    self.maybe_probe_unbest_inbound_ping_source(
+                        path_owner, sender, canon_from, local_ip,
+                    )
+                    .await;
                 }
             }
             Inbound::Pong { sender, tx_id, src } => {
@@ -2186,7 +2214,7 @@ impl MagicSock {
         from: SocketAddr,
     ) -> Option<(DiscoPublicKey, SocketAddr, bool)> {
         let canon_from = canonical_socket_addr(from);
-        let now = Instant::now();
+        let now = Self::clock_now();
         let _owners = lock(&self.endpoint_owners);
         // Re-check membership inside the critical section, under the read-only member verifier,
         // so a peer concurrently removed from the peer DB cannot be re-inserted here.
@@ -2209,8 +2237,15 @@ impl MagicSock {
             // unverified inbound ping churn the candidate table under the incumbent's feet and
             // could later win a fallback attribution it never proved. The caller still probes
             // (rate-limited, kind 5) to measure the path; only a pong can start earning trust.
-        } else if self.is_learnable_candidate(&canon_from) {
-            self.add_peer_endpoints_locked(path_owner, vec![canon_from], now);
+        } else {
+            #[cfg(any(test, feature = "test-harness"))]
+            let allow_loopback =
+                self.allow_loopback_relay.load(Ordering::Relaxed) && self.is_bound_to_loopback();
+            #[cfg(not(any(test, feature = "test-harness")))]
+            let allow_loopback = false;
+            if self.is_learnable_candidate_with_loopback(&canon_from, allow_loopback) {
+                self.add_peer_endpoints_locked(path_owner, vec![canon_from], now);
+            }
         }
         let contested = matches!(
             lock(&self.addr_to_disco).get(&canon_from).copied(),

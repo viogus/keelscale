@@ -260,22 +260,30 @@ impl MagicSock {
         // Disarm any peer whose current leg is no longer `PeerRelay` (e.g. Direct UDP took over,
         // `F4`) outside `relay_paths` so lock ordering stays strictly disjoint.
         let armed_peers = lock(&self.relay_paths).armed_fast_failover_peers();
-        let non_relay_peers: Vec<DiscoPublicKey> = armed_peers
-            .into_iter()
-            .filter(|peer| {
-                !matches!(
-                    self.peek_udp_leg(peer, now),
-                    Some(SelectedUdpLeg::PeerRelay { .. })
-                )
-            })
-            .collect();
+        let mut non_relay_peers: Vec<DiscoPublicKey> = Vec::new();
+        let mut hop_eligible_peers: Vec<DiscoPublicKey> = Vec::new();
+        let global_hop_ready = self.ephemeral_port_hopping_allowed()
+            && !self.only_tcp_443()
+            && now >= *lock(&self.port_hop_cooldown_until);
+        for peer in armed_peers {
+            if matches!(
+                self.peek_udp_leg(&peer, now),
+                Some(SelectedUdpLeg::PeerRelay { .. })
+            ) {
+                if global_hop_ready && self.peer_has_recent_data_tx(&peer, now) {
+                    hop_eligible_peers.push(peer);
+                }
+            } else {
+                non_relay_peers.push(peer);
+            }
+        }
 
         let (batch, notify_idle) = {
             let mut relay = lock(&self.relay_paths);
             for peer in &non_relay_peers {
                 let _ = relay.disarm_peer_fast_failover(peer);
             }
-            let mut step = relay.step_all_fast_failover(now);
+            let mut step = relay.step_all_fast_failover_with_hop(now, &hop_eligible_peers);
             for act in &mut step.rebind_actions {
                 if let crate::relay::RelayRebindAction::SendBind(rb) = act
                     && rb.existing_generation.is_none()
@@ -297,6 +305,10 @@ impl MagicSock {
         };
         if notify_idle {
             self.fast_idle_notify.notify_one();
+        }
+
+        if self.maybe_hop_on_degradation_at(&[], &batch.degraded_peers, now) {
+            return Ok(self.post_hop_relay_fast_wait(now));
         }
 
         for action in batch.rebind_actions {
@@ -379,7 +391,6 @@ impl MagicSock {
                 }
             }
         }
-        self.maybe_hop_on_degradation_at(&[], &batch.degraded_peers, now);
 
         Ok(batch.next_wait)
     }

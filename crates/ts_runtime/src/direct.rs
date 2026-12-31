@@ -1359,7 +1359,9 @@ async fn run_advertiser<F, Fut>(
                 port_map_open = r.is_ok();
             }
         }
-        if !live_self_node_seen.load(Ordering::Acquire) {
+        if !live_self_node_seen.load(Ordering::Acquire)
+            || sock.is_awaiting_post_hop_stun(discovery_now())
+        {
             continue;
         }
         let adv = EndpointAdvertisement::current(&sock, *port_map_rx.borrow_and_update());
@@ -1860,7 +1862,7 @@ impl Actor for DirectManager {
         .await
         {
             Ok(sock) => {
-                sock.set_ephemeral_port_hopping_allowed(configured_listen_port == 0);
+                sock.set_ephemeral_port_hopping_allowed(!env.wireguard_port_pinned);
                 Arc::new(
                     sock.with_enable_ipv6(env.enable_ipv6)
                         .with_binding_verifier(binding_verifier)

@@ -418,6 +418,7 @@ async fn handle_up_force_reauth_without_key_preserves_state_and_cancel_latch() {
             tun_name: None,
             tun_mtu: DEFAULT_TUN_MTU,
             wg_port: 0,
+            wg_port_pinned: false,
             preferred_derp: None,
             metrics_listen: None,
             metrics_token_file: None,
@@ -520,6 +521,7 @@ async fn validate_tags_and_failed_cross_server_up_preserve_window_b_and_cancel_l
             tun_name: None,
             tun_mtu: DEFAULT_TUN_MTU,
             wg_port: 0,
+            wg_port_pinned: false,
             preferred_derp: None,
             metrics_listen: None,
             metrics_token_file: None,
@@ -607,6 +609,7 @@ async fn validate_tags_and_failed_cross_server_up_preserve_window_b_and_cancel_l
             tun_name: None,
             tun_mtu: DEFAULT_TUN_MTU,
             wg_port: 0,
+            wg_port_pinned: false,
             preferred_derp: None,
             metrics_listen: None,
             metrics_token_file: None,
@@ -758,6 +761,7 @@ async fn verify_peer_key_ipc_fails_closed_when_device_not_running() {
             tun_name: None,
             tun_mtu: DEFAULT_TUN_MTU,
             wg_port: 41641,
+            wg_port_pinned: false,
             preferred_derp: None,
             metrics_listen: None,
             metrics_token_file: None,
@@ -853,6 +857,7 @@ async fn handle_set_offline_updates_and_clears_prefs_without_starting_device() {
             tun_name: None,
             tun_mtu: DEFAULT_TUN_MTU,
             wg_port: 0,
+            wg_port_pinned: false,
             preferred_derp: None,
             metrics_listen: None,
             metrics_token_file: None,
@@ -1677,6 +1682,7 @@ fn post_e7ead44_reconcile_standby_dns_accept_dns_fallback_merge() {
         tun_name: Some("keel0".to_owned()),
         tun_mtu: DEFAULT_TUN_MTU,
         wg_port: 0,
+        wg_port_pinned: false,
         preferred_derp: None,
         metrics_listen: None,
         metrics_token_file: None,
@@ -1724,6 +1730,7 @@ fn post_33064f1_arm_standby_fallback_and_offline_rollback_preserve_accept_dns() 
         tun_name: Some("keel0".to_owned()),
         tun_mtu: DEFAULT_TUN_MTU,
         wg_port: 0,
+        wg_port_pinned: false,
         preferred_derp: None,
         metrics_listen: None,
         metrics_token_file: None,
@@ -1800,6 +1807,7 @@ async fn v098_daemon_ipc_metrics_zero_pii_and_metrics_http_policy() {
             tun_name: None,
             tun_mtu: DEFAULT_TUN_MTU,
             wg_port: 0,
+            wg_port_pinned: false,
             preferred_derp: None,
             metrics_listen: None,
             metrics_token_file: None,
@@ -1961,6 +1969,7 @@ async fn daemon_ipc_validates_port_hop_interval_and_handles_debug_port_hop() {
             tun_name: None,
             tun_mtu: DEFAULT_TUN_MTU,
             wg_port: 0,
+            wg_port_pinned: false,
             preferred_derp: None,
             metrics_listen: None,
             metrics_token_file: None,
@@ -2037,6 +2046,69 @@ async fn daemon_ipc_validates_port_hop_interval_and_handles_debug_port_hop() {
         stopped_hop,
         IpcResponse::Error { ref message } if message.contains("device is stopped")
     ));
+
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn t4_f1_build_engine_config_tracks_explicit_wg_port_pin() {
+    let dir = std::env::temp_dir().join(format!(
+        "keelscale_t4_f1_wg_pin_{}",
+        std::process::id()
+    ));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let keys = ts_keys::PersistState::default();
+    let prefs = PersistedPrefs {
+        control_url: "https://controlplane.tailscale.com".to_string(),
+        ..PersistedPrefs::default()
+    };
+
+    // 1. Default `keelscaled` startup (no `--port` flag): `wg_port == 41641, wg_port_pinned == false`
+    //    must keep `wireguard_port_pinned == false` so ephemeral port hopping works by default.
+    let unpinned_default = DaemonArgs {
+        state_dir: dir.clone(),
+        socket_path: dir.join("keel.sock"),
+        tun_name: None,
+        tun_mtu: DEFAULT_TUN_MTU,
+        wg_port: 41641,
+        wg_port_pinned: false,
+        preferred_derp: None,
+        metrics_listen: None,
+        metrics_token_file: None,
+        allow_insecure_metrics_http: false,
+    };
+    let cfg_default = build_engine_config(&unpinned_default, &keys, &prefs).unwrap();
+    assert_eq!(cfg_default.wireguard_listen_port, Some(41641));
+    assert!(!cfg_default.wireguard_port_pinned);
+
+    // 2. Explicit `--port 0`: `wireguard_port_pinned == false`.
+    let explicit_zero = DaemonArgs {
+        wg_port: 0,
+        wg_port_pinned: false,
+        ..unpinned_default
+    };
+    let cfg_zero = build_engine_config(&explicit_zero, &keys, &prefs).unwrap();
+    assert_eq!(cfg_zero.wireguard_listen_port, Some(0));
+    assert!(!cfg_zero.wireguard_port_pinned);
+
+    // 3. Explicit `--port 41641`: `wireguard_port_pinned == true`.
+    let explicit_pinned = DaemonArgs {
+        wg_port: 41641,
+        wg_port_pinned: true,
+        state_dir: dir.clone(),
+        socket_path: dir.join("keel.sock"),
+        tun_name: None,
+        tun_mtu: DEFAULT_TUN_MTU,
+        preferred_derp: None,
+        metrics_listen: None,
+        metrics_token_file: None,
+        allow_insecure_metrics_http: false,
+    };
+    let cfg_pinned = build_engine_config(&explicit_pinned, &keys, &prefs).unwrap();
+    assert_eq!(cfg_pinned.wireguard_listen_port, Some(41641));
+    assert!(cfg_pinned.wireguard_port_pinned);
 
     drop(std::fs::remove_dir_all(&dir));
 }

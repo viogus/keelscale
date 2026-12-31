@@ -620,6 +620,7 @@ mod tests {
             tun_name: tun_name.map(str::to_owned),
             tun_mtu: DEFAULT_TUN_MTU,
             wg_port: 41641,
+            wg_port_pinned: false,
             preferred_derp: None,
             metrics_listen: None,
             metrics_token_file: None,

@@ -228,8 +228,12 @@ pub(crate) struct RelayPath {
     /// How far the handshake has got.
     pub(crate) state: HandshakeState,
     /// In-flight authenticated `0x04 -> 0x05 -> 0x06` port re-bind `(generation, target_addr)`
-    /// after an in-place ECMP port promotion on an already-confirmed VNI (`F1`, `R2-1`).
+    /// after an in-place ECMP port promotion or client source-port hop on an already-confirmed VNI (`F1`, `R2-1`).
     pub(crate) rebind_pending: Option<(u32, SocketAddr)>,
+    /// True while [`rebind_pending`](Self::rebind_pending) was initiated by a local client
+    /// source-port hop (`MagicSock::hop_ephemeral_port`), during which `UdpRelayServer` rejects
+    /// non-control 2-hop `Ping`s from `new_port` until `0x05 -> 0x06` updates `BoundPeer.addr`.
+    pub(crate) client_port_rebind: bool,
     /// Bounded piggybacked `0x06` `BindUdpRelayEndpointAnswer` retransmission cache
     /// `(target_addr, wire, retries_remaining)` after receiving `0x05` during an in-place port
     /// re-bind (`R2-1`).
@@ -312,6 +316,7 @@ impl RelayPath {
             generation,
             state: HandshakeState::BindSent,
             rebind_pending: None,
+            client_port_rebind: false,
             rebind_cached_answer: None,
             server_bound_addr: None,
             in_flight: HashMap::new(),
@@ -342,6 +347,7 @@ impl RelayPath {
     pub(crate) fn note_answered(&mut self, addr: SocketAddr) {
         self.state = HandshakeState::AnswerSent;
         self.rebind_pending = None;
+        self.client_port_rebind = false;
         self.answered_addr = Some(crate::sock::canonical_socket_addr(addr));
     }
 
@@ -401,9 +407,34 @@ impl RelayPath {
         let canon = crate::sock::canonical_socket_addr(addr);
         self.generation = generation;
         self.rebind_pending = Some((generation, canon));
+        self.client_port_rebind = false;
         self.rebind_cached_answer = None;
         self.answered_addr = Some(canon);
         self.cached_bind_answer = None;
+    }
+
+    /// Arm an in-place `0x04 -> 0x05 -> 0x06` re-bind initiated by a local client source-port hop,
+    /// suppressing doomed pre-`0x06` 2-hop `Ping`s until `0x05 -> 0x06` re-binds `BoundPeer.addr`.
+    pub(crate) fn begin_client_port_rebind(&mut self, generation: u32, addr: SocketAddr) {
+        self.begin_rebind(generation, addr);
+        self.client_port_rebind = true;
+    }
+
+    /// Whether this slot is currently waiting on `0x05` after a local client source-port hop.
+    #[inline]
+    pub(crate) fn is_awaiting_client_port_rebind(&self) -> bool {
+        self.client_port_rebind && self.rebind_pending.is_some()
+    }
+
+    /// Disarm pre-hop loss-tracked in-flight probes and clear pre-hop consecutive loss counters
+    /// across a local client source-port hop.
+    pub(crate) fn reset_pre_hop_probe_state(&mut self) {
+        for (_, _, track_loss) in self.in_flight.values_mut() {
+            *track_loss = false;
+        }
+        self.pending_fast_probe_txid = None;
+        self.addr_consecutive_losses.clear();
+        self.last_probe_timed_out = false;
     }
 
     pub(crate) fn unconfirmed_bind_answer(&self) -> Option<&[u8]> {
@@ -1921,6 +1952,12 @@ impl RelayPaths {
         for (peer, slots) in &self.by_peer {
             let settled_win = self.settled_winner_slot(peer, now);
             for path in slots {
+                // While `0x04` from a newly hopped client source port is still awaiting `0x05`,
+                // `take_periodic_rebind_retries` retransmits `0x04`; skip emitting a doomed 2-hop
+                // `Ping` that `UdpRelayServer` would reject prior to `0x06`.
+                if path.is_awaiting_client_port_rebind() {
+                    continue;
+                }
                 // Do not double-probe a dormant warm VNI that already has an active wake probe in
                 // flight within its RTT-adaptive `warm_wake_grace` window.
                 if path.active_warm_wake_remaining(now).is_some() {
@@ -2011,6 +2048,9 @@ impl RelayPaths {
         };
         let mut due = Vec::new();
         for slot in slots {
+            if slot.is_awaiting_client_port_rebind() {
+                continue;
+            }
             if slot.is_warm_standby(now)
                 && !slot.quality.is_relay_degraded()
                 && !slot.is_warm_refresh_stalled(now)

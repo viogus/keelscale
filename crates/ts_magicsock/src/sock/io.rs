@@ -661,8 +661,12 @@ impl MagicSock {
         #[cfg(any(target_vendor = "apple", target_os = "linux"))]
         if state.receiver.is_some() {
             loop {
-                let check_aux_rx =
-                    self.connected_sockets || self.has_retiring_drain.load(Ordering::Relaxed);
+                let check_aux_rx = self.connected_sockets
+                    || self.has_retiring_drain.load(Ordering::Relaxed)
+                    || state
+                        .connected
+                        .as_ref()
+                        .is_some_and(|rx| !rx.is_empty());
                 if check_aux_rx
                     && state.connected_streak < MAX_CONNECTED_STREAK
                     && let Some(conn_rx) = state.connected.as_mut()
@@ -716,7 +720,12 @@ impl MagicSock {
                     state.connected_streak = 0;
                     return Ok(());
                 }
-                if (self.connected_sockets || self.has_retiring_drain.load(Ordering::Relaxed))
+                if (self.connected_sockets
+                    || self.has_retiring_drain.load(Ordering::Relaxed)
+                    || state
+                        .connected
+                        .as_ref()
+                        .is_some_and(|rx| !rx.is_empty()))
                     && let Some(conn_rx) = state.connected.as_mut()
                     && let Ok(batch) = conn_rx.try_recv()
                 {

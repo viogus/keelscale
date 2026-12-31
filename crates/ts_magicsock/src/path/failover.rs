@@ -385,6 +385,11 @@ impl PeerPaths {
             self.trust_until = None;
             self.was_trusted_on_last_tick = false;
             self.clear_fast_failover_state();
+            for (&addr, cand) in &mut self.candidates {
+                if addr != best {
+                    cand.last_ping = None;
+                }
+            }
             let discovery_addrs = self.candidates_to_ping(now);
             return FastFailoverAction::ExpiredBest { discovery_addrs };
         }

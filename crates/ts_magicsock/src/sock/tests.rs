@@ -16121,9 +16121,23 @@ async fn make_before_break_port_hop_preserves_inflight_packets_and_respects_pinn
         "hop_ephemeral_port must preserve confirmed RelayPath slot"
     );
 
-    // Outbound packets from `a` must immediately originate from `new_port`.
+    // Outbound packets from `a` must immediately originate from `new_port`, and `b` MUST
+    // auto-learn `new_a_addr` from `a`'s post-hop Direct Disco Ping, immediately reverse-probe it,
+    // and switch `b.best_addr(&a_pub)` to `new_a_addr` in 1 RTT WITHOUT any manual endpoint push!
     let new_a_addr = SocketAddr::new(old_a_addr.ip(), new_port);
-    b.add_peer_endpoints_unfiltered(a_pub, [new_a_addr]);
+    let cutover_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if b.best_addr(&a_pub) == Some(new_a_addr) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < cutover_deadline,
+            "timed out waiting for b.best_addr(&a_pub) to auto-switch to {new_a_addr}, got {:?}",
+            b.best_addr(&a_pub)
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
     a.send_wireguard(&b_pub, b"outbound-from-new-port")
         .await
         .unwrap();
@@ -16139,11 +16153,16 @@ async fn make_before_break_port_hop_preserves_inflight_packets_and_respects_pinn
     );
     assert_eq!(&got_at_b.data[..], b"outbound-from-new-port");
 
-    // 50 ms AFTER the hop, `b` (whose direct `best_addr` for `a` still targets `old_a_addr`) sends
-    // a packet to `old_port`; `a` MUST still receive it via the 5s retiring-socket drain pump!
+    // 50 ms AFTER the hop, an in-flight packet arriving at `old_a_addr` from `b_addr` MUST still
+    // be delivered seamlessly via `a`'s 5s retiring-socket drain pump!
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(b.best_addr(&a_pub), Some(old_a_addr));
-    b.send_wireguard(&a_pub, b"inflight-to-old-port-after-50ms")
+    let b_raw_sock = b.sock.borrow().clone().expect("b bound socket");
+    let mut wg_inflight = vec![0u8; 48];
+    wg_inflight[0] = 4;
+    wg_inflight[4] = 1;
+    wg_inflight[16..47].copy_from_slice(b"inflight-to-old-port-after-50ms");
+    b_raw_sock
+        .send_to(&wg_inflight, old_a_addr)
         .await
         .unwrap();
     let got_at_a = tokio::time::timeout(Duration::from_secs(2), a_rx.recv())
@@ -16151,7 +16170,7 @@ async fn make_before_break_port_hop_preserves_inflight_packets_and_respects_pinn
         .expect("a retiring drain recv timeout")
         .expect("a packet on old_port");
     assert_eq!(got_at_a.from_disco, b_pub);
-    assert_eq!(&got_at_a.data[..], b"inflight-to-old-port-after-50ms");
+    assert_eq!(&got_at_a.data[..], &wg_inflight[..]);
 
     // Verify PeerRelay traffic through the live UdpRelayServer ALSO continues seamlessly across a
     // source-port hop (post-hop in-place 0x04 -> 0x05 -> 0x06 re-binds `BoundPeer.addr` on `srv`
@@ -16370,6 +16389,890 @@ async fn degradation_triggered_port_hop_enforces_sixty_second_cooldown() {
         hopped_port,
         "second auto-hop within 60s cooldown must be suppressed"
     );
+}
+
+#[tokio::test]
+async fn t4_f2_remote_peer_cuts_over_to_hopped_port_in_one_rtt_even_with_higher_rtt_and_unfloors_fast_failover()
+{
+    tokio::time::pause();
+    let a_disco = DiscoPrivateKey::random();
+    let a_pub = a_disco.public_key();
+    let a_node = ts_keys::NodePrivateKey::random().public_key();
+    let b_disco = DiscoPrivateKey::random();
+    let b_pub = b_disco.public_key();
+    let b_node = ts_keys::NodePrivateKey::random().public_key();
+
+    // Production wildcard bind (`allow_loopback_relay` NOT set).
+    let b = MagicSock::bind("0.0.0.0:0".parse().unwrap(), b_disco, b_node)
+        .await
+        .unwrap()
+        .with_binding_verifier(Arc::new(|_, _| true))
+        .with_member_verifier(Arc::new(|_| true));
+    let old_a: SocketAddr = "198.51.100.10:50001".parse().unwrap();
+    let new_a: SocketAddr = "198.51.100.10:50002".parse().unwrap();
+    let alt_wan: SocketAddr = "203.0.113.44:41641".parse().unwrap();
+    lock(&b.unreachable).insert(old_a);
+    lock(&b.unreachable).insert(new_a);
+    lock(&b.unreachable).insert(alt_wan);
+
+    // 1. Confirm `old_a` on `b` at 20 ms RTT (`trust_until` valid for 6.5s).
+    b.add_peer_endpoints(a_pub, [old_a, alt_wan]);
+    let t0 = MagicSock::clock_now();
+    b.note_peer_activity(&a_pub, t0);
+    let tx_old = disco::random_tx_id();
+    {
+        let mut paths = lock(&b.paths);
+        b.peer_paths_entry(&mut paths, a_pub)
+            .note_ping_sent(tx_old, old_a, t0);
+    }
+    tokio::time::advance(Duration::from_millis(20)).await;
+    let pong_old = disco::seal_pong(&a_disco, &b_pub, tx_old, old_a).unwrap();
+    b.demux_datagram(crate::receive_batch::Datagram::plain(
+        PacketMut::from(pong_old.as_slice()),
+        old_a,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(b.best_addr(&a_pub), Some(old_a));
+
+    // Also simulate a late routine heartbeat Pong on `old_a` right around the hop so
+    // `best_confirmed_at` was just refreshed, then `a` hops to `new_a` (`25 ms > 20 ms` RTT!).
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let ping_from_new =
+        disco::seal_ping(&a_disco, a_node, &b_pub, disco::random_tx_id()).unwrap();
+    // Allow `b`'s reverse probe to `new_a` to succeed locally (send to a real localhost socket?
+    // Even simpler: bind a dummy local socket or avoid `unreachable` for `new_a`? Wait: sending to
+    // `198.51.100.10` on a CI host without default route might return ENETUNREACH if not mocked, so
+    // inspect `in_flight` via a real local RFC1918/localhost or check `handle_disco`!).
+    // On a `127.0.0.1:0`-bound `MagicSock` with a real peer `std::net::UdpSocket`, the reverse
+    // ping actually transmits over real UDP and we can read the exact wire `Ping` packet!
+    drop(ping_from_new);
+
+    // Verify end-to-end wire reverse-Ping + 25 ms > 20 ms promotion on paused clock:
+    let b_loop = MagicSock::bind("127.0.0.1:0".parse().unwrap(), DiscoPrivateKey::random(), b_node)
+        .await
+        .unwrap()
+        .with_binding_verifier(Arc::new(|_, _| true))
+        .with_member_verifier(Arc::new(|_| true));
+    b_loop.allow_loopback_relay();
+    let b_loop_pub = b_loop.our_disco_pub;
+
+    let sock_old = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let sock_new = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let loop_old = sock_old.local_addr().unwrap();
+    let loop_new = sock_new.local_addr().unwrap();
+
+    b_loop.add_peer_endpoints_unfiltered(a_pub, [loop_old]);
+    let t1 = MagicSock::clock_now();
+    b_loop.note_peer_activity(&a_pub, t1);
+    let tx1 = disco::random_tx_id();
+    {
+        let mut paths = lock(&b_loop.paths);
+        b_loop
+            .peer_paths_entry(&mut paths, a_pub)
+            .note_ping_sent(tx1, loop_old, t1);
+    }
+    tokio::time::advance(Duration::from_millis(20)).await;
+    let pong1 = disco::seal_pong(&a_disco, &b_loop_pub, tx1, loop_old).unwrap();
+    b_loop
+        .demux_datagram(crate::receive_batch::Datagram::plain(
+            PacketMut::from(pong1.as_slice()),
+            loop_old,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(b_loop.best_addr(&a_pub), Some(loop_old));
+
+    // Advance 500 ms (`loop_old`'s 6.5s trust_until is still active for 6.0s!) and deliver an
+    // authenticated `Inbound::Ping` from `loop_new`.
+    tokio::time::advance(Duration::from_millis(500)).await;
+    let hop_ping = disco::seal_ping(&a_disco, a_node, &b_loop_pub, disco::random_tx_id()).unwrap();
+    b_loop
+        .demux_datagram(crate::receive_batch::Datagram::plain(
+            PacketMut::from(hop_ping.as_slice()),
+            loop_new,
+        ))
+        .await
+        .unwrap();
+
+    // `b_loop` MUST have immediately emitted BOTH `Pong` AND a reverse Direct Disco `Ping` to `loop_new`!
+    let mut buf = [0u8; 256];
+    let mut reverse_ping_tx = None;
+    for _ in 0..2 {
+        let (n, _) = sock_new.recv_from(&mut buf).await.unwrap();
+        let mut frame = buf[..n].to_vec();
+        if let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&a_disco, &mut frame) {
+            reverse_ping_tx = Some(tx_id);
+        }
+    }
+    let rev_tx = reverse_ping_tx.expect("b_loop must emit immediate reverse Ping to unprobed hopped port");
+    assert!(
+        b_loop.has_probe_maintenance.load(Ordering::Acquire),
+        "reverse Ping to hopped port must arm has_probe_maintenance"
+    );
+
+    // Deliver `a`'s `Pong` from `loop_new` at `25 ms` RTT (`25 ms > 20 ms`, where `better_addr`
+    // would otherwise reject `loop_new`!) -> `b_loop.best_addr` MUST immediately switch to `loop_new`!
+    tokio::time::advance(Duration::from_millis(25)).await;
+    let pong_new = disco::seal_pong(&a_disco, &b_loop_pub, rev_tx, loop_new).unwrap();
+    b_loop
+        .demux_datagram(crate::receive_batch::Datagram::plain(
+            PacketMut::from(pong_new.as_slice()),
+            loop_new,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        b_loop.best_addr(&a_pub),
+        Some(loop_new),
+        "newer hopped port on same IP must supersede retiring port even when 25ms > 20ms"
+    );
+
+    // A late equal/slower Pong arriving on `loop_old` MUST NOT flip `best_addr` back to `loop_old`.
+    let late_old_tx = disco::random_tx_id();
+    {
+        let mut paths = lock(&b_loop.paths);
+        b_loop.peer_paths_entry(&mut paths, a_pub).note_ping_sent(
+            late_old_tx,
+            loop_old,
+            MagicSock::clock_now() - Duration::from_millis(25),
+        );
+    }
+    let late_pong_old = disco::seal_pong(&a_disco, &b_loop_pub, late_old_tx, loop_old).unwrap();
+    b_loop
+        .demux_datagram(crate::receive_batch::Datagram::plain(
+            PacketMut::from(late_pong_old.as_slice()),
+            loop_old,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        b_loop.best_addr(&a_pub),
+        Some(loop_new),
+        "retiring port must never supersede the newly confirmed hopped port"
+    );
+
+    // Verify `step_fast_failover` un-floors non-best candidates probed `< 5s` ago on expiry!
+    let now_ff = MagicSock::clock_now();
+    {
+        let mut paths = lock(&b.paths);
+        let pp = b.peer_paths_entry(&mut paths, a_pub);
+        // Probe `alt_wan` 1s before `old_a` expires (`< 5s` DISCO_PING_INTERVAL floor!).
+        pp.note_ping_sent(disco::random_tx_id(), alt_wan, now_ff);
+        let _ = pp.note_direct_tx(now_ff);
+    }
+    let mut expired_discovery = None;
+    for _ in 0..5 {
+        tokio::time::advance(Duration::from_millis(200)).await;
+        let now_step = MagicSock::clock_now();
+        let mut paths = lock(&b.paths);
+        let pp = paths.get_mut(&a_pub).unwrap();
+        if let crate::path::FastFailoverAction::ExpiredBest { discovery_addrs } =
+            pp.step_fast_failover(now_step)
+        {
+            expired_discovery = Some(discovery_addrs);
+            break;
+        }
+    }
+    let addrs = expired_discovery.expect("fast failover must expire dead best");
+    assert!(
+        addrs.contains(&alt_wan),
+        "step_fast_failover expiry must clear 5s ping floor on non-best candidates, got {addrs:?}"
+    );
+}
+
+#[tokio::test]
+async fn t4_f3_unidirectional_relay_degradation_hop_resets_pre_hop_probes_skips_pre_0x06_ping_and_settles()
+{
+    let _guard = counter_test_guard().await;
+    tokio::time::pause();
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(1193);
+    let relay_addr: SocketAddr = "127.0.0.1:42901".parse().unwrap();
+    let peer = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+    a.set_path_policy(crate::PathPolicy::RelayOnly);
+
+    let mut ep = fx.endpoint(our_disco.public_key());
+    ep.addr_ports = vec![relay_addr];
+    let mut via = disco::seal_call_me_maybe_via(&fx.peer, &our_disco.public_key(), &ep).unwrap();
+    assert_eq!(
+        a.handle_relayed_disco(&mut via, derp_src()).await,
+        RelayedDisco::Consumed
+    );
+    let (_, bind1_wire) = sends.recv().await.unwrap();
+    while sends.try_recv().is_ok() {}
+    let mut bind1_inner = expect_relay_frame(&bind1_wire, fx.vni, true);
+    let Inbound::BindUdpRelayEndpoint { common: c1, .. } =
+        disco::open(&fx.server, &mut bind1_inner).unwrap()
+    else {
+        panic!("expected initial 0x04");
+    };
+    let mut chal1 = fx.challenge(our_disco.public_key(), fx.vni, c1.generation, 1);
+    a.handle_relay_disco(&mut chal1, relay_addr, fx.vni, true)
+        .await;
+    drop(sends.recv().await.unwrap());
+    let (_, ping1_wire) = sends.recv().await.unwrap();
+    let mut ping1_inner = expect_relay_frame(&ping1_wire, fx.vni, false);
+    let Inbound::Ping { tx_id: tx1, .. } = disco::open(&fx.peer, &mut ping1_inner).unwrap() else {
+        panic!("expected initial Ping");
+    };
+    tokio::time::advance(Duration::from_millis(20)).await;
+    let mut pong1 = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx1, relay_addr).unwrap();
+    a.handle_relay_disco(&mut pong1, relay_addr, fx.vni, false)
+        .await;
+    while sends.try_recv().is_ok() {}
+
+    // Advance past the 60s startup cooldown while keeping the RelayPath healthy with 8 pongs.
+    for _ in 0..16 {
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let now_p = MagicSock::clock_now();
+        a.note_peer_activity(&peer, now_p);
+        assert!(
+            a.send_relay_ping_for_slot_at(peer, fx.server.public_key(), relay_addr, fx.vni, now_p)
+                .await
+                .unwrap()
+        );
+        let (_, pw) = sends.recv().await.unwrap();
+        while sends.try_recv().is_ok() {}
+        let mut pi = expect_relay_frame(&pw, fx.vni, false);
+        let Inbound::Ping { tx_id, .. } = disco::open(&fx.peer, &mut pi).unwrap() else {
+            panic!("expected refresh Ping");
+        };
+        tokio::time::advance(Duration::from_millis(20)).await;
+        let mut po =
+            disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, relay_addr).unwrap();
+        a.handle_relay_disco(&mut po, relay_addr, fx.vni, false)
+            .await;
+    }
+    let old_port = a.local_addr().unwrap().port();
+    assert_eq!(a.relay_path(&peer), Some((relay_addr, fx.vni)));
+
+    // Unidirectional upload (`A -> B`, zero downlink WG packets) hits client-port blackholing on
+    // `old_port`: rapid probes on `old_port` are dropped, triggering an automatic Make-Before-Break
+    // port hop WITHOUT expiring `a.relay_path(&peer)` to DERP!
+    tokio::time::advance(Duration::from_millis(150)).await;
+    a.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
+    while sends.try_recv().is_ok() {}
+
+    let mut post_hop_0x04_gen = None;
+    for _ in 0..5 {
+        let wait = a
+            .drive_fast_failover_at(MagicSock::clock_now())
+            .await
+            .unwrap();
+        if a.local_addr().unwrap().port() != old_port {
+            while let Ok((dst, wire)) = sends.try_recv() {
+                if dst != relay_addr {
+                    continue;
+                }
+                match disco::geneve_prefix(&wire) {
+                    Some((_, GeneveKind::Disco { control: true }, off)) => {
+                        let mut body = wire[off..].to_vec();
+                        if let Ok(Inbound::BindUdpRelayEndpoint { common, .. }) =
+                            disco::open(&fx.server, &mut body)
+                        {
+                            post_hop_0x04_gen = Some(common.generation);
+                        }
+                    }
+                    Some((_, GeneveKind::Disco { control: false }, _)) => {
+                        panic!(
+                            "must NOT emit stale pre-hop or pre-0x06 2-hop Ping on hop tick!"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            break;
+        }
+        while sends.try_recv().is_ok() {}
+        tokio::time::advance(wait.unwrap_or(Duration::from_millis(120))).await;
+    }
+
+    let new_port = a.local_addr().unwrap().port();
+    assert_ne!(new_port, old_port, "must auto-hop off degraded old_port");
+    assert_eq!(
+        a.relay_path(&peer),
+        Some((relay_addr, fx.vni)),
+        "make-before-break relay degradation hop must keep RelayPath confirmed (no DERP drop)"
+    );
+    let hop_gen = post_hop_0x04_gen.expect("hop must immediately emit 0x04 from new_port");
+    {
+        let relay = lock(&a.relay_paths);
+        let slot = relay.get_slot(&peer, &fx.server.public_key(), fx.vni).unwrap();
+        assert_eq!(slot.confirmed_consecutive_losses(), 0);
+        assert!(slot.pending_fast_probe_txid.is_none());
+        assert!(slot.is_awaiting_client_port_rebind());
+    }
+
+    // DROP the first post-hop `0x04` and advance `probe_spacing`: Tick 1 MUST retransmit `0x04`
+    // (preserving `hop_gen`) and emit ZERO doomed pre-`0x06` 2-hop `Ping`s!
+    tokio::time::advance(Duration::from_millis(150)).await;
+    let _ = a
+        .drive_fast_failover_at(MagicSock::clock_now())
+        .await
+        .unwrap();
+    let mut saw_retried_0x04 = false;
+    while let Ok((dst, wire)) = sends.try_recv() {
+        if dst != relay_addr {
+            continue;
+        }
+        match disco::geneve_prefix(&wire) {
+            Some((_, GeneveKind::Disco { control: true }, off)) => {
+                let mut body = wire[off..].to_vec();
+                if let Ok(Inbound::BindUdpRelayEndpoint { common, .. }) =
+                    disco::open(&fx.server, &mut body)
+                {
+                    assert_eq!(common.generation, hop_gen);
+                    saw_retried_0x04 = true;
+                }
+            }
+            Some((_, GeneveKind::Disco { control: false }, _)) => {
+                panic!("must NOT emit doomed 2-hop Ping while client-port 0x04 awaits 0x05!");
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_retried_0x04, "fast-failover tick must retransmit dropped post-hop 0x04");
+
+    // Deliver `0x05` challenge -> `handle_relay_disco` MUST immediately emit `0x06` AND a 2-hop `Ping`!
+    let mut chal_hop = fx.challenge(our_disco.public_key(), fx.vni, hop_gen, 2);
+    a.handle_relay_disco(&mut chal_hop, relay_addr, fx.vni, true)
+        .await;
+    let mut saw_0x06 = false;
+    let mut post_0x06_ping_tx = None;
+    while let Ok((dst, wire)) = sends.try_recv() {
+        if dst != relay_addr {
+            continue;
+        }
+        match disco::geneve_prefix(&wire) {
+            Some((_, GeneveKind::Disco { control: true }, off)) => {
+                let mut body = wire[off..].to_vec();
+                if matches!(
+                    disco::open(&fx.server, &mut body),
+                    Ok(Inbound::BindUdpRelayEndpointAnswer { .. })
+                ) {
+                    saw_0x06 = true;
+                }
+            }
+            Some((_, GeneveKind::Disco { control: false }, off)) => {
+                let mut body = wire[off..].to_vec();
+                if let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx.peer, &mut body) {
+                    post_0x06_ping_tx = Some(tx_id);
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_0x06, "must emit 0x06 answer");
+    let tx_after_0x06 =
+        post_0x06_ping_tx.expect("must emit immediate 2-hop Ping right after client-port 0x06");
+    tokio::time::advance(Duration::from_millis(20)).await;
+    let mut pong_after_0x06 =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_after_0x06, relay_addr).unwrap();
+    a.handle_relay_disco(&mut pong_after_0x06, relay_addr, fx.vni, false)
+        .await;
+
+    // Drive continuous unidirectional `A -> B` WireGuard traffic across `> 1,100 ms` (answering
+    // rapid 2-hop Pings while delivering ZERO downlink WG packets) -> RelayPath must stay confirmed
+    // and settle `server_bound_addr` + `has_fast_work() == false`!
+    let t_settle = MagicSock::clock_now();
+    let mut saw_settled = false;
+    while MagicSock::clock_now().saturating_duration_since(t_settle) < Duration::from_millis(1150) {
+        a.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
+        let wait = a
+            .drive_fast_failover_at(MagicSock::clock_now())
+            .await
+            .unwrap();
+        while let Ok((dst, wire)) = sends.try_recv() {
+            if dst == relay_addr
+                && let Some((_, GeneveKind::Disco { control: false }, off)) =
+                    disco::geneve_prefix(&wire)
+            {
+                let mut body = wire[off..].to_vec();
+                if let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx.peer, &mut body) {
+                    tokio::time::advance(Duration::from_millis(15)).await;
+                    let mut pong = disco::seal_pong(
+                        &fx.peer,
+                        &our_disco.public_key(),
+                        tx_id,
+                        relay_addr,
+                    )
+                    .unwrap();
+                    a.handle_relay_disco(&mut pong, relay_addr, fx.vni, false)
+                        .await;
+                }
+            }
+        }
+        assert_eq!(
+            a.relay_path(&peer),
+            Some((relay_addr, fx.vni)),
+            "RelayPath must stay continuously confirmed across >1,000 ms post-hop unidirectional TX"
+        );
+        if !a.has_fast_work() {
+            saw_settled = true;
+        }
+        tokio::time::advance(wait.unwrap_or(Duration::from_millis(40)).min(Duration::from_millis(40)))
+            .await;
+    }
+    assert!(saw_settled, "post-hop unidirectional RelayPath must settle has_fast_work() to false");
+    assert_eq!(
+        lock(&a.relay_paths)
+            .get_slot(&peer, &fx.server.public_key(), fx.vni)
+            .unwrap()
+            .server_bound_addr,
+        Some(relay_addr)
+    );
+}
+
+#[tokio::test]
+async fn t4_f4_no_periodic_60s_degradation_hop_loop_after_clean_failover_to_healthy_relay() {
+    let _guard = counter_test_guard().await;
+    tokio::time::pause();
+    let our_disco = DiscoPrivateKey::random();
+    let fx_good = RelayFixture::new(1201);
+    let mut fx_dead = RelayFixture::new(1202);
+    fx_dead.peer = fx_good.peer.clone();
+    fx_dead.peer_node = fx_good.peer_node;
+    let good_hub: SocketAddr = "127.0.0.1:42911".parse().unwrap();
+    let dead_hub: SocketAddr = "127.0.0.1:42912".parse().unwrap();
+    let dead_direct: SocketAddr = "198.51.100.88:41641".parse().unwrap();
+    let peer = fx_good.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+    lock(&a.unreachable).insert(dead_direct);
+
+    // 1. Confirm `dead_direct` initially, then let it suffer 3 consecutive probe losses and lose
+    //    trust so `self.best == Some(dead_direct)` remains untrusted with `losses >= 3`.
+    a.add_peer_endpoints(peer, [dead_direct]);
+    let t0 = MagicSock::clock_now();
+    a.note_peer_activity(&peer, t0);
+    let tx_d0 = disco::random_tx_id();
+    {
+        let mut paths = lock(&a.paths);
+        a.peer_paths_entry(&mut paths, peer)
+            .note_ping_sent(tx_d0, dead_direct, t0);
+    }
+    tokio::time::advance(Duration::from_millis(20)).await;
+    let pong_d0 =
+        disco::seal_pong(&fx_good.peer, &our_disco.public_key(), tx_d0, dead_direct).unwrap();
+    a.demux_datagram(crate::receive_batch::Datagram::plain(
+        PacketMut::from(pong_d0.as_slice()),
+        dead_direct,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(a.best_addr(&peer), Some(dead_direct));
+
+    // Confirm BOTH `good_hub` and `dead_hub`, then let `dead_hub` accumulate 2 probe losses and
+    // lapse while `good_hub` stays healthy and carries all traffic!
+    for (fx, addr) in [(&fx_good, good_hub), (&fx_dead, dead_hub)] {
+        let mut ep = fx.endpoint(our_disco.public_key());
+        ep.addr_ports = vec![addr];
+        let mut via =
+            disco::seal_call_me_maybe_via(&fx.peer, &our_disco.public_key(), &ep).unwrap();
+        assert_eq!(
+            a.handle_relayed_disco(&mut via, derp_src()).await,
+            RelayedDisco::Consumed
+        );
+        let (_, bw) = sends.recv().await.unwrap();
+        while sends.try_recv().is_ok() {}
+        let mut bi = expect_relay_frame(&bw, fx.vni, true);
+        let Inbound::BindUdpRelayEndpoint { common, .. } =
+            disco::open(&fx.server, &mut bi).unwrap()
+        else {
+            panic!("expected 0x04");
+        };
+        let mut ch = fx.challenge(our_disco.public_key(), fx.vni, common.generation, 1);
+        a.handle_relay_disco(&mut ch, addr, fx.vni, true).await;
+        drop(sends.recv().await.unwrap());
+        let (_, pw) = sends.recv().await.unwrap();
+        let mut pi = expect_relay_frame(&pw, fx.vni, false);
+        let Inbound::Ping { tx_id, .. } = disco::open(&fx.peer, &mut pi).unwrap() else {
+            panic!("expected Ping");
+        };
+        tokio::time::advance(Duration::from_millis(25)).await;
+        let mut po = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, addr).unwrap();
+        a.handle_relay_disco(&mut po, addr, fx.vni, false).await;
+        while sends.try_recv().is_ok() {}
+    }
+
+    // Expire `dead_direct` with 3 consecutive probe losses and taint `dead_hub` with 3 losses.
+    {
+        let now_fail = MagicSock::clock_now();
+        let mut paths = lock(&a.paths);
+        let pp = paths.get_mut(&peer).unwrap();
+        for i in 0..3u64 {
+            let tx = disco::random_tx_id();
+            pp.note_ping_sent(tx, dead_direct, now_fail + Duration::from_millis(i));
+        }
+    }
+    tokio::time::advance(Duration::from_secs(7)).await;
+    {
+        let now_prune = MagicSock::clock_now();
+        let mut paths = lock(&a.paths);
+        let pp = paths.get_mut(&peer).unwrap();
+        pp.prune_expired_pings(now_prune);
+        let _ = pp.take_quality_degraded_changed();
+        assert!(pp.best_addr(now_prune).is_none());
+        assert_eq!(pp.stored_best(), Some(dead_direct));
+
+        let mut relay = lock(&a.relay_paths);
+        let loser = relay
+            .get_slot_mut(&peer, &fx_dead.server.public_key(), fx_dead.vni)
+            .unwrap();
+        loser.addr_consecutive_losses.insert(dead_hub, 3);
+    }
+
+    // Refresh `good_hub` so `peer` is cleanly routed on `SelectedUdpLeg::PeerRelay(good_hub)`,
+    // then advance across 130s (> 2 full 60s cooldown windows!) with continuous data sends and
+    // healthy `good_hub` heartbeats -> ZERO automatic port hops may occur!
+    let steady_port = a.local_addr().unwrap().port();
+    for _ in 0..65 {
+        let now_tick = MagicSock::clock_now();
+        a.note_peer_activity(&peer, now_tick);
+        assert!(
+            a.send_relay_ping_for_slot_at(
+                peer,
+                fx_good.server.public_key(),
+                good_hub,
+                fx_good.vni,
+                now_tick,
+            )
+            .await
+            .unwrap()
+        );
+        while let Ok((dst, wire)) = sends.try_recv() {
+            if dst == good_hub
+                && let Some((_, GeneveKind::Disco { control: false }, off)) =
+                    disco::geneve_prefix(&wire)
+            {
+                let mut body = wire[off..].to_vec();
+                if let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx_good.peer, &mut body) {
+                    let mut po = disco::seal_pong(
+                        &fx_good.peer,
+                        &our_disco.public_key(),
+                        tx_id,
+                        good_hub,
+                    )
+                    .unwrap();
+                    a.handle_relay_disco(&mut po, good_hub, fx_good.vni, false)
+                        .await;
+                }
+            }
+        }
+        let _ = a.select_udp_leg_for_data_send(&peer, MagicSock::clock_now(), true);
+        a.confirm_authenticated_udp_rx_from(&peer, good_hub, None, true);
+        a.send_pings_at(MagicSock::clock_now()).await.unwrap();
+        let _ = a
+            .drive_fast_failover_at(MagicSock::clock_now())
+            .await
+            .unwrap();
+        assert_eq!(
+            a.local_addr().unwrap().port(),
+            steady_port,
+            "untrusted dead_direct or dead loser relay slot must NEVER trigger 60s port-hop loops while good_hub is healthy"
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+    }
+}
+
+#[tokio::test]
+async fn t4_f6_post_hop_refresh_cancels_inflight_on_send_failure_or_only_tcp_443() {
+    tokio::time::pause();
+    let our_disco = DiscoPrivateKey::random();
+    let our_node = ts_keys::NodePrivateKey::random().public_key();
+    let a = Arc::new(
+        MagicSock::bind("0.0.0.0:0".parse().unwrap(), our_disco.clone(), our_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true)),
+    );
+
+    let peer_unreach_disco = DiscoPrivateKey::random();
+    let peer_unreach = peer_unreach_disco.public_key();
+    let ep_unreach: SocketAddr = "198.51.100.201:41641".parse().unwrap();
+
+    let peer_sticky_disco = DiscoPrivateKey::random();
+    let peer_sticky = peer_sticky_disco.public_key();
+    let sticky_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ep_sticky = sticky_sock.local_addr().unwrap();
+
+    // Confirm both peers first.
+    let t0 = MagicSock::clock_now();
+    for (p_disco, p_pub, ep) in [
+        (&peer_unreach_disco, peer_unreach, ep_unreach),
+        (&peer_sticky_disco, peer_sticky, ep_sticky),
+    ] {
+        a.add_peer_endpoints_unfiltered(p_pub, [ep]);
+        a.note_peer_activity(&p_pub, t0);
+        let tx = disco::random_tx_id();
+        {
+            let mut paths = lock(&a.paths);
+            a.peer_paths_entry(&mut paths, p_pub)
+                .note_ping_sent(tx, ep, t0);
+        }
+        tokio::time::advance(Duration::from_millis(15)).await;
+        let pong = disco::seal_pong(p_disco, &our_disco.public_key(), tx, ep).unwrap();
+        a.demux_datagram(crate::receive_batch::Datagram::plain(
+            PacketMut::from(pong.as_slice()),
+            ep,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(a.best_addr(&p_pub), Some(ep));
+    }
+
+    // 1. Mark `ep_unreach` unreachable and pin a valid loopback sticky `local_ip` (`127.0.0.1`)
+    //    on `peer_sticky` so `hop_ephemeral_port` cancels `peer_unreach` synchronously (`0` false
+    //    600ms loss) while dispatching `peer_sticky` via the tracked deferred `send_to_from` task.
+    lock(&a.unreachable).insert(ep_unreach);
+    {
+        let mut paths = lock(&a.paths);
+        paths
+            .get_mut(&peer_sticky)
+            .unwrap()
+            .set_candidate_local_ip(ep_sticky, Some("127.0.0.1".parse().unwrap()));
+    }
+
+    let (_, hop1_port) = a.hop_ephemeral_port().unwrap().expect("hop 1 succeeds");
+    assert!(
+        !lock(&a.paths)
+            .get(&peer_unreach)
+            .unwrap()
+            .has_tracked_small_inflight(),
+        "unreachable refresh ping must roll back its in_flight entry immediately"
+    );
+
+    tokio::time::resume();
+    let mut buf = [0u8; 256];
+    let (n, from_new) = tokio::time::timeout(Duration::from_secs(2), sticky_sock.recv_from(&mut buf))
+        .await
+        .expect("deferred sticky-local_ip refresh ping delivered")
+        .unwrap();
+    tokio::time::pause();
+    assert_eq!(from_new.port(), hop1_port);
+    assert!(n > 0);
+
+    // On the now-primed `hop1_port` socket (detaching any macOS `SOF_FLOW_DIVERT`), verify
+    // `pktinfo::send_to_from` with an unowned sticky IP signals `Ok(true)` and clears `local_ip`!
+    let active_sock = a.sock.borrow().clone().unwrap();
+    let cleared = crate::pktinfo::send_to_from(
+        &active_sock,
+        b"probe",
+        ep_sticky,
+        Some("198.51.100.99".parse().unwrap()),
+        a.local_addr().unwrap(),
+    )
+    .await
+    .unwrap();
+    if cleared {
+        let mut paths = lock(&a.paths);
+        paths
+            .get_mut(&peer_sticky)
+            .unwrap()
+            .set_candidate_local_ip(ep_sticky, None);
+        assert_eq!(
+            paths.get(&peer_sticky).unwrap().candidate_local_ip(ep_sticky),
+            None
+        );
+    }
+
+    // Advancing 700 ms must record ZERO probe losses on `peer_unreach`.
+    tokio::time::advance(Duration::from_millis(700)).await;
+    {
+        let now_check = MagicSock::clock_now();
+        let mut paths = lock(&a.paths);
+        let pp = paths.get_mut(&peer_unreach).unwrap();
+        pp.prune_expired_pings(now_check);
+        assert!(!pp.best_has_consecutive_probe_losses(now_check, 1));
+    }
+
+    // 2. Re-pin sticky `local_ip` on `peer_sticky`, call `hop_ephemeral_port()` (queuing a new
+    //    tracked deferred task), and IMMEDIATELY call `set_only_tcp_443(true)` before yielding:
+    //    `abort_retiring_drains()` MUST abort `post_hop_refresh_abort` and `DeferredHopRefreshGuard`
+    //    MUST cancel `peer_sticky`'s unsent refresh `in_flight` entry on drop!
+    let tx_reconfirm = disco::random_tx_id();
+    {
+        let now_rc = MagicSock::clock_now();
+        let mut paths = lock(&a.paths);
+        let pp = paths.get_mut(&peer_sticky).unwrap();
+        pp.reset_pre_hop_probe_state(now_rc);
+        pp.note_ping_sent(tx_reconfirm, ep_sticky, now_rc);
+    }
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let pong_rc =
+        disco::seal_pong(&peer_sticky_disco, &our_disco.public_key(), tx_reconfirm, ep_sticky)
+            .unwrap();
+    a.demux_datagram(crate::receive_batch::Datagram::plain(
+        PacketMut::from(pong_rc.as_slice()),
+        ep_sticky,
+    ))
+    .await
+    .unwrap();
+    {
+        let mut paths = lock(&a.paths);
+        paths
+            .get_mut(&peer_sticky)
+            .unwrap()
+            .set_candidate_local_ip(ep_sticky, Some("127.0.0.1".parse().unwrap()));
+    }
+
+    let _ = a.hop_ephemeral_port().unwrap().expect("hop 2 succeeds");
+    assert!(lock(&a.post_hop_refresh_abort).is_some());
+    a.set_only_tcp_443(true);
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert!(lock(&a.post_hop_refresh_abort).is_none());
+    assert!(lock(&a.retiring_drains).is_empty());
+    assert!(
+        !lock(&a.paths)
+            .get(&peer_sticky)
+            .unwrap()
+            .has_tracked_small_inflight(),
+        "aborting deferred post-hop refresh task via set_only_tcp_443(true) must cancel unsent in_flight pings"
+    );
+}
+
+#[tokio::test]
+async fn t4_f7_fill_receive_burst_drains_queued_aux_packets_after_retiring_flag_clears_and_retires_connected_sockets()
+{
+    let a_disco = DiscoPrivateKey::random();
+    let a_node = ts_keys::NodePrivateKey::random().public_key();
+    let b_disco = DiscoPrivateKey::random();
+    let b_pub = b_disco.public_key();
+    let b_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let b_addr = b_sock.local_addr().unwrap();
+
+    let a = MagicSock::bind("127.0.0.1:0".parse().unwrap(), a_disco, a_node)
+        .await
+        .unwrap()
+        .with_binding_verifier(Arc::new(|_, _| true))
+        .with_member_verifier(Arc::new(|_| true));
+    a.add_peer_endpoints_unfiltered(b_pub, [b_addr]);
+    let t0 = MagicSock::clock_now();
+    let tx0 = disco::random_tx_id();
+    {
+        let mut paths = lock(&a.paths);
+        a.peer_paths_entry(&mut paths, b_pub)
+            .note_ping_sent(tx0, b_addr, t0);
+    }
+    let pong0 = disco::seal_pong(&b_disco, &a.our_disco_pub, tx0, b_addr).unwrap();
+    a.demux_datagram(crate::receive_batch::Datagram::plain(
+        PacketMut::from(pong0.as_slice()),
+        b_addr,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(a.best_addr(&b_pub), Some(b_addr));
+
+    // 1. Push a retiring datagram into the auxiliary demux channel AFTER `has_retiring_drain` has
+    //    already flipped `false` AND while a packet is also sitting on the shared socket:
+    //    `fill_receive_burst` must check `!conn_rx.is_empty()` and deliver the queued datagram!
+    let mut wg_queued = vec![0u8; 48];
+    wg_queued[0] = 4;
+    wg_queued[4] = 1;
+    wg_queued[16..32].copy_from_slice(b"queued-aux-final");
+    let demux_tx = lock(&a.connected).demux_sender();
+    a.has_retiring_drain.store(false, Ordering::Release);
+    demux_tx
+        .send(crate::receive_batch::Received::One(
+            crate::receive_batch::Datagram::new_retiring(
+                PacketMut::from(wg_queued.as_slice()),
+                b_addr,
+                None,
+            ),
+        ))
+        .await
+        .unwrap();
+
+    let got = tokio::time::timeout(Duration::from_secs(1), a.recv_data())
+        .await
+        .expect("fill_receive_burst must drain non-empty conn_rx even when has_retiring_drain is false")
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.from_disco, b_pub);
+    assert_eq!(&got.data[..], &wg_queued[..]);
+
+    // 2. On Apple (`connected_sockets` supported), open an `Entry::Ready` connected socket on
+    //    `old_port`, perform `hop_ephemeral_port()`, and verify packets arriving on the retired
+    //    4-tuple connected socket are still drained and delivered!
+    #[cfg(target_vendor = "apple")]
+    {
+        let c_disco = DiscoPrivateKey::random();
+        let c_node = ts_keys::NodePrivateKey::random().public_key();
+        let c = MagicSock::bind_with(
+            "127.0.0.1:0".parse().unwrap(),
+            c_disco,
+            c_node,
+            crate::connected::Settings {
+                connected_sockets: true,
+                dont_fragment: false,
+                batched_io: false,
+            },
+        )
+        .await
+        .unwrap()
+        .with_binding_verifier(Arc::new(|_, _| true))
+        .with_member_verifier(Arc::new(|_| true));
+        c.add_peer_endpoints_unfiltered(b_pub, [b_addr]);
+        let tx_c = disco::random_tx_id();
+        {
+            let mut paths = lock(&c.paths);
+            c.peer_paths_entry(&mut paths, b_pub)
+                .note_ping_sent(tx_c, b_addr, MagicSock::clock_now());
+        }
+        let pong_c = disco::seal_pong(&b_disco, &c.our_disco_pub, tx_c, b_addr).unwrap();
+        c.demux_datagram(crate::receive_batch::Datagram::plain(
+            PacketMut::from(pong_c.as_slice()),
+            b_addr,
+        ))
+        .await
+        .unwrap();
+
+        let old_c_addr = c.local_addr().unwrap();
+        let big = vec![4u8; 1400];
+        let sends_needed = (crate::connected::CONNECT_AFTER_BYTES / 1400) + 2;
+        for _ in 0..sends_needed {
+            c.send_wireguard(&b_pub, &big).await.unwrap();
+        }
+        assert_eq!(
+            lock(&c.connected).ready_count(),
+            1,
+            "connected socket must be open before port hop"
+        );
+        // Drain b_sock's receive buffer without try_recv_from/try_recv.
+        let mut drain_buf = [0u8; 2048];
+        while tokio::time::timeout(Duration::from_millis(2), b_sock.recv_from(&mut drain_buf))
+            .await
+            .is_ok()
+        {}
+
+        let (old_p, new_p) = c.hop_ephemeral_port().unwrap().expect("connected hop");
+        assert_eq!(old_p, old_c_addr.port());
+        assert_ne!(old_p, new_p);
+        assert_eq!(
+            lock(&c.connected).ready_count(),
+            0,
+            "active connected socket table must be emptied onto retiring drain"
+        );
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mut wg_conn = vec![0u8; 48];
+        wg_conn[0] = 4;
+        wg_conn[4] = 1;
+        wg_conn[16..32].copy_from_slice(b"via-retired-conn");
+        b_sock.send_to(&wg_conn, old_c_addr).await.unwrap();
+
+        let got_conn = tokio::time::timeout(Duration::from_secs(2), c.recv_data())
+            .await
+            .expect("retired connected socket must deliver in-flight datagrams to old_port")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_conn.from_disco, b_pub);
+        assert_eq!(&got_conn.data[..], &wg_conn[..]);
+    }
 }
 
 

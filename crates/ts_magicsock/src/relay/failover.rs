@@ -270,7 +270,7 @@ impl RelayPath {
             })
     }
 
-    fn fast_failover_timings(&self, now: Instant) -> (Duration, Duration) {
+    pub(crate) fn fast_failover_timings(&self, now: Instant) -> (Duration, Duration) {
         let rtt = self
             .usable_quality(now)
             .and_then(|q| q.ewma_rtt())
@@ -423,11 +423,13 @@ impl RelayPath {
     ) -> Option<RelayRebindAction> {
         let Some(c) = self.confirmed else {
             self.rebind_pending = None;
+            self.client_port_rebind = false;
             self.rebind_cached_answer = None;
             return None;
         };
-        if c.trust_until <= now {
+        if c.trust_until <= now && !(self.client_port_rebind && self.is_warm_standby(now)) {
             self.rebind_pending = None;
+            self.client_port_rebind = false;
             self.rebind_cached_answer = None;
             return None;
         }
@@ -446,6 +448,7 @@ impl RelayPath {
                 }));
             }
             self.rebind_pending = None;
+            self.client_port_rebind = false;
         }
         let mut resend = None;
         let mut check_settle = false;
@@ -574,6 +577,7 @@ impl RelayPaths {
                         .is_some_and(|(_, target)| target == bound_target)
                     {
                         slot.rebind_pending = None;
+                        slot.client_port_rebind = false;
                     }
                     if slot
                         .rebind_cached_answer
@@ -597,13 +601,21 @@ impl RelayPaths {
     /// Collect dormant warm-standby or unconfirmed `AnswerSent` runner-up slots (`!= exclude_key`)
     /// for `peer` to pre-wake concurrently when the incumbent slot enters suspect silence.
     fn collect_runner_up_prewakes(
+        peer: DiscoPublicKey,
         slots: &mut [RelayPath],
         exclude_key: RelaySlotKey,
         now: Instant,
+        rebind_actions: &mut Vec<RelayRebindAction>,
     ) -> Vec<DormantWakeCandidate> {
         let mut due = Vec::new();
         for slot in slots {
             if slot.slot_key() == exclude_key {
+                continue;
+            }
+            if slot.is_awaiting_client_port_rebind() {
+                if let Some(retry) = slot.take_due_rebind_retry(peer, now) {
+                    rebind_actions.push(retry);
+                }
                 continue;
             }
             if slot.is_warm_standby(now)
@@ -670,7 +682,19 @@ impl RelayPaths {
     }
 
     /// Advance sub-second active `PeerRelay` dead-hub fast failover across all armed peers.
+    #[cfg(test)]
     pub(crate) fn step_all_fast_failover(&mut self, now: Instant) -> RelayFastFailoverBatch {
+        self.step_all_fast_failover_with_hop(now, &[])
+    }
+
+    /// Advance sub-second active `PeerRelay` dead-hub fast failover across all armed peers,
+    /// preserving `c.trust_until` for `hop_eligible_peers` about to undergo a make-before-break
+    /// client source-port hop.
+    pub(crate) fn step_all_fast_failover_with_hop(
+        &mut self,
+        now: Instant,
+        hop_eligible_peers: &[DiscoPublicKey],
+    ) -> RelayFastFailoverBatch {
         let mut out = RelayFastFailoverBatch::default();
         let peers: Vec<DiscoPublicKey> = self
             .by_peer
@@ -684,7 +708,8 @@ impl RelayPaths {
             .collect();
 
         for peer in peers {
-            self.step_peer_fast_failover(peer, now, &mut out);
+            let can_port_hop = hop_eligible_peers.contains(&peer);
+            self.step_peer_fast_failover(peer, now, can_port_hop, &mut out);
         }
         out
     }
@@ -693,6 +718,7 @@ impl RelayPaths {
         &mut self,
         peer: DiscoPublicKey,
         now: Instant,
+        can_port_hop: bool,
         out: &mut RelayFastFailoverBatch,
     ) {
         self.prune_stale_slots_for_peer(&peer, now);
@@ -762,6 +788,7 @@ impl RelayPaths {
             if let Some(retry) = slots[idx].take_due_rebind_retry(peer, now) {
                 out.rebind_actions.push(retry);
             }
+            let suppress_primary_ping = slots[idx].is_awaiting_client_port_rebind();
             let alt_ecmp = slots[idx].best_ecmp_challenger_addr(cur_addr, now, probe_spacing);
             slots[idx].fast_probes_sent = 1;
             slots[idx].last_fast_probe_at = Some(now);
@@ -770,13 +797,15 @@ impl RelayPaths {
                 out.next_wait
                     .map_or(probe_spacing, |cur| cur.min(probe_spacing)),
             );
-            out.fast_probes.push(RelayFastProbeTarget {
-                peer,
-                server_disco: srv_disco,
-                addr: cur_addr,
-                vni,
-                is_primary_fast_probe: true,
-            });
+            if !suppress_primary_ping {
+                out.fast_probes.push(RelayFastProbeTarget {
+                    peer,
+                    server_disco: srv_disco,
+                    addr: cur_addr,
+                    vni,
+                    is_primary_fast_probe: true,
+                });
+            }
             if let Some(alt_addr) = alt_ecmp {
                 out.fast_probes.push(RelayFastProbeTarget {
                     peer,
@@ -786,7 +815,9 @@ impl RelayPaths {
                     is_primary_fast_probe: false,
                 });
             }
-            for cand in Self::collect_runner_up_prewakes(slots, slot_key, now) {
+            for cand in
+                Self::collect_runner_up_prewakes(peer, slots, slot_key, now, &mut out.rebind_actions)
+            {
                 out.prewakes.push((peer, cand));
             }
             return;
@@ -871,6 +902,27 @@ impl RelayPaths {
                 }
                 return;
             }
+            if can_port_hop
+                && !has_usable_alternate
+                && slots[idx].is_rebind_settled(cur_addr)
+                && slots[idx]
+                    .addr_consecutive_losses
+                    .get(&cur_addr)
+                    .copied()
+                    .unwrap_or(0)
+                    >= 2
+            {
+                // Preserve `c.trust_until` across an imminent make-before-break client port hop
+                // (`drive_relay_fast_failover_at` immediately runs `maybe_hop_on_degradation_at`,
+                // swapping to `new_port` and resetting `fast_probes_sent` + `port_hop_cooldown`).
+                out.any_armed = true;
+                out.next_wait = Some(
+                    out.next_wait
+                        .map_or(probe_spacing, |cur| cur.min(probe_spacing)),
+                );
+                out.degraded_peers.push(peer);
+                return;
+            }
             if slots[idx].rebind_pending.is_some() || !slots[idx].is_rebind_settled(cur_addr) {
                 // R3-1.3: Prune in-flight probes targeting `cur_addr` and increment consecutive
                 // losses so late mirrored pongs from an expired wedged re-bind cannot resurrect it.
@@ -888,6 +940,7 @@ impl RelayPaths {
                 c.trust_until = now;
             }
             slots[idx].rebind_pending = None;
+            slots[idx].client_port_rebind = false;
             slots[idx].rebind_cached_answer = None;
             slots[idx].last_probe_timed_out = true;
             slots[idx].clear_fast_failover_state();
@@ -905,6 +958,7 @@ impl RelayPaths {
         if let Some(retry) = slots[idx].take_due_rebind_retry(peer, now) {
             out.rebind_actions.push(retry);
         }
+        let suppress_primary_ping = slots[idx].is_awaiting_client_port_rebind();
         let alt_ecmp = slots[idx].best_ecmp_challenger_addr(cur_addr, now, probe_spacing);
         slots[idx].fast_probes_sent = probes_sent.saturating_add(1);
         slots[idx].last_fast_probe_at = Some(now);
@@ -913,13 +967,15 @@ impl RelayPaths {
             out.next_wait
                 .map_or(probe_spacing, |cur| cur.min(probe_spacing)),
         );
-        out.fast_probes.push(RelayFastProbeTarget {
-            peer,
-            server_disco: srv_disco,
-            addr: cur_addr,
-            vni,
-            is_primary_fast_probe: true,
-        });
+        if !suppress_primary_ping {
+            out.fast_probes.push(RelayFastProbeTarget {
+                peer,
+                server_disco: srv_disco,
+                addr: cur_addr,
+                vni,
+                is_primary_fast_probe: true,
+            });
+        }
         if let Some(alt_addr) = alt_ecmp {
             out.fast_probes.push(RelayFastProbeTarget {
                 peer,
@@ -929,7 +985,9 @@ impl RelayPaths {
                 is_primary_fast_probe: false,
             });
         }
-        for cand in Self::collect_runner_up_prewakes(slots, slot_key, now) {
+        for cand in
+            Self::collect_runner_up_prewakes(peer, slots, slot_key, now, &mut out.rebind_actions)
+        {
             out.prewakes.push((peer, cand));
         }
         out.degraded_peers.push(peer);
