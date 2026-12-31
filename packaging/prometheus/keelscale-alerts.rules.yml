@@ -109,8 +109,8 @@ groups:
           severity: critical
           component: keelscaled
         annotations:
-          summary: "keelscaled metrics listener unreachable ({{ $labels.instance }})"
-          description: "Prometheus failed to scrape keelscaled or node_exporter on {{ $labels.instance }} for 2m."
+          summary: "keelscaled metrics target unreachable ({{ $labels.instance }}, job={{ $labels.job }})"
+          description: "Prometheus failed to scrape job {{ $labels.job }} (keelscaled or node_exporter) on {{ $labels.instance }} for 2m."
 
       - alert: KeelscaledTextfileMetricsMissing
         expr: '(up{job="node-exporter-keelscale"} == 1 unless on(instance, job) keelscaled_up) or (node_textfile_scrape_error{job="node-exporter-keelscale"} > 0)'
@@ -153,14 +153,24 @@ groups:
           description: "keelscaled on {{ $labels.instance }} is Running with configured peers (keelscaled_peers_total > 0) but 0 peers report online for >= 5m. Check control-plane stream connectivity."
 
       - alert: KeelscaledPersistentMtuBlackhole
-        expr: "increase(magicsock_mtu_blackhole_detected[15m]) > increase(magicsock_mtu_blackhole_cleared[15m])"
+        expr: "keelscaled_peers_mtu_blackhole_active > 0"
         for: 15m
         labels:
           severity: warning
           component: keelscaled
         annotations:
-          summary: "Unrecovered direct UDP 1200B MTU blackhole detections ({{ $labels.instance }})"
-          description: "Direct UDP 1200B padded-Disco MTU blackhole detections on {{ $labels.instance }} exceeded confirmed 2-pong recoveries over the active 15m window for >= 15m (traffic failed over to alternate direct or PeerRelay). Inspect underlay WAN/PPPoE PMTU or ISP QoS."
+          summary: "Active direct UDP PMTU blackhole on {{ $value }} peer(s) ({{ $labels.instance }})"
+          description: "{{ $value }} active peer(s) on {{ $labels.instance }} have remained in direct-UDP padded-Disco PMTU blackhole state (keelscaled_peers_mtu_blackhole_active > 0) for >= 15m (traffic fails over to alternate direct or PeerRelay; gauge clears automatically on 2-pong recovery, roam, or rebind). Run `keel path <peer>` and inspect underlay WAN/PPPoE PMTU or carrier UDP large-packet QoS."
+
+      - alert: KeelscaledActiveSessionOnDerpFallback
+        expr: "keelscaled_peers_derp_fallback_active > 0"
+        for: 5m
+        labels:
+          severity: warning
+          component: keelscaled
+        annotations:
+          summary: "Active data session stuck on TCP/TLS DERP fallback for {{ $value }} peer(s) ({{ $labels.instance }})"
+          description: "{{ $value }} peer(s) with active data traffic on {{ $labels.instance }} have had neither a confirmed direct UDP leg nor a 2-hop Geneve PeerRelay leg (keelscaled_peers_derp_fallback_active > 0, excluding idle peers) for >= 5m. Run `keel path --probe <peer>` to inspect UDP firewall rules, carrier UDP QoS, or PeerRelay port reachability."
 
       - alert: KeelscaledDirectUdpSendErrors
         expr: "rate(magicsock_send_udp_error[5m]) > 1"

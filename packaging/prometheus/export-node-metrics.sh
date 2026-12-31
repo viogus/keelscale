@@ -80,15 +80,43 @@ NL=$(printf '\nX')
 NL=${NL%X}
 
 file_uid() {
-  stat -c '%u' "$1" 2>/dev/null \
-    || stat -f '%u' "$1" 2>/dev/null \
-    || ls -ldn "$1" 2>/dev/null | awk 'NR==1 {print $3}'
+  _fu_out=$(stat -c '%u' "$1" 2>/dev/null || true)
+  case "$_fu_out" in
+    ''|*[!0-9]*)
+      _fu_out=$(stat -f '%u' "$1" 2>/dev/null || true)
+      ;;
+  esac
+  case "$_fu_out" in
+    ''|*[!0-9]*)
+      _fu_out=$(ls -ldn "$1" 2>/dev/null | awk 'NR==1 {print $3}')
+      ;;
+  esac
+  case "$_fu_out" in
+    ''|*[!0-9]*)
+      return 1
+      ;;
+  esac
+  printf '%s\n' "$_fu_out"
 }
 
 file_uid_deref() {
-  stat -Lc '%u' "$1" 2>/dev/null \
-    || stat -Lf '%u' "$1" 2>/dev/null \
-    || ls -ldnL "$1" 2>/dev/null | awk 'NR==1 {print $3}'
+  _fud_out=$(stat -Lc '%u' "$1" 2>/dev/null || true)
+  case "$_fud_out" in
+    ''|*[!0-9]*)
+      _fud_out=$(stat -Lf '%u' "$1" 2>/dev/null || true)
+      ;;
+  esac
+  case "$_fud_out" in
+    ''|*[!0-9]*)
+      _fud_out=$(ls -ldnL "$1" 2>/dev/null | awk 'NR==1 {print $3}')
+      ;;
+  esac
+  case "$_fud_out" in
+    ''|*[!0-9]*)
+      return 1
+      ;;
+  esac
+  printf '%s\n' "$_fud_out"
 }
 
 validate_clean_abs_path() {

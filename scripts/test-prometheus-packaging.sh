@@ -38,11 +38,14 @@ trap cleanup EXIT INT TERM HUP
 
 # 2. Pure-stdlib Python 3 YAML structure, per-job transport/auth, zero-PII endpoint, and
 #    100% source-metric / type / label / closed-enum / annotation parity check.
-python3 - "$REPO_ROOT" "$TMP_ROOT" <<'PY'
+python3 - "$REPO_ROOT" <<'PY'
 import ipaddress
 import pathlib
 import re
 import sys
+
+if len(sys.argv) != 2:
+    raise SystemExit(f"usage: {sys.argv[0]} <repo_root>")
 
 repo_root = pathlib.Path(sys.argv[1]).resolve()
 prom_dir = repo_root / "packaging" / "prometheus"
@@ -145,13 +148,69 @@ def parse_scalar(token: str):
         return "".join(out)
     if len(tok) >= 2 and tok[0] == "'" and tok[-1] == "'":
         return tok[1:-1].replace("''", "'")
-    if tok in ("true", "True"):
+    if tok in ("true", "True", "TRUE"):
         return True
-    if tok in ("false", "False"):
+    if tok in ("false", "False", "FALSE"):
         return False
     if re.fullmatch(r"-?(?:0|[1-9][0-9]*)", tok):
         return int(tok)
     return tok
+
+
+BLOCK_SCALAR_HEADERS = ("|", "|-", "|+", ">", ">-", ">+")
+
+
+def unquote_yaml_key(raw_key: str, lineno: int) -> str:
+    if not raw_key:
+        raise YamlError(f"line {lineno}: empty mapping key")
+    q = raw_key[0]
+    if q == '"':
+        if len(raw_key) < 2 or raw_key[-1] != '"':
+            raise YamlError(f"line {lineno}: malformed double-quoted mapping key {raw_key!r}")
+        out = []
+        i = 1
+        end = len(raw_key) - 1
+        while i < end:
+            ch = raw_key[i]
+            if ch == "\\":
+                i += 1
+                if i >= end:
+                    raise YamlError(f"line {lineno}: trailing escape in mapping key {raw_key!r}")
+                esc_ch = raw_key[i]
+                escapes = {'"': '"', "\\": "\\", "n": "\n", "t": "\t", "r": "\r"}
+                out.append(escapes.get(esc_ch, "\\" + esc_ch))
+            elif ch == '"':
+                raise YamlError(f"line {lineno}: unexpected characters after quoted mapping key {raw_key!r}")
+            else:
+                out.append(ch)
+            i += 1
+        key = "".join(out)
+        if not key:
+            raise YamlError(f"line {lineno}: empty mapping key")
+        return key
+    if q == "'":
+        if len(raw_key) < 2 or raw_key[-1] != "'":
+            raise YamlError(f"line {lineno}: malformed single-quoted mapping key {raw_key!r}")
+        out = []
+        i = 1
+        end = len(raw_key) - 1
+        while i < end:
+            ch = raw_key[i]
+            if ch == "'":
+                if i + 1 < end and raw_key[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                raise YamlError(f"line {lineno}: unexpected characters after quoted mapping key {raw_key!r}")
+            out.append(ch)
+            i += 1
+        key = "".join(out)
+        if not key:
+            raise YamlError(f"line {lineno}: empty mapping key")
+        return key
+    if '"' in raw_key or "'" in raw_key:
+        raise YamlError(f"line {lineno}: unexpected quote in unquoted mapping key {raw_key!r}")
+    return raw_key
 
 
 def split_key_val(content: str, lineno: int):
@@ -176,17 +235,112 @@ def split_key_val(content: str, lineno: int):
             elif ch == "'":
                 in_sq = True
             elif ch == ":" and (idx + 1 == len(content) or content[idx + 1].isspace()):
-                key = content[:idx].strip()
-                if not key:
-                    raise YamlError(f"line {lineno}: empty mapping key")
+                raw_key = content[:idx].strip()
+                key = unquote_yaml_key(raw_key, lineno)
                 val = content[idx + 1 :].strip()
                 return key, val
     raise YamlError(f"line {lineno}: expected 'key: value' mapping entry, got {content!r}")
 
 
+def fold_block_lines(lines: list) -> str:
+    out = []
+    para = []
+    empty_run = 0
+    for ln in lines:
+        if ln == "":
+            if para:
+                out.append(" ".join(para))
+                para = []
+            empty_run += 1
+        else:
+            if empty_run > 0:
+                if out:
+                    out.append("\n" * empty_run)
+                else:
+                    out.append("\n" * empty_run)
+                empty_run = 0
+            para.append(ln)
+    if para:
+        out.append(" ".join(para))
+    res = []
+    for idx, piece in enumerate(out):
+        if piece.startswith("\n") or (idx > 0 and out[idx - 1].startswith("\n")):
+            res.append(piece)
+        elif idx > 0:
+            res.append("\n" + piece)
+        else:
+            res.append(piece)
+    return "".join(res)
+
+
+def consume_block_scalar(
+    raw_lines: list,
+    start_idx: int,
+    parent_indent: int,
+    header: str,
+    header_lineno: int,
+) -> tuple:
+    fold = header.startswith(">")
+    chomp = "strip" if header.endswith("-") else ("keep" if header.endswith("+") else "clip")
+    idx = start_idx
+    raw_collected = []
+    block_indent = None
+    while idx < len(raw_lines):
+        braw = raw_lines[idx]
+        blead = len(braw) - len(braw.lstrip(" \t"))
+        if "\t" in braw[:blead] and (block_indent is None or "\t" in braw[: min(blead, block_indent)]):
+            raise YamlError(f"line {idx + 1}: tab indentation in block scalar")
+        if not braw.strip():
+            raw_collected.append((idx + 1, None, braw))
+            idx += 1
+            continue
+        bind = len(braw) - len(braw.lstrip(" "))
+        if bind <= parent_indent:
+            break
+        if bind == 0 and braw in ("---", "..."):
+            break
+        if block_indent is None:
+            block_indent = bind
+            for prev_line, _, prev_raw in raw_collected:
+                if len(prev_raw) > block_indent:
+                    raise YamlError(
+                        f"line {prev_line}: leading blank line indent exceeds block scalar indent"
+                    )
+        elif bind < block_indent:
+            raise YamlError(f"line {idx + 1}: inconsistent block scalar indentation")
+        raw_collected.append((idx + 1, bind, braw))
+        idx += 1
+
+    if block_indent is None:
+        raise YamlError(f"line {header_lineno}: empty block scalar ({header!r})")
+
+    block_lines = []
+    for _, bind, braw in raw_collected:
+        if bind is None:
+            block_lines.append(braw[block_indent:] if len(braw) > block_indent else "")
+        else:
+            block_lines.append(braw[block_indent:])
+
+    trailing_empty = 0
+    while block_lines and block_lines[-1] == "":
+        block_lines.pop()
+        trailing_empty += 1
+
+    body = fold_block_lines(block_lines) if fold else "\n".join(block_lines)
+    if chomp == "strip":
+        joined = body
+    elif chomp == "keep":
+        joined = body + "\n" + ("\n" * trailing_empty)
+    else:
+        joined = body + "\n"
+    return joined, idx
+
+
 def parse_yaml_subset(text: str):
     raw_lines = text.splitlines()
     entries = []
+    saw_doc_start = False
+    saw_doc_end = False
     idx = 0
     while idx < len(raw_lines):
         raw = raw_lines[idx]
@@ -200,43 +354,47 @@ def parse_yaml_subset(text: str):
             continue
         indent = len(cleaned) - len(cleaned.lstrip(" "))
         content = cleaned[indent:]
-        if not content.startswith("-") and ":" in content:
+
+        if indent == 0 and content == "---":
+            if entries or saw_doc_start or saw_doc_end:
+                raise YamlError(f"line {lineno}: multiple YAML documents are not supported")
+            saw_doc_start = True
+            idx += 1
+            continue
+        if indent == 0 and content == "...":
+            if saw_doc_end:
+                raise YamlError(f"line {lineno}: duplicate '...' document-end marker")
+            saw_doc_end = True
+            idx += 1
+            continue
+        if saw_doc_end:
+            raise YamlError(f"line {lineno}: unexpected YAML content after '...' document-end marker")
+
+        if content == "-" or content.startswith("- "):
+            after_dash = content[1:]
+            spaces_after_dash = len(after_dash) - len(after_dash.lstrip(" "))
+            rest = after_dash.strip()
+            if rest in BLOCK_SCALAR_HEADERS:
+                joined, idx = consume_block_scalar(raw_lines, idx + 1, indent, rest, lineno)
+                entries.append((indent, lineno, ("seq_scalar", joined)))
+                continue
+            if ":" in rest and not rest.startswith("["):
+                try:
+                    k, v = split_key_val(rest, lineno)
+                except YamlError:
+                    k, v = None, None
+                if k is not None and v in BLOCK_SCALAR_HEADERS:
+                    item_indent = indent + 1 + spaces_after_dash
+                    joined, idx = consume_block_scalar(raw_lines, idx + 1, item_indent, v, lineno)
+                    entries.append((indent, lineno, ("seq_kv_scalar", item_indent, k, joined)))
+                    continue
+        elif ":" in content:
             try:
                 k, v = split_key_val(content, lineno)
             except YamlError:
                 k, v = None, None
-            if k is not None and v in ("|", "|-", ">", ">-"):
-                fold = v.startswith(">")
-                strip_end = v.endswith("-")
-                idx += 1
-                block_lines = []
-                block_indent = None
-                while idx < len(raw_lines):
-                    braw = raw_lines[idx]
-                    if not braw.strip():
-                        block_lines.append("")
-                        idx += 1
-                        continue
-                    blead = len(braw) - len(braw.lstrip(" \t"))
-                    if "\t" in braw[:blead]:
-                        raise YamlError(f"line {idx + 1}: tab indentation in block scalar")
-                    bind = len(braw) - len(braw.lstrip(" "))
-                    if bind <= indent:
-                        break
-                    if block_indent is None:
-                        block_indent = bind
-                    elif bind < block_indent:
-                        raise YamlError(f"line {idx + 1}: inconsistent block scalar indentation")
-                    block_lines.append(braw[block_indent:])
-                    idx += 1
-                if not block_lines:
-                    raise YamlError(f"line {lineno}: empty block scalar for key {k!r}")
-                while block_lines and block_lines[-1] == "":
-                    block_lines.pop()
-                sep = " " if fold else "\n"
-                joined = sep.join(block_lines)
-                if not strip_end:
-                    joined += "\n"
+            if k is not None and v in BLOCK_SCALAR_HEADERS:
+                joined, idx = consume_block_scalar(raw_lines, idx + 1, indent, v, lineno)
                 entries.append((indent, lineno, ("kv_scalar", k, joined)))
                 continue
         entries.append((indent, lineno, content))
@@ -245,12 +403,45 @@ def parse_yaml_subset(text: str):
     if not entries:
         raise YamlError("empty YAML document")
 
+    def is_seq_entry(entry) -> bool:
+        if isinstance(entry, str):
+            return entry == "-" or entry.startswith("- ")
+        return isinstance(entry, tuple) and entry[0] in ("seq_scalar", "seq_kv_scalar")
+
+    def parse_seq_item_siblings(pos: int, item_indent: int, item_map: dict) -> int:
+        while pos < len(entries) and entries[pos][0] >= item_indent:
+            sub_ind, sub_line, sub = entries[pos]
+            if sub_ind != item_indent:
+                raise YamlError(
+                    f"line {sub_line}: inconsistent mapping indent {sub_ind} (expected {item_indent})"
+                )
+            if isinstance(sub, tuple) and sub[0] == "kv_scalar":
+                _, sk, sv = sub
+                if sk in item_map:
+                    raise YamlError(f"line {sub_line}: duplicate mapping key {sk!r}")
+                item_map[sk] = sv
+                pos += 1
+                continue
+            if is_seq_entry(sub):
+                raise YamlError(f"line {sub_line}: unexpected list item inside mapping")
+            sk, sv = split_key_val(sub, sub_line)
+            if sk in item_map:
+                raise YamlError(f"line {sub_line}: duplicate mapping key {sk!r}")
+            pos += 1
+            if sv == "":
+                if pos >= len(entries) or entries[pos][0] <= item_indent:
+                    raise YamlError(f"line {sub_line}: key {sk!r} has empty value")
+                child, pos = parse_block(pos, item_indent + 1)
+                item_map[sk] = child
+            else:
+                item_map[sk] = parse_scalar(sv)
+        return pos
+
     def parse_block(pos: int, min_indent: int):
         indent, lineno, first = entries[pos]
         if indent < min_indent:
             raise YamlError(f"line {lineno}: unexpected dedent ({indent} < {min_indent})")
-        is_seq = isinstance(first, str) and (first == "-" or first.startswith("- "))
-        if is_seq:
+        if is_seq_entry(first):
             seq = []
             while pos < len(entries):
                 cur_ind, cur_line, cur = entries[pos]
@@ -258,16 +449,28 @@ def parse_yaml_subset(text: str):
                     break
                 if cur_ind > indent:
                     raise YamlError(f"line {cur_line}: unexpected indent {cur_ind} in sequence (expected {indent})")
-                if not (isinstance(cur, str) and (cur == "-" or cur.startswith("- "))):
+                if not is_seq_entry(cur):
                     break
-                rest = cur[1:].strip()
+                if isinstance(cur, tuple) and cur[0] == "seq_scalar":
+                    seq.append(cur[1])
+                    pos += 1
+                    continue
+                if isinstance(cur, tuple) and cur[0] == "seq_kv_scalar":
+                    _, item_indent, k, v = cur
+                    item_map = {k: v}
+                    pos = parse_seq_item_siblings(pos + 1, item_indent, item_map)
+                    seq.append(item_map)
+                    continue
+                after_dash = cur[1:]
+                spaces_after_dash = len(after_dash) - len(after_dash.lstrip(" "))
+                rest = after_dash.strip()
                 pos += 1
                 if not rest:
                     if pos >= len(entries) or entries[pos][0] <= indent:
                         raise YamlError(f"line {cur_line}: empty sequence item")
                     item, pos = parse_block(pos, indent + 1)
                     seq.append(item)
-                elif ":" in rest and not (rest.startswith('"') or rest.startswith("'") or rest.startswith("[")):
+                elif ":" in rest and not rest.startswith("["):
                     try:
                         k, v = split_key_val(rest, cur_line)
                         is_kv = True
@@ -275,40 +478,15 @@ def parse_yaml_subset(text: str):
                         is_kv = False
                     if is_kv:
                         item_map = {}
-                        item_indent = indent + 2
+                        item_indent = indent + 1 + spaces_after_dash
                         if v == "":
-                            if pos >= len(entries) or entries[pos][0] <= indent:
+                            if pos >= len(entries) or entries[pos][0] <= item_indent:
                                 raise YamlError(f"line {cur_line}: key {k!r} has empty value")
-                            child, pos = parse_block(pos, indent + 1)
+                            child, pos = parse_block(pos, item_indent + 1)
                             item_map[k] = child
                         else:
                             item_map[k] = parse_scalar(v)
-                        while pos < len(entries) and entries[pos][0] >= item_indent:
-                            sub_ind, sub_line, sub = entries[pos]
-                            if sub_ind != item_indent:
-                                raise YamlError(
-                                    f"line {sub_line}: inconsistent mapping indent {sub_ind} (expected {item_indent})"
-                                )
-                            if isinstance(sub, tuple) and sub[0] == "kv_scalar":
-                                _, sk, sv = sub
-                                if sk in item_map:
-                                    raise YamlError(f"line {sub_line}: duplicate mapping key {sk!r}")
-                                item_map[sk] = sv
-                                pos += 1
-                                continue
-                            if isinstance(sub, str) and (sub == "-" or sub.startswith("- ")):
-                                raise YamlError(f"line {sub_line}: unexpected list item inside mapping")
-                            sk, sv = split_key_val(sub, sub_line)
-                            if sk in item_map:
-                                raise YamlError(f"line {sub_line}: duplicate mapping key {sk!r}")
-                            pos += 1
-                            if sv == "":
-                                if pos >= len(entries) or entries[pos][0] <= item_indent:
-                                    raise YamlError(f"line {sub_line}: key {sk!r} has empty value")
-                                child, pos = parse_block(pos, item_indent + 1)
-                                item_map[sk] = child
-                            else:
-                                item_map[sk] = parse_scalar(sv)
+                        pos = parse_seq_item_siblings(pos, item_indent, item_map)
                         seq.append(item_map)
                     else:
                         seq.append(parse_scalar(rest))
@@ -330,7 +508,7 @@ def parse_yaml_subset(text: str):
                     mapping[k] = v
                     pos += 1
                     continue
-                if isinstance(cur, str) and (cur == "-" or cur.startswith("- ")):
+                if is_seq_entry(cur):
                     break
                 k, v = split_key_val(cur, cur_line)
                 if k in mapping:
@@ -380,8 +558,13 @@ SAMPLE_BRACE_RE = re.compile(
 LABEL_KV_FMT_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)=\\"(?:\{([A-Za-z0-9_]+)\}|([^"\\]+))\\"')
 
 
+RUST_CHAR_LIT_RE = re.compile(
+    r"'(?:[^'\\\n\r\t]|\\(?:['\"\\nrt0]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,24}\}))'"
+)
+
+
 def find_rust_brace_block_end(txt: str, open_brace_idx: int) -> int:
-    """Return index of matching `}` for `{` at `open_brace_idx`, skipping comments and string literals."""
+    """Return index of matching `}` for `{` at `open_brace_idx`, skipping comments and string/char literals."""
     if open_brace_idx >= len(txt) or txt[open_brace_idx] != "{":
         raise SystemExit(f"expected '{{' at offset {open_brace_idx}")
     depth = 0
@@ -410,20 +593,29 @@ def find_rust_brace_block_end(txt: str, open_brace_idx: int) -> int:
                 else:
                     i += 1
             continue
-        # Raw string literal `r#"..."#` / `r"..."`
+        # Raw string literal `r#"..."#` / `r"..."` (including `br...` / `cr...`)
         if ch == "r" and i + 1 < n and txt[i + 1] in ('"', "#"):
-            j = i + 1
-            hashes = 0
-            while j < n and txt[j] == "#":
-                hashes += 1
-                j += 1
-            if j < n and txt[j] == '"':
-                closing = '"' + ("#" * hashes)
-                end_q = txt.find(closing, j + 1)
-                if end_q == -1:
-                    raise SystemExit("unterminated raw string literal in Rust source")
-                i = end_q + len(closing)
-                continue
+            prev_ok = (
+                i == 0
+                or not (txt[i - 1].isalnum() or txt[i - 1] == "_")
+                or (
+                    txt[i - 1] in ("b", "c")
+                    and (i < 2 or not (txt[i - 2].isalnum() or txt[i - 2] == "_"))
+                )
+            )
+            if prev_ok:
+                j = i + 1
+                hashes = 0
+                while j < n and txt[j] == "#":
+                    hashes += 1
+                    j += 1
+                if j < n and txt[j] == '"':
+                    closing = '"' + ("#" * hashes)
+                    end_q = txt.find(closing, j + 1)
+                    if end_q == -1:
+                        raise SystemExit("unterminated raw string literal in Rust source")
+                    i = end_q + len(closing)
+                    continue
         # Normal string literal `"..."`
         if ch == '"':
             i += 1
@@ -436,13 +628,12 @@ def find_rust_brace_block_end(txt: str, open_brace_idx: int) -> int:
                     break
                 i += 1
             continue
-        # Char literal `'x'` / `'\n'` (without misparsing `'lifetime`)
-        if ch == "'" and i + 2 < n:
-            if txt[i + 1] == "\\" and i + 3 < n and txt[i + 3] == "'":
-                i += 4
-                continue
-            if txt[i + 2] == "'" and txt[i + 1] != "'":
-                i += 3
+        # Char / byte-char literal (`'x'`, `'\n'`, `'\''`, `'\\'`, `'\x7b'`, `'\u{7b}'`, `'💬'`),
+        # without misparsing `'lifetime` tokens.
+        if ch == "'":
+            m_char = RUST_CHAR_LIT_RE.match(txt, i)
+            if m_char is not None:
+                i = m_char.end()
                 continue
         if ch == "{":
             depth += 1
@@ -1392,9 +1583,6 @@ NON_DOMAIN_SUFFIXES = (
     ".yml",
     ".yaml",
     ".prom",
-    ".sh",
-    ".rs",
-    ".md",
     ".json",
     ".hujson",
     ".crt",
@@ -1410,6 +1598,26 @@ NON_DOMAIN_SUFFIXES = (
     ".lock",
     ".pid",
 )
+# `.sh`, `.rs`, and `.md` are real two-letter ccTLDs; allow them strictly as 2-label bare filenames
+# (`foo.sh`, `bar.rs`, `README.md`) outside URL authorities and `host:port` / `host/path` targets.
+CCTLD_FILE_SUFFIXES = (".sh", ".rs", ".md")
+URL_USERINFO_PREFIX_RE = re.compile(r"(?:[a-zA-Z][a-zA-Z0-9+.-]*:)?//[^\s/'\"`]*@$")
+HOST_KEY_LINE_PREFIX_RE = re.compile(r"\b(?:server_name|host|hostname|domain)\s*:\s*['\"`]?$", re.IGNORECASE)
+
+
+def is_bare_cctld_filename(text: str, start: int, end: int, parts: list, dom: str) -> bool:
+    if not dom.endswith(CCTLD_FILE_SUFFIXES) or len(parts) != 2:
+        return False
+    prefix = text[:start]
+    if prefix.endswith(("://", "//", "@")) or URL_USERINFO_PREFIX_RE.search(prefix):
+        return False
+    line_start = text.rfind("\n", 0, start) + 1
+    if HOST_KEY_LINE_PREFIX_RE.search(text[line_start:start]):
+        return False
+    suffix = text[end:]
+    if re.match(r":\d", suffix) or suffix.startswith("/"):
+        return False
+    return True
 
 
 def audit_zero_pii_text(name: str, text: str) -> None:
@@ -1441,6 +1649,8 @@ def audit_zero_pii_text(name: str, text: str) -> None:
             continue
         if dom.endswith(NON_DOMAIN_SUFFIXES) or tld == "xxxxxx":
             continue
+        if is_bare_cctld_filename(text, m.start(1), m.end(1), parts, dom):
+            continue
         if dom.startswith(("labels.", "annotations.", "global.", "authorization.", "tls_config.", "collector.")):
             continue
         if dom in ("github.com", "prometheus.io"):
@@ -1450,6 +1660,31 @@ def audit_zero_pii_text(name: str, text: str) -> None:
             or dom.endswith((".example.com", ".example.net", ".example.org", ".example", ".localhost"))
         ):
             raise ValueError(f"{name}: non-RFC2606 domain identifier forbidden: {dom!r}")
+
+
+CHANGELOG_RULE_COUNT_RE = re.compile(
+    r"`(\d+)`\s+zero-PII\s+(?:PromQL|Prometheus)\s+alert\s+rules"
+)
+
+
+def extract_topmost_changelog_section(cl_txt: str) -> str:
+    headings = list(re.finditer(r"^## \[", cl_txt, flags=re.MULTILINE))
+    if not headings:
+        return ""
+    start = headings[0].start()
+    end = headings[1].start() if len(headings) > 1 else len(cl_txt)
+    return cl_txt[start:end]
+
+
+def verify_changelog_rule_count(cl_txt: str, actual_count: int) -> None:
+    top_sec = extract_topmost_changelog_section(cl_txt)
+    for m_cnt in CHANGELOG_RULE_COUNT_RE.finditer(top_sec):
+        cited = int(m_cnt.group(1))
+        if cited != actual_count:
+            raise ValueError(
+                f"CHANGELOG.md topmost release section cites `{cited}` zero-PII alert rules, "
+                f"but keelscale-alerts.rules.yml defines {actual_count}"
+            )
 
 
 # ── Self-test validator fail-closed behavior against negative mutations ──
@@ -1607,6 +1842,144 @@ except ValueError:
 else:
     raise SystemExit("zero-PII auditor failed to reject public IPv6 2606:4700:4700::1111!")
 
+# Negative self-tests for ccTLD domains/URLs/targets (`.sh`, `.rs`, `.md`) and positive bare-filename checks.
+for neg_cctld_case in (
+    "https://control.corp.sh",
+    "https://corp.sh",
+    "http://corp.rs/metrics",
+    "wss://relay.md/derp",
+    "derp.corp.rs:9093",
+    "corp.rs:9093",
+    "api.internal.md",
+    "control.corp.sh",
+    "server_name: corp.sh",
+):
+    try:
+        audit_zero_pii_text("neg-cctld", neg_cctld_case)
+    except ValueError:
+        pass
+    else:
+        raise SystemExit(f"zero-PII auditor failed to reject ccTLD domain/URL/target: {neg_cctld_case!r}")
+
+for pos_filename_case in (
+    "run `sh scripts/test-prometheus-packaging.sh` and `/usr/local/bin/export-keelscale-metrics.sh`",
+    "defined in `src/derper/metrics.rs` and `src/daemon/queries.rs`",
+    "documented in `packaging/prometheus/README.md`",
+):
+    audit_zero_pii_text("pos-filename", pos_filename_case)
+
+# Positive & negative self-tests for YAML subset features:
+# uppercase TRUE/FALSE, `---`/`...` markers, quoted mapping keys, variable `-   key: val` indent,
+# and block scalars (`|`, `|-`, `|+`, `>`, `>-`, `>+`) in mappings and sequence items.
+assert parse_scalar("TRUE") is True, "expected TRUE -> True"
+assert parse_scalar("FALSE") is False, "expected FALSE -> False"
+assert parse_scalar('"TRUE"') == "TRUE", 'expected quoted "TRUE" -> str'
+assert parse_scalar("'FALSE'") == "FALSE", "expected quoted 'FALSE' -> str"
+
+yaml_subset_doc = parse_yaml_subset(
+    """# leading comment
+---
+"quoted_top": TRUE
+'single_quoted:key': FALSE
+'escaped''quote': 42
+block_keep: |+
+  alpha
+  beta
+
+seq_blocks:
+  - |-
+    item1_a
+    item1_b
+  - >+
+    folded_a
+    folded_b
+
+  -   "alert": VariableIndentAlert
+      'expr': >-
+        keelscaled_up
+        == 0
+      "notes": |
+        line1
+        line2
+      nested:
+        "inner_flag": TRUE
+  -   lead_block: |-
+        first_key_block_1
+        first_key_block_2
+      sibling: ok
+...
+# trailing comment
+"""
+)
+assert yaml_subset_doc["quoted_top"] is True, yaml_subset_doc
+assert yaml_subset_doc["single_quoted:key"] is False, yaml_subset_doc
+assert yaml_subset_doc["escaped'quote"] == 42, yaml_subset_doc
+assert yaml_subset_doc["block_keep"] == "alpha\nbeta\n\n", repr(yaml_subset_doc["block_keep"])
+assert yaml_subset_doc["seq_blocks"][0] == "item1_a\nitem1_b", repr(yaml_subset_doc["seq_blocks"][0])
+assert yaml_subset_doc["seq_blocks"][1] == "folded_a folded_b\n\n", repr(yaml_subset_doc["seq_blocks"][1])
+assert yaml_subset_doc["seq_blocks"][2] == {
+    "alert": "VariableIndentAlert",
+    "expr": "keelscaled_up == 0",
+    "notes": "line1\nline2\n",
+    "nested": {"inner_flag": True},
+}, yaml_subset_doc["seq_blocks"][2]
+assert yaml_subset_doc["seq_blocks"][3] == {
+    "lead_block": "first_key_block_1\nfirst_key_block_2",
+    "sibling": "ok",
+}, yaml_subset_doc["seq_blocks"][3]
+
+for bad_yaml_doc_case in (
+    "---\na: 1\n---\nb: 2\n",
+    "---\na: 1\n...\nb: 2\n",
+):
+    try:
+        parse_yaml_subset(bad_yaml_doc_case)
+    except YamlError:
+        pass
+    else:
+        raise SystemExit(f"parse_yaml_subset failed to reject multi-doc / post-... input: {bad_yaml_doc_case!r}")
+
+# Self-test `find_rust_brace_block_end` with hex/unicode/escaped char literals + lifetimes.
+rust_brace_fixture = (
+    "for (v, lbl) in MyEnum::ALL {\n"
+    "    let arr = ['\\x7b', '{', '\\u{7b}', '\\u{007d}', '}', '\\\\', '\\'', '💬', b'\\x7d'];\n"
+    "    'outer: loop { let _s = br##\"raw { } \"##; break 'outer; }\n"
+    "} // trailing"
+)
+open_b = rust_brace_fixture.index("{")
+close_b = find_rust_brace_block_end(rust_brace_fixture, open_b)
+assert rust_brace_fixture[close_b:] == "} // trailing", (
+    f"find_rust_brace_block_end desynced on char escapes: got {rust_brace_fixture[close_b:]!r}"
+)
+
+# Self-test `CHANGELOG.md` topmost-section rule-count parity (ignoring historical `## [0.9.11]`).
+sample_changelog_ok = """# Changelog
+
+## [0.9.12] - 2026-12-31
+- Upgraded `packaging/prometheus/keelscale-alerts.rules.yml` (`25` zero-PII Prometheus alert rules).
+
+## [0.9.11] - 2026-12-30
+- Added `packaging/prometheus/keelscale-alerts.rules.yml` (`24` zero-PII PromQL alert rules).
+"""
+verify_changelog_rule_count(sample_changelog_ok, 25)
+try:
+    verify_changelog_rule_count(sample_changelog_ok, 24)
+except ValueError as exc:
+    assert "cites `25`" in str(exc), exc
+else:
+    raise SystemExit("verify_changelog_rule_count failed to catch topmost-section mismatch!")
+
+# Verify all 4 new `v0.9.12` live peer path-health gauges are extracted from Rust sources.
+LIVE_PATH_HEALTH_GAUGES = (
+    "keelscaled_peers_udp_direct_active",
+    "keelscaled_peers_peer_relay_active",
+    "keelscaled_peers_derp_fallback_active",
+    "keelscaled_peers_mtu_blackhole_active",
+)
+for gname in LIVE_PATH_HEALTH_GAUGES:
+    if metric_schema.get(gname) != ("gauge", {}):
+        raise SystemExit(f"expected Rust gauge {gname} with empty label set, got {metric_schema.get(gname)!r}")
+
 # ── Validate the real packaging/prometheus/* files and CHANGELOG/README rule count parity ──
 cfg_text = (prom_dir / "prometheus.example.yml").read_text(encoding="utf-8")
 rules_text = (prom_dir / "keelscale-alerts.rules.yml").read_text(encoding="utf-8")
@@ -1627,6 +2000,35 @@ jobs = validate_prom_cfg_doc(cfg_doc)
 rules_doc = parse_yaml_subset(rules_text)
 ref_metrics, seen_alerts = validate_rules_doc(rules_doc)
 
+EXPECTED_ALERT_COUNT = 25
+if len(seen_alerts) != EXPECTED_ALERT_COUNT:
+    raise SystemExit(
+        f"keelscale-alerts.rules.yml defines {len(seen_alerts)} alert rules, expected {EXPECTED_ALERT_COUNT}"
+    )
+
+rules_by_name = {
+    rule["alert"]: rule
+    for grp in rules_doc["groups"]
+    for rule in grp["rules"]
+}
+target_down_summary = rules_by_name["KeelscaledTargetDown"]["annotations"]["summary"]
+if "$labels.job" not in target_down_summary:
+    raise SystemExit(
+        f"KeelscaledTargetDown annotations.summary must include {{{{ $labels.job }}}}, got {target_down_summary!r}"
+    )
+mtu_bh_expr = rules_by_name["KeelscaledPersistentMtuBlackhole"]["expr"].strip()
+if mtu_bh_expr != "keelscaled_peers_mtu_blackhole_active > 0":
+    raise SystemExit(
+        f"KeelscaledPersistentMtuBlackhole must alert on 'keelscaled_peers_mtu_blackhole_active > 0', got {mtu_bh_expr!r}"
+    )
+if "KeelscaledActiveSessionOnDerpFallback" not in rules_by_name:
+    raise SystemExit("missing KeelscaledActiveSessionOnDerpFallback alert rule")
+derp_fb_expr = rules_by_name["KeelscaledActiveSessionOnDerpFallback"]["expr"].strip()
+if derp_fb_expr != "keelscaled_peers_derp_fallback_active > 0":
+    raise SystemExit(
+        f"KeelscaledActiveSessionOnDerpFallback must alert on 'keelscaled_peers_derp_fallback_active > 0', got {derp_fb_expr!r}"
+    )
+
 REQUIRED_ALERT_METRICS = {
     "keel_control_state_persistence_healthy",
     "keel_control_authorized_keys_sync_healthy",
@@ -1634,8 +2036,8 @@ REQUIRED_ALERT_METRICS = {
     "keel_control_tls_cert_remaining_seconds",
     "keel_control_reloads_total",
     "keelscaled_up",
-    "magicsock_mtu_blackhole_detected",
-    "magicsock_mtu_blackhole_cleared",
+    "keelscaled_peers_mtu_blackhole_active",
+    "keelscaled_peers_derp_fallback_active",
     "keel_derper_client_verification_enabled",
     "keel_derper_tls_cert_remaining_seconds",
     "keel_derper_reloads_total",
@@ -1644,15 +2046,17 @@ missing_req = sorted(REQUIRED_ALERT_METRICS - ref_metrics)
 if missing_req:
     raise SystemExit(f"keelscale-alerts.rules.yml is missing required metrics: {missing_req}")
 
+for gname in LIVE_PATH_HEALTH_GAUGES:
+    if gname not in readme_text:
+        raise SystemExit(f"packaging/prometheus/README.md must document live gauge {gname}")
+
 changelog_path = repo_root / "CHANGELOG.md"
 if changelog_path.is_file():
     cl_txt = changelog_path.read_text(encoding="utf-8")
-    for m_cnt in re.finditer(r"`(\d+)`\s+zero-PII PromQL alert rules", cl_txt):
-        cited = int(m_cnt.group(1))
-        if cited != len(seen_alerts):
-            raise SystemExit(
-                f"CHANGELOG.md cites `{cited}` zero-PII PromQL alert rules, but keelscale-alerts.rules.yml defines {len(seen_alerts)}"
-            )
+    try:
+        verify_changelog_rule_count(cl_txt, len(seen_alerts))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
 for m_rcnt in re.finditer(r"`(\d+)`\s+rules total", readme_text):
     cited_r = int(m_rcnt.group(1))
@@ -1699,13 +2103,21 @@ case "${KEEL_MOCK_MODE:-ok}" in
     cat <<'PROM'
 # HELP keelscaled_build_info Static build metadata for keelscaled.
 # TYPE keelscaled_build_info gauge
-keelscaled_build_info{version="0.9.11"} 1
+keelscaled_build_info{version="0.9.12"} 1
 # HELP keelscaled_uptime_seconds Monotonic seconds elapsed since keelscaled started.
 # TYPE keelscaled_uptime_seconds gauge
 keelscaled_uptime_seconds 42
 # HELP keelscaled_up 1 if the tailnet engine is in Running state, 0 otherwise.
 # TYPE keelscaled_up gauge
 keelscaled_up 1
+# TYPE keelscaled_peers_udp_direct_active gauge
+keelscaled_peers_udp_direct_active 1
+# TYPE keelscaled_peers_peer_relay_active gauge
+keelscaled_peers_peer_relay_active 0
+# TYPE keelscaled_peers_derp_fallback_active gauge
+keelscaled_peers_derp_fallback_active 0
+# TYPE keelscaled_peers_mtu_blackhole_active gauge
+keelscaled_peers_mtu_blackhole_active 0
 # TYPE magicsock_mtu_blackhole_detected counter
 magicsock_mtu_blackhole_detected 0
 # TYPE magicsock_mtu_blackhole_cleared counter
@@ -1713,7 +2125,7 @@ magicsock_mtu_blackhole_cleared 0
 PROM
     ;;
   escaped_labels_ok)
-    printf '# HELP keelscaled_build_info Build info.\n# TYPE keelscaled_build_info gauge\nkeelscaled_build_info{version="0.9.11-\\"rc\\\\1\\n"} 1\n# TYPE keelscaled_up gauge\nkeelscaled_up 1\n'
+    printf '# HELP keelscaled_build_info Build info.\n# TYPE keelscaled_build_info gauge\nkeelscaled_build_info{version="0.9.12-\\"rc\\\\1\\n"} 1\n# TYPE keelscaled_up gauge\nkeelscaled_up 1\n'
     ;;
   down_valid)
     cat <<'PROM'
@@ -1733,7 +2145,7 @@ PROM
     cat <<'PROM'
 # HELP keelscaled_build_info Static build metadata for keelscaled.
 # TYPE keelscaled_build_info gauge
-keelscaled_build_info{version="0.9.11"} 1
+keelscaled_build_info{version="0.9.12"} 1
 PROM
     ;;
   missing_sample)
@@ -1941,7 +2353,48 @@ EOF
   cmp -s "$OUT_FILE" "$_sub/expected_preserved.prom" \
     || fail "($_sh_bin) existing $OUT_FILE changed after rejected permission/symlink tests"
 
-  echo "ok: export-node-metrics.sh passed all atomic/grammar/ownership/writability/symlink cases under $_sh_bin"
+  # Case K: Mock `stat` returning exit 0 + non-numeric output falls back cleanly to `ls -ldn` / `ls -ldnL`
+  mkdir -p "$_sub/mock_stat_bin"
+  chmod 0755 "$_sub/mock_stat_bin"
+  MOCK_STAT_LOG="$_sub/mock_stat_calls.log"
+  rm -f -- "$MOCK_STAT_LOG"
+  cat >"$_sub/mock_stat_bin/stat" <<EOF
+#!/bin/sh
+printf 'called:%s\n' "\$*" >>"$MOCK_STAT_LOG"
+case "\${MOCK_STAT_MODE:-multiline}" in
+  literal_fmt)
+    printf '%%u\n'
+    ;;
+  empty)
+    ;;
+  *)
+    printf '  File: "%s"\n  Uid: (non-numeric-garbage)\n' "\${*:-}"
+    ;;
+esac
+exit 0
+EOF
+  chmod 0755 "$_sub/mock_stat_bin/stat"
+
+  for stat_mode in multiline literal_fmt empty; do
+    MOCK_STAT_MODE="$stat_mode" PATH="$_sub/mock_stat_bin:$PATH" KEEL_MOCK_MODE=ok \
+      "$_sh_bin" "$EXPORT_SCRIPT" --out "$OUT_FILE" --keel-bin "$_sub/bin_bb/keel" \
+      >"$_sub/stat_${stat_mode}.out" 2>&1 \
+      || fail "($_sh_bin) Case K failed to fall back to ls -ldn when stat exited 0 with mode=$stat_mode"
+  done
+  [ -s "$MOCK_STAT_LOG" ] || fail "($_sh_bin) Case K mock stat was never invoked"
+  grep -q '^keelscaled_up 1$' "$OUT_FILE" || fail "($_sh_bin) Case K did not write keelscaled_up 1"
+
+  # Ensure permission checks still fail-closed under the `ls -ldn` fallback path.
+  mkdir -p "$_sub/stat_fallback_wdir"
+  chmod 0775 "$_sub/stat_fallback_wdir"
+  _rc=0
+  PATH="$_sub/mock_stat_bin:$PATH" KEEL_MOCK_MODE=ok \
+    "$_sh_bin" "$EXPORT_SCRIPT" --out "$_sub/stat_fallback_wdir/keelscale.prom" --keel-bin "$MOCK_KEEL" \
+    >"$_sub/stat_wdir.err" 2>&1 || _rc=$?
+  chmod 0755 "$_sub/stat_fallback_wdir"
+  [ "$_rc" -eq 2 ] || fail "($_sh_bin) Case K expected rc=2 for 0775 OUT_DIR under ls -ldn fallback, got rc=$_rc"
+
+  echo "ok: export-node-metrics.sh passed all atomic/grammar/ownership/writability/symlink/stat-fallback cases under $_sh_bin"
 }
 
 run_exporter_suite "/bin/sh"
