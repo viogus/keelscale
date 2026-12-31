@@ -229,4 +229,68 @@ write_n_lines "$WS10_DIR/crates/alpha/src/bad${NL}dir/mod.rs" 5000
 run_expect_rc 2 "$TMP_ROOT/c10_dir.out" --root "$WS10_DIR"
 echo "ok: Case 10 embedded-newline filenames and directories fail closed rc=2"
 
-echo "[test-check-rs-line-limit] PASS (all 10 test cases succeeded)"
+# --- Case 11: no-EOF-newline max_seen, root build.rs scan + symlink rc=2, leading-dash --root, printf diagnostics ---
+WS11A="$TMP_ROOT/ws11a"
+mk_workspace "$WS11A"
+write_n_lines "$WS11A/src/a_119.rs" 119
+write_n_lines "$WS11A/src/z_no_eof_120.rs" 119
+printf '// line 120 without trailing newline' >>"$WS11A/src/z_no_eof_120.rs"
+run_expect_rc 0 "$TMP_ROOT/c11a.out" --max 2500 --root "$WS11A"
+grep -q 'highest: 120 lines in src/z_no_eof_120.rs' "$TMP_ROOT/c11a.out" \
+  || fail "Case 11a expected highest: 120 lines on no-EOF-newline file: $(cat "$TMP_ROOT/c11a.out")"
+
+WS11B="$TMP_ROOT/ws11b"
+mk_workspace "$WS11B"
+write_n_lines "$WS11B/src/lib.rs" 20
+write_n_lines "$WS11B/build.rs" 2500
+run_expect_rc 0 "$TMP_ROOT/c11b_ok.out" --root "$WS11B"
+grep -q 'OK: 2 non-test .rs file(s) <= 2500 physical lines (highest: 2500 lines in build.rs)' \
+  "$TMP_ROOT/c11b_ok.out" \
+  || fail "Case 11b 2500-line root build.rs summary mismatch: $(cat "$TMP_ROOT/c11b_ok.out")"
+
+write_n_lines "$WS11B/build.rs" 2501
+run_expect_rc 1 "$TMP_ROOT/c11b_fail.out" --root "$WS11B"
+grep -q 'build.rs has 2501 physical lines (max 2500)' "$TMP_ROOT/c11b_fail.out" \
+  || fail "Case 11b 2501-line root build.rs was not flagged: $(cat "$TMP_ROOT/c11b_fail.out")"
+
+WS11C="$TMP_ROOT/ws11c"
+mk_workspace "$WS11C"
+write_n_lines "$WS11C/src/lib.rs" 10
+ln -s "$HIDDEN_MOD/mod.rs" "$WS11C/build.rs"
+run_expect_rc 2 "$TMP_ROOT/c11c.out" --root "$WS11C"
+
+rm -f "$WS11C/build.rs"
+ln -s "$TMP_ROOT/no_such_build_rs" "$WS11C/build.rs"
+run_expect_rc 2 "$TMP_ROOT/c11c_dangling.out" --root "$WS11C"
+
+mk_workspace "$TMP_ROOT/-fixture"
+write_n_lines "$TMP_ROOT/-fixture/src/lib.rs" 42
+(
+  cd -- "$TMP_ROOT" &&
+  "${KEEL_TEST_SHELL:-sh}" "$CHECK_SCRIPT" --root -fixture >"$TMP_ROOT/c11d.out" 2>&1
+) || fail "Case 11d relative --root -fixture failed: $(cat "$TMP_ROOT/c11d.out")"
+grep -q 'OK: 1 non-test .rs file(s) <= 2500 physical lines (highest: 42 lines in src/lib.rs)' \
+  "$TMP_ROOT/c11d.out" \
+  || fail "Case 11d relative --root -fixture output mismatch: $(cat "$TMP_ROOT/c11d.out")"
+
+(
+  cd -- "$TMP_ROOT" &&
+  "${KEEL_TEST_SHELL:-sh}" "$CHECK_SCRIPT" --root=-fixture >"$TMP_ROOT/c11d_eq.out" 2>&1
+) || fail "Case 11d relative --root=-fixture failed: $(cat "$TMP_ROOT/c11d_eq.out")"
+
+mk_workspace "$TMP_ROOT/dash_parent/-"
+write_n_lines "$TMP_ROOT/dash_parent/-/src/lib.rs" 15
+(
+  cd -- "$TMP_ROOT" &&
+  cd -- "$TMP_ROOT/dash_parent" &&
+  "${KEEL_TEST_SHELL:-sh}" "$CHECK_SCRIPT" --root - >"$TMP_ROOT/c11d_single.out" 2>&1
+) || fail "Case 11d relative --root - failed: $(cat "$TMP_ROOT/c11d_single.out")"
+grep -q 'highest: 15 lines in src/lib.rs' "$TMP_ROOT/c11d_single.out" \
+  || fail "Case 11d relative --root - resolved wrong directory: $(cat "$TMP_ROOT/c11d_single.out")"
+
+run_expect_rc 2 "$TMP_ROOT/c11e_printf.out" '--bad\tflag'
+grep -Fq -- '--bad\tflag' "$TMP_ROOT/c11e_printf.out" \
+  || fail "Case 11e printf diagnostic corrupted backslash sequence: $(cat "$TMP_ROOT/c11e_printf.out")"
+echo "ok: Case 11 no-EOF-newline max_seen, root build.rs, leading-dash --root, and printf diagnostics work"
+
+echo "[test-check-rs-line-limit] PASS (all 11 test cases succeeded)"

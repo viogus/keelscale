@@ -558,18 +558,23 @@ pub(super) fn classify_icmp_ping_path(
     peer_relay_name: Option<String>,
     relay: Option<String>,
 ) -> (Option<String>, Option<String>, Option<String>, &'static str) {
-    let effective_pr = match peer_relay {
-        Some(pr) => Some(
-            peer_relay_name
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or(pr),
-        ),
-        None => peer_relay_name.filter(|name| !name.trim().is_empty()),
+    if let Some(addr) = cur_addr {
+        return (Some(addr.to_string()), None, None, "icmp");
+    }
+    let trim_non_empty = |opt: Option<String>| -> Option<String> {
+        let s = opt?;
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else if trimmed.len() == s.len() {
+            Some(s)
+        } else {
+            Some(trimmed.to_owned())
+        }
     };
-    match (cur_addr, effective_pr) {
-        (Some(addr), _) => (Some(addr.to_string()), None, None, "icmp"),
-        (None, Some(pr)) => (None, Some(pr), None, "peer-relay+icmp"),
-        (None, None) => (None, None, relay, "derp+icmp"),
+    match trim_non_empty(peer_relay_name).or_else(|| trim_non_empty(peer_relay)) {
+        Some(pr) => (None, Some(pr), None, "peer-relay+icmp"),
+        None => (None, None, relay, "derp+icmp"),
     }
 }
 

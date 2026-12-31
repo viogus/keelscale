@@ -1125,6 +1125,61 @@ fn classify_icmp_ping_path_prefers_peer_relay_name() {
         ),
         "peer-relay=198.51.100.10:40000:vni:77"
     );
+    assert_eq!(
+        classify_icmp_ping_path(
+            None,
+            Some("  198.51.100.10:40000:vni:77 \n".to_string()),
+            Some("  hub-tw \t".to_string()),
+            Some("sin".to_string()),
+        ),
+        (
+            None,
+            Some("hub-tw".to_string()),
+            None,
+            "peer-relay+icmp"
+        )
+    );
+    assert_eq!(
+        classify_icmp_ping_path(
+            None,
+            Some("  198.51.100.10:40000:vni:77 \n".to_string()),
+            Some("   \t ".to_string()),
+            Some("sin".to_string()),
+        ),
+        (
+            None,
+            Some("198.51.100.10:40000:vni:77".to_string()),
+            None,
+            "peer-relay+icmp"
+        )
+    );
+    assert_eq!(
+        classify_icmp_ping_path(
+            None,
+            Some(" \t198.51.100.10:40000:vni:77  ".to_string()),
+            None,
+            Some("sin".to_string()),
+        ),
+        (
+            None,
+            Some("198.51.100.10:40000:vni:77".to_string()),
+            None,
+            "peer-relay+icmp"
+        )
+    );
+    assert_eq!(
+        classify_icmp_ping_path(
+            None,
+            Some("   \t\n ".to_string()),
+            Some("   ".to_string()),
+            Some("sin".to_string()),
+        ),
+        (None, None, Some("sin".to_string()), "derp+icmp")
+    );
+    assert_eq!(
+        classify_icmp_ping_path(None, Some("   ".to_string()), None, None),
+        (None, None, None, "derp+icmp")
+    );
 }
 
 #[test]

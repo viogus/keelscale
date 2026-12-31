@@ -1259,13 +1259,13 @@ impl MagicSock {
                 .map(make_pong)
         };
 
-        let retry_after = (max_slot_rtt
+        let retry_after = max_slot_rtt
             .unwrap_or(Duration::from_millis(100))
             .saturating_mul(2)
-            + Duration::from_millis(50))
-        .clamp(Duration::from_millis(150), Duration::from_millis(350));
+            .saturating_add(Duration::from_millis(50))
+            .clamp(Duration::from_millis(150), Duration::from_millis(350));
 
-        if budget < retry_after + Duration::from_millis(150) {
+        if budget < retry_after.saturating_add(Duration::from_millis(150)) {
             if self.only_tcp_443() {
                 return Ok(None);
             }

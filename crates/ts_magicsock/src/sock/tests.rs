@@ -14427,50 +14427,117 @@ async fn ping_active_now_skips_relay_retry_under_tight_budget() {
         "PeerUdpPathSummary on PeerRelay must carry winning slot's server_disco"
     );
 
-    // Seed 100 ms EWMA RTT (`retry_after = 250 ms`, so `retry_after + 150 ms = 400 ms`).
+    // Feed repeated 100 ms samples until EWMA RTT >= 80 ms (`retry_after >= 210 ms`,
+    // so `retry_after + 150 ms >= 360 ms`, strictly above the 300 ms floor threshold).
     while sends.try_recv().is_ok() {}
-    let now = MagicSock::clock_now();
-    a.note_peer_activity(&peer, now);
-    assert!(a.send_relay_ping(peer, fx.addr, fx.vni).await.unwrap());
-    let (_, sample_wire) = sends.try_recv().expect("100 ms relay sample");
-    let mut sample_inner = expect_relay_frame(&sample_wire, fx.vni, false);
-    let tx_sample = match disco::open(&fx.peer, &mut sample_inner).unwrap() {
-        Inbound::Ping { tx_id, .. } => tx_id,
-        other => panic!("expected relayed Ping, got {other:?}"),
+    for _ in 0..8 {
+        if a.peer_path_diagnostic(&peer)
+            .relay_slots
+            .first()
+            .and_then(|s| s.ewma_rtt)
+            .is_some_and(|rtt| rtt >= Duration::from_millis(80))
+        {
+            break;
+        }
+        let now = MagicSock::clock_now();
+        a.note_peer_activity(&peer, now);
+        assert!(a.send_relay_ping(peer, fx.addr, fx.vni).await.unwrap());
+        let (_, sample_wire) = sends.try_recv().expect("100 ms relay sample");
+        let mut sample_inner = expect_relay_frame(&sample_wire, fx.vni, false);
+        let tx_sample = match disco::open(&fx.peer, &mut sample_inner).unwrap() {
+            Inbound::Ping { tx_id, .. } => tx_id,
+            other => panic!("expected relayed Ping, got {other:?}"),
+        };
+        tokio::time::advance(Duration::from_millis(100)).await;
+        let mut sample_pong =
+            disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_sample, fx.addr).unwrap();
+        a.handle_relay_disco(&mut sample_pong, fx.addr, fx.vni, false)
+            .await;
+    }
+    let ewma_rtt = a
+        .peer_path_diagnostic(&peer)
+        .relay_slots
+        .first()
+        .and_then(|s| s.ewma_rtt)
+        .expect("winning relay slot must record ewma_rtt");
+    assert!(
+        ewma_rtt >= Duration::from_millis(80),
+        "expected multi-sample ewma_rtt >= 80 ms (retry_after >= 210 ms), got {ewma_rtt:?}"
+    );
+
+    while sends.try_recv().is_ok() {}
+    let drain_relayed_pings = |sends: &mut RelaySendTapRx| -> usize {
+        let mut ping_datagrams = 0usize;
+        while let Ok((dst, wire)) = sends.try_recv() {
+            assert_eq!(dst, fx.addr);
+            let mut inner = expect_relay_frame(&wire, fx.vni, false);
+            match disco::open(&fx.peer, &mut inner).unwrap() {
+                Inbound::Ping { .. } => ping_datagrams += 1,
+                other => panic!("expected relayed Ping, got {other:?}"),
+            }
+        }
+        ping_datagrams
     };
-    tokio::time::advance(Duration::from_millis(100)).await;
-    let mut sample_pong =
-        disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_sample, fx.addr).unwrap();
-    a.handle_relay_disco(&mut sample_pong, fx.addr, fx.vni, false)
-        .await;
 
-    while sends.try_recv().is_ok() {}
-
-    // Under `timeout = 250 ms` (`< retry_after + 150 ms`), drop the 1st Geneve Ping and verify
-    // `probe_relay_targets_now` transmits strictly 1 Geneve Ping before budget expiry.
+    // Under `timeout = 330 ms` (`> 300 ms` floor threshold, `< retry_after + 150 ms`), drop the
+    // 1st Geneve Ping and verify `probe_relay_targets_now` transmits strictly 1 Geneve Ping.
     let t_start = MagicSock::clock_now();
     let res = a
-        .ping_active_now(&peer, Duration::from_millis(250))
+        .ping_active_now(&peer, Duration::from_millis(330))
         .await
         .unwrap();
     assert!(res.is_none());
     assert_eq!(
         MagicSock::clock_now().saturating_duration_since(t_start),
-        Duration::from_millis(250)
+        Duration::from_millis(330)
     );
-
-    let mut ping_datagrams = 0usize;
-    while let Ok((dst, wire)) = sends.try_recv() {
-        assert_eq!(dst, fx.addr);
-        let mut inner = expect_relay_frame(&wire, fx.vni, false);
-        match disco::open(&fx.peer, &mut inner).unwrap() {
-            Inbound::Ping { .. } => ping_datagrams += 1,
-            other => panic!("expected relayed Ping, got {other:?}"),
-        }
-    }
     assert_eq!(
-        ping_datagrams, 1,
-        "tight budget (250 ms < retry_after + 150 ms) must transmit exactly 1 Geneve Ping"
+        drain_relayed_pings(&mut sends),
+        1,
+        "tight budget (330 ms > 300 ms floor threshold, < retry_after + 150 ms) must transmit strictly 1 Geneve Ping"
+    );
+    assert!(a.relay_ping_waiters_is_empty());
+
+    // Under `timeout = 500 ms` (`>= retry_after + 150 ms`), both initial and retry Geneve Pings
+    // must be transmitted (`2` total).
+    let t_retry_start = MagicSock::clock_now();
+    let res_retry = a
+        .ping_active_now(&peer, Duration::from_millis(500))
+        .await
+        .unwrap();
+    assert!(res_retry.is_none());
+    assert_eq!(
+        MagicSock::clock_now().saturating_duration_since(t_retry_start),
+        Duration::from_millis(500)
+    );
+    assert_eq!(
+        drain_relayed_pings(&mut sends),
+        2,
+        "500 ms budget (>= retry_after + 150 ms) must transmit 2 Geneve Pings"
+    );
+    assert!(a.relay_ping_waiters_is_empty());
+
+    // Pathological `ewma_rtt = Duration::MAX` must saturate cleanly (clamping `retry_after` to
+    // `350 ms`, so `400 ms < 500 ms` sends 1 Ping) without duration addition overflow.
+    let res_sat = a
+        .probe_relay_targets_now(
+            &peer,
+            vec![super::ping_ops::RelayProbeTarget {
+                server_disco: fx.server.public_key(),
+                addr: fx.addr,
+                vni: fx.vni,
+                cached_answer: None,
+                ewma_rtt: Some(Duration::MAX),
+            }],
+            Duration::from_millis(400),
+        )
+        .await
+        .unwrap();
+    assert!(res_sat.is_none());
+    assert_eq!(
+        drain_relayed_pings(&mut sends),
+        1,
+        "Duration::MAX ewma_rtt must saturate without panicking"
     );
     assert!(a.relay_ping_waiters_is_empty());
 }
