@@ -15259,6 +15259,178 @@ async fn relay_fast_failover_disarms_on_direct_takeover_and_isolates_relay_rx_me
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn wedged_ecmp_port_rebind_not_disarmed_by_mirrored_pongs_and_expires_cleanly() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(1133);
+    let port_1: SocketAddr = "127.0.0.1:42001".parse().unwrap();
+    let port_2: SocketAddr = "127.0.0.1:42002".parse().unwrap();
+    let peer = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+    a.set_path_policy(crate::PathPolicy::RelayOnly);
+
+    // Advertise `[port_1, port_2]` on VNI `1133` and confirm `port_1` (`25 ms` RTT).
+    let mut ep = fx.endpoint(our_disco.public_key());
+    ep.addr_ports = vec![port_1, port_2];
+    let mut via = disco::seal_call_me_maybe_via(&fx.peer, &our_disco.public_key(), &ep).unwrap();
+    assert_eq!(
+        a.handle_relayed_disco(&mut via, derp_src()).await,
+        RelayedDisco::Consumed
+    );
+    let (_, bind1_wire) = sends.recv().await.expect("initial 0x04 bind");
+    while sends.try_recv().is_ok() {}
+    let mut bind1_inner = expect_relay_frame(&bind1_wire, fx.vni, true);
+    let Inbound::BindUdpRelayEndpoint { common: c1, .. } =
+        disco::open(&fx.server, &mut bind1_inner).unwrap()
+    else {
+        panic!("expected initial 0x04");
+    };
+    let mut chal1 = fx.challenge(our_disco.public_key(), fx.vni, c1.generation, 1);
+    a.handle_relay_disco(&mut chal1, port_1, fx.vni, true).await;
+    drop(sends.recv().await.expect("initial 0x06 answer"));
+    let (_, ping1_wire) = sends.recv().await.expect("initial ping");
+    let mut ping1_inner = expect_relay_frame(&ping1_wire, fx.vni, false);
+    let Inbound::Ping { tx_id: tx1, .. } = disco::open(&fx.peer, &mut ping1_inner).unwrap() else {
+        panic!("expected initial Ping");
+    };
+    tokio::time::advance(Duration::from_millis(25)).await;
+    let mut pong1 = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx1, port_1).unwrap();
+    a.handle_relay_disco(&mut pong1, port_1, fx.vni, false).await;
+    while sends.try_recv().is_ok() {}
+    assert_eq!(a.relay_path(&peer), Some((port_1, fx.vni)));
+
+    // Blackhole `port_1` while `port_2` answers Disco Pings (via `recent_alt_disco` mirroring)
+    // WITHOUT ever answering `0x04` control challenges (so `BoundPeer.socket_idx` stays wedged on `port_1`).
+    tokio::time::advance(Duration::from_millis(150)).await;
+    a.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
+    while sends.try_recv().is_ok() {}
+
+    // Drive fast-failover until `port_2` promotes in-place and emits `0x04` #1.
+    let mut first_rebind_gen = None;
+    for _ in 0..4 {
+        let wait = a
+            .drive_fast_failover_at(MagicSock::clock_now())
+            .await
+            .unwrap();
+        let mut p2_tx = None;
+        while let Ok((dst, wire)) = sends.try_recv() {
+            if dst != port_2 {
+                continue;
+            }
+            match disco::geneve_prefix(&wire) {
+                Some((_, GeneveKind::Disco { control: true }, off)) => {
+                    let mut body = wire[off..].to_vec();
+                    if let Ok(Inbound::BindUdpRelayEndpoint { common, .. }) =
+                        disco::open(&fx.server, &mut body)
+                    {
+                        first_rebind_gen = Some(common.generation);
+                    }
+                }
+                Some((_, GeneveKind::Disco { control: false }, off)) => {
+                    let mut body = wire[off..].to_vec();
+                    if let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx.peer, &mut body) {
+                        p2_tx = Some(tx_id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if a.relay_path(&peer) == Some((port_2, fx.vni)) {
+            break;
+        }
+        if let Some(tx) = p2_tx {
+            tokio::time::advance(Duration::from_millis(25)).await;
+            let mut pong_p2 =
+                disco::seal_pong(&fx.peer, &our_disco.public_key(), tx, port_2).unwrap();
+            a.handle_relay_disco(&mut pong_p2, port_2, fx.vni, false)
+                .await;
+            while let Ok((dst, wire)) = sends.try_recv() {
+                if dst == port_2
+                    && let Some((_, GeneveKind::Disco { control: true }, off)) =
+                        disco::geneve_prefix(&wire)
+                {
+                    let mut body = wire[off..].to_vec();
+                    if let Ok(Inbound::BindUdpRelayEndpoint { common, .. }) =
+                        disco::open(&fx.server, &mut body)
+                    {
+                        first_rebind_gen = Some(common.generation);
+                    }
+                }
+            }
+            if a.relay_path(&peer) == Some((port_2, fx.vni)) {
+                break;
+            }
+            if let Some(w) = wait {
+                tokio::time::advance(w.saturating_sub(Duration::from_millis(25))).await;
+            }
+        } else if let Some(w) = wait {
+            tokio::time::advance(w).await;
+        }
+    }
+    assert_eq!(a.relay_path(&peer), Some((port_2, fx.vni)));
+    assert!(
+        a.has_unanswered_relay_tx.load(Ordering::Acquire),
+        "fast-failover must stay armed after port_2 promotion until WG RX confirms server rebind"
+    );
+    let rebind_gen = first_rebind_gen.expect("must emit 0x04 rebind upon promoting port_2");
+
+    // Advance across `RELAY_FAST_MAX_UNANSWERED` (`2`) rebind ticks while answering EVERY Disco
+    // `Ping` to `port_2` with a mirrored `Pong`, NEVER delivering `0x05` or inbound WireGuard RX!
+    let mut saw_0x04_retransmit = false;
+    for _ in 0..4 {
+        tokio::time::advance(Duration::from_millis(125)).await;
+        let _ = a
+            .drive_fast_failover_at(MagicSock::clock_now())
+            .await
+            .unwrap();
+        while let Ok((dst, wire)) = sends.try_recv() {
+            if dst != port_2 {
+                continue;
+            }
+            match disco::geneve_prefix(&wire) {
+                Some((_, GeneveKind::Disco { control: true }, off)) => {
+                    let mut body = wire[off..].to_vec();
+                    if let Ok(Inbound::BindUdpRelayEndpoint { common, .. }) =
+                        disco::open(&fx.server, &mut body)
+                    {
+                        assert_eq!(
+                            common.generation, rebind_gen,
+                            "0x04 rebind retransmission must preserve the pending generation"
+                        );
+                        saw_0x04_retransmit = true;
+                    }
+                }
+                Some((_, GeneveKind::Disco { control: false }, off)) => {
+                    let mut body = wire[off..].to_vec();
+                    if let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx.peer, &mut body) {
+                        let mut mirror_pong =
+                            disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, port_2)
+                                .unwrap();
+                        a.handle_relay_disco(&mut mirror_pong, port_2, fx.vni, false)
+                            .await;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if a.relay_path(&peer).is_none() {
+            break;
+        }
+        assert!(
+            a.has_unanswered_relay_tx.load(Ordering::Acquire),
+            "mirrored Disco Pongs on port_2 must NEVER disarm unanswered_relay_tx_since before server rebind"
+        );
+    }
+
+    assert!(saw_0x04_retransmit, "fast-failover tick must retransmit dropped/blocked 0x04");
+    assert_eq!(
+        a.relay_path(&peer),
+        None,
+        "wedged ECMP port whose 0x04/0x05/0x06 rebind never switches downlink WG must expire cleanly"
+    );
+}
+
+
 
 
 

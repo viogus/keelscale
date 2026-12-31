@@ -37,7 +37,7 @@ use crate::{
 };
 
 mod failover;
-pub(crate) use failover::{RELAY_RX_STAMP_THROTTLE, RelayPortRebind};
+pub(crate) use failover::{RELAY_RX_STAMP_THROTTLE, RelayPortRebind, RelayRebindAction};
 
 /// Maximum concurrent `RelayPath` slots tracked per target peer across *distinct* relay servers
 /// (`server_disco`), allowing parallel Top-2 2-hop end-to-end RTT/loss racing without tearing down
@@ -228,8 +228,15 @@ pub(crate) struct RelayPath {
     /// How far the handshake has got.
     pub(crate) state: HandshakeState,
     /// In-flight authenticated `0x04 -> 0x05 -> 0x06` port re-bind `(generation, target_addr)`
-    /// after an in-place ECMP port promotion on an already-confirmed VNI (`F1`).
+    /// after an in-place ECMP port promotion on an already-confirmed VNI (`F1`, `R2-1`).
     pub(crate) rebind_pending: Option<(u32, SocketAddr)>,
+    /// Bounded piggybacked `0x06` `BindUdpRelayEndpointAnswer` retransmission cache
+    /// `(target_addr, wire, retries_remaining)` after receiving `0x05` during an in-place port
+    /// re-bind (`R2-1`).
+    pub(crate) rebind_cached_answer: Option<(SocketAddr, Vec<u8>, u8)>,
+    /// Server `addr_port` confirmed to hold `BoundPeer.socket_idx` on `UdpRelayServer` (set upon
+    /// initial 3-way bind confirmation or authenticated inbound `WireGuard` RX, `R2-1`).
+    pub(crate) server_bound_addr: Option<SocketAddr>,
     /// Relayed pings awaiting a pong: transaction id → (address sent to, when, track_loss).
     pub(super) in_flight: HashMap<TxId, (SocketAddr, Instant, bool)>,
     /// The confirmed relay address, if a pong has come back and its trust has not lapsed.
@@ -249,6 +256,8 @@ pub(crate) struct RelayPath {
     pub(crate) addr_qualities: HashMap<SocketAddr, ProbeQuality>,
     /// Timestamp of the last pong/loss sample recorded in `addr_qualities` per `addr_port`.
     pub(super) addr_quality_at: HashMap<SocketAddr, Instant>,
+    /// Timestamp of the most recent probe transmitted to each `addr_port` (`R2-5`).
+    pub(super) addr_last_probe_sent_at: HashMap<SocketAddr, Instant>,
     /// Consecutive unanswered probe timeouts per `addr_port` since its last solicited `Pong`.
     pub(super) addr_consecutive_losses: HashMap<SocketAddr, u8>,
     /// Set whenever a ping to the active/answered relay target expires past `RELAY_PING_TIMEOUT`
@@ -301,6 +310,8 @@ impl RelayPath {
             generation,
             state: HandshakeState::BindSent,
             rebind_pending: None,
+            rebind_cached_answer: None,
+            server_bound_addr: None,
             in_flight: HashMap::new(),
             confirmed: None,
             answered_addr: None,
@@ -308,6 +319,7 @@ impl RelayPath {
             quality: ProbeQuality::default(),
             addr_qualities: HashMap::new(),
             addr_quality_at: HashMap::new(),
+            addr_last_probe_sent_at: HashMap::new(),
             addr_consecutive_losses: HashMap::new(),
             last_probe_timed_out: false,
             last_wake_attempt_at: None,
@@ -331,18 +343,23 @@ impl RelayPath {
     }
 
     pub(crate) fn note_answered_with_wire(&mut self, addr: SocketAddr, wire: Vec<u8>) {
-        self.note_answered(addr);
+        let canon = crate::sock::canonical_socket_addr(addr);
+        self.note_answered(canon);
         if self.confirmed.is_none() {
             self.cached_bind_answer = Some(wire);
+        } else {
+            self.rebind_cached_answer =
+                Some((canon, wire, failover::MAX_REBIND_ANSWER_RETRIES));
         }
     }
 
     /// Arm an authenticated in-place `0x04 -> 0x05 -> 0x06` re-bind targeting `addr` with a fresh
-    /// non-zero `generation` while keeping `self.confirmed` and `self.state` live (`F1`).
+    /// non-zero `generation` while keeping `self.confirmed` and `self.state` live (`F1`, `R2-1`).
     pub(crate) fn begin_rebind(&mut self, generation: u32, addr: SocketAddr) {
         let canon = crate::sock::canonical_socket_addr(addr);
         self.generation = generation;
         self.rebind_pending = Some((generation, canon));
+        self.rebind_cached_answer = None;
         self.answered_addr = Some(canon);
         self.cached_bind_answer = None;
     }
@@ -390,44 +407,41 @@ impl RelayPath {
         }
     }
 
-    pub(crate) fn has_multiple_addr_ports(&self) -> bool {
-        let Some(&first) = self.endpoint.addr_ports.first() else {
-            return false;
-        };
-        let first = crate::sock::canonical_socket_addr(first);
-        self.endpoint
-            .addr_ports
-            .iter()
-            .skip(1)
-            .any(|&a| crate::sock::canonical_socket_addr(a) != first)
-    }
-
-    /// Verify both handshake binding and per-`tx_id` multi-port ECMP source matching (`F1`).
+    /// Verify both handshake binding and per-`tx_id` multi-port ECMP source matching (`F1`, `R2-2`).
     ///
-    /// When `endpoint.addr_ports` advertises `> 1` distinct `SocketAddr`s and `tx_id` targeted an
-    /// advertised `addr_port` (or an address differing from `confirmed.addr`), `from` must equal
-    /// `to` so a mirrored `Pong` arriving on the incumbent port cannot burn `rx_nonce` or falsely
-    /// credit/promote a blackholed challenger port, while preserving single-`addr_port` NAT port
-    /// remapping when `endpoint.addr_ports` has `<= 1` address.
+    /// - For alternate challenger `addr_port` probes (`Some(to) != confirmed.addr`) when
+    ///   `endpoint.addr_ports.len() > 1`, requires `from == to` so an incumbent mirror `Pong`
+    ///   cannot burn `rx_nonce` or falsely score/promote a blackholed challenger port.
+    /// - For incumbent refresh pings (`Some(to) == confirmed.addr`), rejects `from != to` only
+    ///   when `from` matches *another advertised `addr_port`* of `endpoint.addr_ports` (a sibling
+    ///   `recent_alt_disco` mirror copy), preserving NAT-remapped refresh pongs on single-port
+    ///   dual-stack / multi-IP servers (`[v4:40000, v6:40000]`).
     pub(crate) fn accepts_pong_for_tx(&self, tx_id: &TxId, from: SocketAddr) -> bool {
         let Some(&(to, _, _)) = self.in_flight.get(tx_id) else {
             return false;
         };
+        let to = crate::sock::canonical_socket_addr(to);
         let from = crate::sock::canonical_socket_addr(from);
         if !self.accepts_pong_from(from) {
             return false;
         }
-        if self.binding() == RelayBinding::Confirmed && self.has_multiple_addr_ports() {
-            let to_is_advertised = self
-                .endpoint
-                .addr_ports
-                .iter()
-                .any(|&a| crate::sock::canonical_socket_addr(a) == to);
-            let differs_from_confirmed = self
+        if self.binding() == RelayBinding::Confirmed && self.endpoint.addr_ports.len() > 1 {
+            let confirmed_addr = self
                 .confirmed
-                .is_some_and(|c| crate::sock::canonical_socket_addr(c.addr) != to);
-            if (to_is_advertised || differs_from_confirmed) && from != to {
-                return false;
+                .map(|c| crate::sock::canonical_socket_addr(c.addr));
+            let differs_from_confirmed = Some(to) != confirmed_addr;
+            if differs_from_confirmed {
+                if from != to {
+                    return false;
+                }
+            } else if from != to {
+                let from_is_sibling_advertised = self.endpoint.addr_ports.iter().any(|&a| {
+                    let canon = crate::sock::canonical_socket_addr(a);
+                    canon == from && canon != to
+                });
+                if from_is_sibling_advertised {
+                    return false;
+                }
             }
         }
         true
@@ -504,6 +518,7 @@ impl RelayPath {
             return false;
         }
         self.in_flight.insert(tx_id, (to, now, true));
+        self.addr_last_probe_sent_at.insert(to, now);
         if is_fast_probe {
             self.pending_fast_probe_txid = Some(tx_id);
         }
@@ -621,11 +636,15 @@ impl RelayPath {
         };
 
         if should_promote {
-            let preserve_gso_disabled = self.confirmed.is_some_and(|c| {
-                crate::sock::canonical_socket_addr(c.addr)
-                    == crate::sock::canonical_socket_addr(to)
-                    && c.gso_disabled
-            });
+            let prev_addr = self
+                .confirmed
+                .map(|c| crate::sock::canonical_socket_addr(c.addr));
+            if prev_addr.is_none() {
+                self.server_bound_addr = Some(self.answered_addr.unwrap_or(to));
+            }
+            let port_changed = prev_addr.is_some_and(|old| old != to);
+            let preserve_gso_disabled =
+                !port_changed && self.confirmed.is_some_and(|c| c.gso_disabled);
             self.confirmed = Some(ConfirmedRelay {
                 addr: to,
                 latency,
@@ -638,7 +657,20 @@ impl RelayPath {
             self.last_probe_timed_out = false;
             self.last_wake_attempt_at = None;
             self.quality = to_quality;
-            self.note_relay_rx(now);
+            // R2-1: Do NOT disarm `unanswered_relay_tx_since` on mirrored Disco `Pong`s while an
+            // in-place port re-bind is still pending or `server_bound_addr` has not yet switched to
+            // `to`; only authenticated inbound WireGuard RX confirms `BoundPeer.socket_idx` moved.
+            // When `note_pong` promotes a new ECMP port mid-episode (`port_changed`), reset the
+            // rapid-probe counter for `to`'s rebind window so `to` never inherits `old_addr`'s
+            // `fast_probes_sent` count.
+            if self.rebind_pending.is_none() && self.server_bound_addr == Some(to) {
+                self.note_relay_rx(now);
+            } else if port_changed && self.unanswered_relay_tx_since.is_some() {
+                self.unanswered_relay_tx_since = Some(now);
+                self.fast_probes_sent = 0;
+                self.last_fast_probe_at = Some(now);
+                self.pending_fast_probe_txid = None;
+            }
         }
         Some((to, latency))
     }

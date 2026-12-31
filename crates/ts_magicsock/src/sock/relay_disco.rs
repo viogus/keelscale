@@ -640,14 +640,20 @@ impl MagicSock {
                             } else {
                                 let port_changed =
                                     prev_confirmed_addr.is_some_and(|old| old != addr);
-                                let rebind =
-                                    port_changed.then_some(crate::relay::RelayPortRebind {
+                                let rebind = if port_changed {
+                                    let generation = self.next_handshake_generation();
+                                    path.begin_rebind(generation, addr);
+                                    Some(crate::relay::RelayPortRebind {
                                         peer: path_owner,
                                         peer_disco,
                                         server_disco,
                                         addr,
                                         vni,
-                                    });
+                                        existing_generation: Some(generation),
+                                    })
+                                } else {
+                                    None
+                                };
                                 relay.set_confirmed_addrs(
                                     path_owner,
                                     server_disco,
@@ -921,15 +927,21 @@ impl MagicSock {
         if self.only_tcp_443() {
             return Ok(0);
         }
-        let (candidates, relay_lapsed) = {
+        let (candidates, rebind_retries, relay_lapsed) = {
             let mut relay = lock(&self.relay_paths);
             relay.prune_stale_slots(now);
             let lapsed = relay.take_lapsed_usable(now);
-            (relay.wanting_ping(now, RELAY_REFRESH_LEAD), lapsed)
+            let retries = relay.take_periodic_rebind_retries(now);
+            (relay.wanting_ping(now, RELAY_REFRESH_LEAD), retries, lapsed)
         };
         if relay_lapsed {
             self.path_confirmed_notify.notify_one();
             self.relay_standby_notify.notify_one();
+        }
+        for (peer, action) in rebind_retries {
+            if self.is_peer_active(&peer, now) {
+                self.execute_relay_rebind_action(action).await;
+            }
         }
         let mut due = Vec::with_capacity(candidates.len());
         for (peer, srv, addr, vni, is_confirmed) in candidates {

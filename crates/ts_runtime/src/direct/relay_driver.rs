@@ -1535,15 +1535,22 @@ mod tests {
         );
         drop(busy_sock);
 
+        // Hold an external `Arc<UdpRelayServer>` clone across overlapping `[p1] -> [p1, p2]` and
+        // `[p1, p2] -> [p2]` reconfigurations (`R2-4`): reusing surviving `Arc<UdpSocket>` handles
+        // directly must avoid any close-rebind `EADDRINUSE` even while concurrent tasks hold clones!
+        let held_srv_clone_1 = sock.relay_server().unwrap();
         apply_relay_server_config(&sock, &our_disco, false, &[p1, p2], vec![])
             .await
-            .expect("overlapping [p1] -> [p1, p2] expansion must not EADDRINUSE");
+            .expect("overlapping [p1] -> [p1, p2] expansion must not EADDRINUSE with held Arc clone");
         assert_eq!(sock.relay_server().unwrap().ports(), vec![p1, p2]);
 
+        let held_srv_clone_2 = sock.relay_server().unwrap();
         apply_relay_server_config(&sock, &our_disco, false, &[p2], vec![])
             .await
-            .expect("overlapping [p1, p2] -> [p2] shrink must not EADDRINUSE");
+            .expect("overlapping [p1, p2] -> [p2] shrink must not EADDRINUSE with held Arc clone");
         assert_eq!(sock.relay_server().unwrap().ports(), vec![p2]);
+        drop(held_srv_clone_1);
+        drop(held_srv_clone_2);
 
         apply_relay_server_config(&sock, &our_disco, false, &[], vec![])
             .await

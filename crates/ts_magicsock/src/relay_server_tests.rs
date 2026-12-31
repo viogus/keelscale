@@ -2359,8 +2359,10 @@ async fn reconfigure_overlapping_relay_ports_avoids_eaddrinuse_and_rolls_back_fa
     assert_eq!(from1, addr_p1);
     assert_eq!(&buf[..n], wg1.as_slice());
 
-    // 2. Overlapping expansion `[p1] -> [p2, p1]` must succeed without EADDRINUSE and remap
+    // 2. Overlapping expansion `[p1] -> [p2, p1]` must succeed without EADDRINUSE even while an
+    //    external `Arc<UdpRelayServer>` clone (`held_clone1`) stays alive (`R2-4`), and remap
     //    existing VNI sessions on `p1` (`socket_idx: 0 -> 1`).
+    let held_clone1 = Arc::clone(&srv1);
     let addr_p2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p2);
     let srv2 = UdpRelayServer::reconfigure_ports(
         srv1,
@@ -2372,7 +2374,7 @@ async fn reconfigure_overlapping_relay_ports_avoids_eaddrinuse_and_rolls_back_fa
         || {},
     )
     .await
-    .expect("overlapping [p1] -> [p2, p1] reconfiguration must succeed");
+    .expect("overlapping [p1] -> [p2, p1] reconfiguration must succeed even with held Arc clone");
     assert_eq!(srv2.ports(), vec![p2, p1]);
 
     let wg2 = disco::geneve_encap_wireguard(ep.vni, &[0x32; 48]);
@@ -2384,7 +2386,10 @@ async fn reconfigure_overlapping_relay_ports_avoids_eaddrinuse_and_rolls_back_fa
     assert_eq!(from2, addr_p1);
     assert_eq!(&buf[..n], wg2.as_slice());
 
-    // 3. Overlapping shrink `[p2, p1] -> [p2]` must succeed without EADDRINUSE and release `p1`.
+    // 3. Overlapping shrink `[p2, p1] -> [p2]` must succeed without EADDRINUSE even while
+    //    `held_clone2` is alive, AND remap `BoundPeer`s from removed `p1` onto surviving `p2`
+    //    (`socket_idx = 0`) instead of wiping `slot.bound = None` (`R2-4`).
+    let held_clone2 = Arc::clone(&srv2);
     let srv3 = UdpRelayServer::reconfigure_ports(
         srv2,
         &[p2],
@@ -2395,13 +2400,459 @@ async fn reconfigure_overlapping_relay_ports_avoids_eaddrinuse_and_rolls_back_fa
         || {},
     )
     .await
-    .expect("overlapping [p2, p1] -> [p2] shrink must succeed");
+    .expect("overlapping [p2, p1] -> [p2] shrink must succeed even with held Arc clone");
     assert_eq!(srv3.ports(), vec![p2]);
+
+    // `client_a` and `client_b` (originally bound on removed `p1`) can immediately exchange
+    // steady-state 2-hop frames via surviving `addr_p2` without dropping the VNI to DERP!
+    let disco_ping = disco::seal_ping(
+        &a_disco,
+        NodePrivateKey::random().public_key(),
+        &b_pub,
+        [0x55; 12],
+    )
+    .unwrap();
+    let disco_wire = disco::geneve_encap_disco(ep.vni, false, &disco_ping);
+    client_a.send_to(&disco_wire, addr_p2).await.unwrap();
+    let (n3, from3) = tokio::time::timeout(Duration::from_secs(2), client_b.recv_from(&mut buf))
+        .await
+        .expect("remapped VNI session forwards 2-hop Disco ping via surviving p2 after port shrink")
+        .unwrap();
+    assert_eq!(from3, addr_p2);
+    assert_eq!(&buf[..n3], disco_wire.as_slice());
+
+    drop(held_clone1);
+    drop(held_clone2);
     let reclaim_p1 = UdpSocket::bind(addr_p1)
         .await
-        .expect("removed port p1 must be released immediately");
+        .expect("removed port p1 must be released once external Arc clones drop");
     drop(reclaim_p1);
     srv3.shutdown().await;
+}
+
+#[tokio::test]
+async fn ecmp_rebind_retransmits_dropped_0x04_and_0x06_and_bounds_alt_disco_mirrors() {
+    let r_disco = DiscoPrivateKey::random();
+    let r_node = NodePrivateKey::random().public_key();
+    let a_disco = DiscoPrivateKey::random();
+    let a_node = NodePrivateKey::random().public_key();
+    let b_disco = DiscoPrivateKey::random();
+    let b_node = NodePrivateKey::random().public_key();
+    let a_pub = a_disco.public_key();
+    let b_pub = b_disco.public_key();
+
+    let proxy_1 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let proxy_2 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let back_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let proxy_1_addr = proxy_1.local_addr().unwrap();
+    let proxy_2_addr = proxy_2.local_addr().unwrap();
+
+    let srv = UdpRelayServer::bind_ports(
+        &[0, 0],
+        false,
+        r_disco.clone(),
+        vec![proxy_1_addr, proxy_2_addr],
+        Arc::new(|| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+    )
+    .await
+    .unwrap();
+    srv.allow_loopback_for_test();
+    let srv_ports = srv.ports();
+    let srv_addr_1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), srv_ports[0]);
+    let srv_addr_2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), srv_ports[1]);
+
+    // --- Part 1 (R2-3): Verify `520 B` frame-size bound and `MAX_ALT_DISCO_MIRRORS` (`6`) cap ---
+    let raw_vni = {
+        let raw_a = DiscoPrivateKey::random();
+        let raw_b_key = DiscoPrivateKey::random();
+        let raw_a_pub = raw_a.public_key();
+        let raw_b_pub = raw_b_key.public_key();
+        let raw_a_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let raw_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let raw_ep = srv.allocate_endpoint([raw_a_pub, raw_b_pub]).unwrap();
+        let mut buf = [0u8; 2048];
+        for (sock, key, peer_k, dst) in [
+            (&raw_a_sock, &raw_a, raw_b_pub, srv_addr_1),
+            (&raw_b, &raw_b_key, raw_a_pub, srv_addr_1),
+        ] {
+            let bind = disco::seal_relay_bind(
+                key,
+                &r_disco.public_key(),
+                RelayHandshakeCommon {
+                    vni: raw_ep.vni,
+                    generation: 1,
+                    remote_key: peer_k,
+                    challenge: [0u8; BIND_UDP_RELAY_CHALLENGE_LEN],
+                },
+            )
+            .unwrap();
+            sock.send_to(&disco::geneve_encap_disco(raw_ep.vni, true, &bind), dst)
+                .await
+                .unwrap();
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let (_, _, off) = disco::geneve_prefix(&buf[..n]).unwrap();
+            let Inbound::BindUdpRelayEndpointChallenge { common, .. } =
+                disco::open(key, &mut buf[off..n]).unwrap()
+            else {
+                panic!("expected 0x05");
+            };
+            let ans = disco::seal_relay_bind_answer(key, &r_disco.public_key(), common).unwrap();
+            sock.send_to(&disco::geneve_encap_disco(raw_ep.vni, true, &ans), dst)
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Oversized (`> 520 B`) Disco frame on `srv_addr_2` must NOT arm `recent_alt_disco`.
+        let oversized_ping =
+            disco::seal_ping_padded(&raw_a, a_node, &raw_b_pub, [0x71; 12], 500).unwrap();
+        let oversized_wire = disco::geneve_encap_disco(raw_ep.vni, false, &oversized_ping);
+        assert!(oversized_wire.len() > MAX_ALT_DISCO_DATAGRAM_LEN);
+        raw_a_sock.send_to(&oversized_wire, srv_addr_2).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), raw_b.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        {
+            let st = lock_state(&srv.inner.state);
+            let sess = st.sessions_by_vni.get(&raw_ep.vni).unwrap();
+            let a_idx = sess.slot_index(&raw_a_pub).unwrap();
+            assert!(
+                sess.slots[a_idx].recent_alt_disco.is_none(),
+                "oversized >520B non-control Disco frame must not arm recent_alt_disco"
+            );
+        }
+
+        // Compact (`<= 520 B`) Disco frame on `srv_addr_2` arms `MAX_ALT_DISCO_MIRRORS` (`6`).
+        let small_ping = disco::seal_ping(&raw_a, a_node, &raw_b_pub, [0x72; 12]).unwrap();
+        let small_wire = disco::geneve_encap_disco(raw_ep.vni, false, &small_ping);
+        assert!(small_wire.len() <= MAX_ALT_DISCO_DATAGRAM_LEN);
+        raw_a_sock.send_to(&small_wire, srv_addr_2).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), raw_b.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let small_pong = disco::seal_pong(&raw_b_key, &raw_a_pub, [0x72; 12], srv_addr_1).unwrap();
+        let pong_wire = disco::geneve_encap_disco(raw_ep.vni, false, &small_pong);
+        // Oversized outbound Disco frame from B must NOT mirror onto `srv_addr_2`.
+        let oversized_from_b = disco::geneve_encap_disco(
+            raw_ep.vni,
+            false,
+            &disco::seal_ping_padded(&raw_b_key, b_node, &raw_a_pub, [0x73; 12], 500).unwrap(),
+        );
+        raw_b.send_to(&oversized_from_b, srv_addr_1).await.unwrap();
+        let (_, src_only) =
+            tokio::time::timeout(Duration::from_secs(2), raw_a_sock.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(src_only, srv_addr_1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), raw_a_sock.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "oversized >520B outbound Disco frame must not be mirrored"
+        );
+
+        // Send `MAX_ALT_DISCO_MIRRORS + 2` (`8`) compact Disco frames from B -> exactly `6` mirrors on `srv_addr_2`.
+        let mut mirrors_on_p2 = 0usize;
+        for _ in 0..(usize::from(MAX_ALT_DISCO_MIRRORS) + 2) {
+            raw_b.send_to(&pong_wire, srv_addr_1).await.unwrap();
+        }
+        let drain_until = tokio::time::Instant::now() + Duration::from_millis(80);
+        while let Ok(Ok((_, src))) =
+            tokio::time::timeout_at(drain_until, raw_a_sock.recv_from(&mut buf)).await
+        {
+            if src == srv_addr_2 {
+                mirrors_on_p2 += 1;
+            }
+        }
+        assert_eq!(
+            mirrors_on_p2,
+            usize::from(MAX_ALT_DISCO_MIRRORS),
+            "recent_alt_disco must mirror at most MAX_ALT_DISCO_MIRRORS frames per arming"
+        );
+        raw_ep.vni
+    };
+
+    // --- Part 2 (R2-1): Drop 1st `0x04` and 1st `0x06` during live port promotion ---
+    let sock_a = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), a_disco.clone(), a_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true))
+            .with_relay_server_verifier(Arc::new(|_| true))
+            .with_peer_cap_version(Arc::new(|_| Some(CapabilityVersion::CURRENT))),
+    );
+    let sock_b = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), b_disco.clone(), b_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true))
+            .with_relay_server_verifier(Arc::new(|_| true))
+            .with_peer_cap_version(Arc::new(|_| Some(CapabilityVersion::CURRENT))),
+    );
+    sock_a.allow_loopback_relay();
+    sock_b.allow_loopback_relay();
+    sock_a.set_path_policy(crate::PathPolicy::RelayOnly);
+    sock_b.set_path_policy(crate::PathPolicy::RelayOnly);
+    let a_local_addr = sock_a.local_addr().unwrap();
+
+    let drop_p1_all = Arc::new(AtomicBool::new(false));
+    let drop_p2_uplink = Arc::new(AtomicBool::new(true));
+    let drop_next_p2_bind_0x04 = Arc::new(AtomicBool::new(false));
+    let drop_next_p2_ans_0x06 = Arc::new(AtomicBool::new(false));
+    let dropped_0x04_count = Arc::new( std::sync::atomic::AtomicUsize::new(0));
+    let dropped_0x06_count = Arc::new( std::sync::atomic::AtomicUsize::new(0));
+
+    let p1_up_task = {
+        let p1 = Arc::clone(&proxy_1);
+        let ba = Arc::clone(&back_a);
+        let drop_p1 = Arc::clone(&drop_p1_all);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, from)) = p1.recv_from(&mut buf).await {
+                if from == a_local_addr && !drop_p1.load(Ordering::Acquire) {
+                    drop(ba.send_to(&buf[..n], srv_addr_1).await);
+                }
+            }
+        })
+    };
+    let p2_up_task = {
+        let p2 = Arc::clone(&proxy_2);
+        let ba = Arc::clone(&back_a);
+        let drop_up = Arc::clone(&drop_p2_uplink);
+        let drop_04 = Arc::clone(&drop_next_p2_bind_0x04);
+        let drop_06 = Arc::clone(&drop_next_p2_ans_0x06);
+        let cnt_04 = Arc::clone(&dropped_0x04_count);
+        let cnt_06 = Arc::clone(&dropped_0x06_count);
+        let srv_disco_chk = r_disco.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, from)) = p2.recv_from(&mut buf).await {
+                if from != a_local_addr || drop_up.load(Ordering::Acquire) {
+                    continue;
+                }
+                if let Some((_, GeneveKind::Disco { control: true }, off)) =
+                    disco::geneve_prefix(&buf[..n])
+                {
+                    let mut copy = buf[off..n].to_vec();
+                    match disco::open(&srv_disco_chk, &mut copy) {
+                        Ok(Inbound::BindUdpRelayEndpoint { .. })
+                            if drop_04.swap(false, Ordering::AcqRel) =>
+                        {
+                            cnt_04.fetch_add(1, Ordering::SeqCst);
+                            continue;
+                        }
+                        Ok(Inbound::BindUdpRelayEndpointAnswer { .. })
+                            if drop_06.swap(false, Ordering::AcqRel) =>
+                        {
+                            cnt_06.fetch_add(1, Ordering::SeqCst);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                drop(ba.send_to(&buf[..n], srv_addr_2).await);
+            }
+        })
+    };
+    let down_task = {
+        let p1 = Arc::clone(&proxy_1);
+        let p2 = Arc::clone(&proxy_2);
+        let ba = Arc::clone(&back_a);
+        let drop_p1 = Arc::clone(&drop_p1_all);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, src_srv)) = ba.recv_from(&mut buf).await {
+                if src_srv == srv_addr_1 {
+                    if !drop_p1.load(Ordering::Acquire) {
+                        drop(p1.send_to(&buf[..n], a_local_addr).await);
+                    }
+                } else if src_srv == srv_addr_2 {
+                    drop(p2.send_to(&buf[..n], a_local_addr).await);
+                }
+            }
+        })
+    };
+
+    let sock_r = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), r_disco.clone(), r_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true))
+            .with_peer_cap_version(Arc::new(|_| Some(CapabilityVersion::CURRENT)))
+            .with_relay_alloc_authorizer(Arc::new(|_, _| true)),
+    );
+    sock_r.set_relay_server(Some(Arc::clone(&srv)));
+
+    let (a_rx_tx, mut a_rx) = tokio::sync::mpsc::unbounded_channel();
+    let pump_a = {
+        let s = Arc::clone(&sock_a);
+        tokio::spawn(async move {
+            while let Ok(Some(pkt)) = s.recv_data().await {
+                // Mirror `ts_tunnel`'s post-AEAD `AuthenticatedUdpRxHook` on valid WG packets (`F2`, `R2-1`).
+                if let Some((src, lip, is_relay)) = pkt.data.udp_rx_src() {
+                    s.confirm_authenticated_udp_rx_from(&pkt.from_disco, src, lip, is_relay);
+                }
+                if a_rx_tx.send(pkt).is_err() {
+                    break;
+                }
+            }
+        })
+    };
+    let pump_b = {
+        let s = Arc::clone(&sock_b);
+        tokio::spawn(async move {
+            while let Ok(Some(_)) = s.recv_data().await {}
+        })
+    };
+
+    let mut alloc_req = sock_a
+        .prepare_relay_alloc_request(r_disco.public_key(), b_pub, b_node, Some(1))
+        .unwrap()
+        .expect("alloc request");
+    let RelayedDisco::Reply {
+        frame: mut alloc_resp,
+        ..
+    } = sock_r
+        .handle_relayed_disco(
+            &mut alloc_req,
+            DerpSource {
+                node_key: a_node,
+                region_id: 1,
+            },
+        )
+        .await
+    else {
+        panic!("expected 0x09");
+    };
+    assert_eq!(
+        sock_a
+            .handle_relayed_disco(
+                &mut alloc_resp,
+                DerpSource {
+                    node_key: r_node,
+                    region_id: 1,
+                }
+            )
+            .await,
+        RelayedDisco::Consumed
+    );
+    drop(sock_a.drain_via_announcements());
+    let vni = {
+        let st = lock_state(&srv.inner.state);
+        *st.sessions_by_vni
+            .keys()
+            .find(|&&k| k != raw_vni)
+            .expect("allocated VNI for MagicSock pair")
+    };
+    let mut via_buf = disco::seal_call_me_maybe_via(
+        &a_disco,
+        &b_pub,
+        &crate::RelayServerEndpoint {
+            server_disco: r_disco.public_key(),
+            client_disco: [a_pub, b_pub],
+            lamport_id: 2,
+            vni,
+            bind_lifetime: Duration::from_secs(30),
+            steady_state_lifetime: Duration::from_secs(300),
+            addr_ports: vec![srv_addr_1],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        sock_b
+            .handle_relayed_disco(
+                &mut via_buf,
+                DerpSource {
+                    node_key: a_node,
+                    region_id: 1,
+                }
+            )
+            .await,
+        RelayedDisco::Consumed
+    );
+
+    let bind_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if sock_a.relay_path(&b_pub) == Some((proxy_1_addr, vni))
+            && sock_b.relay_path(&a_pub) == Some((srv_addr_1, vni))
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < bind_deadline, "initial bind timed out");
+        drop(sock_a.send_pings().await);
+        drop(sock_b.send_pings().await);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Arm `port_2` proxy to drop the 1st `0x04` AND 1st `0x06`, then blackhole `port_1`!
+    drop_p2_uplink.store(false, Ordering::Release);
+    drop_next_p2_bind_0x04.store(true, Ordering::Release);
+    drop_next_p2_ans_0x06.store(true, Ordering::Release);
+    drop_p1_all.store(true, Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let mut wg_up = [0xA5u8; 64];
+    wg_up[..4].copy_from_slice(&[4, 0, 0, 0]);
+    let mut wg_down = [0x5Au8; 64];
+    wg_down[..4].copy_from_slice(&[4, 0, 0, 0]);
+    sock_a.send_wireguard(&b_pub, &wg_up).await.unwrap();
+
+    // Drive fast-failover across both dropped control packets while Peer B continuously sends
+    // downlink WireGuard traffic (which is blackholed on `port_1` until `0x06` #2 switches
+    // `BoundPeer.socket_idx` to `1`!).
+    let recover_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let pkt = loop {
+        sock_b.send_wireguard(&a_pub, &wg_down).await.unwrap();
+        if let Ok(pkt) = a_rx.try_recv()
+            && pkt.from_addr == proxy_2_addr
+        {
+            break pkt;
+        }
+        assert!(
+            tokio::time::Instant::now() < recover_deadline,
+            "dropped 0x04 + dropped 0x06 did not recover via rebind retransmission; dropped_04={}, dropped_06={}, relay_path={:?}",
+            dropped_0x04_count.load(Ordering::SeqCst),
+            dropped_0x06_count.load(Ordering::SeqCst),
+            sock_a.relay_path(&b_pub),
+        );
+        let wait = sock_a
+            .drive_fast_failover_at(MagicSock::clock_now())
+            .await
+            .unwrap()
+            .unwrap_or(Duration::from_millis(20));
+        tokio::time::sleep(wait.min(Duration::from_millis(25))).await;
+    };
+
+    assert_eq!(dropped_0x04_count.load(Ordering::SeqCst), 1, "1st 0x04 must have been dropped");
+    assert_eq!(dropped_0x06_count.load(Ordering::SeqCst), 1, "1st 0x06 must have been dropped");
+    assert_eq!(pkt.data.as_ref(), &wg_down);
+    {
+        let st = lock_state(&srv.inner.state);
+        let sess = st.sessions_by_vni.get(&vni).unwrap();
+        let a_idx = sess.slot_index(&a_pub).unwrap();
+        assert_eq!(sess.slots[a_idx].bound.unwrap().socket_idx, 1);
+    }
+    assert!(
+        !sock_a.has_fast_work(),
+        "authenticated inbound WG RX on promoted port 2 must disarm relay fast-failover work"
+    );
+
+    pump_a.abort();
+    pump_b.abort();
+    p1_up_task.abort();
+    p2_up_task.abort();
+    down_task.abort();
+    srv.shutdown().await;
 }
 
 #[tokio::test]

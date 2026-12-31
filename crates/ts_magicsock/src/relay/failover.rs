@@ -42,6 +42,10 @@ const RELAY_FAST_PROBE_RTT_PAD: Duration = Duration::from_millis(60);
 /// `trust_until` is immediately expired even when no alternate standby relay is usable yet.
 const RELAY_FAST_MAX_UNANSWERED: u8 = 2;
 
+/// Piggybacked `0x06` `BindUdpRelayEndpointAnswer` retransmission count (`3`) after receiving `0x05`
+/// during an in-place ECMP port re-bind (`R2-1`).
+pub(crate) const MAX_REBIND_ANSWER_RETRIES: u8 = 3;
+
 /// One rapid 2-hop probe scheduled by [`RelayPaths::step_all_fast_failover`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RelayFastProbeTarget {
@@ -53,7 +57,7 @@ pub(crate) struct RelayFastProbeTarget {
 }
 
 /// Authenticated in-place `0x04 -> 0x05 -> 0x06` re-bind request emitted when an active VNI
-/// promotes a healthier/live alternate ECMP `addr_port` (`F1`, `F5`).
+/// promotes a healthier/live alternate ECMP `addr_port` (`F1`, `F5`, `R2-1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RelayPortRebind {
     pub(crate) peer: DiscoPublicKey,
@@ -61,6 +65,14 @@ pub(crate) struct RelayPortRebind {
     pub(crate) server_disco: DiscoPublicKey,
     pub(crate) addr: SocketAddr,
     pub(crate) vni: u32,
+    pub(crate) existing_generation: Option<u32>,
+}
+
+/// Control-plane re-bind packet (`0x04` or `0x06`) scheduled during fast-failover or periodic ticks (`R2-1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RelayRebindAction {
+    SendBind(RelayPortRebind),
+    ResendAnswer { addr: SocketAddr, wire: Vec<u8> },
 }
 
 /// Aggregated actions across all active peers produced by [`RelayPaths::step_all_fast_failover`].
@@ -70,7 +82,7 @@ pub(crate) struct RelayFastFailoverBatch {
     pub(crate) next_wait: Option<Duration>,
     pub(crate) fast_probes: Vec<RelayFastProbeTarget>,
     pub(crate) prewakes: Vec<(DiscoPublicKey, DormantWakeCandidate)>,
-    pub(crate) rebinds: Vec<RelayPortRebind>,
+    pub(crate) rebind_actions: Vec<RelayRebindAction>,
     pub(crate) any_promoted_port: bool,
     pub(crate) any_expired: bool,
     pub(crate) any_lapsed_all_relay: bool,
@@ -196,23 +208,52 @@ impl RelayPath {
         (!in_flight).then_some(pick)
     }
 
-    /// Pick the most promising alternate `addr_port` (`!= cur_addr`) without a recent probe within
-    /// `min_spacing`.
+    /// Pick the most promising alternate `addr_port` (`!= cur_addr`) for ECMP probing (`R2-5`).
+    ///
+    /// During an active fast-failover episode (`unanswered_relay_tx_since == Some(tx_since)`),
+    /// skips any candidate that already answered a live pong during this episode (`at >= tx_since`
+    /// with `addr_consecutive_losses == 0`) AND skips any candidate already probed during this
+    /// episode (`sent >= tx_since`), so Tick 1 probes challenger #1 (`p2`), Tick 2 advances to
+    /// challenger #2 (`p3`) on `>= 3`-port VNIs, and a 2-port VNI never emits a redundant second
+    /// probe to an in-flight/live `p2`.
     pub(super) fn best_ecmp_challenger_addr(
         &self,
         cur_addr: SocketAddr,
         now: Instant,
         min_spacing: Duration,
     ) -> Option<SocketAddr> {
+        let active_tx_since = self.unanswered_relay_tx_since;
         self.endpoint
             .addr_ports
             .iter()
             .map(|&a| canonical_socket_addr(a))
             .filter(|&alt| {
-                alt != cur_addr
-                    && !self.in_flight.values().any(|&(to, sent, _)| {
+                if alt == cur_addr {
+                    return false;
+                }
+                if let Some(tx_since) = active_tx_since {
+                    let already_confirmed_live = self
+                        .addr_quality_at
+                        .get(&alt)
+                        .is_some_and(|&at| at >= tx_since)
+                        && self.addr_consecutive_losses.get(&alt).copied().unwrap_or(0) == 0;
+                    if already_confirmed_live {
+                        return false;
+                    }
+                    let already_probed_this_episode = self
+                        .addr_last_probe_sent_at
+                        .get(&alt)
+                        .is_some_and(|&sent| sent >= tx_since)
+                        || self
+                            .in_flight
+                            .values()
+                            .any(|&(to, sent, _)| to == alt && sent >= tx_since);
+                    !already_probed_this_episode
+                } else {
+                    !self.in_flight.values().any(|&(to, sent, _)| {
                         to == alt && now.saturating_duration_since(sent) < min_spacing
                     })
+                }
             })
             .min_by_key(|alt| {
                 let losses = self.addr_consecutive_losses.get(alt).copied().unwrap_or(0);
@@ -277,15 +318,14 @@ impl RelayPath {
         }
     }
 
-    /// Select the best freshly-confirmed healthy alternate ECMP `addr_port` (`!= cur_addr`) on
-    /// this VNI (`addr_consecutive_losses == 0`, `!is_relay_degraded()`, fresh `addr_quality_at`,
-    /// and no unanswered probe hanging since `tx_since`) for in-place dead-port failover (`F5`).
+    /// Select the best alternate ECMP `addr_port` (`!= cur_addr`) on this VNI that proved live
+    /// during the current fast-failover episode (`at >= tx_since`, `addr_consecutive_losses == 0`,
+    /// `!is_relay_degraded()`) for in-place dead-port failover (`F5`, `R2-5`).
     fn fresh_healthy_ecmp_alt(
         &self,
         cur_addr: SocketAddr,
         tx_since: Instant,
-        now: Instant,
-    ) -> Option<(SocketAddr, ProbeQuality, Instant)> {
+    ) -> Option<(SocketAddr, ProbeQuality, Instant, u64)> {
         self.endpoint
             .addr_ports
             .iter()
@@ -300,13 +340,7 @@ impl RelayPath {
                     return None;
                 }
                 let at = *self.addr_quality_at.get(&alt)?;
-                let has_hanging_probe = self
-                    .in_flight
-                    .values()
-                    .any(|&(to, sent, _)| to == alt && sent >= tx_since);
-                if has_hanging_probe
-                    || (at < tx_since && now.saturating_duration_since(at) >= TRUST_DURATION)
-                {
+                if at < tx_since {
                     return None;
                 }
                 let score = q
@@ -315,7 +349,6 @@ impl RelayPath {
                 Some((alt, q, at, score))
             })
             .min_by_key(|&(_, _, _, score)| score)
-            .map(|(alt, q, at, _)| (alt, q, at))
     }
 
     fn promote_ecmp_port_in_place(
@@ -323,6 +356,7 @@ impl RelayPath {
         alt_addr: SocketAddr,
         alt_q: ProbeQuality,
         alt_at: Instant,
+        now: Instant,
     ) {
         let alt_addr = canonical_socket_addr(alt_addr);
         let prev_latency = self
@@ -342,8 +376,75 @@ impl RelayPath {
         self.last_probe_timed_out = false;
         self.last_wake_attempt_at = None;
         self.quality = alt_q;
-        self.last_relay_rx_at = Some(self.last_relay_rx_at.map_or(alt_at, |t| t.max(alt_at)));
-        self.clear_fast_failover_state();
+        if self.server_bound_addr == Some(alt_addr) && self.rebind_pending.is_none() {
+            self.last_relay_rx_at = Some(self.last_relay_rx_at.map_or(alt_at, |t| t.max(alt_at)));
+            self.clear_fast_failover_state();
+        } else {
+            // Keep fast-failover armed across the 1-hop `0x04 -> 0x05 -> 0x06` rebind until
+            // authenticated inbound WireGuard RX confirms `BoundPeer.socket_idx` switched (`R2-1`).
+            self.unanswered_relay_tx_since = Some(now);
+            self.fast_probes_sent = 0;
+            self.last_fast_probe_at = Some(now);
+            self.pending_fast_probe_txid = None;
+        }
+    }
+
+    /// Produce any due `0x04` or `0x06` retransmission for an in-flight ECMP port re-bind (`R2-1`).
+    pub(crate) fn take_due_rebind_retry(
+        &mut self,
+        peer: DiscoPublicKey,
+        now: Instant,
+    ) -> Option<RelayRebindAction> {
+        let Some(c) = self.confirmed else {
+            self.rebind_pending = None;
+            self.rebind_cached_answer = None;
+            return None;
+        };
+        if c.trust_until <= now {
+            self.rebind_pending = None;
+            self.rebind_cached_answer = None;
+            return None;
+        }
+        if self.server_bound_addr == Some(c.addr) && self.rebind_pending.is_none() {
+            self.rebind_cached_answer = None;
+            return None;
+        }
+        if let Some((generation, target)) = self.rebind_pending {
+            if target == c.addr {
+                return Some(RelayRebindAction::SendBind(RelayPortRebind {
+                    peer,
+                    peer_disco: self.peer_disco,
+                    server_disco: self.endpoint.server_disco,
+                    addr: target,
+                    vni: self.endpoint.vni,
+                    existing_generation: Some(generation),
+                }));
+            }
+            self.rebind_pending = None;
+        }
+        if let Some((target, ref wire, ref mut left)) = self.rebind_cached_answer {
+            if target != c.addr {
+                self.rebind_cached_answer = None;
+                return None;
+            }
+            if *left > 0 {
+                *left -= 1;
+                let wire_copy = wire.clone();
+                if *left == 0 && !self.has_unanswered_relay_tx() {
+                    self.rebind_cached_answer = None;
+                    self.server_bound_addr = Some(target);
+                }
+                return Some(RelayRebindAction::ResendAnswer {
+                    addr: target,
+                    wire: wire_copy,
+                });
+            }
+            if !self.has_unanswered_relay_tx() {
+                self.rebind_cached_answer = None;
+                self.server_bound_addr = Some(target);
+            }
+        }
+        None
     }
 }
 
@@ -389,7 +490,23 @@ impl RelayPaths {
         }
     }
 
-    /// Record authenticated inbound Geneve activity from `from` for `peer`, returning
+    /// Collect due `0x04` / `0x06` re-bind retries across all active slots (`R2-1`).
+    pub(crate) fn take_periodic_rebind_retries(
+        &mut self,
+        now: Instant,
+    ) -> Vec<(DiscoPublicKey, RelayRebindAction)> {
+        let mut out = Vec::new();
+        for (&peer, slots) in &mut self.by_peer {
+            for slot in slots {
+                if let Some(act) = slot.take_due_rebind_retry(peer, now) {
+                    out.push((peer, act));
+                }
+            }
+        }
+        out
+    }
+
+    /// Record authenticated inbound Geneve WireGuard activity from `from` for `peer`, returning
     /// `(matched_relay_slot, disarmed_active_tx)`.
     pub(crate) fn note_authenticated_rx_from(
         &mut self,
@@ -419,8 +536,23 @@ impl RelayPaths {
                     });
             if owns_addr {
                 matched = true;
-                disarmed |= slot.has_unanswered_relay_tx();
-                slot.note_relay_rx(now);
+                let matches_active_target = match slot.confirmed {
+                    Some(c) => c.addr == from || slot.endpoint.addr_ports.len() <= 1,
+                    None => true,
+                };
+                if matches_active_target {
+                    slot.server_bound_addr = Some(slot.confirmed.map_or(from, |c| c.addr));
+                    slot.rebind_pending = None;
+                    slot.rebind_cached_answer = None;
+                    disarmed |= slot.has_unanswered_relay_tx();
+                    slot.note_relay_rx(now);
+                } else {
+                    slot.server_bound_addr = Some(from);
+                    if slot.rebind_pending.is_none() && slot.rebind_cached_answer.is_none() {
+                        disarmed |= slot.has_unanswered_relay_tx();
+                        slot.note_relay_rx(now);
+                    }
+                }
             }
         }
         (matched, disarmed)
@@ -538,9 +670,13 @@ impl RelayPaths {
             let Some(tx_since) = slot.unanswered_relay_tx_since else {
                 continue;
             };
+            let awaiting_rebind = slot.rebind_pending.is_some()
+                || slot
+                    .usable(now)
+                    .is_some_and(|(a, _)| slot.server_bound_addr != Some(a));
             if now.saturating_duration_since(tx_since) > SESSION_ACTIVE_TIMEOUT
                 || slot.usable(now).is_none()
-                || slot.last_relay_rx_at.is_some_and(|rx| rx >= tx_since)
+                || (!awaiting_rebind && slot.last_relay_rx_at.is_some_and(|rx| rx >= tx_since))
                 || best_key != Some(slot.slot_key())
             {
                 slot.clear_fast_failover_state();
@@ -573,14 +709,24 @@ impl RelayPaths {
             )
         };
         let (suspect_silence, probe_spacing) = slots[idx].fast_failover_timings(now);
+        let awaiting_rebind = slots[idx].rebind_pending.is_some()
+            || slots[idx].server_bound_addr != Some(cur_addr);
 
         if probes_sent == 0 {
+            let target_wait = if awaiting_rebind {
+                probe_spacing
+            } else {
+                suspect_silence
+            };
             let elapsed = now.saturating_duration_since(tx_since);
-            if elapsed < suspect_silence {
-                let wait = (suspect_silence - elapsed).max(Duration::from_millis(1));
+            if elapsed < target_wait {
+                let wait = (target_wait - elapsed).max(Duration::from_millis(1));
                 out.any_armed = true;
                 out.next_wait = Some(out.next_wait.map_or(wait, |cur| cur.min(wait)));
                 return;
+            }
+            if let Some(retry) = slots[idx].take_due_rebind_retry(peer, now) {
+                out.rebind_actions.push(retry);
             }
             let alt_ecmp = slots[idx].best_ecmp_challenger_addr(cur_addr, now, probe_spacing);
             slots[idx].fast_probes_sent = 1;
@@ -625,19 +771,35 @@ impl RelayPaths {
         // `track_loss` in `in_flight` so 5s pruning never double-counts it.
         slots[idx].attribute_unanswered_fast_probe(now);
 
-        let has_usable_alternate = slots
+        let best_alt_slot_score = slots
             .iter()
             .enumerate()
-            .any(|(i, s)| i != idx && s.usable(now).is_some());
+            .filter(|&(i, s)| i != idx && s.usable(now).is_some())
+            .map(|(_, s)| s.two_hop_score_ms(now).unwrap_or(u64::MAX))
+            .min();
+        let has_usable_alternate = best_alt_slot_score.is_some();
 
-        if has_usable_alternate || probes_sent >= RELAY_FAST_MAX_UNANSWERED {
-            if probes_sent >= RELAY_FAST_MAX_UNANSWERED
-                && let Some((alt_addr, alt_q, alt_at)) =
-                    slots[idx].fresh_healthy_ecmp_alt(cur_addr, tx_since, now)
+        let needs_first_answer_retry = slots[idx]
+            .rebind_cached_answer
+            .as_ref()
+            .is_some_and(|(target, _, left)| {
+                *target == cur_addr && *left == MAX_REBIND_ANSWER_RETRIES
+            })
+            && probes_sent < RELAY_FAST_MAX_UNANSWERED;
+
+        if !needs_first_answer_retry
+            && (has_usable_alternate || probes_sent >= RELAY_FAST_MAX_UNANSWERED)
+        {
+            if let Some((alt_addr, alt_q, alt_at, alt_score)) =
+                slots[idx].fresh_healthy_ecmp_alt(cur_addr, tx_since)
+                && (probes_sent >= RELAY_FAST_MAX_UNANSWERED
+                    || best_alt_slot_score.is_none_or(|backup_score| alt_score < backup_score))
             {
                 let peer_disco = slots[idx].peer_disco;
                 let slot_addrs = slots[idx].endpoint.addr_ports.clone();
-                slots[idx].promote_ecmp_port_in_place(alt_addr, alt_q, alt_at);
+                slots[idx].promote_ecmp_port_in_place(alt_addr, alt_q, alt_at, now);
+                let already_bound = slots[idx].server_bound_addr == Some(alt_addr)
+                    && slots[idx].rebind_pending.is_none();
                 self.set_confirmed_addrs(
                     peer,
                     srv_disco,
@@ -647,18 +809,29 @@ impl RelayPaths {
                 self.mark_usable(peer);
                 let _ = self.select_best_usable(&peer, now);
                 out.any_promoted_port = true;
-                out.rebinds.push(RelayPortRebind {
-                    peer,
-                    peer_disco,
-                    server_disco: srv_disco,
-                    addr: alt_addr,
-                    vni,
-                });
+                if !already_bound {
+                    out.any_armed = true;
+                    out.next_wait = Some(
+                        out.next_wait
+                            .map_or(probe_spacing, |cur| cur.min(probe_spacing)),
+                    );
+                    out.rebind_actions
+                        .push(RelayRebindAction::SendBind(RelayPortRebind {
+                            peer,
+                            peer_disco,
+                            server_disco: srv_disco,
+                            addr: alt_addr,
+                            vni,
+                            existing_generation: None,
+                        }));
+                }
                 return;
             }
             if let Some(ref mut c) = slots[idx].confirmed {
                 c.trust_until = now;
             }
+            slots[idx].rebind_pending = None;
+            slots[idx].rebind_cached_answer = None;
             slots[idx].last_probe_timed_out = true;
             slots[idx].clear_fast_failover_state();
             out.any_expired = true;
@@ -669,9 +842,12 @@ impl RelayPaths {
             return;
         }
 
-        // 1st rapid probe timed out and no alternate relay server is usable yet: emit rapid probe
-        // #2 on the incumbent, probe any alternate ECMP `addr_port` on the same VNI, pre-wake any
-        // newly-available standby slot, and notify standby allocation.
+        // 1st rapid probe timed out and no alternate relay server is usable yet: retransmit any
+        // due `0x04`/`0x06` rebind control frame, emit rapid probe #2 on the incumbent, probe the
+        // next unprobed alternate ECMP `addr_port` on the same VNI, and pre-wake standby slots.
+        if let Some(retry) = slots[idx].take_due_rebind_retry(peer, now) {
+            out.rebind_actions.push(retry);
+        }
         let alt_ecmp = slots[idx].best_ecmp_challenger_addr(cur_addr, now, probe_spacing);
         slots[idx].fast_probes_sent = probes_sent.saturating_add(1);
         slots[idx].last_fast_probe_at = Some(now);

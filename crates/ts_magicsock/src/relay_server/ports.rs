@@ -101,6 +101,7 @@ pub fn parse_relay_ports_spec(spec: &str) -> Result<Vec<u16>, String> {
 }
 
 /// One bound UDP socket in a [`super::UdpRelayServer`] multi-port pool.
+#[derive(Clone)]
 pub(super) struct RelaySocketSlot {
     pub(super) sock: Arc<UdpSocket>,
     pub(super) bound_addr: SocketAddr,
@@ -221,17 +222,67 @@ pub(super) fn prepare_socket_slots(
     }
     let mut slots = Vec::with_capacity(socks.len());
     for sock in socks {
-        tune_socket_buffers(&sock);
-        let bound_addr = sock.local_addr()?;
-        crate::pktinfo::enable_pktinfo(&sock, bound_addr.is_ipv6());
-        let udp_gro = should_enable_gro && crate::pktinfo::enable_udp_gro(&sock);
-        slots.push(RelaySocketSlot {
-            sock: Arc::new(sock),
-            bound_addr,
-            udp_gro,
-        });
+        slots.push(prepare_one_socket_slot(sock, should_enable_gro)?);
     }
     Ok(slots)
+}
+
+fn prepare_one_socket_slot(
+    sock: UdpSocket,
+    should_enable_gro: bool,
+) -> std::io::Result<RelaySocketSlot> {
+    tune_socket_buffers(&sock);
+    let bound_addr = sock.local_addr()?;
+    crate::pktinfo::enable_pktinfo(&sock, bound_addr.is_ipv6());
+    let udp_gro = should_enable_gro && crate::pktinfo::enable_udp_gro(&sock);
+    Ok(RelaySocketSlot {
+        sock: Arc::new(sock),
+        bound_addr,
+        udp_gro,
+    })
+}
+
+/// Prepare `RelaySocketSlot`s for newly pre-bound ports prior to stopping the old `UdpRelayServer`.
+pub(super) fn prepare_added_socket_slots(
+    prebound: Vec<(u16, UdpSocket)>,
+    should_enable_gro: bool,
+) -> std::io::Result<Vec<(u16, RelaySocketSlot)>> {
+    let mut out = Vec::with_capacity(prebound.len());
+    for (port, sock) in prebound {
+        out.push((port, prepare_one_socket_slot(sock, should_enable_gro)?));
+    }
+    Ok(out)
+}
+
+/// Assemble the ordered `RelaySocketSlot` vector for `target_ports` by reusing surviving
+/// `Arc<UdpSocket>` handles from `old_slots` directly (zero close/rebind `EADDRINUSE` window even
+/// when external `Arc<UdpRelayServer>` clones are still alive, `R2-4`) and consuming `added_slots`
+/// for newly added ports.
+pub(super) fn assemble_reused_socket_slots(
+    target_ports: &[u16],
+    old_ports: &[u16],
+    old_slots: &[RelaySocketSlot],
+    mut added_slots: Vec<(u16, RelaySocketSlot)>,
+) -> std::io::Result<Vec<RelaySocketSlot>> {
+    let mut ordered = Vec::with_capacity(target_ports.len());
+    for &port in target_ports {
+        if port != 0
+            && let Some(old_idx) = old_ports.iter().position(|&op| op == port)
+            && let Some(existing) = old_slots.get(old_idx)
+        {
+            ordered.push(existing.clone());
+            continue;
+        }
+        if let Some(pos) = added_slots.iter().position(|(p, _)| *p == port) {
+            ordered.push(added_slots.remove(pos).1);
+            continue;
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("missing bound socket slot for relay port {port}"),
+        ));
+    }
+    Ok(ordered)
 }
 
 #[inline]

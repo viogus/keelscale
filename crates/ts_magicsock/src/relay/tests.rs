@@ -941,3 +941,407 @@ fn relay_path_switches_to_healthier_ecmp_port_within_same_vni() {
         assert_eq!(slot.usable_quality(now).unwrap().loss_pct(), 0);
     }
 }
+
+#[test]
+fn dual_stack_single_port_accepts_nat_remapped_refresh_pong_while_multi_port_rejects_sibling_mirror()
+{
+    let t0 = Instant::now();
+    let v4_single: SocketAddr = "198.51.100.10:40000".parse().unwrap();
+    let v6_single: SocketAddr = "[2001:db8::10]:40000".parse().unwrap();
+    let nat_remapped: SocketAddr = "198.51.100.10:55123".parse().unwrap();
+
+    // 1. Dual-stack single-port `[v4:40000, v6:40000]` confirmed on `v4:40000`.
+    let mut ds_path = RelayPath::new_at(
+        RelayServerEndpoint {
+            server_disco: key(31),
+            client_disco: [key(1), key(2)],
+            lamport_id: 1,
+            vni: 901,
+            bind_lifetime: Duration::from_secs(30),
+            steady_state_lifetime: Duration::from_secs(300),
+            addr_ports: vec![v4_single, v6_single],
+        },
+        1,
+        t0,
+    );
+    ds_path.note_answered(v4_single);
+    assert!(ds_path.note_ping_sent([1; 12], v4_single, t0));
+    assert!(
+        ds_path
+            .note_pong_from([1; 12], v4_single, t0 + Duration::from_millis(25))
+            .is_some()
+    );
+
+    // Incumbent refresh ping to `v4:40000` answered from unadvertised NAT-remapped `198.51.100.10:55123`
+    // MUST be accepted (`R2-2`).
+    let t1 = t0 + Duration::from_secs(5);
+    assert!(ds_path.note_ping_sent([2; 12], v4_single, t1));
+    assert!(
+        ds_path.accepts_pong_for_tx(&[2; 12], nat_remapped),
+        "NAT-remapped incumbent refresh pong on dual-stack single-port relay must be accepted"
+    );
+    assert_eq!(
+        ds_path.note_pong_from([2; 12], nat_remapped, t1 + Duration::from_millis(25)),
+        Some((v4_single, Duration::from_millis(25)))
+    );
+
+    // Challenger probe to `v6:40000` answered from `v4:40000` MUST still be rejected.
+    assert!(ds_path.note_ping_sent([3; 12], v6_single, t1));
+    assert!(
+        !ds_path.accepts_pong_for_tx(&[3; 12], v4_single),
+        "challenger probe must reject pong arriving from incumbent address"
+    );
+
+    // 2. Multi-port `[v4:443, v4:40000]` confirmed on `v4:443`: sibling `recent_alt_disco` mirror
+    //    pong arriving from `v4:40000` for an incumbent refresh ping to `v4:443` MUST be rejected!
+    let p_443: SocketAddr = "198.51.100.10:443".parse().unwrap();
+    let p_40000: SocketAddr = "198.51.100.10:40000".parse().unwrap();
+    let mut mp_path = RelayPath::new_at(
+        RelayServerEndpoint {
+            server_disco: key(32),
+            client_disco: [key(1), key(2)],
+            lamport_id: 1,
+            vni: 902,
+            bind_lifetime: Duration::from_secs(30),
+            steady_state_lifetime: Duration::from_secs(300),
+            addr_ports: vec![p_443, p_40000],
+        },
+        1,
+        t0,
+    );
+    mp_path.note_answered(p_443);
+    assert!(mp_path.note_ping_sent([4; 12], p_443, t0));
+    assert!(
+        mp_path
+            .note_pong_from([4; 12], p_443, t0 + Duration::from_millis(20))
+            .is_some()
+    );
+
+    assert!(mp_path.note_ping_sent([5; 12], p_443, t1));
+    assert!(
+        !mp_path.accepts_pong_for_tx(&[5; 12], p_40000),
+        "incumbent refresh ping must reject sibling advertised port mirror pong"
+    );
+    assert!(
+        mp_path.accepts_pong_for_tx(&[5; 12], p_443),
+        "real incumbent refresh pong on p_443 remains consumable after rejecting sibling mirror"
+    );
+}
+
+#[test]
+fn ecmp_fast_failover_handles_high_rtt_alt_3port_progression_crashed_pool_and_faster_local_port() {
+    let peer = key(2);
+    let srv = key(41);
+    let p1: SocketAddr = "198.51.100.41:443".parse().unwrap();
+    let p2: SocketAddr = "198.51.100.41:8443".parse().unwrap();
+    let p3: SocketAddr = "198.51.100.41:40000".parse().unwrap();
+
+    // --- (a) 2-port VNI: dead 20 ms `p1` + live 130 ms `p2` (` RTT(p2) > probe_spacing(120ms) `) ---
+    {
+        let t0 = Instant::now();
+        let mut paths = RelayPaths::default();
+        assert!(paths.insert_at_for(
+            peer,
+            peer,
+            RelayServerEndpoint {
+                server_disco: srv,
+                client_disco: [key(1), peer],
+                lamport_id: 1,
+                vni: 910,
+                bind_lifetime: Duration::from_secs(30),
+                steady_state_lifetime: Duration::from_secs(300),
+                addr_ports: vec![p1, p2],
+            },
+            1,
+            true,
+            t0,
+        ));
+        let slot = paths.get_slot_mut(&peer, &srv, 910).unwrap();
+        slot.note_answered(p1);
+        // Seed 7 steady-state 20 ms pongs on `p1` so 1 fast-probe loss (`1/8 = 12%` -> score `92 ms`)
+        // still scores below `130 ms` `p2` at `t_p2_pong`, exercising Tick 3's `fresh_healthy_ecmp_alt`
+        // promotion of `130 ms` `p2`!
+        let mut t_seed = t0;
+        for i in 0..7u8 {
+            assert!(slot.note_ping_sent([100 + i; 12], p1, t_seed));
+            t_seed += Duration::from_millis(20);
+            assert!(slot.note_pong([100 + i; 12], t_seed).is_some());
+        }
+
+        let t_tx = t_seed + Duration::from_millis(200);
+        assert!(slot.note_relay_tx(t_tx, false));
+
+        // Tick 1 (`t_tx + 150 ms`): probes `[p1, p2]`.
+        let t_tick1 = t_tx + Duration::from_millis(150);
+        let b1 = paths.step_all_fast_failover(t_tick1);
+        let addrs1: Vec<SocketAddr> = b1.fast_probes.iter().map(|p| p.addr).collect();
+        assert_eq!(addrs1, vec![p1, p2]);
+        {
+            let s = paths.get_slot_mut(&peer, &srv, 910).unwrap();
+            assert!(s.note_fast_probe_sent([11; 12], p1, t_tick1));
+            assert!(s.note_ping_sent([12; 12], p2, t_tick1));
+        }
+
+        // Tick 2 (`t_tick1 + 120 ms` = `t_tx + 270 ms`): `p2`'s `130 ms` pong is STILL in flight
+        // (arrives at `t_tx + 280 ms`). Must NOT send a redundant second probe to `p2`!
+        let t_tick2 = t_tick1 + Duration::from_millis(120);
+        let b2 = paths.step_all_fast_failover(t_tick2);
+        let addrs2: Vec<SocketAddr> = b2.fast_probes.iter().map(|p| p.addr).collect();
+        assert_eq!(
+            addrs2,
+            vec![p1],
+            "Tick 2 must not emit redundant probe to in-flight challenger p2"
+        );
+        assert!(
+            paths
+                .get_slot_mut(&peer, &srv, 910)
+                .unwrap()
+                .note_fast_probe_sent([13; 12], p1, t_tick2)
+        );
+
+        // `p2` answers its Tick 1 probe at `t_tick1 + 130 ms` (`t_tx + 280 ms`).
+        let t_p2_pong = t_tick1 + Duration::from_millis(130);
+        assert!(
+            paths
+                .get_slot_mut(&peer, &srv, 910)
+                .unwrap()
+                .note_pong_from([12; 12], p2, t_p2_pong)
+                .is_some()
+        );
+
+        // Tick 3 (`t_tick2 + 120 ms` = `t_tx + 390 ms`): `p2` promotes in-place without DERP expiry!
+        let t_tick3 = t_tick2 + Duration::from_millis(120);
+        let b3 = paths.step_all_fast_failover(t_tick3);
+        assert!(b3.any_promoted_port);
+        assert!(!b3.any_expired);
+        assert_eq!(
+            paths.best_usable(&peer, t_tick3).and_then(|s| s.usable(t_tick3)),
+            Some((p2, 910))
+        );
+    }
+
+    // --- (b) 3-port VNI `[dead p1, dead p2, live p3]` advances to `p3` on Tick 2 & promotes `p3` ---
+    {
+        let t0 = Instant::now();
+        let mut paths = RelayPaths::default();
+        assert!(paths.insert_at_for(
+            peer,
+            peer,
+            RelayServerEndpoint {
+                server_disco: srv,
+                client_disco: [key(1), peer],
+                lamport_id: 2,
+                vni: 911,
+                bind_lifetime: Duration::from_secs(30),
+                steady_state_lifetime: Duration::from_secs(300),
+                addr_ports: vec![p1, p2, p3],
+            },
+            1,
+            true,
+            t0,
+        ));
+        let slot = paths.get_slot_mut(&peer, &srv, 911).unwrap();
+        slot.note_answered(p1);
+        let mut t_seed = t0;
+        for i in 0..7u8 {
+            assert!(slot.note_ping_sent([120 + i; 12], p1, t_seed));
+            t_seed += Duration::from_millis(25);
+            assert!(slot.note_pong([120 + i; 12], t_seed).is_some());
+        }
+
+        let t_tx = t_seed + Duration::from_millis(200);
+        assert!(slot.note_relay_tx(t_tx, false));
+
+        let t_tick1 = t_tx + Duration::from_millis(150);
+        let b1 = paths.step_all_fast_failover(t_tick1);
+        let addrs1: Vec<SocketAddr> = b1.fast_probes.iter().map(|p| p.addr).collect();
+        assert_eq!(addrs1, vec![p1, p2]);
+        {
+            let s = paths.get_slot_mut(&peer, &srv, 911).unwrap();
+            assert!(s.note_fast_probe_sent([21; 12], p1, t_tick1));
+            assert!(s.note_ping_sent([22; 12], p2, t_tick1));
+        }
+
+        // Tick 2 (`t_tick1 + 120 ms`): `p2` was already probed and is dead, so Tick 2 MUST advance to `p3`!
+        let t_tick2 = t_tick1 + Duration::from_millis(120);
+        let b2 = paths.step_all_fast_failover(t_tick2);
+        let addrs2: Vec<SocketAddr> = b2.fast_probes.iter().map(|p| p.addr).collect();
+        assert_eq!(addrs2, vec![p1, p3], "Tick 2 on 3-port VNI must advance from dead p2 to p3");
+        {
+            let s = paths.get_slot_mut(&peer, &srv, 911).unwrap();
+            assert!(s.note_fast_probe_sent([23; 12], p1, t_tick2));
+            assert!(s.note_ping_sent([24; 12], p3, t_tick2));
+        }
+
+        // `p3` answers in 90 ms (`90 + 12 > 97`, within hysteresis after 1 loss on `p1`) -> Tick 3 promotes `p3` in-place!
+        assert!(
+            paths
+                .get_slot_mut(&peer, &srv, 911)
+                .unwrap()
+                .note_pong_from([24; 12], p3, t_tick2 + Duration::from_millis(90))
+                .is_some()
+        );
+        let t_tick3 = t_tick2 + Duration::from_millis(120);
+        let b3 = paths.step_all_fast_failover(t_tick3);
+        assert!(b3.any_promoted_port);
+        assert!(!b3.any_expired);
+        assert_eq!(
+            paths.best_usable(&peer, t_tick3).and_then(|s| s.usable(t_tick3)),
+            Some((p3, 911))
+        );
+    }
+
+    // --- (c) Crashed 3-port server `[dead p1, dead p2, dead p3]` with pre-crash healthy history ---
+    {
+        let t0 = Instant::now();
+        let p4: SocketAddr = "198.51.100.41:40001".parse().unwrap();
+        let mut paths = RelayPaths::default();
+        assert!(paths.insert_at_for(
+            peer,
+            peer,
+            RelayServerEndpoint {
+                server_disco: srv,
+                client_disco: [key(1), peer],
+                lamport_id: 3,
+                vni: 912,
+                bind_lifetime: Duration::from_secs(30),
+                steady_state_lifetime: Duration::from_secs(300),
+                addr_ports: vec![p1, p2, p3, p4],
+            },
+            1,
+            true,
+            t0,
+        ));
+        let slot = paths.get_slot_mut(&peer, &srv, 912).unwrap();
+        slot.note_answered(p1);
+        assert!(slot.note_ping_sent([30; 12], p1, t0));
+        assert!(slot.note_pong([30; 12], t0 + Duration::from_millis(20)).is_some());
+        // Record pre-crash healthy samples on `p3` and unprobed `p4` BEFORE `t_tx` (`at < tx_since`)!
+        assert!(slot.note_ping_sent([31; 12], p3, t0 + Duration::from_millis(50)));
+        assert!(
+            slot.note_pong_from([31; 12], p3, t0 + Duration::from_millis(75))
+                .is_some()
+        );
+        assert!(slot.note_ping_sent([32; 12], p4, t0 + Duration::from_millis(80)));
+        assert!(
+            slot.note_pong_from([32; 12], p4, t0 + Duration::from_millis(105))
+                .is_some()
+        );
+
+        let t_tx = t0 + Duration::from_millis(500);
+        assert!(slot.note_relay_tx(t_tx, false));
+
+        // Server crashes completely: all probes after `t_tx` go unanswered.
+        let t_tick1 = t_tx + Duration::from_millis(150);
+        drop(paths.step_all_fast_failover(t_tick1));
+        {
+            let s = paths.get_slot_mut(&peer, &srv, 912).unwrap();
+            assert!(s.note_fast_probe_sent([33; 12], p1, t_tick1));
+            assert!(s.note_ping_sent([34; 12], p2, t_tick1));
+        }
+        let t_tick2 = t_tick1 + Duration::from_millis(120);
+        drop(paths.step_all_fast_failover(t_tick2));
+        {
+            let s = paths.get_slot_mut(&peer, &srv, 912).unwrap();
+            assert!(s.note_fast_probe_sent([35; 12], p1, t_tick2));
+            assert!(s.note_ping_sent([36; 12], p3, t_tick2));
+        }
+        let t_tick3 = t_tick2 + Duration::from_millis(120);
+        let b3 = paths.step_all_fast_failover(t_tick3);
+        assert!(
+            !b3.any_promoted_port,
+            "crashed server must NEVER promote unprobed p4 or dead p3 from pre-crash history (at < tx_since)"
+        );
+        assert!(b3.any_expired);
+        assert!(paths.best_usable(&peer, t_tick3).is_none());
+    }
+
+    // --- (d) Local 30 ms VNI `[dead p1, live 35 ms p2]` beats 150 ms backup Hub B at `probes_sent == 1` ---
+    {
+        let t0 = Instant::now();
+        let srv_backup = key(42);
+        let backup_addr: SocketAddr = "198.51.100.42:443".parse().unwrap();
+        let mut paths = RelayPaths::default();
+        assert!(paths.insert_at_for(
+            peer,
+            peer,
+            RelayServerEndpoint {
+                server_disco: srv,
+                client_disco: [key(1), peer],
+                lamport_id: 4,
+                vni: 913,
+                bind_lifetime: Duration::from_secs(30),
+                steady_state_lifetime: Duration::from_secs(300),
+                addr_ports: vec![p1, p2],
+            },
+            1,
+            true,
+            t0,
+        ));
+        assert!(paths.insert_at_for(
+            peer,
+            peer,
+            RelayServerEndpoint {
+                server_disco: srv_backup,
+                client_disco: [key(1), peer],
+                lamport_id: 1,
+                vni: 914,
+                bind_lifetime: Duration::from_secs(30),
+                steady_state_lifetime: Duration::from_secs(300),
+                addr_ports: vec![backup_addr],
+            },
+            2,
+            true,
+            t0,
+        ));
+        {
+            let s1 = paths.get_slot_mut(&peer, &srv, 913).unwrap();
+            s1.note_answered(p1);
+            assert!(s1.note_ping_sent([40; 12], p1, t0));
+            assert!(s1.note_pong([40; 12], t0 + Duration::from_millis(30)).is_some());
+        }
+        {
+            let s2 = paths.get_slot_mut(&peer, &srv_backup, 914).unwrap();
+            s2.note_answered(backup_addr);
+            assert!(s2.note_ping_sent([41; 12], backup_addr, t0));
+            assert!(
+                s2.note_pong([41; 12], t0 + Duration::from_millis(150))
+                    .is_some()
+            );
+        }
+        let _ = paths.select_best_usable(&peer, t0 + Duration::from_millis(200));
+
+        let t_tx = t0 + Duration::from_millis(400);
+        assert!(
+            paths
+                .get_slot_mut(&peer, &srv, 913)
+                .unwrap()
+                .note_relay_tx(t_tx, false)
+        );
+        let t_tick1 = t_tx + Duration::from_millis(150);
+        drop(paths.step_all_fast_failover(t_tick1));
+        {
+            let s1 = paths.get_slot_mut(&peer, &srv, 913).unwrap();
+            assert!(s1.note_fast_probe_sent([42; 12], p1, t_tick1));
+            assert!(s1.note_ping_sent([43; 12], p2, t_tick1));
+        }
+        // `p2` answers at `35 ms` (`< 12 ms` hysteresis vs `30 ms` `p1`, while `150 ms` backup Hub B is usable).
+        assert!(
+            paths
+                .get_slot_mut(&peer, &srv, 913)
+                .unwrap()
+                .note_pong_from([43; 12], p2, t_tick1 + Duration::from_millis(35))
+                .is_some()
+        );
+        let t_tick2 = t_tick1 + Duration::from_millis(120);
+        let b2 = paths.step_all_fast_failover(t_tick2);
+        assert!(
+            b2.any_promoted_port && !b2.any_expired,
+            "local 35ms ECMP port p2 must promote at probes_sent==1 instead of expiring onto 150ms backup hub"
+        );
+        assert_eq!(
+            paths.best_usable(&peer, t_tick2).and_then(|s| s.usable(t_tick2)),
+            Some((p2, 913))
+        );
+    }
+}

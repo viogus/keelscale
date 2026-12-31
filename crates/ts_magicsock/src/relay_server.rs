@@ -33,9 +33,9 @@ use crate::{
 mod ports;
 pub use ports::parse_relay_ports_spec;
 use ports::{
-    RelaySocketSlot, bind_relay_socket_pool, compute_advertised_addrs_multi,
-    finish_overlapping_port_binds, normalize_target_ports, prebind_added_ports,
-    prepare_socket_slots, select_egress_socket,
+    RelaySocketSlot, assemble_reused_socket_slots, bind_relay_socket_pool,
+    compute_advertised_addrs_multi, finish_overlapping_port_binds, normalize_target_ports,
+    prebind_added_ports, prepare_added_socket_slots, prepare_socket_slots, select_egress_socket,
 };
 
 /// Maximum concurrent VNI relay sessions held by one `UdpRelayServer`.
@@ -114,10 +114,13 @@ struct BoundPeer {
     gso_disabled: bool,
 }
 
-/// Retention window (`2s`) for mirroring non-control relayed Disco frames (`Pong`s) onto an
-/// alternate server port from which a bound client recently emitted an exploratory ECMP `Ping`,
-/// without mutating `BoundPeer.socket_idx` used for steady-state `WireGuard` egress (`F1`).
+/// Retention window (`2s`), datagram byte cap (`520 B` = `8 B` Geneve header + `512 B` Disco
+/// payload), and per-arming packet cap (`6`) for mirroring non-control relayed Disco frames
+/// (`Pong`s) onto an alternate server port from which a bound client recently emitted an
+/// exploratory ECMP `Ping`, without mutating `BoundPeer.socket_idx` (`F1`, `R2-3`).
 const RECENT_ALT_DISCO_TTL: Duration = Duration::from_secs(2);
+const MAX_ALT_DISCO_DATAGRAM_LEN: usize = ts_packet::geneve::GENEVE_FIXED_HEADER_LEN + 512;
+const MAX_ALT_DISCO_MIRRORS: u8 = 6;
 
 #[inline]
 fn is_newer_generation(cand: u32, cur: u32) -> bool {
@@ -129,7 +132,7 @@ struct ClientSlot {
     disco: DiscoPublicKey,
     remote_disco: DiscoPublicKey,
     bound: Option<BoundPeer>,
-    recent_alt_disco: Option<(usize, Option<IpAddr>, Instant)>,
+    recent_alt_disco: Option<(usize, Option<IpAddr>, Instant, u8)>,
     pending: [Option<PendingChallenge>; MAX_PENDING_CHALLENGES_PER_SLOT],
     pending_cursor: usize,
     ctrl_bucket: TokenBucket,
@@ -468,6 +471,7 @@ fn lock_state(m: &Mutex<RelayServerState>) -> std::sync::MutexGuard<'_, RelaySer
 /// last outer `Arc<UdpRelayServer>` always runs `Drop` and releases all UDP ports immediately.
 struct UdpRelayServerInner {
     sockets: Vec<RelaySocketSlot>,
+    enable_ipv6: bool,
     our_disco: DiscoPrivateKey,
     our_disco_pub: DiscoPublicKey,
     our_disco_cofactor_id: Option<[u8; 32]>,
@@ -513,17 +517,24 @@ impl UdpRelayServer {
         dynamic_ips: DynamicRelayIps,
     ) -> std::io::Result<Arc<Self>> {
         let socks = bind_relay_socket_pool(ports, enable_ipv6)?;
-        Self::from_bound_sockets_with_state(socks, our_disco, static_endpoints, dynamic_ips, None)
+        Self::from_bound_sockets_with_state(
+            socks,
+            enable_ipv6,
+            our_disco,
+            static_endpoints,
+            dynamic_ips,
+            None,
+        )
     }
 
     /// Reconfigure a live `UdpRelayServer` onto `ports` without `EADDRINUSE` when `prev.ports()`
-    /// and `ports` overlap (`F3`).
+    /// and `ports` overlap (`F3`, `R2-4`).
     ///
     /// Newly added ports are pre-bound first; if any newly added port fails to bind, `prev` stays
-    /// running untouched and `before_release` is never invoked. Once all added ports are bound,
-    /// `before_release` detaches external `Arc<Self>` references, `prev` shuts down and closes its
-    /// sockets, the overlapping ports are rebound in `ports` order, and surviving VNI sessions
-    /// have their `socket_idx` remapped to the new socket pool.
+    /// running untouched and `before_release` is never invoked. When `enable_ipv6` matches `prev`,
+    /// surviving overlapping `Arc<UdpSocket>` slots are reused directly with zero OS close/rebind
+    /// window (immune to concurrent `Arc<Self>` clones), and VNI clients bound to a removed port
+    /// remap onto `socket_idx = 0` so in-place 2-hop fast failover onto surviving ports succeeds.
     pub async fn reconfigure_ports(
         prev: Arc<Self>,
         ports: &[u16],
@@ -536,6 +547,7 @@ impl UdpRelayServer {
         let target_ports = normalize_target_ports(ports)?;
         let old_ports = prev.ports();
         let prebound = prebind_added_ports(&target_ports, &old_ports, enable_ipv6)?;
+        let should_gro = UdpRelayServerInner::should_enable_udp_gro(crate::receive_batch::enabled());
 
         let preserved_state = Arc::clone(&prev.inner.state);
         let preserved_local_self_ips = prev
@@ -548,11 +560,26 @@ impl UdpRelayServer {
         let allow_loopback = prev.inner.allow_loopback.load(Ordering::Relaxed);
         let only_tcp_443 = prev.inner.only_tcp_443.load(Ordering::Acquire);
 
-        before_release();
-        prev.shutdown().await;
-        drop(prev);
+        let ordered_slots = if prev.inner.enable_ipv6 == enable_ipv6 {
+            let added_slots = prepare_added_socket_slots(prebound, should_gro)?;
+            prev.shutdown().await;
+            let slots = assemble_reused_socket_slots(
+                &target_ports,
+                &old_ports,
+                &prev.inner.sockets,
+                added_slots,
+            )?;
+            before_release();
+            drop(prev);
+            slots
+        } else {
+            before_release();
+            prev.shutdown().await;
+            drop(prev);
+            let socks = finish_overlapping_port_binds(&target_ports, prebound, enable_ipv6)?;
+            prepare_socket_slots(socks, should_gro)?
+        };
 
-        let socks = finish_overlapping_port_binds(&target_ports, prebound, enable_ipv6)?;
         {
             let mut st = lock_state(&preserved_state);
             st.static_endpoint_ips = static_endpoints
@@ -562,7 +589,13 @@ impl UdpRelayServer {
             st.static_endpoints = static_endpoints.clone();
             for sess in st.sessions_by_vni.values_mut() {
                 for slot in &mut sess.slots {
-                    slot.recent_alt_disco = None;
+                    slot.recent_alt_disco = slot
+                        .recent_alt_disco
+                        .and_then(|(alt_idx, lip, ts, rem)| {
+                            let old_p = *old_ports.get(alt_idx)?;
+                            let new_idx = target_ports.iter().position(|&tp| tp == old_p)?;
+                            (new_idx == alt_idx).then_some((new_idx, lip, ts, rem))
+                        });
                     for p_opt in &mut slot.pending {
                         let mapped = p_opt.as_ref().and_then(|p| {
                             let old_p = *old_ports.get(p.socket_idx)?;
@@ -573,19 +606,35 @@ impl UdpRelayServer {
                             _ => *p_opt = None,
                         }
                     }
-                    let mapped_bound = slot.bound.and_then(|b| {
-                        let old_p = *old_ports.get(b.socket_idx)?;
-                        target_ports.iter().position(|&tp| tp == old_p)
-                    });
-                    match (&mut slot.bound, mapped_bound) {
-                        (Some(b), Some(new_idx)) => b.socket_idx = new_idx,
-                        _ => slot.bound = None,
+                    if let Some(ref mut b) = slot.bound {
+                        let mapped_bound = old_ports
+                            .get(b.socket_idx)
+                            .and_then(|&old_p| target_ports.iter().position(|&tp| tp == old_p));
+                        match mapped_bound {
+                            Some(new_idx) => {
+                                b.socket_idx = new_idx;
+                            }
+                            None if !ordered_slots.is_empty() => {
+                                b.socket_idx = 0;
+                                b.local_ip = None;
+                                b.gso_disabled = false;
+                            }
+                            None => {
+                                slot.bound = None;
+                            }
+                        }
+                    }
+                    if let (Some(b), Some((alt_idx, ..))) = (slot.bound, slot.recent_alt_disco)
+                        && b.socket_idx == alt_idx
+                    {
+                        slot.recent_alt_disco = None;
                     }
                 }
             }
         }
-        let srv = Self::from_bound_sockets_with_state(
-            socks,
+        let srv = Self::from_socket_slots_with_state(
+            ordered_slots,
+            enable_ipv6,
             our_disco,
             static_endpoints,
             dynamic_ips,
@@ -614,6 +663,7 @@ impl UdpRelayServer {
         let sock = bind_exact_relay_socket(bind_addr)?;
         Self::from_bound_sockets_with_state(
             vec![sock],
+            bind_addr.is_ipv6(),
             our_disco,
             static_endpoints,
             dynamic_ips,
@@ -623,6 +673,7 @@ impl UdpRelayServer {
 
     fn from_bound_sockets_with_state(
         socks: Vec<UdpSocket>,
+        enable_ipv6: bool,
         our_disco: DiscoPrivateKey,
         static_endpoints: Vec<SocketAddr>,
         dynamic_ips: DynamicRelayIps,
@@ -630,6 +681,24 @@ impl UdpRelayServer {
     ) -> std::io::Result<Arc<Self>> {
         let should_gro = UdpRelayServerInner::should_enable_udp_gro(crate::receive_batch::enabled());
         let sockets = prepare_socket_slots(socks, should_gro)?;
+        Self::from_socket_slots_with_state(
+            sockets,
+            enable_ipv6,
+            our_disco,
+            static_endpoints,
+            dynamic_ips,
+            existing_state,
+        )
+    }
+
+    fn from_socket_slots_with_state(
+        sockets: Vec<RelaySocketSlot>,
+        enable_ipv6: bool,
+        our_disco: DiscoPrivateKey,
+        static_endpoints: Vec<SocketAddr>,
+        dynamic_ips: DynamicRelayIps,
+        existing_state: Option<Arc<Mutex<RelayServerState>>>,
+    ) -> std::io::Result<Arc<Self>> {
         let is_loopback = sockets
             .iter()
             .all(|s| s.bound_addr.ip().to_canonical().is_loopback());
@@ -639,6 +708,7 @@ impl UdpRelayServer {
         let num_sockets = sockets.len();
         let inner = Arc::new(UdpRelayServerInner {
             sockets,
+            enable_ipv6,
             our_disco,
             our_disco_pub,
             our_disco_cofactor_id,
@@ -2002,6 +2072,7 @@ impl UdpRelayServerInner {
         self.resolve_steady_state_target_full(
             rx_socket_idx,
             is_disco,
+            0,
             from,
             rx_local_ip,
             vni,
@@ -2012,11 +2083,12 @@ impl UdpRelayServerInner {
         })
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn resolve_steady_state_target_full(
         &self,
         rx_socket_idx: usize,
         is_disco: bool,
+        datagram_len: usize,
         from: SocketAddr,
         rx_local_ip: Option<IpAddr>,
         vni: u32,
@@ -2044,26 +2116,33 @@ impl UdpRelayServerInner {
             return None;
         };
         // `BoundPeer` (`socket_idx`, `addr`, `local_ip`, `gso_disabled`) is NEVER mutated by
-        // unauthenticated steady-state frames (`F1`); record only an ephemeral `recent_alt_disco`
-        // mirror hint when a bound client probes an alternate server port with non-control Disco.
+        // unauthenticated steady-state frames (`F1`); record only a size- and count-bounded
+        // `recent_alt_disco` mirror hint when a bound client probes an alternate server port with
+        // a compact (`<= 520 B`) non-control Disco frame (`R2-3`).
         if is_disco
+            && datagram_len <= MAX_ALT_DISCO_DATAGRAM_LEN
             && rx_socket_idx < self.sockets.len()
             && sess.slots[src_idx]
                 .bound
                 .is_some_and(|b| b.socket_idx != rx_socket_idx)
         {
-            sess.slots[src_idx].recent_alt_disco = Some((rx_socket_idx, rx_local_ip, now));
+            sess.slots[src_idx].recent_alt_disco =
+                Some((rx_socket_idx, rx_local_ip, now, MAX_ALT_DISCO_MIRRORS));
         }
         let peer_idx = 1 - src_idx;
         let (peer_sock_idx, peer_addr, peer_lip, allow_gso) =
             sess.slots[peer_idx].bound_socket_target_with_gso()?;
-        let alt_disco = if is_disco {
+        let alt_disco = if is_disco && datagram_len <= MAX_ALT_DISCO_DATAGRAM_LEN {
             match sess.slots[peer_idx].recent_alt_disco {
-                Some((alt_idx, alt_lip, ts))
-                    if alt_idx != peer_sock_idx
+                Some((alt_idx, alt_lip, ts, rem))
+                    if rem > 0
+                        && alt_idx != peer_sock_idx
                         && alt_idx < self.sockets.len()
                         && now.saturating_duration_since(ts) <= RECENT_ALT_DISCO_TTL =>
                 {
+                    let next_rem = rem - 1;
+                    sess.slots[peer_idx].recent_alt_disco =
+                        (next_rem > 0).then_some((alt_idx, alt_lip, ts, next_rem));
                     Some((alt_idx, alt_lip))
                 }
                 Some(_) => {
@@ -2118,7 +2197,15 @@ impl UdpRelayServerInner {
             return;
         }
         let Some((peer_idx, dst_socket_idx, dst, dst_local_ip, _, alt_disco)) = self
-            .resolve_steady_state_target_full(rx_socket_idx, is_disco, from, rx_local_ip, vni, now)
+            .resolve_steady_state_target_full(
+                rx_socket_idx,
+                is_disco,
+                datagram.len(),
+                from,
+                rx_local_ip,
+                vni,
+                now,
+            )
         else {
             return;
         };

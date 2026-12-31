@@ -60,8 +60,9 @@ impl MagicSock {
         }
     }
 
-    /// Emit an authenticated in-place `0x04` `BindUdpRelayEndpoint` (`generation = next_handshake_generation()`)
-    /// targeting a newly promoted ECMP `addr_port` on `vni` while keeping `confirmed` live (`F1`).
+    /// Emit an authenticated in-place `0x04` `BindUdpRelayEndpoint` (minting `next_handshake_generation()`
+    /// inside `lock(&self.relay_paths)` when `existing_generation` is `None`, or reusing `existing_generation`
+    /// with a fresh nonce on `0x04` retransmission) targeting a promoted ECMP `addr_port` (`F1`, `R2-1`).
     pub(in crate::sock) async fn send_relay_port_rebind(&self, rb: crate::relay::RelayPortRebind) {
         if self.only_tcp_443() || !self.relay_addr_allowed(&rb.addr) {
             return;
@@ -69,20 +70,24 @@ impl MagicSock {
         let Some(bx) = self.get_or_cache_disco_box(rb.server_disco, false, None) else {
             return;
         };
-        let generation = self.next_handshake_generation();
-        {
-            let mut relay = lock(&self.relay_paths);
-            if self.only_tcp_443() {
-                return;
+        let generation = match rb.existing_generation {
+            Some(g) => g,
+            None => {
+                let mut relay = lock(&self.relay_paths);
+                if self.only_tcp_443() {
+                    return;
+                }
+                let Some(path) = relay.get_slot_mut(&rb.peer, &rb.server_disco, rb.vni) else {
+                    return;
+                };
+                if !path.confirmed.is_some_and(|c| c.addr == rb.addr) {
+                    return;
+                }
+                let g = self.next_handshake_generation();
+                path.begin_rebind(g, rb.addr);
+                g
             }
-            let Some(path) = relay.get_slot_mut(&rb.peer, &rb.server_disco, rb.vni) else {
-                return;
-            };
-            if !path.confirmed.is_some_and(|c| c.addr == rb.addr) {
-                return;
-            }
-            path.begin_rebind(generation, rb.addr);
-        }
+        };
         let common = RelayHandshakeCommon {
             vni: rb.vni,
             generation,
@@ -94,6 +99,23 @@ impl MagicSock {
         };
         let wire = disco::geneve_encap_disco(rb.vni, true, &frame);
         drop(self.send_relay_datagram(&wire, rb.addr).await);
+    }
+
+    /// Execute a `0x04` or `0x06` in-place port re-bind control transmission (`R2-1`).
+    pub(in crate::sock) async fn execute_relay_rebind_action(
+        &self,
+        action: crate::relay::RelayRebindAction,
+    ) {
+        match action {
+            crate::relay::RelayRebindAction::SendBind(rb) => {
+                self.send_relay_port_rebind(rb).await;
+            }
+            crate::relay::RelayRebindAction::ResendAnswer { addr, wire } => {
+                if !self.only_tcp_443() && self.relay_addr_allowed(&addr) {
+                    drop(self.send_relay_datagram(&wire, addr).await);
+                }
+            }
+        }
     }
 
     /// Lock-free fast-path check returning `true` when `(peer, confirmed_src)` was already stamped
@@ -185,7 +207,12 @@ impl MagicSock {
                 )
             {
                 let accept = match path.binding() {
-                    RelayBinding::Confirmed => true,
+                    RelayBinding::Confirmed => {
+                        path.rebind_pending.is_none()
+                            && path
+                                .confirmed
+                                .is_none_or(|c| path.server_bound_addr == Some(c.addr))
+                    }
                     RelayBinding::Handshake(addr) => addr == from,
                     RelayBinding::Unanswered => false,
                 };
@@ -251,7 +278,18 @@ impl MagicSock {
             for peer in &non_relay_peers {
                 let _ = relay.disarm_peer_fast_failover(peer);
             }
-            let step = relay.step_all_fast_failover(now);
+            let mut step = relay.step_all_fast_failover(now);
+            for act in &mut step.rebind_actions {
+                if let crate::relay::RelayRebindAction::SendBind(rb) = act
+                    && rb.existing_generation.is_none()
+                    && let Some(path) = relay.get_slot_mut(&rb.peer, &rb.server_disco, rb.vni)
+                    && path.confirmed.is_some_and(|c| c.addr == rb.addr)
+                {
+                    let g = self.next_handshake_generation();
+                    path.begin_rebind(g, rb.addr);
+                    rb.existing_generation = Some(g);
+                }
+            }
             let drained = if !step.any_armed {
                 let had = self.has_unanswered_relay_tx.swap(false, Ordering::AcqRel);
                 had && !self.has_fast_work()
@@ -264,8 +302,8 @@ impl MagicSock {
             self.fast_idle_notify.notify_one();
         }
 
-        for rb in batch.rebinds {
-            self.send_relay_port_rebind(rb).await;
+        for action in batch.rebind_actions {
+            self.execute_relay_rebind_action(action).await;
         }
 
         for probe in batch.fast_probes {
