@@ -18435,8 +18435,8 @@ async fn t4_r2_4_multi_port_client_rebind_suppresses_alt_ecmp_ping_and_unconfirm
         Some(p2_b)
     );
 
-    // T4-R3-3 direct invariant check on `RelayPath::reset_unconfirmed_for_port_hop(None)` (including
-    // `u32::MAX` generation wraparound to non-zero `1` and clearing `server_bound_addr`):
+    // T4-R3-3 direct invariant check on `RelayPath::reset_unconfirmed_for_port_hop` (adopting the
+    // caller-supplied global generation verbatim, DM-15, and clearing `server_bound_addr`):
     let now_r3 = MagicSock::clock_now();
     let mut rp_none =
         crate::relay::RelayPath::new(fx2.endpoint(our_disco.public_key()), u32::MAX);
@@ -18447,13 +18447,13 @@ async fn t4_r2_4_multi_port_client_rebind_suppresses_alt_ecmp_ping_and_unconfirm
     assert_eq!(rp_none.answered_addr, Some(p2_a));
     assert!(!rp_none.in_flight.is_empty());
 
-    rp_none.reset_unconfirmed_for_port_hop(None);
+    rp_none.reset_unconfirmed_for_port_hop(4242);
     assert_eq!(rp_none.state, crate::relay::HandshakeState::BindSent);
     assert_eq!(rp_none.answered_addr, None);
     assert_eq!(rp_none.server_bound_addr, None);
     assert!(rp_none.unconfirmed_bind_answer().is_none());
     assert!(rp_none.in_flight.is_empty());
-    assert_eq!(rp_none.generation, 1);
+    assert_eq!(rp_none.generation, 4242);
 }
 
 #[tokio::test]
@@ -18679,3 +18679,34 @@ async fn t5_f3_same_disco_netmap_roam_clears_learned_endpoint_mtu_blackhole_and_
 
 
 
+
+#[tokio::test]
+async fn dm15_aged_unconfirmed_port_hop_reset_draws_global_handshake_generation() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(1501);
+    let peer = fx.peer.public_key();
+    let (a, _sends) = relay_client(&our_disco).await;
+    let now = MagicSock::clock_now();
+    // `bind_lifetime == 0` puts the unconfirmed slot at/after `bind_cap`, i.e. the
+    // `reset_unconfirmed_for_port_hop` branch that previously self-incremented `generation`.
+    let mut ep = fx.endpoint(our_disco.public_key());
+    ep.bind_lifetime = Duration::ZERO;
+    assert!(lock(&a.relay_paths).insert_at_for(peer, peer, ep, 7, true, now));
+    a.handshake_generation.store(5000, Ordering::Relaxed);
+
+    assert!(
+        a.hop_ephemeral_port_at(now).unwrap().is_some(),
+        "hop must execute"
+    );
+    let issued_max = a.handshake_generation.load(Ordering::Relaxed);
+    let relay = lock(&a.relay_paths);
+    let slot = relay
+        .get_slot(&peer, &fx.server.public_key(), fx.vni)
+        .expect("aged unconfirmed slot survives the hop");
+    assert_eq!(slot.state, crate::relay::HandshakeState::BindSent);
+    assert!(
+        slot.generation > 5000 && slot.generation <= issued_max,
+        "post-hop generation {} must come from the global counter (> 5000, <= {issued_max}), not slot-local +1",
+        slot.generation
+    );
+}

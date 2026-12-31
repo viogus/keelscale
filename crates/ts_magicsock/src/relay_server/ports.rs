@@ -318,6 +318,11 @@ pub(super) fn select_egress_socket(
 
 /// Compute up to `MAX_RELAY_ADDR_PORTS` (`8`) advertised `addr:port` candidates across all bound
 /// sockets (iterating `(ip, port)` so every bound port is represented on the primary host IP(s)).
+///
+/// When the dynamic `(ip, port)` candidate set exceeds `MAX_RELAY_ADDR_PORTS`, candidates are
+/// interleaved across address families (`v4, v6, v4, v6, ...` per port) so a dual-stack relay with
+/// a full port pool still advertises IPv6 instead of filling every slot with IPv4 (`DM-3`). When
+/// nothing would be truncated, order and set are unchanged.
 pub(super) fn compute_advertised_addrs_multi(
     static_endpoints: &[SocketAddr],
     dynamic_ips: &[IpAddr],
@@ -325,14 +330,13 @@ pub(super) fn compute_advertised_addrs_multi(
     allow_loopback: bool,
     allow_private_dynamic: bool,
 ) -> Vec<SocketAddr> {
-    let mut out = Vec::with_capacity(MAX_RELAY_ADDR_PORTS);
     let using_dynamic = static_endpoints.is_empty();
     let any_sends_v6 = sockets.iter().any(|s| s.bound_addr.is_ipv6());
 
-    let mut try_push = |raw: SocketAddr, sends_v6: bool| -> bool {
+    let usable_addr = |raw: SocketAddr, sends_v6: bool| -> Option<SocketAddr> {
         let addr = canonical_socket_addr(raw);
         if addr.port() == 0 {
-            return false;
+            return None;
         }
         let usable = match addr.ip() {
             IpAddr::V4(v4) => {
@@ -360,29 +364,60 @@ pub(super) fn compute_advertised_addrs_multi(
                     && (!using_dynamic || allow_private_dynamic || !is_ula)
             }
         };
-        if usable && !out.contains(&addr) {
-            out.push(addr);
-        }
-        out.len() >= MAX_RELAY_ADDR_PORTS
+        usable.then_some(addr)
     };
 
     if !using_dynamic {
+        let mut out = Vec::with_capacity(MAX_RELAY_ADDR_PORTS);
         for &raw in static_endpoints {
-            if try_push(raw, any_sends_v6) {
-                break;
+            if let Some(addr) = usable_addr(raw, any_sends_v6)
+                && !out.contains(&addr)
+            {
+                out.push(addr);
+                if out.len() >= MAX_RELAY_ADDR_PORTS {
+                    break;
+                }
             }
         }
         return out;
     }
 
+    // Control-path only (endpoint allocation): collect every usable dynamic candidate in IP-major
+    // `(ip, port)` order first, so the untruncated case keeps its historical order.
+    let mut cands = Vec::with_capacity(dynamic_ips.len().saturating_mul(sockets.len()));
     for &ip in dynamic_ips {
         for slot in sockets {
-            if try_push(
+            if let Some(addr) = usable_addr(
                 SocketAddr::new(ip, slot.bound_addr.port()),
                 slot.bound_addr.is_ipv6(),
-            ) {
-                return out;
+            ) && !cands.contains(&addr)
+            {
+                cands.push(addr);
             }
+        }
+    }
+    if cands.len() <= MAX_RELAY_ADDR_PORTS {
+        return cands;
+    }
+
+    // Truncation needed: alternate families so neither starves the other (`DM-3`).
+    let mut out = Vec::with_capacity(MAX_RELAY_ADDR_PORTS);
+    let mut v4 = cands.iter().copied().filter(SocketAddr::is_ipv4);
+    let mut v6 = cands.iter().copied().filter(SocketAddr::is_ipv6);
+    while out.len() < MAX_RELAY_ADDR_PORTS {
+        let next_v4 = v4.next();
+        if let Some(addr) = next_v4 {
+            out.push(addr);
+            if out.len() >= MAX_RELAY_ADDR_PORTS {
+                break;
+            }
+        }
+        let next_v6 = v6.next();
+        if let Some(addr) = next_v6 {
+            out.push(addr);
+        }
+        if next_v4.is_none() && next_v6.is_none() {
+            break;
         }
     }
     out

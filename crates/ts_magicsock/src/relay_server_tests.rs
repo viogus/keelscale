@@ -3238,3 +3238,129 @@ async fn ecmp_blackholed_challenger_never_disrupts_incumbent_and_equal_rtt_failo
     down_task.abort();
     srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn dm3_dual_stack_full_port_pool_advertises_ipv6_by_interleaving_families() {
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let mk_slots = |v6_bound: bool, ports: &[u16]| -> Vec<RelaySocketSlot> {
+        ports
+            .iter()
+            .map(|&p| RelaySocketSlot {
+                sock: Arc::clone(&sock),
+                bound_addr: if v6_bound {
+                    SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), p)
+                } else {
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), p)
+                },
+                udp_gro: false,
+            })
+            .collect()
+    };
+    let v4: IpAddr = "203.0.113.7".parse().unwrap();
+    let v6: IpAddr = "2001:db8::7".parse().unwrap();
+    let ports8: Vec<u16> = (40001..=40008).collect();
+
+    // 8-port dual-stack pool, no static endpoints: at least one IPv6 candidate, interleaved
+    // per port (v4, v6, v4, v6, ...).
+    let out =
+        compute_advertised_addrs_multi(&[], &[v4, v6], &mk_slots(true, &ports8), false, false);
+    assert_eq!(out.len(), crate::relay::MAX_RELAY_ADDR_PORTS);
+    assert!(
+        out.iter().any(SocketAddr::is_ipv6),
+        "8-port dual-stack relay must advertise at least one IPv6 candidate: {out:?}"
+    );
+    let expected: Vec<SocketAddr> = (40001..=40004)
+        .flat_map(|p| [SocketAddr::new(v4, p), SocketAddr::new(v6, p)])
+        .collect();
+    assert_eq!(out, expected);
+
+    // 2-port dual-stack (no truncation): order and set unchanged from the IP-major layout.
+    let out2 = compute_advertised_addrs_multi(
+        &[],
+        &[v4, v6],
+        &mk_slots(true, &[40001, 40002]),
+        false,
+        false,
+    );
+    assert_eq!(
+        out2,
+        vec![
+            SocketAddr::new(v4, 40001),
+            SocketAddr::new(v4, 40002),
+            SocketAddr::new(v6, 40001),
+            SocketAddr::new(v6, 40002),
+        ]
+    );
+
+    // Single-stack (v4-only sockets cannot send v6): 8 v4 candidates in port order.
+    let out_v4 =
+        compute_advertised_addrs_multi(&[], &[v4, v6], &mk_slots(false, &ports8), false, false);
+    let expected_v4: Vec<SocketAddr> = ports8.iter().map(|&p| SocketAddr::new(v4, p)).collect();
+    assert_eq!(out_v4, expected_v4);
+}
+
+#[tokio::test]
+async fn dm26_reconfigure_shrink_remaps_recent_alt_disco_to_new_slot_index() {
+    let srv_disco = DiscoPrivateKey::random();
+    let srv = UdpRelayServer::bind_ports(
+        &[0, 0, 0],
+        false,
+        srv_disco.clone(),
+        Vec::new(),
+        Arc::new(|| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+    )
+    .await
+    .unwrap();
+    srv.allow_loopback_for_test();
+    let ports = srv.ports();
+    assert_eq!(ports.len(), 3);
+    let a_pub = DiscoPrivateKey::random().public_key();
+    let b_pub = DiscoPrivateKey::random().public_key();
+    let ep = srv
+        .allocate_endpoint([a_pub, b_pub])
+        .expect("allocated VNI");
+    let client_a: SocketAddr = "127.0.0.1:50001".parse().unwrap();
+    let client_b: SocketAddr = "127.0.0.1:50002".parse().unwrap();
+    let now = Instant::now();
+    {
+        let mut st = lock_state(&srv.inner.state);
+        let sess = st.sessions_by_vni.get_mut(&ep.vni).unwrap();
+        let a_idx = sess.slot_index(&a_pub).unwrap();
+        let b_idx = sess.slot_index(&b_pub).unwrap();
+        // A is bound on port A (idx 0) with a mirror hint on surviving port C (idx 2).
+        sess.slots[a_idx].set_bound_peer_on_socket(0, client_a, None, 1);
+        sess.slots[a_idx].recent_alt_disco = Some((2, None, now, MAX_ALT_DISCO_MIRRORS));
+        // B is bound on port A with a mirror hint on port B (idx 1), which is removed.
+        sess.slots[b_idx].set_bound_peer_on_socket(0, client_b, None, 1);
+        sess.slots[b_idx].recent_alt_disco = Some((1, None, now, MAX_ALT_DISCO_MIRRORS));
+    }
+
+    let srv2 = UdpRelayServer::reconfigure_ports(
+        srv,
+        &[ports[0], ports[2]],
+        false,
+        srv_disco,
+        Vec::new(),
+        Arc::new(|| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+        || {},
+    )
+    .await
+    .expect("[A, B, C] -> [A, C] shrink must succeed");
+    assert_eq!(srv2.ports(), vec![ports[0], ports[2]]);
+    {
+        let st = lock_state(&srv2.inner.state);
+        let sess = st.sessions_by_vni.get(&ep.vni).unwrap();
+        let a_idx = sess.slot_index(&a_pub).unwrap();
+        let b_idx = sess.slot_index(&b_pub).unwrap();
+        assert_eq!(
+            sess.slots[a_idx].recent_alt_disco,
+            Some((1, None, now, MAX_ALT_DISCO_MIRRORS)),
+            "mirror hint on surviving port C must be kept and remapped to its new index 1"
+        );
+        assert_eq!(
+            sess.slots[b_idx].recent_alt_disco, None,
+            "mirror hint on removed port B must be cleared"
+        );
+    }
+    srv2.shutdown().await;
+}

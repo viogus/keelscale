@@ -106,6 +106,17 @@ impl RelayPath {
         self.unanswered_relay_tx_since.is_some()
     }
 
+    /// Whether one more relayed ping would be admitted under [`MAX_RELAY_PINGS_IN_FLIGHT`] at
+    /// `now` (same live-entry predicate `note_ping_sent` prunes with), so a probe suppressed by
+    /// the local cap is never counted as sent (`DM-4`).
+    fn has_ping_capacity(&self, now: Instant) -> bool {
+        self.in_flight
+            .values()
+            .filter(|&&(_, sent, _)| now.saturating_duration_since(sent) < RELAY_PING_TIMEOUT)
+            .count()
+            < MAX_RELAY_PINGS_IN_FLIGHT
+    }
+
     #[inline]
     pub(crate) fn is_relay_rx_fresh(&self, now: Instant) -> bool {
         self.last_relay_rx_at
@@ -400,8 +411,9 @@ impl RelayPath {
 
     /// Settle `server_bound_addr = Some(c.addr)` and disarm `unanswered_relay_tx_since` once `0x05`
     /// was answered (`rebind_pending.is_none()`), all spaced `0x06` retries have been transmitted
-    /// (`left == 0`), and `c.addr` has `0` consecutive probe losses with no unanswered fast probe
-    /// (`R3-1.4`).
+    /// (`left == 0`), `c.addr` has `0` consecutive probe losses with no unanswered fast probe
+    /// (`R3-1.4`), AND a solicited `Pong` from the re-bind target actually arrived after `0x05`
+    /// (`DM-11`): ticks whose probes failed locally or were cap-suppressed are not answers.
     pub(crate) fn try_settle_rebind_after_answers(&mut self, now: Instant) -> bool {
         let Some(c) = self.confirmed.filter(|c| c.trust_until > now) else {
             return false;
@@ -412,7 +424,8 @@ impl RelayPath {
                 .as_ref()
                 .is_some_and(|(target, _, left)| *target == c.addr && *left == 0)
             && self.addr_consecutive_losses.get(&c.addr).copied().unwrap_or(0) == 0
-            && self.pending_fast_probe_txid.is_none();
+            && self.pending_fast_probe_txid.is_none()
+            && self.rebind_target_ponged;
         if ready {
             self.server_bound_addr = Some(c.addr);
             self.rebind_cached_answer = None;
@@ -800,7 +813,10 @@ impl RelayPaths {
             let alt_ecmp = (!suppress_primary_ping)
                 .then(|| slots[idx].best_ecmp_challenger_addr(cur_addr, now, probe_spacing))
                 .flatten();
-            slots[idx].fast_probes_sent = 1;
+            // DM-4: a primary probe the sender will drop at `MAX_RELAY_PINGS_IN_FLIGHT` is not sent.
+            if suppress_primary_ping || slots[idx].has_ping_capacity(now) {
+                slots[idx].fast_probes_sent = 1;
+            }
             slots[idx].last_fast_probe_at = Some(now);
             out.any_armed = true;
             out.next_wait = Some(
@@ -992,7 +1008,10 @@ impl RelayPaths {
                 .in_flight
                 .values()
                 .any(|&(to, sent, _)| canonical_socket_addr(to) != cur_addr && sent >= tx_since);
-        slots[idx].fast_probes_sent = probes_sent.saturating_add(1);
+        // DM-4: only count a rapid probe the sender will actually admit under the in-flight cap.
+        if suppress_primary_ping || slots[idx].has_ping_capacity(now) {
+            slots[idx].fast_probes_sent = probes_sent.saturating_add(1);
+        }
         slots[idx].last_fast_probe_at = Some(now);
         out.any_armed = true;
         out.next_wait = Some(

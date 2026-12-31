@@ -589,12 +589,14 @@ impl UdpRelayServer {
             st.static_endpoints = static_endpoints.clone();
             for sess in st.sessions_by_vni.values_mut() {
                 for slot in &mut sess.slots {
+                    // Remap a surviving port's mirror hint onto its new slot index (`DM-26`);
+                    // hints on removed ports are dropped.
                     slot.recent_alt_disco = slot
                         .recent_alt_disco
                         .and_then(|(alt_idx, lip, ts, rem)| {
                             let old_p = *old_ports.get(alt_idx)?;
                             let new_idx = target_ports.iter().position(|&tp| tp == old_p)?;
-                            (new_idx == alt_idx).then_some((new_idx, lip, ts, rem))
+                            Some((new_idx, lip, ts, rem))
                         });
                     for p_opt in &mut slot.pending {
                         let mapped = p_opt.as_ref().and_then(|p| {

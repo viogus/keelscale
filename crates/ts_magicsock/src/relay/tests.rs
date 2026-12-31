@@ -1412,3 +1412,239 @@ fn ecmp_fast_failover_handles_high_rtt_alt_3port_progression_crashed_pool_and_fa
         );
     }
 }
+
+/// Insert a confirmed (settled) multi-port slot for `peer` on `srv`/`vni`, confirmed on
+/// `addr_ports[0]` by a `20 ms` pong at `t0 + 20 ms`. Returns the confirmation instant.
+fn insert_confirmed_ecmp_slot(
+    paths: &mut RelayPaths,
+    peer: DiscoPublicKey,
+    srv: DiscoPublicKey,
+    vni: u32,
+    addr_ports: Vec<SocketAddr>,
+    t0: Instant,
+) -> Instant {
+    let p1 = addr_ports[0];
+    assert!(paths.insert_at_for(
+        peer,
+        peer,
+        RelayServerEndpoint {
+            server_disco: srv,
+            client_disco: [key(1), peer],
+            lamport_id: 1,
+            vni,
+            bind_lifetime: Duration::from_secs(30),
+            steady_state_lifetime: Duration::from_secs(300),
+            addr_ports,
+        },
+        1,
+        true,
+        t0,
+    ));
+    let slot = paths.get_slot_mut(&peer, &srv, vni).unwrap();
+    slot.note_answered(p1);
+    assert!(slot.note_ping_sent([1u8; 12], p1, t0));
+    let t1 = t0 + Duration::from_millis(20);
+    assert!(slot.note_pong([1u8; 12], t1).is_some());
+    assert!(slot.is_rebind_settled(p1));
+    assert_eq!(slot.usable(t1), Some((p1, vni)));
+    t1
+}
+
+#[test]
+fn dm4_in_flight_cap_suppressed_fast_probe_does_not_advance_fast_probes_sent() {
+    let peer = key(2);
+    let srv = key(43);
+    let p1: SocketAddr = "198.51.100.43:443".parse().unwrap();
+    let t0 = Instant::now();
+    let mut paths = RelayPaths::default();
+    let t1 = insert_confirmed_ecmp_slot(&mut paths, peer, srv, 930, vec![p1], t0);
+
+    let t_tx = t1 + Duration::from_millis(200);
+    let (suspect_silence, _) = {
+        let slot = paths.get_slot_mut(&peer, &srv, 930).unwrap();
+        assert!(slot.note_relay_tx(t_tx, false));
+        // Saturate the local in-flight table with live, unanswered pings.
+        for i in 0..MAX_RELAY_PINGS_IN_FLIGHT {
+            let b = u8::try_from(i).unwrap();
+            assert!(slot.note_ping_sent([50 + b; 12], p1, t_tx));
+        }
+        assert!(
+            !slot.note_fast_probe_sent([99u8; 12], p1, t_tx),
+            "precondition: the in-flight cap must suppress a further probe"
+        );
+        slot.fast_failover_timings(t_tx)
+    };
+
+    // Suspect-silence elapsed: the step wants to emit rapid probe #1, but the sender would
+    // suppress it at `MAX_RELAY_PINGS_IN_FLIGHT`, so it must not be counted as sent.
+    let t_tick = t_tx + suspect_silence + Duration::from_millis(1);
+    let batch = paths.step_all_fast_failover(t_tick);
+    assert!(
+        batch.any_armed,
+        "fast-failover must stay armed while probes are suppressed"
+    );
+    let slot = paths.get_slot_mut(&peer, &srv, 930).unwrap();
+    assert_eq!(
+        slot.fast_probes_sent, 0,
+        "a fast probe suppressed by the local in-flight cap must not advance fast_probes_sent"
+    );
+}
+
+#[test]
+fn dm7_stale_alt_probe_timeout_after_newer_pong_keeps_consecutive_losses_zero() {
+    let peer = key(2);
+    let srv = key(44);
+    let p1: SocketAddr = "198.51.100.44:443".parse().unwrap();
+    let p2: SocketAddr = "198.51.100.44:8443".parse().unwrap();
+    let t0 = Instant::now();
+    let mut paths = RelayPaths::default();
+    let t1 = insert_confirmed_ecmp_slot(&mut paths, peer, srv, 931, vec![p1, p2], t0);
+    let slot = paths.get_slot_mut(&peer, &srv, 931).unwrap();
+
+    // Old alt probe A to `p2` is never answered; newer probe B to `p2` is answered.
+    let t_a = t1 + Duration::from_millis(100);
+    assert!(slot.note_ping_sent([2u8; 12], p2, t_a));
+    let t_b = t_a + Duration::from_secs(1);
+    assert!(slot.note_ping_sent([3u8; 12], p2, t_b));
+    assert!(
+        slot.note_pong_from([3u8; 12], p2, t_b + Duration::from_millis(100))
+            .is_some()
+    );
+    assert_eq!(
+        slot.usable(t_b + Duration::from_millis(100)),
+        Some((p1, 931)),
+        "a slower alt pong must not take over the incumbent"
+    );
+    assert_eq!(
+        slot.addr_consecutive_losses.get(&p2).copied().unwrap_or(0),
+        0
+    );
+
+    // The 5s timeout sweep for stale probe A (sent before `p2`'s latest pong) runs on the next
+    // `note_ping_sent`; it must not bump `p2`'s consecutive-loss counter.
+    let t_prune = t_a + RELAY_PING_TIMEOUT + Duration::from_millis(10);
+    assert!(slot.note_ping_sent([4u8; 12], p1, t_prune));
+    assert!(
+        !slot.in_flight.contains_key(&[2u8; 12]),
+        "stale probe A must have been swept"
+    );
+    assert_eq!(
+        slot.addr_consecutive_losses.get(&p2).copied().unwrap_or(0),
+        0,
+        "timeout of a probe sent before the port's latest Pong must not count as a consecutive loss"
+    );
+}
+
+#[test]
+fn dm11_rebind_does_not_settle_on_local_send_failures_without_target_pong() {
+    let peer = key(2);
+    let srv = key(45);
+    let p1: SocketAddr = "198.51.100.45:443".parse().unwrap();
+    let p2: SocketAddr = "198.51.100.45:8443".parse().unwrap();
+    let t0 = Instant::now();
+    let mut paths = RelayPaths::default();
+    let t1 = insert_confirmed_ecmp_slot(&mut paths, peer, srv, 932, vec![p1, p2], t0);
+    let slot = paths.get_slot_mut(&peer, &srv, 932).unwrap();
+
+    // `0x05` for an in-place re-bind onto `p1` arrives and we answer with `0x06`.
+    slot.begin_rebind(77, p1);
+    slot.note_answered_with_wire(p1, vec![0x06, 0xaa]);
+    assert!(!slot.is_rebind_settled(p1));
+
+    // Every local probe send fails (`cancel_ping_on_send_error`) while the spaced `0x06` retries
+    // drain. Nothing ever answered from the re-bind target.
+    let mut t = t1;
+    for i in 0..8u8 {
+        t += Duration::from_millis(50);
+        if slot.note_fast_probe_sent([30 + i; 12], p1, t) {
+            let _ = slot.cancel_ping_on_send_error(&[30 + i; 12], t);
+        }
+        drop(slot.take_due_rebind_retry(peer, t));
+    }
+    assert!(
+        slot.rebind_cached_answer
+            .as_ref()
+            .is_none_or(|(_, _, left)| *left == 0),
+        "precondition: all 0x06 retries drained"
+    );
+    assert!(
+        !slot.is_rebind_settled(p1),
+        "local send failures must not be counted as answers that settle the re-bind"
+    );
+
+    // A real Pong from the re-bind target after `0x05` settles it.
+    t += Duration::from_millis(50);
+    assert!(slot.note_ping_sent([60u8; 12], p1, t));
+    assert!(
+        slot.note_pong_from([60u8; 12], p1, t + Duration::from_millis(20))
+            .is_some()
+    );
+    assert!(
+        slot.is_rebind_settled(p1),
+        "a Pong from the re-bind target must settle it"
+    );
+}
+
+#[test]
+fn dm6_timed_out_warm_wake_retries_alternate_ecmp_port_once() {
+    let peer = key(2);
+    let srv = key(46);
+    let p1: SocketAddr = "198.51.100.46:443".parse().unwrap();
+    let p2: SocketAddr = "198.51.100.46:8443".parse().unwrap();
+    let t0 = Instant::now();
+    let mut paths = RelayPaths::default();
+    let t1 = insert_confirmed_ecmp_slot(&mut paths, peer, srv, 933, vec![p1, p2], t0);
+
+    // Client trust lapses; the slot is a dormant warm standby. The first wake targets `c.addr`.
+    let t_wake = t1 + TRUST_DURATION + Duration::from_secs(1);
+    let (due, _) = paths.dormant_slots_for_wake(&peer, t_wake);
+    let addrs: Vec<SocketAddr> = due.iter().map(|c| c.addr).collect();
+    assert_eq!(addrs, vec![p1]);
+    let grace = {
+        let slot = paths.get_slot_mut(&peer, &srv, 933).unwrap();
+        assert!(slot.note_ping_sent([5u8; 12], p1, t_wake));
+        slot.warm_wake_grace()
+    };
+
+    // `c.addr` is blackholed: the wake probe exceeds `warm_wake_grace`. The next wake pass must
+    // retry once on the sibling ECMP `addr_port` instead of waiting for re-allocation.
+    let t_retry = t_wake + grace + Duration::from_millis(10);
+    let (due2, _) = paths.dormant_slots_for_wake(&peer, t_retry);
+    let addrs2: Vec<SocketAddr> = due2.iter().map(|c| c.addr).collect();
+    assert_eq!(
+        addrs2,
+        vec![p2],
+        "timed-out wake on c.addr must retry the alternate ECMP addr_port"
+    );
+    assert!(
+        paths
+            .get_slot_mut(&peer, &srv, 933)
+            .unwrap()
+            .note_ping_sent([6u8; 12], p2, t_retry)
+    );
+
+    // One-shot: no further alternate retry for the same timed-out wake.
+    let (due3, _) = paths.dormant_slots_for_wake(&peer, t_retry + Duration::from_millis(10));
+    assert!(
+        due3.is_empty(),
+        "alternate-port wake retry must be one-shot"
+    );
+
+    // The alternate port answers: the slot is usable again on `p2`.
+    let t_pong = t_retry + Duration::from_millis(30);
+    assert!(
+        paths
+            .get_slot_mut(&peer, &srv, 933)
+            .unwrap()
+            .note_pong_from([6u8; 12], p2, t_pong)
+            .is_some()
+    );
+    assert_eq!(
+        paths
+            .get_slot_mut(&peer, &srv, 933)
+            .unwrap()
+            .usable(t_pong)
+            .map(|(a, _)| a),
+        Some(p2)
+    );
+}

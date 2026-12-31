@@ -570,7 +570,7 @@ impl MagicSock {
                             .min(crate::relay::MAX_RELAY_BIND_LIFETIME);
                         if slot.age(now) < bind_cap {
                             let g = self.next_handshake_generation();
-                            slot.reset_unconfirmed_for_port_hop(Some(g));
+                            slot.reset_unconfirmed_for_port_hop(g);
                             let common = RelayHandshakeCommon {
                                 vni: slot.endpoint.vni,
                                 generation: g,
@@ -583,7 +583,9 @@ impl MagicSock {
                                 }
                             }
                         } else {
-                            slot.reset_unconfirmed_for_port_hop(None);
+                            // DM-15: draw from the global counter (under the `relay_paths`
+                            // lock) rather than a slot-local `+1`.
+                            slot.reset_unconfirmed_for_port_hop(self.next_handshake_generation());
                         }
                     }
                 }

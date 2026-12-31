@@ -264,6 +264,12 @@ pub(crate) struct RelayPath {
     pub(super) addr_last_probe_sent_at: HashMap<SocketAddr, Instant>,
     /// Consecutive unanswered probe timeouts per `addr_port` since its last solicited `Pong`.
     pub(super) addr_consecutive_losses: HashMap<SocketAddr, u8>,
+    /// Timestamp of the most recent solicited `Pong` per `addr_port`; a probe sent before it is
+    /// superseded and its later timeout is not a consecutive loss (`DM-7`).
+    pub(super) addr_last_pong_at: HashMap<SocketAddr, Instant>,
+    /// Whether a solicited `Pong` from the current re-bind target arrived after its `0x05` was
+    /// answered; required before draining `0x06` retries may settle the re-bind (`DM-11`).
+    pub(super) rebind_target_ponged: bool,
     /// Set whenever a ping to the active/answered relay target expires past `RELAY_PING_TIMEOUT`
     /// and cleared on the next confirming pong, so `server_health_for_peer` recognizes stalled
     /// slots even after `note_ping_sent` has pruned the timed-out entry from `in_flight`.
@@ -328,6 +334,8 @@ impl RelayPath {
             addr_quality_at: HashMap::new(),
             addr_last_probe_sent_at: HashMap::new(),
             addr_consecutive_losses: HashMap::new(),
+            addr_last_pong_at: HashMap::new(),
+            rebind_target_ponged: false,
             last_probe_timed_out: false,
             last_wake_attempt_at: None,
             created_at: now,
@@ -360,6 +368,7 @@ impl RelayPath {
             if self.server_bound_addr != Some(canon) {
                 self.server_bound_addr = None;
             }
+            self.rebind_target_ponged = false;
             self.rebind_cached_answer =
                 Some((canon, wire, failover::MAX_REBIND_ANSWER_RETRIES));
         }
@@ -409,6 +418,7 @@ impl RelayPath {
         self.rebind_pending = Some((generation, canon));
         self.client_port_rebind = false;
         self.rebind_cached_answer = None;
+        self.rebind_target_ponged = false;
         self.answered_addr = Some(canon);
         self.cached_bind_answer = None;
     }
@@ -443,7 +453,9 @@ impl RelayPath {
     /// `HandshakeState::BindSent` with `server_bound_addr = None` so `AnswerSent => answered_addr.is_some()`
     /// always holds and a late `Pong` from a previous `answered_addr` cannot mismatch
     /// `server_bound_addr` vs `confirmed.addr` (`T4-R2-4`, `T4-R3-3`).
-    pub(crate) fn reset_unconfirmed_for_port_hop(&mut self, generation: Option<u32>) {
+    /// `generation` must come from `MagicSock::next_handshake_generation()` (drawn under the
+    /// `relay_paths` lock) so it can never collide with a previously issued generation (`DM-15`).
+    pub(crate) fn reset_unconfirmed_for_port_hop(&mut self, generation: u32) {
         self.in_flight.clear();
         self.clear_fast_failover_state();
         self.state = HandshakeState::BindSent;
@@ -453,13 +465,7 @@ impl RelayPath {
         self.rebind_cached_answer = None;
         self.answered_addr = None;
         self.clear_cached_bind_answer();
-        self.generation = match generation {
-            Some(g) => g,
-            None => {
-                let next = self.generation.wrapping_add(1);
-                if next == 0 { 1 } else { next }
-            }
-        };
+        self.generation = generation;
     }
 
     pub(crate) fn unconfirmed_bind_answer(&self) -> Option<&[u8]> {
@@ -601,6 +607,7 @@ impl RelayPath {
         let addr_qualities = &mut self.addr_qualities;
         let addr_quality_at = &mut self.addr_quality_at;
         let addr_consecutive_losses = &mut self.addr_consecutive_losses;
+        let addr_last_pong_at = &self.addr_last_pong_at;
         let last_probe_timed_out = &mut self.last_probe_timed_out;
         self.in_flight.retain(|_, (addr, sent, track_loss)| {
             let alive = now.saturating_duration_since(*sent) < RELAY_PING_TIMEOUT;
@@ -625,8 +632,13 @@ impl RelayPath {
                     }
                     addr_quality_at.insert(*addr, now);
                     aq.record_loss();
-                    let losses = addr_consecutive_losses.entry(*addr).or_insert(0);
-                    *losses = losses.saturating_add(1);
+                    // DM-7: a probe sent before this port's latest Pong is superseded; its
+                    // timeout must not break the consecutive-loss streak that Pong reset.
+                    let superseded = addr_last_pong_at.get(addr).is_some_and(|&p| *sent < p);
+                    if !superseded {
+                        let losses = addr_consecutive_losses.entry(*addr).or_insert(0);
+                        *losses = losses.saturating_add(1);
+                    }
                     if matches_target {
                         *quality = *aq;
                         *last_probe_timed_out = true;
@@ -710,6 +722,14 @@ impl RelayPath {
         }
         let to = crate::sock::canonical_socket_addr(to);
         let latency = now.saturating_duration_since(sent);
+        self.addr_last_pong_at.insert(to, now);
+        if self
+            .rebind_cached_answer
+            .as_ref()
+            .is_some_and(|(target, _, _)| *target == to)
+        {
+            self.rebind_target_ponged = true;
+        }
         let is_active_incumbent = self
             .confirmed
             .filter(|c| c.trust_until > now)
@@ -938,6 +958,51 @@ impl RelayPath {
                 (elapsed < grace).then(|| (grace - elapsed).max(Duration::from_millis(1)))
             })
             .min()
+    }
+
+    /// One-shot alternate ECMP `addr_port` (`!= c.addr`) to wake a non-degraded warm VNI whose
+    /// post-expiry wake probe to `c.addr` exceeded [`Self::warm_wake_grace`] unanswered (`DM-6`).
+    /// `None` once any sibling port was probed at/after that timed-out wake, when the VNI has a
+    /// single `addr_port`, or when the in-flight table is full.
+    fn warm_wake_alt_retry_target(&self, now: Instant) -> Option<SocketAddr> {
+        let c = self.confirmed?;
+        if self.endpoint.addr_ports.len() <= 1
+            || !self.is_warm_standby(now)
+            || self.quality.is_relay_degraded()
+        {
+            return None;
+        }
+        let grace = self.warm_wake_grace();
+        let mut live_in_flight = 0usize;
+        let mut timed_out_wake_sent: Option<Instant> = None;
+        for &(to, sent, _) in self.in_flight.values() {
+            let elapsed = now.saturating_duration_since(sent);
+            if elapsed < RELAY_PING_TIMEOUT {
+                live_in_flight += 1;
+            }
+            if self.matches_confirmed_target(&c, to) && sent >= c.trust_until && elapsed >= grace {
+                timed_out_wake_sent = Some(timed_out_wake_sent.map_or(sent, |t| t.max(sent)));
+            }
+        }
+        let wake_sent = timed_out_wake_sent?;
+        if live_in_flight >= MAX_RELAY_PINGS_IN_FLIGHT {
+            return None;
+        }
+        let alts = self
+            .endpoint
+            .addr_ports
+            .iter()
+            .map(|&a| crate::sock::canonical_socket_addr(a))
+            .filter(|&a| a != c.addr);
+        let already_retried = alts.clone().any(|a| {
+            self.addr_last_probe_sent_at
+                .get(&a)
+                .is_some_and(|&t| t >= wake_sent)
+        });
+        if already_retried {
+            return None;
+        }
+        alts.min_by_key(|a| self.addr_consecutive_losses.get(a).copied().unwrap_or(0))
     }
 
     /// Whether a stale/stalled slot on the same `server_disco` may be superseded by a fresh
@@ -2105,6 +2170,16 @@ impl RelayPaths {
                         cached_answer: None,
                     });
                 }
+            } else if let Some(alt) = slot.warm_wake_alt_retry_target(now) {
+                // DM-6: the post-expiry wake probe to `c.addr` exceeded `warm_wake_grace`
+                // unanswered; retry once on a sibling ECMP `addr_port` of the same VNI instead of
+                // waiting for periodic re-allocation.
+                due.push(DormantWakeCandidate {
+                    server_disco: slot.endpoint.server_disco,
+                    addr: alt,
+                    vni: slot.endpoint.vni,
+                    cached_answer: None,
+                });
             } else if slot.confirmed.is_none()
                 && slot.state == HandshakeState::AnswerSent
                 && slot.age(now) < RELAY_PING_TIMEOUT
