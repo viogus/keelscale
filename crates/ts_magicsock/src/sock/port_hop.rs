@@ -564,20 +564,13 @@ impl MagicSock {
                             slot.clear_fast_failover_state();
                         }
                     } else {
-                        slot.clear_fast_failover_state();
                         let bind_cap = slot
                             .endpoint
                             .bind_lifetime
                             .min(crate::relay::MAX_RELAY_BIND_LIFETIME);
                         if slot.age(now) < bind_cap {
                             let g = self.next_handshake_generation();
-                            slot.generation = g;
-                            slot.state = HandshakeState::BindSent;
-                            slot.rebind_pending = None;
-                            slot.client_port_rebind = false;
-                            slot.rebind_cached_answer = None;
-                            slot.answered_addr = None;
-                            slot.clear_cached_bind_answer();
+                            slot.reset_unconfirmed_for_port_hop(Some(g));
                             let common = RelayHandshakeCommon {
                                 vni: slot.endpoint.vni,
                                 generation: g,
@@ -589,6 +582,8 @@ impl MagicSock {
                                     relay_binds.push((slot.endpoint.server_disco, addr, common));
                                 }
                             }
+                        } else {
+                            slot.reset_unconfirmed_for_port_hop(None);
                         }
                     }
                 }
@@ -750,7 +745,7 @@ impl MagicSock {
             paths.get(&path_owner).is_some_and(|pp| {
                 pp.best_addr(probe_now)
                     .is_some_and(|cur_best| cur_best != canon_from)
-                    && pp.candidate_needs_initial_probe(canon_from)
+                    && pp.candidate_needs_inbound_ping_probe(canon_from, probe_now)
             })
         };
         if !should_consider || !self.allow_derp_peer_signal(path_owner, 5) {
@@ -766,14 +761,18 @@ impl MagicSock {
             let Some(pp) = paths.get_mut(&path_owner) else {
                 return;
             };
+            pp.prune_expired_pings(probe_now);
             let Some(cur_best) = pp.best_addr(probe_now) else {
                 return;
             };
-            if cur_best == canon_from || !pp.candidate_needs_initial_probe(canon_from) {
+            if cur_best == canon_from
+                || !pp.candidate_needs_inbound_ping_probe(canon_from, probe_now)
+            {
                 return;
             }
             let mut targets = Vec::with_capacity(2);
             let probe_tx = disco::random_tx_id();
+            pp.disarm_small_inflight_loss_to(canon_from);
             pp.note_ping_sent(probe_tx, canon_from, probe_now);
             targets.push((canon_from, local_ip, probe_tx));
 

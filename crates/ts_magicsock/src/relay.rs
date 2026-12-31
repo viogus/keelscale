@@ -435,6 +435,24 @@ impl RelayPath {
         self.pending_fast_probe_txid = None;
         self.addr_consecutive_losses.clear();
         self.last_probe_timed_out = false;
+        self.last_wake_attempt_at = None;
+    }
+
+    /// Reset an unconfirmed (`confirmed.is_none()`) relay slot across a local client source-port
+    /// hop: drops pre-hop `in_flight` pings so a late `Pong` from a previous `answered_addr`
+    /// cannot mismatch `server_bound_addr` vs `confirmed.addr` (`T4-R2-4`).
+    pub(crate) fn reset_unconfirmed_for_port_hop(&mut self, generation: Option<u32>) {
+        self.in_flight.clear();
+        self.clear_fast_failover_state();
+        self.rebind_pending = None;
+        self.client_port_rebind = false;
+        self.rebind_cached_answer = None;
+        self.answered_addr = None;
+        self.clear_cached_bind_answer();
+        if let Some(g) = generation {
+            self.generation = g;
+            self.state = HandshakeState::BindSent;
+        }
     }
 
     pub(crate) fn unconfirmed_bind_answer(&self) -> Option<&[u8]> {

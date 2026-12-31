@@ -1096,12 +1096,41 @@ impl PeerPaths {
         }
     }
 
-    /// Whether `addr` is tracked in `self.candidates` and has never been probed (`last_ping.is_none()`).
+    /// Whether an authenticated uncontested `Inbound::Ping` from `addr` while another `best_addr`
+    /// is currently trusted warrants an immediate rate-limited reverse Direct Disco `Ping`
+    /// (`T4-F2`, `T4-R2-3`: covers brand-new ports, recycled ports `p1 -> p2 -> p1`, dropped
+    /// reverse probes, and cross-IP CGNAT hops).
     #[inline]
-    pub(crate) fn candidate_needs_initial_probe(&self, addr: SocketAddr) -> bool {
-        self.candidates
-            .get(&addr)
-            .is_some_and(|c| c.last_ping.is_none())
+    pub(crate) fn candidate_needs_inbound_ping_probe(
+        &self,
+        addr: SocketAddr,
+        now: Instant,
+    ) -> bool {
+        const MIN_RETRY_SPACING: Duration = Duration::from_millis(800);
+        if self.best_addr(now) == Some(addr) {
+            return false;
+        }
+        let Some(cand) = self.candidates.get(&addr) else {
+            return false;
+        };
+        if cand.last_ping.is_none() {
+            return !self.has_small_inflight_to(addr);
+        }
+        // Unconfirmed brand-new hopped ports (`ewma_rtt == None`) retain dropped `in_flight`
+        // probes for the full `PING_TIMEOUT` (`5s`); gate retries on fresh (`< 800 ms`) in-flight
+        // probes so a dropped initial reverse Ping can re-probe on the next heartbeat Inbound::Ping.
+        if self.has_recent_small_inflight_to(addr, now, MIN_RETRY_SPACING) {
+            return false;
+        }
+        let newer_inbound_ping = match (cand.last_inbound_ping_at, self.best_selected_at) {
+            (Some(in_at), Some(sel_at)) => in_at > sel_at,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        newer_inbound_ping
+            && cand
+                .last_ping
+                .is_none_or(|lp| now.saturating_duration_since(lp) >= MIN_RETRY_SPACING)
     }
 
     /// Whether at least one non-MTU small probe is currently in flight targeting `addr`.
@@ -1110,6 +1139,31 @@ impl PeerPaths {
         self.in_flight
             .values()
             .any(|i| !i.is_mtu_probe && i.to == addr)
+    }
+
+    /// Whether a non-MTU small probe targeting `addr` was sent within `window` of `now`.
+    #[inline]
+    pub(crate) fn has_recent_small_inflight_to(
+        &self,
+        addr: SocketAddr,
+        now: Instant,
+        window: Duration,
+    ) -> bool {
+        self.in_flight
+            .values()
+            .any(|i| !i.is_mtu_probe && i.to == addr && now.saturating_duration_since(i.sent) < window)
+    }
+
+    /// Disarm loss attribution on any older still-unpruned small probe targeting `addr` before
+    /// issuing a retry reverse probe so a dropped unconfirmed probe cannot attribute a delayed
+    /// `5s` loss after the retry probe has already confirmed `addr`.
+    #[inline]
+    pub(crate) fn disarm_small_inflight_loss_to(&mut self, addr: SocketAddr) {
+        for inflight in self.in_flight.values_mut() {
+            if !inflight.is_mtu_probe && inflight.to == addr {
+                inflight.track_loss = false;
+            }
+        }
     }
 
     /// Reset transient pre-hop probe loss and in-flight state across a local client source-port
@@ -2138,18 +2192,17 @@ impl PeerPaths {
                     return false;
                 }
                 let cur_cand = self.candidates.get(&cur_best);
+                let same_ip = cur_best.ip().to_canonical() == confirmed.ip().to_canonical();
                 let cur_has_loss =
                     cur_cand.is_some_and(|c| c.consecutive_small_probe_losses >= 1);
-                if cur_has_loss {
-                    return true;
-                }
-                if cur_best.ip().to_canonical() != confirmed.ip().to_canonical() {
+                if !same_ip && !cur_has_loss {
                     return false;
                 }
-                let cur_recency = cur_cand.and_then(|c| match (c.last_inbound_ping_at, c.first_learned_at) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (a, b) => a.or(b),
-                });
+                let cur_recency =
+                    cur_cand.and_then(|c| match (c.last_inbound_ping_at, c.first_learned_at) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    });
                 let baseline = match (self.best_selected_at, cur_recency) {
                     (Some(a), Some(b)) => Some(a.max(b)),
                     (a, b) => a.or(b),

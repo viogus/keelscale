@@ -88,6 +88,8 @@ pub(crate) struct RelayFastFailoverBatch {
     pub(crate) any_expired: bool,
     pub(crate) any_lapsed_all_relay: bool,
     pub(crate) degraded_peers: Vec<DiscoPublicKey>,
+    pub(crate) hop_trigger_peers: Vec<DiscoPublicKey>,
+    pub(crate) deferred_expiry_slots: Vec<(DiscoPublicKey, RelaySlotKey, SocketAddr)>,
 }
 
 impl RelayPath {
@@ -288,18 +290,19 @@ impl RelayPath {
         (suspect_silence, probe_spacing)
     }
 
-    fn attribute_unanswered_fast_probe(&mut self, now: Instant) {
+    fn attribute_unanswered_fast_probe(&mut self, now: Instant) -> (bool, bool) {
         let Some(prev_tx) = self.pending_fast_probe_txid.take() else {
-            return;
+            return (false, false);
         };
         let Some((to, _sent, track_loss)) = self.in_flight.get_mut(&prev_tx) else {
-            return;
+            return (false, false);
         };
         if !*track_loss {
-            return;
+            return (false, false);
         }
         *track_loss = false;
         let to_addr = *to;
+        let was_degraded = self.quality.sample_count() > 0 && self.quality.is_relay_degraded();
         let aq = self.addr_qualities.entry(to_addr).or_default();
         if self
             .addr_quality_at
@@ -313,10 +316,15 @@ impl RelayPath {
         let updated_q = *aq;
         let losses = self.addr_consecutive_losses.entry(to_addr).or_insert(0);
         *losses = losses.saturating_add(1);
+        let mut became_degraded = false;
         if self.confirmed.is_some_and(|c| c.addr == to_addr) {
             self.quality = updated_q;
             self.last_probe_timed_out = true;
+            let now_degraded =
+                self.quality.sample_count() > 0 && self.quality.is_relay_degraded();
+            became_degraded = !was_degraded && now_degraded;
         }
+        (true, became_degraded)
     }
 
     /// Select the best alternate ECMP `addr_port` (`!= cur_addr`) on this VNI that proved live
@@ -789,7 +797,9 @@ impl RelayPaths {
                 out.rebind_actions.push(retry);
             }
             let suppress_primary_ping = slots[idx].is_awaiting_client_port_rebind();
-            let alt_ecmp = slots[idx].best_ecmp_challenger_addr(cur_addr, now, probe_spacing);
+            let alt_ecmp = (!suppress_primary_ping)
+                .then(|| slots[idx].best_ecmp_challenger_addr(cur_addr, now, probe_spacing))
+                .flatten();
             slots[idx].fast_probes_sent = 1;
             slots[idx].last_fast_probe_at = Some(now);
             out.any_armed = true;
@@ -834,7 +844,8 @@ impl RelayPaths {
 
         // Rapid probe went unanswered across `probe_spacing`: attribute loss immediately and disarm
         // `track_loss` in `in_flight` so 5s pruning never double-counts it.
-        slots[idx].attribute_unanswered_fast_probe(now);
+        let (attributed_loss, became_relay_degraded) =
+            slots[idx].attribute_unanswered_fast_probe(now);
         if slots[idx].try_settle_rebind_after_answers(now) {
             return;
         }
@@ -914,13 +925,24 @@ impl RelayPaths {
             {
                 // Preserve `c.trust_until` across an imminent make-before-break client port hop
                 // (`drive_relay_fast_failover_at` immediately runs `maybe_hop_on_degradation_at`,
-                // swapping to `new_port` and resetting `fast_probes_sent` + `port_hop_cooldown`).
+                // and expires `deferred_expiry_slots` immediately if the hop does not execute).
+                for cand in Self::collect_runner_up_prewakes(
+                    peer,
+                    slots,
+                    slot_key,
+                    now,
+                    &mut out.rebind_actions,
+                ) {
+                    out.prewakes.push((peer, cand));
+                }
                 out.any_armed = true;
                 out.next_wait = Some(
                     out.next_wait
                         .map_or(probe_spacing, |cur| cur.min(probe_spacing)),
                 );
                 out.degraded_peers.push(peer);
+                out.hop_trigger_peers.push(peer);
+                out.deferred_expiry_slots.push((peer, slot_key, cur_addr));
                 return;
             }
             if slots[idx].rebind_pending.is_some() || !slots[idx].is_rebind_settled(cur_addr) {
@@ -959,7 +981,17 @@ impl RelayPaths {
             out.rebind_actions.push(retry);
         }
         let suppress_primary_ping = slots[idx].is_awaiting_client_port_rebind();
-        let alt_ecmp = slots[idx].best_ecmp_challenger_addr(cur_addr, now, probe_spacing);
+        let alt_ecmp = (!suppress_primary_ping)
+            .then(|| slots[idx].best_ecmp_challenger_addr(cur_addr, now, probe_spacing))
+            .flatten();
+        let has_racing_ecmp_alt = alt_ecmp.is_some()
+            || slots[idx]
+                .fresh_healthy_ecmp_alt(cur_addr, tx_since)
+                .is_some()
+            || slots[idx]
+                .in_flight
+                .values()
+                .any(|&(to, sent, _)| canonical_socket_addr(to) != cur_addr && sent >= tx_since);
         slots[idx].fast_probes_sent = probes_sent.saturating_add(1);
         slots[idx].last_fast_probe_at = Some(now);
         out.any_armed = true;
@@ -991,5 +1023,58 @@ impl RelayPaths {
             out.prewakes.push((peer, cand));
         }
         out.degraded_peers.push(peer);
+        if can_port_hop
+            && !has_usable_alternate
+            && slots[idx].is_rebind_settled(cur_addr)
+            && attributed_loss
+            && became_relay_degraded
+            && !has_racing_ecmp_alt
+        {
+            out.hop_trigger_peers.push(peer);
+        }
+    }
+
+    /// Expire slots whose `probes_sent >= RELAY_FAST_MAX_UNANSWERED` expiry was deferred in
+    /// expectation of a make-before-break client port hop when `hop_ephemeral_port_at` did not
+    /// execute (`T4-R2-1`). Returns `(any_expired, any_lapsed_all_relay, any_still_armed)`.
+    pub(crate) fn expire_deferred_slots(
+        &mut self,
+        deferred: &[(DiscoPublicKey, RelaySlotKey, SocketAddr)],
+        now: Instant,
+    ) -> (bool, bool, bool) {
+        let mut any_expired = false;
+        let mut any_lapsed_all = false;
+        for &(peer, slot_key, cur_addr) in deferred {
+            let mut expired_this = false;
+            if let Some(slots) = self.by_peer.get_mut(&peer)
+                && let Some(slot) = slots.iter_mut().find(|s| s.slot_key() == slot_key)
+                && slot.usable(now).is_some()
+            {
+                slot.in_flight.retain(|_, (to, _, _)| *to != cur_addr);
+                if slot.rebind_pending.is_some() || !slot.is_rebind_settled(cur_addr) {
+                    let losses = slot.addr_consecutive_losses.entry(cur_addr).or_insert(0);
+                    *losses = losses.saturating_add(1);
+                }
+                if let Some(ref mut c) = slot.confirmed {
+                    c.trust_until = now;
+                }
+                slot.rebind_pending = None;
+                slot.client_port_rebind = false;
+                slot.rebind_cached_answer = None;
+                slot.last_probe_timed_out = true;
+                slot.clear_fast_failover_state();
+                expired_this = true;
+                any_expired = true;
+            }
+            if expired_this {
+                let _ = self.select_best_usable(&peer, now);
+                if self.take_lapsed_usable_for_peer(&peer, now)
+                    || self.best_usable(&peer, now).is_none()
+                {
+                    any_lapsed_all = true;
+                }
+            }
+        }
+        (any_expired, any_lapsed_all, self.has_any_unanswered_relay_tx())
     }
 }
