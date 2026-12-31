@@ -74,7 +74,9 @@ use std::{
 pub use config::Config;
 #[doc(inline)]
 pub use error::{Error, InternalErrorKind};
-pub use ts_runtime::{PeerPathReport, RelayCandidateRankReport, SelectedUdpLeg, StandbyExitPlan};
+pub use ts_runtime::{
+    PathHealthCounts, PeerPathReport, RelayCandidateRankReport, SelectedUdpLeg, StandbyExitPlan,
+};
 // Re-exported so a downstream crate depending only on `tailscale` can name the auth-key secret type
 // for [`Device::new_with_secret`] without taking a separate, version-pinned dependency on `secrecy`
 // (which would risk a `SecretString`-type mismatch if the two `secrecy` majors diverged). Callers
@@ -172,6 +174,12 @@ impl DeviceQueryHandle {
     /// round-trip.
     pub fn peer_counts(&self) -> (usize, usize) {
         self.runtime.peer_counts()
+    }
+
+    /// Snapshot live peer path-health counts (`Direct`, `PeerRelay`, active `DERP` fallback,
+    /// active `PMTU` blackhole) via `Weak`-backed scrape-time inspection.
+    pub fn peer_path_health_counts(&self) -> PathHealthCounts {
+        self.runtime.peer_path_health_counts()
     }
 
     pub async fn self_node(&self) -> Result<NodeInfo, Error> {

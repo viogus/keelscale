@@ -591,6 +591,17 @@ pub type OverlayFromDataplane = mpsc::Receiver<ts_packet::pool::PlaintextBatch>;
 #[derive(Debug, Clone, Default)]
 pub struct PeerActivity(Arc<PeerActivityInner>);
 
+/// Non-owning weak handle to [`PeerActivity`] for scrape-time path-health gauge snapshots.
+#[derive(Debug, Clone, Default)]
+pub struct WeakPeerActivity(std::sync::Weak<PeerActivityInner>);
+
+impl WeakPeerActivity {
+    #[inline]
+    pub fn upgrade(&self) -> Option<PeerActivity> {
+        self.0.upgrade().map(PeerActivity)
+    }
+}
+
 #[derive(Debug, Default)]
 struct PeerActivityInner {
     state: std::sync::Mutex<PeerActivityState>,
@@ -763,6 +774,28 @@ impl PeerActivity {
             }
             self.0.notify.notified().await;
         }
+    }
+
+    /// Create a non-owning weak handle to this [`PeerActivity`] tracker.
+    #[inline]
+    pub fn downgrade(&self) -> WeakPeerActivity {
+        WeakPeerActivity(Arc::downgrade(&self.0))
+    }
+
+    /// Snapshot peers with recorded application/WireGuard data traffic within `window`.
+    pub fn active_peers_within(
+        &self,
+        window: std::time::Duration,
+    ) -> std::collections::HashSet<PeerId> {
+        let now = tokio::time::Instant::now();
+        let state = self.lock();
+        state
+            .reported
+            .iter()
+            .filter_map(|(&peer, &at)| {
+                (now.saturating_duration_since(at) <= window).then_some(peer)
+            })
+            .collect()
     }
 
     /// Forget peers for which `live` is false, so a departed peer's entry does not linger.

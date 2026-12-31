@@ -52,7 +52,7 @@ mod magic_dns;
 pub(crate) use direct::ping_active_disco_with;
 pub use direct::{ActiveDiscoPingResult, PeerPathReport, RelayCandidateRankReport};
 pub use magic_dns::DnsQueryResult;
-pub use ts_magicsock::SelectedUdpLeg;
+pub use ts_magicsock::{PathHealthCounts, SelectedUdpLeg};
 mod multiderp;
 /// OS network-link-change supervisor (opt-in `network-monitor` feature): re-binds + re-probes
 /// connectivity on a link change. Compiled out entirely when the feature is off.
@@ -192,6 +192,8 @@ pub struct Runtime {
     tun_queues_rx: watch::Receiver<usize>,
     /// Live peer set snapshot receiver (`PeerTracker::WatchNetmap`) for lock-free peer gauges.
     peer_watch_rx: watch::Receiver<Vec<StatusNode>>,
+    /// Weak-backed scrape-time peer path-health snapshot handle (`0` steady-state hot-path cost).
+    path_health: direct::DirectMetricsSnapshotHandle,
     #[cfg(feature = "tun")]
     tun_preserve_standby: tun_actor::StandbyExitPreserveCell,
     /// Live persisted key state (`node_key` + `old_node_key` + `old_node_private_key`), updated
@@ -340,6 +342,9 @@ impl Runtime {
             ts_control::TransportMode::Tun(tun_cfg) => tun_cfg.mtu,
             ts_control::TransportMode::Netstack => None,
         };
+        if let Some(mtu) = configured_mtu.filter(|&m| m > 0) {
+            env.set_tun_mtu(mtu);
+        }
         let netstack_config = netstack_config_from(config.tcp_buffer_size, configured_mtu);
 
         let dataplane = DataplaneActor::spawn(env.clone());
@@ -376,6 +381,7 @@ impl Runtime {
         let direct = DirectManager::spawn((env.clone(), dataplane.clone(), multiderp.clone()));
         security.watch(&direct);
         security.ready(&direct).await?;
+        let (path_health,) = direct.ask(direct::MetricsSnapshotHandle).await?;
         let initial_path_policy = config
             .path_policy
             .as_deref()
@@ -721,6 +727,7 @@ impl Runtime {
             tun_dns_handled_rx,
             tun_queues_rx,
             peer_watch_rx,
+            path_health,
             #[cfg(feature = "tun")]
             tun_preserve_standby,
             persist_keys_rx,
@@ -1028,6 +1035,7 @@ pub struct RuntimeQueryHandle {
     tun_dns_handled_rx: watch::Receiver<Option<bool>>,
     tun_queues_rx: watch::Receiver<usize>,
     peer_watch_rx: watch::Receiver<Vec<StatusNode>>,
+    path_health: direct::DirectMetricsSnapshotHandle,
 }
 
 impl RuntimeQueryHandle {
@@ -1055,6 +1063,12 @@ impl RuntimeQueryHandle {
             }
         }
         (total, online)
+    }
+
+    /// Snapshot live peer path-health gauges (`Direct`, `PeerRelay`, active `DERP` fallback,
+    /// active `PMTU` blackhole) with zero steady-state packet hot-path overhead.
+    pub fn peer_path_health_counts(&self) -> PathHealthCounts {
+        self.path_health.snapshot()
     }
 
     pub fn device_state(&self) -> DeviceState {
@@ -1276,6 +1290,7 @@ impl Runtime {
             tun_dns_handled_rx: self.tun_dns_handled_rx.clone(),
             tun_queues_rx: self.tun_queues_rx.clone(),
             peer_watch_rx: self.peer_watch_rx.clone(),
+            path_health: self.path_health.clone(),
         }
     }
 

@@ -157,6 +157,11 @@ fn print_path_diag(d: &PathDiagPayload) {
             "idle".to_string()
         }
     );
+    if let Some(underlay_line) =
+        format_path_underlay_line(d.local_underlay_port, d.mtu_probe_payload_bytes)
+    {
+        println!("Underlay: {underlay_line}");
+    }
 
     let selected_line = match d.selected_transport.as_str() {
         "direct" => format!(
@@ -194,6 +199,12 @@ fn print_path_diag(d: &PathDiagPayload) {
         .map(|s| format!(" [score={s}ms]"))
         .unwrap_or_default();
     println!("Selected: {selected_line}{score_tag}");
+    if let Some(split_line) = format_relay_split_rtt_line(
+        d.active_relay_first_hop_rtt_ms,
+        d.active_relay_two_hop_rtt_ms,
+    ) {
+        println!("SplitRTT: {split_line}");
+    }
     println!("Reason:   {}", clean_term(&d.decision_reason));
 
     println!();
@@ -309,6 +320,39 @@ fn print_path_diag(d: &PathDiagPayload) {
     }
 }
 
+pub(crate) fn format_path_underlay_line(
+    local_underlay_port: Option<u16>,
+    mtu_probe_payload_bytes: Option<u16>,
+) -> Option<String> {
+    if local_underlay_port.is_none() && mtu_probe_payload_bytes.is_none() {
+        return None;
+    }
+    let port_str = local_underlay_port
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "unbound".to_string());
+    let mtu_str = mtu_probe_payload_bytes
+        .map(|b| format!("{b}B"))
+        .unwrap_or_else(|| "-".to_string());
+    Some(format!("local-port={port_str}, mtu-probe={mtu_str}"))
+}
+
+pub(crate) fn format_relay_split_rtt_line(
+    first_hop_rtt_ms: Option<u64>,
+    two_hop_rtt_ms: Option<u64>,
+) -> Option<String> {
+    match (first_hop_rtt_ms, two_hop_rtt_ms) {
+        (Some(hop1), Some(hop2)) => {
+            let hop2_delta = hop2.saturating_sub(hop1);
+            Some(format!(
+                "1st-hop={hop1}ms, 2-hop={hop2}ms, est-2nd-hop={hop2_delta}ms"
+            ))
+        }
+        (Some(hop1), None) => Some(format!("1st-hop={hop1}ms, 2-hop=-")),
+        (None, Some(hop2)) => Some(format!("1st-hop=-, 2-hop={hop2}ms")),
+        (None, None) => None,
+    }
+}
+
 pub(crate) fn format_direct_candidate_flags(
     is_best_trusted: bool,
     is_degraded: bool,
@@ -366,6 +410,24 @@ mod tests {
             format_direct_candidate_flags(true, false, true, true),
             " [TRUSTED, MTU_BLACKHOLE]",
             "mtu_blackhole must always take precedence over mtu_verified"
+        );
+    }
+
+    #[test]
+    fn path_underlay_and_split_rtt_lines_render_cleanly() {
+        assert_eq!(format_path_underlay_line(None, None), None);
+        assert_eq!(
+            format_path_underlay_line(Some(41641), Some(1400)).as_deref(),
+            Some("local-port=41641, mtu-probe=1400B")
+        );
+        assert_eq!(format_relay_split_rtt_line(None, None), None);
+        assert_eq!(
+            format_relay_split_rtt_line(Some(15), Some(55)).as_deref(),
+            Some("1st-hop=15ms, 2-hop=55ms, est-2nd-hop=40ms")
+        );
+        assert_eq!(
+            format_relay_split_rtt_line(Some(30), Some(20)).as_deref(),
+            Some("1st-hop=30ms, 2-hop=20ms, est-2nd-hop=0ms")
         );
     }
 }

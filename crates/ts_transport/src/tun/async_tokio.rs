@@ -759,6 +759,12 @@ impl AsyncTunTransport {
         ts_packet::pool::maybe_trim_idle()
     }
 
+    /// Configured inner IP MTU of this TUN device.
+    #[inline]
+    pub fn mtu(&self) -> u16 {
+        u16::try_from(self.mtu).unwrap_or(1280)
+    }
+
     /// Read a batch of TUN packets from queue `0` directly into caller-owned `out`.
     pub async fn recv_batch_into(&self, out: &mut Vec<PacketMut>) -> Result<(), Error> {
         self.recv_batch_queue_into(0, out).await

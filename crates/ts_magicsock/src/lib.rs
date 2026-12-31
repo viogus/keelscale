@@ -50,7 +50,7 @@ pub use disco::{
     GeneveKind, Inbound, RelayHandshakeCommon, TxId, geneve_encap_disco, geneve_encap_wireguard,
     geneve_prefix, looks_like_disco, open, random_tx_id, seal_allocate_relay_request,
     seal_allocate_relay_response, seal_call_me_maybe, seal_call_me_maybe_via, seal_ping,
-    seal_relay_bind, seal_relay_bind_answer, seal_relay_bind_challenge,
+    seal_pong, seal_relay_bind, seal_relay_bind_answer, seal_relay_bind_challenge,
 };
 pub use endpoint::{SelfEndpoint, SelfEndpointType};
 pub use error::{DiscoError, Error};
@@ -65,7 +65,7 @@ pub use relay::{MAX_RELAY_ADDR_PORTS, RelayServerEndpoint};
 pub use relay_server::{DynamicRelayIps, UdpRelayServer, parse_relay_ports_spec};
 pub use sock::{
     ActiveDiscoPong, BindingVerifier, DerpSource, DirectTransport, DiscoPingLeg, MAX_UDP_QUEUES,
-    MagicSock, MemberVerifier, PeerCapVersionLookup, PeerPathDiag, PeerUdpPathSummary,
-    ReceivedData, RelayAllocAuthorizer, RelayServerVerifier, RelaySlotDiag, RelayedDisco,
-    SelectedUdpLeg, ViaAnnouncement,
+    MagicSock, MemberVerifier, PathHealthCounts, PeerCapVersionLookup, PeerPathDiag,
+    PeerUdpPathSummary, ReceivedData, RelayAllocAuthorizer, RelayServerVerifier, RelaySlotDiag,
+    RelayedDisco, SelectedUdpLeg, ViaAnnouncement,
 };

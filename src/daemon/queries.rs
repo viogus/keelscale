@@ -22,7 +22,7 @@ static DAEMON_VERSION_ESCAPED: LazyLock<String> =
     LazyLock::new(|| crate::metrics_http::escape_prom_label_value(env!("CARGO_PKG_VERSION")));
 
 pub(super) fn build_daemon_prometheus_metrics(ctx: &DaemonCtx) -> String {
-    let (is_up, acl_drops_total, tun_queues, (peers_total, peers_online)) = {
+    let (is_up, acl_drops_total, tun_queues, (peers_total, peers_online), path_health) = {
         let m = ctx
             .metrics_state
             .read()
@@ -33,13 +33,20 @@ pub(super) fn build_daemon_prometheus_metrics(ctx: &DaemonCtx) -> String {
                 m.prior_acl_drops.saturating_add(h.acl_drops()),
                 h.tun_queues(),
                 h.peer_counts(),
+                h.peer_path_health_counts(),
             ),
-            None => (false, m.prior_acl_drops, 0, (0, 0)),
+            None => (
+                false,
+                m.prior_acl_drops,
+                0,
+                (0, 0),
+                keelscale_engine::PathHealthCounts::default(),
+            ),
         }
     };
 
     let datapath_prom = keelscale_engine::write_prometheus_metrics();
-    let mut out = String::with_capacity(1024 + datapath_prom.len());
+    let mut out = String::with_capacity(1536 + datapath_prom.len());
     let version_escaped = DAEMON_VERSION_ESCAPED.as_str();
 
     let _ = writeln!(
@@ -81,7 +88,23 @@ pub(super) fn build_daemon_prometheus_metrics(ctx: &DaemonCtx) -> String {
          keelscaled_peers_total {peers_total}\n\
          # HELP keelscaled_peers_online Active non-expired peers currently marked online by control.\n\
          # TYPE keelscaled_peers_online gauge\n\
-         keelscaled_peers_online {peers_online}"
+         keelscaled_peers_online {peers_online}\n\
+         # HELP keelscaled_peers_udp_direct_active Active non-expired peers currently routed over a confirmed direct UDP leg.\n\
+         # TYPE keelscaled_peers_udp_direct_active gauge\n\
+         keelscaled_peers_udp_direct_active {}\n\
+         # HELP keelscaled_peers_peer_relay_active Active non-expired peers currently routed over a confirmed 2-hop Geneve PeerRelay leg.\n\
+         # TYPE keelscaled_peers_peer_relay_active gauge\n\
+         keelscaled_peers_peer_relay_active {}\n\
+         # HELP keelscaled_peers_derp_fallback_active Active-session peers with recent data traffic currently falling back to DERP (no active UDP leg).\n\
+         # TYPE keelscaled_peers_derp_fallback_active gauge\n\
+         keelscaled_peers_derp_fallback_active {}\n\
+         # HELP keelscaled_peers_mtu_blackhole_active Active non-expired peers whose direct UDP leg currently has an active PMTU blackhole.\n\
+         # TYPE keelscaled_peers_mtu_blackhole_active gauge\n\
+         keelscaled_peers_mtu_blackhole_active {}",
+        path_health.udp_direct_active,
+        path_health.peer_relay_active,
+        path_health.derp_fallback_active,
+        path_health.mtu_blackhole_active,
     );
 
     out.push_str(&datapath_prom);
@@ -1065,32 +1088,67 @@ pub(super) async fn handle_path_diag(
 
     let mut report = qh.inspect_peer_path(trimmed.to_string(), probe).await?;
     if probe {
-        let deadline = Instant::now() + Duration::from_millis(4400);
-        let mut relay_first_seen: Option<Instant> = None;
-        while Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            report = qh.inspect_peer_path(trimmed.to_string(), false).await?;
-            let Some(ref diag) = report.diag else {
-                break;
-            };
-            match diag.selected_leg {
-                Some(keelscale_engine::SelectedUdpLeg::Direct { .. }) => {
-                    if is_probed_direct_leg_ready(diag) {
-                        break;
+        let mut saved_hop1 = report.active_relay_first_hop_rtt_ms;
+        let mut saved_hop2 = report.active_relay_two_hop_rtt_ms;
+        let already_settled = report.diag.as_ref().is_some_and(|diag| match diag.selected_leg {
+            Some(keelscale_engine::SelectedUdpLeg::Direct { .. }) => {
+                is_probed_direct_leg_ready(diag)
+            }
+            Some(keelscale_engine::SelectedUdpLeg::PeerRelay { .. }) => {
+                let trusted_slots = diag.relay_slots.iter().filter(|s| s.trusted).count();
+                let total_slots = diag.relay_slots.len();
+                saved_hop2.is_some()
+                    && ((total_slots <= 1 && trusted_slots >= 1) || trusted_slots >= 2)
+            }
+            None => false,
+        });
+        if !already_settled {
+            let deadline = Instant::now() + Duration::from_millis(4400);
+            let mut relay_first_seen: Option<Instant> = None;
+            while Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                report = qh.inspect_peer_path(trimmed.to_string(), false).await?;
+                let Some(ref diag) = report.diag else {
+                    break;
+                };
+                match diag.selected_leg {
+                    Some(keelscale_engine::SelectedUdpLeg::Direct { .. }) => {
+                        if is_probed_direct_leg_ready(diag) {
+                            break;
+                        }
                     }
-                }
-                Some(keelscale_engine::SelectedUdpLeg::PeerRelay { .. }) => {
-                    let first = *relay_first_seen.get_or_insert_with(Instant::now);
-                    let trusted_slots = diag.relay_slots.iter().filter(|s| s.trusted).count();
-                    let total_slots = diag.relay_slots.len();
-                    if (total_slots <= 1 && trusted_slots >= 1)
-                        || trusted_slots >= 2
-                        || first.elapsed() >= Duration::from_millis(900)
-                    {
-                        break;
+                    Some(keelscale_engine::SelectedUdpLeg::PeerRelay { .. }) => {
+                        let first = *relay_first_seen.get_or_insert_with(Instant::now);
+                        let trusted_slots = diag.relay_slots.iter().filter(|s| s.trusted).count();
+                        let total_slots = diag.relay_slots.len();
+                        if (total_slots <= 1 && trusted_slots >= 1)
+                            || trusted_slots >= 2
+                            || first.elapsed() >= Duration::from_millis(900)
+                        {
+                            break;
+                        }
                     }
+                    None => {}
                 }
-                None => {}
+            }
+            if matches!(
+                report.diag.as_ref().and_then(|d| d.selected_leg),
+                Some(keelscale_engine::SelectedUdpLeg::PeerRelay { .. })
+            ) {
+                if saved_hop2.is_none() {
+                    if let Ok(measured) = qh.inspect_peer_path(trimmed.to_string(), true).await {
+                        report = measured;
+                    }
+                } else {
+                    report.active_relay_first_hop_rtt_ms =
+                        report.active_relay_first_hop_rtt_ms.or(saved_hop1);
+                    report.active_relay_two_hop_rtt_ms =
+                        report.active_relay_two_hop_rtt_ms.or(saved_hop2);
+                }
+            } else {
+                saved_hop1 = None;
+                saved_hop2 = None;
+                let _ = (saved_hop1, saved_hop2);
             }
         }
     }
@@ -1168,6 +1226,10 @@ pub(super) async fn handle_path_diag(
             direct_candidates: Vec::new(),
             relay_slots: Vec::new(),
             candidate_relays,
+            active_relay_first_hop_rtt_ms: report.active_relay_first_hop_rtt_ms,
+            active_relay_two_hop_rtt_ms: report.active_relay_two_hop_rtt_ms,
+            mtu_probe_payload_bytes: report.mtu_probe_payload_bytes,
+            local_underlay_port: report.local_underlay_port,
         });
     };
 
@@ -1285,6 +1347,10 @@ pub(super) async fn handle_path_diag(
         direct_candidates,
         relay_slots,
         candidate_relays,
+        active_relay_first_hop_rtt_ms: report.active_relay_first_hop_rtt_ms,
+        active_relay_two_hop_rtt_ms: report.active_relay_two_hop_rtt_ms,
+        mtu_probe_payload_bytes: report.mtu_probe_payload_bytes,
+        local_underlay_port: report.local_underlay_port,
     })
 }
 

@@ -6,7 +6,7 @@ use std::{
     hash::BuildHasher,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -141,6 +141,15 @@ pub(super) struct RelayPingWaiter {
 /// Map of in-flight on-demand 2-hop peer-relay disco ping transaction IDs to their waiters.
 pub(super) type RelayPingWaiterMap = HashMap<disco::TxId, RelayPingWaiter>;
 
+/// Scrape-time zero-PII peer path-health counts across live tailnet peers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PathHealthCounts {
+    pub udp_direct_active: usize,
+    pub peer_relay_active: usize,
+    pub derp_fallback_active: usize,
+    pub mtu_blackhole_active: usize,
+}
+
 /// Upper bound on Linux `SO_REUSEPORT` multi-queue UDP sockets bound to a [`MagicSock`]'s single
 /// local `(IP, port)`.
 pub const MAX_UDP_QUEUES: usize = 8;
@@ -205,6 +214,8 @@ pub struct MagicSock {
     /// Bounded post-hop window (`<= 250 ms`) awaiting STUN/portmap on `new_port` before publishing
     /// an `EndpointAdvertisement` so transient empty-STUN advertisements are suppressed.
     post_hop_stun_grace_until: Mutex<Option<Instant>>,
+    /// Expected inner TUN overlay MTU (`1280` default) used to size full-payload outer PMTU probes.
+    expected_tun_mtu: AtomicU16,
     our_disco: DiscoPrivateKey,
     our_disco_pub: DiscoPublicKey,
     our_disco_cofactor_id: Option<[u8; 32]>,
@@ -662,6 +673,7 @@ impl MagicSock {
             port_hopped_notify: Arc::new(Notify::new()),
             reflexive_notify: Arc::new(Notify::new()),
             post_hop_stun_grace_until: Mutex::new(None),
+            expected_tun_mtu: AtomicU16::new(disco::DEFAULT_EXPECTED_TUN_MTU),
             our_disco,
             our_disco_pub,
             our_disco_cofactor_id,
@@ -1381,6 +1393,60 @@ impl MagicSock {
         self.sock.borrow().is_some()
     }
 
+    /// Currently bound local non-zero UDP port, or `None` when the underlay socket is unbound.
+    pub fn local_port(&self) -> Option<u16> {
+        self.is_bound()
+            .then(|| lock(&self.bound_addr).port())
+            .filter(|&p| p > 0)
+    }
+
+    /// Update the expected inner TUN overlay MTU used to size full-payload outer PMTU probes.
+    pub fn set_expected_tun_mtu(&self, tun_mtu: u16) {
+        let sanitized = if tun_mtu == 0 {
+            disco::DEFAULT_EXPECTED_TUN_MTU
+        } else {
+            tun_mtu
+        };
+        self.expected_tun_mtu.store(sanitized, Ordering::Relaxed);
+    }
+
+    /// Outer UDP payload size (`(tun_mtu + 40).clamp(1200, 1452)`) used for padded direct-UDP
+    /// PMTU probes during active WireGuard data flows.
+    pub fn mtu_probe_udp_payload_len(&self) -> usize {
+        (usize::from(self.expected_tun_mtu.load(Ordering::Relaxed))
+            + disco::OUTER_WG_GENEVE_OVERHEAD_BYTES)
+            .clamp(
+                disco::MIN_MTU_PROBE_UDP_PAYLOAD_LEN,
+                disco::MAX_MTU_PROBE_UDP_PAYLOAD_LEN,
+            )
+    }
+
+    #[inline]
+    pub(super) fn mtu_probe_padding_len(&self) -> usize {
+        self.mtu_probe_udp_payload_len()
+            .saturating_sub(disco::UNPADDED_PING_UDP_PAYLOAD_LEN)
+    }
+
+    /// Whether `peer` currently has an active direct-UDP PMTU blackhole under a direct-capable policy.
+    pub fn has_active_mtu_blackhole(&self, peer: &DiscoPublicKey, now: Instant) -> bool {
+        if self.only_tcp_443() || !self.path_policy().allows_direct() {
+            return false;
+        }
+        lock(&self.paths).get(peer).is_some_and(|pp| {
+            pp.is_best_mtu_blackholed(now) || pp.remembered_direct_mtu_blackholed(now)
+        })
+    }
+
+    /// Whether `peer` recorded outbound WireGuard application data TX within `SESSION_ACTIVE_TIMEOUT`.
+    pub fn has_recent_data_tx(&self, peer: &DiscoPublicKey, now: Instant) -> bool {
+        if self.only_tcp_443() {
+            return false;
+        }
+        lock(&self.paths)
+            .get(peer)
+            .is_some_and(|pp| pp.has_recent_data_tx(now))
+    }
+
     /// Our candidate self-endpoints: the bound local address plus every reflexive address peers
     /// have observed our traffic arriving from.
     ///
@@ -2084,8 +2150,8 @@ impl MagicSock {
     /// rejected by the production filter. This seam lets those tests exercise the real
     /// ping/pong/data path over loopback without weakening the filter that guards the live
     /// entry point [`MagicSock::add_peer_endpoints`].
-    #[cfg(test)]
-    fn add_peer_endpoints_unfiltered(
+    #[cfg(any(test, feature = "test-harness"))]
+    pub fn add_peer_endpoints_unfiltered(
         &self,
         peer: DiscoPublicKey,
         endpoints: impl IntoIterator<Item = SocketAddr>,
@@ -2096,12 +2162,12 @@ impl MagicSock {
         let eps: Vec<SocketAddr> = endpoints.into_iter().collect();
         let _owners = lock(&self.endpoint_owners);
         {
-            let mut a2d = self.addr_to_disco.lock().unwrap();
+            let mut a2d = lock(&self.addr_to_disco);
             for ep in &eps {
                 a2d.insert(*ep, peer);
             }
         }
-        let mut paths = self.paths.lock().unwrap();
+        let mut paths = lock(&self.paths);
         self.peer_paths_entry(&mut paths, peer)
             .add_learned_candidates(eps);
         paths.sync_peer_candidates(peer);

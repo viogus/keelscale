@@ -4611,3 +4611,231 @@ fn dispatch_plaintext_to_tun_lanes_preserves_per_flow_fifo_splits_mixed_batches_
         "post-consume arm_idle_trim after Release reset must immediately wake idle_trim_notify"
     );
 }
+
+#[test]
+fn tcp_syn_mss_clamp_preserves_valid_checksum_and_ignores_smaller_or_fragmented_packets() {
+    fn ones_complement_fold(mut sum: u32) -> u16 {
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    fn sum_bytes(mut sum: u32, data: &[u8]) -> u32 {
+        let (chunks, rem) = data.as_chunks::<2>();
+        for &pair in chunks {
+            sum += u32::from(u16::from_be_bytes(pair));
+        }
+        if let Some(&last) = rem.first() {
+            sum += u32::from(u16::from_be_bytes([last, 0]));
+        }
+        sum
+    }
+
+    fn compute_v4_tcp_cksum(src: [u8; 4], dst: [u8; 4], tcp: &[u8]) -> u16 {
+        let mut sum = 0u32;
+        sum = sum_bytes(sum, &src);
+        sum = sum_bytes(sum, &dst);
+        sum += 6u32;
+        sum += tcp.len() as u32;
+        sum = sum_bytes(sum, &tcp[..16]);
+        sum = sum_bytes(sum, &tcp[18..]);
+        ones_complement_fold(sum)
+    }
+
+    fn verify_v4_tcp_cksum(pkt: &[u8]) -> bool {
+        let ihl = usize::from(pkt[0] & 0x0F) * 4;
+        let total = usize::from(u16::from_be_bytes([pkt[2], pkt[3]]));
+        let src: [u8; 4] = pkt[12..16].try_into().unwrap();
+        let dst: [u8; 4] = pkt[16..20].try_into().unwrap();
+        let tcp = &pkt[ihl..total];
+        let mut sum = 0u32;
+        sum = sum_bytes(sum, &src);
+        sum = sum_bytes(sum, &dst);
+        sum += 6u32;
+        sum += tcp.len() as u32;
+        sum = sum_bytes(sum, tcp);
+        ones_complement_fold(sum) == 0
+    }
+
+    fn compute_v6_tcp_cksum(src: [u8; 16], dst: [u8; 16], tcp: &[u8]) -> u16 {
+        let mut sum = 0u32;
+        sum = sum_bytes(sum, &src);
+        sum = sum_bytes(sum, &dst);
+        let len_bytes = (tcp.len() as u32).to_be_bytes();
+        sum = sum_bytes(sum, &len_bytes);
+        sum += 6u32;
+        sum = sum_bytes(sum, &tcp[..16]);
+        sum = sum_bytes(sum, &tcp[18..]);
+        ones_complement_fold(sum)
+    }
+
+    fn verify_v6_tcp_cksum(pkt: &[u8], tcp_off: usize) -> bool {
+        let payload_len = usize::from(u16::from_be_bytes([pkt[4], pkt[5]]));
+        let total = 40 + payload_len;
+        let src: [u8; 16] = pkt[8..24].try_into().unwrap();
+        let dst: [u8; 16] = pkt[24..40].try_into().unwrap();
+        let tcp = &pkt[tcp_off..total];
+        let mut sum = 0u32;
+        sum = sum_bytes(sum, &src);
+        sum = sum_bytes(sum, &dst);
+        let len_bytes = (tcp.len() as u32).to_be_bytes();
+        sum = sum_bytes(sum, &len_bytes);
+        sum += 6u32;
+        sum = sum_bytes(sum, tcp);
+        ones_complement_fold(sum) == 0
+    }
+
+    fn build_tcp_hdr(flags: u8, opts: &[u8], payload: &[u8]) -> Vec<u8> {
+        assert_eq!(opts.len() % 4, 0);
+        let hdr_len = 20 + opts.len();
+        let mut tcp = vec![0u8; hdr_len + payload.len()];
+        tcp[0..2].copy_from_slice(&51234u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&443u16.to_be_bytes());
+        tcp[4..8].copy_from_slice(&0x1122_3344u32.to_be_bytes());
+        tcp[8..12].copy_from_slice(&0x5566_7788u32.to_be_bytes());
+        tcp[12] = ((hdr_len / 4) as u8) << 4;
+        tcp[13] = flags;
+        tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
+        tcp[20..hdr_len].copy_from_slice(opts);
+        tcp[hdr_len..].copy_from_slice(payload);
+        tcp
+    }
+
+    fn wrap_ipv4(frag_field: u16, mut tcp: Vec<u8>) -> Vec<u8> {
+        let src = [100, 64, 0, 10];
+        let dst = [198, 51, 100, 42];
+        let cksum = compute_v4_tcp_cksum(src, dst, &tcp);
+        tcp[16..18].copy_from_slice(&cksum.to_be_bytes());
+        let total_len = (20 + tcp.len()) as u16;
+        let mut pkt = vec![0u8; usize::from(total_len)];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+        pkt[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
+        pkt[6..8].copy_from_slice(&frag_field.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 6;
+        pkt[12..16].copy_from_slice(&src);
+        pkt[16..20].copy_from_slice(&dst);
+        let ip_cksum = ones_complement_fold(sum_bytes(0, &pkt[..20]));
+        pkt[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
+        pkt[20..].copy_from_slice(&tcp);
+        pkt
+    }
+
+    fn wrap_ipv6(ext_hdrs: &[(u8, &[u8])], mut tcp: Vec<u8>) -> Vec<u8> {
+        let src = [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let dst = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let cksum = compute_v6_tcp_cksum(src, dst, &tcp);
+        tcp[16..18].copy_from_slice(&cksum.to_be_bytes());
+        let ext_total: usize = ext_hdrs.iter().map(|(_, b)| b.len()).sum();
+        let payload_len = (ext_total + tcp.len()) as u16;
+        let mut pkt = Vec::with_capacity(40 + usize::from(payload_len));
+        pkt.extend_from_slice(&[0x60, 0, 0, 0]);
+        pkt.extend_from_slice(&payload_len.to_be_bytes());
+        let first_nh = ext_hdrs.first().map_or(6u8, |(nh, _)| *nh);
+        pkt.push(first_nh);
+        pkt.push(64);
+        pkt.extend_from_slice(&src);
+        pkt.extend_from_slice(&dst);
+        for (i, (_, body)) in ext_hdrs.iter().enumerate() {
+            let next_nh = ext_hdrs.get(i + 1).map_or(6u8, |(nh, _)| *nh);
+            let start = pkt.len();
+            pkt.extend_from_slice(body);
+            pkt[start] = next_nh;
+        }
+        pkt.extend_from_slice(&tcp);
+        pkt
+    }
+
+    // 1. IPv4 SYN (`DF` set `0x4000`) with even-offset MSS 1460 -> clamps to 1232 (`1280 - 48`).
+    let mut v4_syn = wrap_ipv4(0x4000, build_tcp_hdr(0x02, &[2, 4, 0x05, 0xB4], &[]));
+    assert!(verify_v4_tcp_cksum(&v4_syn));
+    assert!(super::clamp_tcp_syn_mss_in_place(&mut v4_syn, 1280));
+    assert_eq!(u16::from_be_bytes([v4_syn[42], v4_syn[43]]), 1232);
+    assert!(verify_v4_tcp_cksum(&v4_syn));
+
+    // 2. IPv4 SYN+ACK with ODD-offset `[NOP(1), MSS(1460), NOP(1), WS(3,3,7)]` (`val_off = 23`)
+    //    -> clamps to 1232 with exact RFC 1624 2-word incremental checksum update!
+    let odd_opts = [1, 2, 4, 0x05, 0xB4, 1, 3, 3, 7, 1, 1, 0];
+    let mut v4_synack_odd = wrap_ipv4(0x4000, build_tcp_hdr(0x12, &odd_opts, &[]));
+    assert!(verify_v4_tcp_cksum(&v4_synack_odd));
+    assert!(super::clamp_tcp_syn_mss_in_place(&mut v4_synack_odd, 1280));
+    assert_eq!(
+        u16::from_be_bytes([v4_synack_odd[20 + 23], v4_synack_odd[20 + 24]]),
+        1232
+    );
+    assert!(verify_v4_tcp_cksum(&v4_synack_odd));
+
+    // 3. IPv6 SYN (direct next_header=6) and IPv6 SYN+ACK (Destination Options ext hdr + odd-offset
+    //    MSS 1440) -> clamp to 1212 (`1280 - 68`) with valid full-packet IPv6 TCP checksums.
+    let mut v6_syn = wrap_ipv6(&[], build_tcp_hdr(0x02, &[2, 4, 0x05, 0xA0], &[]));
+    assert!(verify_v6_tcp_cksum(&v6_syn, 40));
+    assert!(super::clamp_tcp_syn_mss_in_place(&mut v6_syn, 1280));
+    assert_eq!(u16::from_be_bytes([v6_syn[62], v6_syn[63]]), 1212);
+    assert!(verify_v6_tcp_cksum(&v6_syn, 40));
+
+    let dst_opt_hdr = [0u8, 0, 1, 4, 0, 0, 0, 0]; // 8-byte Destination Options header (`hdr_ext_len = 0`)
+    let odd_v6_opts = [1, 2, 4, 0x05, 0xA0, 1, 1, 1];
+    let mut v6_ext_synack = wrap_ipv6(&[(60, &dst_opt_hdr)], build_tcp_hdr(0x12, &odd_v6_opts, &[]));
+    assert!(verify_v6_tcp_cksum(&v6_ext_synack, 48));
+    assert!(super::clamp_tcp_syn_mss_in_place(&mut v6_ext_synack, 1280));
+    assert_eq!(
+        u16::from_be_bytes([v6_ext_synack[48 + 23], v6_ext_synack[48 + 24]]),
+        1212
+    );
+    assert!(verify_v6_tcp_cksum(&v6_ext_synack, 48));
+
+    // 4. Smaller MSS (1100 <= 1232) must remain untouched byte-for-byte.
+    let v4_small = wrap_ipv4(0x4000, build_tcp_hdr(0x02, &[2, 4, 0x04, 0x4C], &[]));
+    let mut v4_small_mut = v4_small.clone();
+    assert!(!super::clamp_tcp_syn_mss_in_place(&mut v4_small_mut, 1280));
+    assert_eq!(v4_small_mut, v4_small);
+
+    // 5. Non-SYN (`ACK`-only `0x10`) and `SYN+RST` (`0x06`) packets must remain byte-identical.
+    let v4_ack = wrap_ipv4(0x4000, build_tcp_hdr(0x10, &[2, 4, 0x05, 0xB4], b"hello"));
+    let mut v4_ack_mut = v4_ack.clone();
+    assert!(!super::clamp_tcp_syn_mss_in_place(&mut v4_ack_mut, 1280));
+    assert_eq!(v4_ack_mut, v4_ack);
+
+    let v4_syn_rst = wrap_ipv4(0x4000, build_tcp_hdr(0x06, &[2, 4, 0x05, 0xB4], &[]));
+    let mut v4_syn_rst_mut = v4_syn_rst.clone();
+    assert!(!super::clamp_tcp_syn_mss_in_place(&mut v4_syn_rst_mut, 1280));
+    assert_eq!(v4_syn_rst_mut, v4_syn_rst);
+
+    // 6. Malformed TCP options (`kind = 2, len = 3` or trailing malformed option after valid MSS)
+    //    must reject the entire segment untouched byte-for-byte.
+    let v4_bad_mss_len = wrap_ipv4(0x4000, build_tcp_hdr(0x02, &[2, 3, 0x05, 1], &[]));
+    let mut v4_bad_mss_mut = v4_bad_mss_len.clone();
+    assert!(!super::clamp_tcp_syn_mss_in_place(&mut v4_bad_mss_mut, 1280));
+    assert_eq!(v4_bad_mss_mut, v4_bad_mss_len);
+
+    let v4_bad_tail = wrap_ipv4(
+        0x4000,
+        build_tcp_hdr(0x02, &[2, 4, 0x05, 0xB4, 3, 9, 0, 0], &[]),
+    );
+    let mut v4_bad_tail_mut = v4_bad_tail.clone();
+    assert!(!super::clamp_tcp_syn_mss_in_place(&mut v4_bad_tail_mut, 1280));
+    assert_eq!(v4_bad_tail_mut, v4_bad_tail);
+
+    // 7. Fragmented IPv4 (non-zero offset `0x0001` and initial fragment `MF = 0x2000`) and
+    //    fragmented IPv6 (`next_header = 44` with `M = 1`) must remain untouched byte-for-byte.
+    for frag_bits in [0x0001u16, 0x2000u16] {
+        let v4_frag = wrap_ipv4(frag_bits, build_tcp_hdr(0x02, &[2, 4, 0x05, 0xB4], &[]));
+        let mut v4_frag_mut = v4_frag.clone();
+        assert!(!super::clamp_tcp_syn_mss_in_place(&mut v4_frag_mut, 1280));
+        assert_eq!(v4_frag_mut, v4_frag);
+    }
+    let frag6_hdr = [6u8, 0, 0, 1, 0xAA, 0xBB, 0xCC, 0xDD]; // IPv6 Fragment Header with M=1
+    let v6_frag = wrap_ipv6(&[(44, &frag6_hdr)], build_tcp_hdr(0x02, &[2, 4, 0x05, 0xA0], &[]));
+    let mut v6_frag_mut = v6_frag.clone();
+    assert!(!super::clamp_tcp_syn_mss_in_place(&mut v6_frag_mut, 1280));
+    assert_eq!(v6_frag_mut, v6_frag);
+
+    // 8. Degenerate tiny `tun_mtu` (`max_mss < 536`) must remain untouched byte-for-byte.
+    let v4_orig = wrap_ipv4(0x4000, build_tcp_hdr(0x02, &[2, 4, 0x05, 0xB4], &[]));
+    let mut v4_tiny_mtu = v4_orig.clone();
+    assert!(!super::clamp_tcp_syn_mss_in_place(&mut v4_tiny_mtu, 500));
+    assert_eq!(v4_tiny_mtu, v4_orig);
+}
+

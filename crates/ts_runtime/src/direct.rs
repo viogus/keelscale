@@ -54,7 +54,8 @@ use self::port_hop::port_hop_interval_delay;
 pub use self::{
     disco_observer::DiscoKeyObserved,
     path_diag::{
-        ActiveDiscoPingResult, InspectPeerPath, PeerPathReport, RelayCandidateRankReport,
+        ActiveDiscoPingResult, DirectMetricsSnapshotHandle, InspectPeerPath, MetricsSnapshotHandle,
+        PeerPathReport, RelayCandidateRankReport,
     },
     port_hop::{ConfigurePortHopInterval, MIN_PORT_HOP_INTERVAL_SECS, PortHopNow, PortHopState},
     relay_driver::{ConfigurePathPolicy, ConfigureRelayServer, PeerUdpPaths},
@@ -377,6 +378,7 @@ pub struct DirectManager {
     disco_private: ts_keys::DiscoPrivateKey,
     enable_ipv6: bool,
     port_hop_interval_tx: tokio::sync::watch::Sender<u64>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
     /// The NAT port-mapper driver's handle, when the port mapper runs (see [`crate::portmap`]).
     /// Rebinds invalidate through it synchronously; `re_stun`, the first peer and a lifted
     /// `only-tcp-443` kick it.
@@ -1863,6 +1865,7 @@ impl Actor for DirectManager {
         {
             Ok(sock) => {
                 sock.set_ephemeral_port_hopping_allowed(!env.wireguard_port_pinned);
+                sock.set_expected_tun_mtu(env.tun_mtu());
                 Arc::new(
                     sock.with_enable_ipv6(env.enable_ipv6)
                         .with_binding_verifier(binding_verifier)
@@ -1894,6 +1897,7 @@ impl Actor for DirectManager {
                     disco_private,
                     enable_ipv6,
                     port_hop_interval_tx,
+                    shutdown_rx: env.shutdown.clone(),
                     #[cfg(feature = "portmapper")]
                     portmap: None,
                     tasks,
@@ -2131,6 +2135,7 @@ impl Actor for DirectManager {
             disco_private,
             enable_ipv6,
             port_hop_interval_tx,
+            shutdown_rx: env.shutdown.clone(),
             #[cfg(feature = "portmapper")]
             portmap,
             tasks,

@@ -908,7 +908,9 @@ fn configured_tun_queues() -> usize {
 }
 
 mod intercept;
-pub(crate) use intercept::{ZeroizingIter, arm_idle_trim, dispatch_plaintext_to_tun_lanes};
+pub(crate) use intercept::{
+    ZeroizingIter, arm_idle_trim, clamp_tcp_syn_mss_in_place, dispatch_plaintext_to_tun_lanes,
+};
 use intercept::*;
 
 impl Actor for TunActor {
@@ -1616,6 +1618,10 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                             idle_wait = Some(IDLE_TRIM_AFTER);
                             continue;
                         }
+                    }
+                    let tun_mtu = dev_down.mtu();
+                    for pkt in bufs.iter_mut() {
+                        clamp_tcp_syn_mss_in_place(pkt.as_mut(), tun_mtu);
                     }
                     let z_send = ZeroizingIter::new(bufs.drain(..));
                     let send_res = dev_down.send(z_send).await;

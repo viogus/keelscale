@@ -67,14 +67,28 @@ pub fn looks_like_disco(buf: &[u8]) -> bool {
 /// `tailscaled` `peermtu` probes (`1264..=1444 B`).
 pub const MAX_DIRECT_UDP_DISCO_FRAME_LEN: usize = 1472;
 
-/// Target UDP payload size (`1200 B`) for padded direct-UDP MTU probes (`1248 B` outer IPv6 packet,
-/// safely within RFC 8200 `1280 B` minimum IPv6 link MTU and `1492 B` PPPoE underlay MTU).
+/// Minimum target UDP payload size (`1200 B`) for padded direct-UDP MTU probes (`1248 B` outer
+/// IPv6 packet, safely within RFC 8200 `1280 B` minimum IPv6 link MTU).
 pub const MTU_PROBE_UDP_PAYLOAD_LEN: usize = 1200;
+
+/// Lower and upper bounds (`[1200, 1452]`) on full-payload outer WireGuard+Geneve MTU probes.
+pub const MIN_MTU_PROBE_UDP_PAYLOAD_LEN: usize = MTU_PROBE_UDP_PAYLOAD_LEN;
+pub const MAX_MTU_PROBE_UDP_PAYLOAD_LEN: usize = 1452;
+
+/// Default expected TUN overlay MTU (`1280 B`) and outer WireGuard (`32 B`) + Geneve (`8 B`)
+/// encapsulation overhead (`40 B`) used to size full-payload outer PMTU probes.
+pub const DEFAULT_EXPECTED_TUN_MTU: u16 = 1280;
+pub const OUTER_WG_GENEVE_OVERHEAD_BYTES: usize = 40;
+
+/// Unpadded Disco [`Ping`] UDP payload size (`124 B`).
+pub const UNPADDED_PING_UDP_PAYLOAD_LEN: usize =
+    Packet::size_for_message(Ping::size_with_padding(0));
 
 /// Zero-padding byte count (`1076 B`) added to a `124 B` Disco [`Ping`] to reach
 /// [`MTU_PROBE_UDP_PAYLOAD_LEN`].
+#[cfg(test)]
 pub const MTU_PROBE_PADDING_LEN: usize =
-    MTU_PROBE_UDP_PAYLOAD_LEN - Packet::size_for_message(Ping::size_with_padding(0));
+    MTU_PROBE_UDP_PAYLOAD_LEN - UNPADDED_PING_UDP_PAYLOAD_LEN;
 
 /// Serialize and seal a disco [`Ping`] addressed to `receiver`.
 ///

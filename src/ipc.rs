@@ -700,6 +700,14 @@ pub struct PathDiagPayload {
     pub direct_candidates: Vec<DirectCandPayload>,
     pub relay_slots: Vec<RelaySlotPayload>,
     pub candidate_relays: Vec<RelayCandidatePayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_relay_first_hop_rtt_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_relay_two_hop_rtt_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu_probe_payload_bytes: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_underlay_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1079,5 +1087,56 @@ mod tests {
             serde_json::from_str(legacy_json).expect("legacy DirectCandPayload JSON must parse");
         assert!(!parsed.mtu_verified);
         assert!(!parsed.mtu_blackhole);
+    }
+
+    #[test]
+    fn path_diag_payload_deserializes_legacy_json_and_skips_none_fields() {
+        let legacy_json = r#"{
+            "node_id": "node-b",
+            "hostname": "peer-b",
+            "dns_name": "peer-b.example.net",
+            "tailscale_ips": ["100.64.0.2"],
+            "online": true,
+            "peer_derp_region": 1,
+            "peer_derp_code": "tok",
+            "peer_derp_latency_ms": 22.5,
+            "path_policy": "auto",
+            "effective_relay_cost_permille": 1150,
+            "relay_hop_overhead_ms": 5,
+            "allow_private_relay_addrs": false,
+            "only_tcp_443": false,
+            "session_active": true,
+            "active_duration_ms": 1200,
+            "cold_start_grace_ms": 2500,
+            "wants_relay_standby": false,
+            "selected_transport": "peer-relay",
+            "selected_endpoint": "198.51.100.10:40000",
+            "selected_relay_server": "hub-1",
+            "selected_vni": 7,
+            "selected_score_ms": 48,
+            "decision_reason": "peer-relay",
+            "remembered_direct_score_ms": null,
+            "direct_candidates": [],
+            "relay_slots": [],
+            "candidate_relays": []
+        }"#;
+        let mut parsed: PathDiagPayload =
+            serde_json::from_str(legacy_json).expect("legacy PathDiagPayload JSON must parse");
+        assert_eq!(parsed.active_relay_first_hop_rtt_ms, None);
+        assert_eq!(parsed.active_relay_two_hop_rtt_ms, None);
+        assert_eq!(parsed.mtu_probe_payload_bytes, None);
+        assert_eq!(parsed.local_underlay_port, None);
+
+        let serialized_none = serde_json::to_string(&parsed).unwrap();
+        assert!(!serialized_none.contains("active_relay_first_hop_rtt_ms"));
+        assert!(!serialized_none.contains("mtu_probe_payload_bytes"));
+
+        parsed.active_relay_first_hop_rtt_ms = Some(15);
+        parsed.active_relay_two_hop_rtt_ms = Some(55);
+        parsed.mtu_probe_payload_bytes = Some(1400);
+        parsed.local_underlay_port = Some(41641);
+        let roundtrip: PathDiagPayload =
+            serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
+        assert_eq!(roundtrip, parsed);
     }
 }

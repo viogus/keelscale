@@ -793,6 +793,7 @@ pub(in super::super) enum OutboundHandoff {
 
 #[allow(clippy::too_many_arguments)]
 async fn flush_outbound_batch(
+    mtu: u16,
     outbound: &mut Vec<ts_packet::PacketMut>,
     handoff: &OutboundHandoff,
     up: &OverlayToDataplane,
@@ -804,6 +805,9 @@ async fn flush_outbound_batch(
 ) -> bool {
     if outbound.is_empty() {
         return true;
+    }
+    for pkt in outbound.iter_mut() {
+        clamp_tcp_syn_mss_in_place(pkt.as_mut(), mtu);
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let _ = outbound_track;
@@ -1161,6 +1165,7 @@ pub(in super::super) async fn up_pump_queue(
             .any(|p| is_ipv4_service_ip(p.as_ref()) || is_ipv6_service_ip(p.as_ref()))
         {
             if !flush_outbound_batch(
+                mtu,
                 &mut outbound.0,
                 &handoff,
                 &up,
@@ -1207,6 +1212,7 @@ pub(in super::super) async fn up_pump_queue(
                     ts_packet::pool::zeroize_and_recycle_packet(p);
                     if let Some(reset) = reset {
                         if !flush_outbound_batch(
+                            mtu,
                             &mut outbound.0,
                             &handoff,
                             &up,
@@ -1233,6 +1239,7 @@ pub(in super::super) async fn up_pump_queue(
                 Intercept::DnsStream => {
                     let p_guard = PlaintextVecGuard::new(vec![p]);
                     if !flush_outbound_batch(
+                        mtu,
                         &mut outbound.0,
                         &handoff,
                         &up,
@@ -1270,6 +1277,7 @@ pub(in super::super) async fn up_pump_queue(
                 Intercept::Reply { response, src } => {
                     ts_packet::pool::zeroize_and_recycle_packet(p);
                     if !flush_outbound_batch(
+                        mtu,
                         &mut outbound.0,
                         &handoff,
                         &up,
@@ -1296,6 +1304,7 @@ pub(in super::super) async fn up_pump_queue(
                 } => {
                     ts_packet::pool::zeroize_and_recycle_packet(p);
                     if !flush_outbound_batch(
+                        mtu,
                         &mut outbound.0,
                         &handoff,
                         &up,
@@ -1334,6 +1343,7 @@ pub(in super::super) async fn up_pump_queue(
         drop(slow_batch);
         if closed
             || !flush_outbound_batch(
+                mtu,
                 &mut outbound.0,
                 &handoff,
                 &up,
@@ -1410,6 +1420,10 @@ pub(in super::super) async fn down_queue_worker(
         if *shutdown.borrow() || bridge_dataplane_halted(direct_bridge.as_ref(), &mut cached_dp) {
             ts_packet::pool::zeroize_and_recycle_packet_vec(bufs);
             break;
+        }
+        let tun_mtu = dev_down.mtu();
+        for pkt in bufs.iter_mut() {
+            clamp_tcp_syn_mss_in_place(pkt.as_mut(), tun_mtu);
         }
         let z_drain = ZeroizingIter::new(bufs.drain(..));
         let send_res = tokio::select! {

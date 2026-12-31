@@ -8,7 +8,7 @@ use core::{
 };
 
 use ts_keys::DiscoPublicKey;
-use ts_magicsock::{DiscoPingLeg, PeerPathDiag, SelectedUdpLeg};
+use ts_magicsock::{DiscoPingLeg, PathHealthCounts, PeerPathDiag, SelectedUdpLeg};
 use ts_transport::PeerId;
 
 use super::{
@@ -153,6 +153,112 @@ pub struct PeerPathReport {
     pub relay_server_names: Vec<(DiscoPublicKey, String, Option<u32>)>,
     pub candidate_relays: Vec<RelayCandidateRankReport>,
     pub diag: Option<PeerPathDiag>,
+    pub active_relay_first_hop_rtt_ms: Option<u64>,
+    pub active_relay_two_hop_rtt_ms: Option<u64>,
+    pub mtu_probe_payload_bytes: Option<u16>,
+    pub local_underlay_port: Option<u16>,
+}
+
+const SPLIT_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
+
+#[inline]
+fn dur_to_ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Request a `Weak`-backed scrape-time path-health snapshot handle from [`DirectManager`].
+#[derive(Debug, Clone, Copy)]
+pub struct MetricsSnapshotHandle;
+
+/// Non-owning `Weak`-backed handle computing scrape-time [`PathHealthCounts`] with zero
+/// steady-state packet hot-path overhead.
+#[derive(Clone, Default)]
+pub struct DirectMetricsSnapshotHandle {
+    pub(super) sock: std::sync::Weak<ts_magicsock::MagicSock>,
+    pub(super) peer_db:
+        std::sync::Weak<std::sync::RwLock<Option<std::sync::Arc<PeerDb>>>>,
+    pub(super) peer_activity: crate::dataplane::WeakPeerActivity,
+    pub(super) shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+impl DirectMetricsSnapshotHandle {
+    /// Compute live zero-PII path-health counts across all live non-expired tunnel peers.
+    pub fn snapshot(&self) -> PathHealthCounts {
+        if self.shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return PathHealthCounts::default();
+        }
+        let Some(peer_db_lock) = self.peer_db.upgrade() else {
+            return PathHealthCounts::default();
+        };
+        let db = poisoned_read(&peer_db_lock).clone();
+        let Some(db) = db else {
+            return PathHealthCounts::default();
+        };
+        let sock_opt = self.sock.upgrade();
+        let active_peers = self
+            .peer_activity
+            .upgrade()
+            .map(|pa| pa.active_peers_within(ts_magicsock::SESSION_ACTIVE_TIMEOUT))
+            .unwrap_or_default();
+        let now = discovery_now();
+        let mut counts = PathHealthCounts::default();
+
+        for (&pid, node) in db.peers() {
+            if node.expired || node.unsigned_peer_api_only || !db.is_tunnel_peer_owner(pid) {
+                continue;
+            }
+            let selected_leg = match (sock_opt.as_deref(), node.disco_key) {
+                (Some(sock), Some(disco)) if !sock.only_tcp_443() => {
+                    if sock.has_active_mtu_blackhole(&disco, now) {
+                        counts.mtu_blackhole_active += 1;
+                    }
+                    sock.peek_udp_leg(&disco, now)
+                }
+                _ => None,
+            };
+            match selected_leg {
+                Some(SelectedUdpLeg::Direct { .. }) => {
+                    counts.udp_direct_active += 1;
+                }
+                Some(SelectedUdpLeg::PeerRelay { .. }) => {
+                    counts.peer_relay_active += 1;
+                }
+                None => {
+                    let has_recent_data = active_peers.contains(&pid)
+                        || match (sock_opt.as_deref(), node.disco_key) {
+                            (Some(sock), Some(disco)) if !sock.only_tcp_443() => {
+                                sock.has_recent_data_tx(&disco, now)
+                            }
+                            _ => false,
+                        };
+                    if has_recent_data {
+                        counts.derp_fallback_active += 1;
+                    }
+                }
+            }
+        }
+        counts
+    }
+}
+
+impl Message<MetricsSnapshotHandle> for DirectManager {
+    type Reply = (DirectMetricsSnapshotHandle,);
+
+    async fn handle(
+        &mut self,
+        _: MetricsSnapshotHandle,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        (DirectMetricsSnapshotHandle {
+            sock: self
+                .sock
+                .as_ref()
+                .map_or_else(std::sync::Weak::new, std::sync::Arc::downgrade),
+            peer_db: std::sync::Arc::downgrade(&self.peer_db),
+            peer_activity: self.peer_activity.downgrade(),
+            shutdown_rx: Some(self.shutdown_rx.clone()),
+        },)
+    }
 }
 
 fn match_peer_target<'a>(
@@ -247,6 +353,16 @@ impl Message<InspectPeerPath> for DirectManager {
         };
         let target_node = target_node.clone();
 
+        let (mtu_probe_payload_bytes, local_underlay_port) = match self.sock.as_ref() {
+            Some(sock) if sock.is_bound() => (
+                u16::try_from(sock.mtu_probe_udp_payload_len()).ok(),
+                sock.local_port(),
+            ),
+            _ => (None, None),
+        };
+        let mut active_relay_first_hop_rtt_ms: Option<u64> = None;
+        let mut active_relay_two_hop_rtt_ms: Option<u64> = None;
+
         if msg.wake_probe && self.live_self_node_seen.load(std::sync::atomic::Ordering::Acquire) {
             self.peer_activity.note_peers(&[peer_id]);
             if let Some(ref sock) = self.sock
@@ -258,8 +374,56 @@ impl Message<InspectPeerPath> for DirectManager {
                 if woke == 0 && sock.wants_relay_standby(&disco, now) {
                     sock.relay_standby_notify().notify_one();
                 }
+
+                let pre_diag = sock.peer_path_diagnostic(&disco);
+                let candidate_srv_disco = match pre_diag.selected_leg {
+                    Some(SelectedUdpLeg::PeerRelay { vni, .. }) => pre_diag
+                        .relay_slots
+                        .iter()
+                        .find(|s| s.is_winner && s.vni == vni)
+                        .or_else(|| pre_diag.relay_slots.iter().find(|s| s.vni == vni))
+                        .map(|s| s.server_disco),
+                    _ => pre_diag
+                        .relay_slots
+                        .iter()
+                        .find(|s| s.is_winner)
+                        .or_else(|| pre_diag.relay_slots.iter().find(|s| s.trusted))
+                        .or_else(|| pre_diag.relay_slots.first())
+                        .map(|s| s.server_disco),
+                };
+
+                if let Some(srv_disco) = candidate_srv_disco {
+                    let (hop1_res, hop2_res) = tokio::join!(
+                        sock.ping_now(&srv_disco, SPLIT_PROBE_TIMEOUT),
+                        sock.ping_active_now(&disco, SPLIT_PROBE_TIMEOUT),
+                    );
+                    let mut effective_srv = srv_disco;
+                    if let Ok(Some(pong)) = hop2_res
+                        && let DiscoPingLeg::PeerRelay {
+                            server_disco: ans_srv,
+                            ..
+                        } = pong.leg
+                    {
+                        active_relay_two_hop_rtt_ms = Some(dur_to_ms(pong.rtt));
+                        effective_srv = ans_srv;
+                    }
+                    if effective_srv == srv_disco
+                        && let Ok(Some((_, rtt1))) = hop1_res
+                    {
+                        active_relay_first_hop_rtt_ms = Some(dur_to_ms(rtt1));
+                    } else if effective_srv != srv_disco
+                        && let Ok(Some((_, rtt1))) =
+                            sock.ping_now(&effective_srv, Duration::from_millis(500)).await
+                    {
+                        active_relay_first_hop_rtt_ms = Some(dur_to_ms(rtt1));
+                    } else if let Some((_, cached_rtt)) = sock.best_addr_and_latency(&effective_srv)
+                    {
+                        active_relay_first_hop_rtt_ms = Some(dur_to_ms(cached_rtt));
+                    }
+                }
             }
         }
+        let now = discovery_now();
 
         let mut tailscale_ips = Vec::new();
         if ts_control::is_valid_self_v4_prefix(target_node.tailnet_address.ipv4) {
@@ -378,6 +542,10 @@ impl Message<InspectPeerPath> for DirectManager {
             relay_server_names,
             candidate_relays,
             diag,
+            active_relay_first_hop_rtt_ms,
+            active_relay_two_hop_rtt_ms,
+            mtu_probe_payload_bytes,
+            local_underlay_port,
         })
     }
 }

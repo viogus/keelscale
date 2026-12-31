@@ -4706,3 +4706,710 @@ async fn t4_f5_port_hop_waits_for_stun_before_advertising_and_bounds_stunless_fa
     rx_pump.abort();
     stun_task.abort();
 }
+
+#[tokio::test]
+async fn inspect_peer_path_measures_split_first_hop_and_two_hop_relay_rtts() {
+    use super::path_diag::InspectPeerPath;
+    use crate::{
+        actor::Spawn as _, dataplane::DataplaneActor, multiderp::Multiderp,
+        peer_tracker::PeerTracker,
+    };
+    use ts_magicsock::{DerpSource, PathPolicy, relay_server::UdpRelayServer};
+
+    let srv_disco = DiscoPrivateKey::random();
+    let srv_pub = srv_disco.public_key();
+    let srv_node_key = NodePrivateKey::random().public_key();
+    let srv = UdpRelayServer::bind_on(
+        "127.0.0.1:0".parse().unwrap(),
+        srv_disco.clone(),
+        vec![],
+        Arc::new(|| vec![std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+    )
+    .await
+    .unwrap();
+    srv.allow_loopback_for_test();
+    let srv_addr = srv.local_addr();
+
+    // Bind a dedicated 1-hop Disco responder for the relay hub adding ~15 ms before Pong reply.
+    let proxy_hub_client = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let proxy_hub_addr = proxy_hub_client.local_addr().unwrap();
+    let hub_disco_clone = srv_disco.clone();
+    let pump_hub = tokio::spawn({
+        let s = Arc::clone(&proxy_hub_client);
+        async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((len, from)) = s.recv_from(&mut buf).await {
+                if let Ok(ts_magicsock::Inbound::Ping { sender, tx_id, .. }) =
+                    ts_magicsock::open(&hub_disco_clone, &mut buf[..len])
+                {
+                    let pong =
+                        ts_magicsock::seal_pong(&hub_disco_clone, &sender, tx_id, from).unwrap();
+                    let s2 = Arc::clone(&s);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        drop(s2.send_to(&pong, from).await);
+                    });
+                }
+            }
+        }
+    });
+
+    // Put a 55ms delay proxy in front of `srv_addr` for client A -> relay server 2-hop traffic!
+    let proxy_relay_client = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let proxy_relay_upstream = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let proxy_relay_addr = proxy_relay_client.local_addr().unwrap();
+    let last_relay_a = Arc::new(std::sync::Mutex::new(None::<SocketAddr>));
+    let proxy_relay_c2u = tokio::spawn({
+        let c = Arc::clone(&proxy_relay_client);
+        let u = Arc::clone(&proxy_relay_upstream);
+        let last = Arc::clone(&last_relay_a);
+        async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((len, from)) = c.recv_from(&mut buf).await {
+                *last.lock().unwrap() = Some(from);
+                let u2 = Arc::clone(&u);
+                let pkt = buf[..len].to_vec();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(55)).await;
+                    drop(u2.send_to(&pkt, srv_addr).await);
+                });
+            }
+        }
+    });
+    let proxy_relay_u2c = tokio::spawn({
+        let c = Arc::clone(&proxy_relay_client);
+        let u = Arc::clone(&proxy_relay_upstream);
+        let last = Arc::clone(&last_relay_a);
+        async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((len, _)) = u.recv_from(&mut buf).await {
+                let dst = *last.lock().unwrap();
+                if let Some(dst) = dst {
+                    drop(c.send_to(&buf[..len], dst).await);
+                }
+            }
+        }
+    });
+
+    let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+    let keys_a = ts_keys::NodeState::generate();
+    let a_disco = keys_a.disco_keys.private.clone();
+    let a_pub = keys_a.disco_keys.public;
+    let a_node = keys_a.node_keys.public;
+    let env = crate::env::Env::new(
+        keys_a,
+        sd_rx,
+        crate::env::ForwarderConfig {
+            accept_routes: false,
+            snat_subnet_routes: true,
+            accept_dns: false,
+            exit_node: None,
+            forward_routes: vec![],
+            forward_tcp_ports: vec![],
+            forward_udp_ports: vec![],
+            forward_all_ports: false,
+            forward_exit_egress: false,
+            block_incoming: false,
+            exit_proxy: None,
+            exit_node_dns: None,
+            peerapi_port: None,
+            enable_ipv6: false,
+            wireguard_listen_port: None,
+            wireguard_port_pinned: false,
+            network_monitor: false,
+            port_mapper: None,
+            persistent_keepalive_interval: None,
+        },
+    );
+    env.set_tun_mtu(1360);
+
+    env.bus.wait_for_startup_result().await.unwrap();
+    let dataplane = DataplaneActor::spawn(env.clone());
+    dataplane.wait_for_startup_result().await.unwrap();
+    let (_home_tx, home_rx) = tokio::sync::watch::channel(None);
+    let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
+    multiderp.wait_for_startup_result().await.unwrap();
+    let direct = DirectManager::spawn((env.clone(), dataplane.clone(), multiderp.clone()));
+    direct.wait_for_startup_result().await.unwrap();
+    let peer_tracker = PeerTracker::spawn(env.clone());
+    peer_tracker.wait_for_startup_result().await.unwrap();
+
+    let b_disco = DiscoPrivateKey::random();
+    let b_pub = b_disco.public_key();
+    let b_node = NodePrivateKey::random().public_key();
+    let sock_b = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), b_disco.clone(), b_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_relay_server_verifier(Arc::new(|_| true))
+            .with_peer_cap_version(Arc::new(|_| Some(ts_capability::CapabilityVersion::CURRENT))),
+    );
+    sock_b.allow_loopback_relay();
+    let pump_b = tokio::spawn({
+        let s = sock_b.clone();
+        async move { while let Ok(Some(_)) = s.recv_data().await {} }
+    });
+
+    let mut me = node_with_keys(a_pub, a_node, "self-a");
+    me.id = 1;
+    me.hostname = "router-a".into();
+    me.tailnet = Some("tailnet.ts.net".into());
+    me.addresses = vec!["100.64.0.1/32".parse().unwrap()];
+    me.tailnet_address.ipv4 = "100.64.0.1/32".parse().unwrap();
+
+    let mut peer_b = node_with_keys(b_pub, b_node, "node-b");
+    peer_b.id = 2;
+    peer_b.hostname = "peer-b".into();
+    peer_b.tailnet = Some("tailnet.ts.net".into());
+    peer_b.addresses = vec!["100.64.0.2/32".parse().unwrap()];
+    peer_b.tailnet_address.ipv4 = "100.64.0.2/32".parse().unwrap();
+    peer_b.cap = ts_capability::CapabilityVersion::CURRENT;
+
+    let mut hub = node_with_keys(srv_pub, srv_node_key, "node-hub");
+    hub.id = 3;
+    hub.hostname = "hub-tw.tailnet.ts.net".into();
+    hub.tailnet = Some("tailnet.ts.net".into());
+    hub.addresses = vec!["100.64.0.3/32".parse().unwrap()];
+    hub.tailnet_address.ipv4 = "100.64.0.3/32".parse().unwrap();
+    hub.underlay_addresses = vec![proxy_hub_addr];
+    hub.cap = ts_capability::CapabilityVersion::CURRENT;
+    hub.peer_relay = true;
+
+    env.publish(Arc::new(ts_control::StateUpdate {
+        node: Some(me),
+        peer_update: Some(ts_control::PeerUpdate::Full(vec![peer_b, hub])),
+        new_map_session: true,
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+
+    for _ in 0..40 {
+        if direct
+            .ask(InspectPeerPath {
+                target: "100.64.0.2".into(),
+                wake_probe: false,
+            })
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Use `RelayPreferred` so 1-hop direct Disco pings to `hub` are permitted while A<->B rides PeerRelay.
+    direct
+        .ask(super::ConfigurePathPolicy {
+            policy: PathPolicy::RelayPreferred,
+            relay_cost_permille: None,
+            allow_private_relay_addrs: true,
+        })
+        .await
+        .unwrap();
+    let sock_a = direct.ask(super::SockHandle).await.unwrap().unwrap();
+    sock_a.allow_loopback_relay();
+    // Register loopback `proxy_hub_addr` on `sock_a` via the test-harness loopback waiver.
+    sock_a.add_peer_endpoints_unfiltered(srv_pub, [proxy_hub_addr]);
+
+    let ep_real = srv.allocate_endpoint([a_pub, b_pub]).unwrap();
+    let vni = ep_real.vni;
+    let mut ep_for_b = ep_real.clone();
+    ep_for_b.addr_ports = vec![srv_addr];
+    let mut ep_for_a = ep_real;
+    ep_for_a.addr_ports = vec![proxy_relay_addr];
+
+    let mut via_for_b = ts_magicsock::seal_call_me_maybe_via(&a_disco, &b_pub, &ep_for_b).unwrap();
+    let mut via_for_a = ts_magicsock::seal_call_me_maybe_via(&b_disco, &a_pub, &ep_for_a).unwrap();
+    sock_b
+        .handle_relayed_disco(
+            &mut via_for_b,
+            DerpSource {
+                node_key: a_node,
+                region_id: 1,
+            },
+        )
+        .await;
+    sock_a
+        .handle_relayed_disco(
+            &mut via_for_a,
+            DerpSource {
+                node_key: b_node,
+                region_id: 1,
+            },
+        )
+        .await;
+
+    for _ in 0..60 {
+        if sock_a.relay_path(&b_pub) == Some((proxy_relay_addr, vni)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(sock_a.relay_path(&b_pub), Some((proxy_relay_addr, vni)));
+
+    let report = direct
+        .ask(InspectPeerPath {
+            target: "100.64.0.2".into(),
+            wake_probe: true,
+        })
+        .await
+        .expect("InspectPeerPath wake_probe report");
+
+    assert_eq!(report.mtu_probe_payload_bytes, Some(1400));
+    assert_eq!(report.local_underlay_port, sock_a.local_port());
+    assert!(report.local_underlay_port.is_some_and(|p| p > 0));
+    let hop1 = report
+        .active_relay_first_hop_rtt_ms
+        .expect("1-hop relay hub RTT must be measured");
+    let hop2 = report
+        .active_relay_two_hop_rtt_ms
+        .expect("2-hop relay target RTT must be measured");
+    assert!(
+        (10..50).contains(&hop1),
+        "expected ~15ms 1st-hop RTT, got {hop1}ms"
+    );
+    assert!(
+        hop2 >= 45 && hop2 > hop1 + 20,
+        "expected ~55ms 2-hop RTT (> 1st-hop {hop1}ms + 20ms), got {hop2}ms"
+    );
+
+    let _ = sd_tx.send(true);
+    pump_b.abort();
+    pump_hub.abort();
+    proxy_relay_c2u.abort();
+    proxy_relay_u2c.abort();
+}
+
+#[tokio::test]
+async fn path_health_counts_distinguishes_idle_from_active_derp_and_clears_blackhole_on_roam() {
+    use super::path_diag::{InspectPeerPath, MetricsSnapshotHandle};
+    use crate::{
+        actor::Spawn as _, dataplane::DataplaneActor, multiderp::Multiderp,
+        peer_tracker::PeerTracker,
+    };
+    use ts_magicsock::{DerpSource, PathHealthCounts, PathPolicy, relay_server::UdpRelayServer};
+
+    let srv_disco = DiscoPrivateKey::random();
+    let srv_pub = srv_disco.public_key();
+    let srv_node_key = NodePrivateKey::random().public_key();
+    let srv = UdpRelayServer::bind_on(
+        "127.0.0.1:0".parse().unwrap(),
+        srv_disco,
+        vec![],
+        Arc::new(|| vec![std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+    )
+    .await
+    .unwrap();
+    srv.allow_loopback_for_test();
+    let srv_addr = srv.local_addr();
+
+    let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+    let keys_a = ts_keys::NodeState::generate();
+    let a_disco = keys_a.disco_keys.private.clone();
+    let a_pub = keys_a.disco_keys.public;
+    let a_node = keys_a.node_keys.public;
+    let env = crate::env::Env::new(
+        keys_a,
+        sd_rx,
+        crate::env::ForwarderConfig {
+            accept_routes: false,
+            snat_subnet_routes: true,
+            accept_dns: false,
+            exit_node: None,
+            forward_routes: vec![],
+            forward_tcp_ports: vec![],
+            forward_udp_ports: vec![],
+            forward_all_ports: false,
+            forward_exit_egress: false,
+            block_incoming: false,
+            exit_proxy: None,
+            exit_node_dns: None,
+            peerapi_port: None,
+            enable_ipv6: false,
+            wireguard_listen_port: None,
+            wireguard_port_pinned: false,
+            network_monitor: false,
+            port_mapper: None,
+            persistent_keepalive_interval: None,
+        },
+    );
+
+    env.bus.wait_for_startup_result().await.unwrap();
+    let dataplane = DataplaneActor::spawn(env.clone());
+    dataplane.wait_for_startup_result().await.unwrap();
+    let (_home_tx, home_rx) = tokio::sync::watch::channel(None);
+    let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
+    multiderp.wait_for_startup_result().await.unwrap();
+    let direct = DirectManager::spawn((env.clone(), dataplane.clone(), multiderp.clone()));
+    direct.wait_for_startup_result().await.unwrap();
+    let peer_tracker = PeerTracker::spawn(env.clone());
+    peer_tracker.wait_for_startup_result().await.unwrap();
+
+    // Peer 1: Direct UDP peer
+    let p1_disco = DiscoPrivateKey::random();
+    let p1_pub = p1_disco.public_key();
+    let p1_node = NodePrivateKey::random().public_key();
+    let sock_p1 = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), p1_disco.clone(), p1_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true)),
+    );
+    let p1_addr = sock_p1.local_addr().unwrap();
+    let pump_p1 = tokio::spawn({
+        let s = sock_p1.clone();
+        async move { while let Ok(Some(_)) = s.recv_data().await {} }
+    });
+
+    // Peer 2: PeerRelay peer whose direct path experiences a 3-probe PMTU blackhole
+    let p2_disco = DiscoPrivateKey::random();
+    let p2_pub = p2_disco.public_key();
+    let p2_node = NodePrivateKey::random().public_key();
+    let sock_p2 = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), p2_disco.clone(), p2_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_member_verifier(Arc::new(|_| true))
+            .with_relay_server_verifier(Arc::new(|_| true))
+            .with_peer_cap_version(Arc::new(|_| Some(ts_capability::CapabilityVersion::CURRENT))),
+    );
+    sock_p2.allow_loopback_relay();
+    let pump_p2 = tokio::spawn({
+        let s = sock_p2.clone();
+        async move { while let Ok(Some(_)) = s.recv_data().await {} }
+    });
+    // Raw socket for Peer 2's direct endpoint that answers 124 B Pings but drops >= 1200 B Pings!
+    let p2_direct_raw = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let p2_direct_ep = p2_direct_raw.local_addr().unwrap();
+    let p2_disco_for_raw = p2_disco.clone();
+    let p2_raw_task = tokio::spawn({
+        let s = Arc::clone(&p2_direct_raw);
+        async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((len, from)) = s.recv_from(&mut buf).await {
+                if len == 124
+                    && let Ok(ts_magicsock::Inbound::Ping { sender, tx_id, .. }) =
+                        ts_magicsock::open(&p2_disco_for_raw, &mut buf[..len])
+                    && sender == a_pub
+                {
+                    let pong = ts_magicsock::seal_pong(&p2_disco_for_raw, &a_pub, tx_id, from).unwrap();
+                    drop(s.send_to(&pong, from).await);
+                }
+            }
+        }
+    });
+
+    // Peer 3: Active-traffic peer with NO UDP path (rides DERP fallback)
+    let p3_pub = DiscoPrivateKey::random().public_key();
+    let p3_node = NodePrivateKey::random().public_key();
+
+    // Peers 4 & 5: Silent idle tailnet peers (must NOT inflate `derp_fallback_active`!)
+    let p4_pub = DiscoPrivateKey::random().public_key();
+    let p4_node = NodePrivateKey::random().public_key();
+    let p5_pub = DiscoPrivateKey::random().public_key();
+    let p5_node = NodePrivateKey::random().public_key();
+
+    let mut me = node_with_keys(a_pub, a_node, "self-a");
+    me.id = 1;
+    me.addresses = vec!["100.64.0.1/32".parse().unwrap()];
+    me.tailnet_address.ipv4 = "100.64.0.1/32".parse().unwrap();
+
+    let mk_peer = |id: i64, name: &str, ip: &str, disco: DiscoPublicKey, nk: NodePublicKey| {
+        let mut n = node_with_keys(disco, nk, name);
+        n.id = id;
+        n.hostname = name.into();
+        n.addresses = vec![format!("{ip}/32").parse().unwrap()];
+        n.tailnet_address.ipv4 = format!("{ip}/32").parse().unwrap();
+        n.cap = ts_capability::CapabilityVersion::CURRENT;
+        n
+    };
+    let n1 = mk_peer(10, "peer-1", "100.64.0.10", p1_pub, p1_node);
+    let n2 = mk_peer(20, "peer-2", "100.64.0.20", p2_pub, p2_node);
+    let n3 = mk_peer(30, "peer-3", "100.64.0.30", p3_pub, p3_node);
+    let n4 = mk_peer(40, "peer-4", "100.64.0.40", p4_pub, p4_node);
+    let n5 = mk_peer(50, "peer-5", "100.64.0.50", p5_pub, p5_node);
+    let mut hub = mk_peer(99, "hub-1", "100.64.0.99", srv_pub, srv_node_key);
+    hub.peer_relay = true;
+
+    env.publish(Arc::new(ts_control::StateUpdate {
+        node: Some(me.clone()),
+        peer_update: Some(ts_control::PeerUpdate::Full(vec![
+            n1.clone(),
+            n2.clone(),
+            n3.clone(),
+            n4.clone(),
+            n5.clone(),
+            hub.clone(),
+        ])),
+        new_map_session: true,
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+
+    for _ in 0..40 {
+        if direct
+            .ask(InspectPeerPath {
+                target: "100.64.0.10".into(),
+                wake_probe: false,
+            })
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    direct
+        .ask(super::ConfigurePathPolicy {
+            policy: PathPolicy::Auto,
+            relay_cost_permille: None,
+            allow_private_relay_addrs: true,
+        })
+        .await
+        .unwrap();
+
+    let (snap,) = direct.ask(MetricsSnapshotHandle).await.unwrap();
+    // Initially all 6 peers are completely idle -> all 4 path-health gauges are 0!
+    assert_eq!(snap.snapshot(), PathHealthCounts::default());
+
+    let sock_a = direct.ask(super::SockHandle).await.unwrap().unwrap();
+    sock_a.allow_loopback_relay();
+
+    // 1. Confirm Peer 1 on Direct UDP.
+    sock_a.add_peer_endpoints_unfiltered(p1_pub, [p1_addr]);
+    assert!(
+        sock_a
+            .ping_now(&p1_pub, Duration::from_secs(1))
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let induce_blackhole = async |sock: Arc<MagicSock>, peer: DiscoPublicKey| {
+        tokio::time::pause();
+        for _ in 0..3 {
+            tokio::time::advance(Duration::from_secs(2)).await;
+            sock.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
+            sock.send_pings().await.unwrap();
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        sock.send_pings().await.unwrap();
+        tokio::time::resume();
+    };
+
+    // 2. Confirm Peer 2 on Direct UDP first, induce 3-probe PMTU blackhole, and attach PeerRelay.
+    sock_a.add_peer_endpoints_unfiltered(p2_pub, [p2_direct_ep]);
+    assert!(
+        sock_a
+            .ping_now(&p2_pub, Duration::from_secs(1))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    induce_blackhole(sock_a.clone(), p2_pub).await;
+    assert!(sock_a.has_active_mtu_blackhole(&p2_pub, super::discovery_now()));
+    // Refresh Peer 1 direct trust after the simulated 8s time jump.
+    assert!(
+        sock_a
+            .ping_now(&p1_pub, Duration::from_secs(1))
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let mut ep = srv.allocate_endpoint([a_pub, p2_pub]).unwrap();
+    ep.addr_ports = vec![srv_addr];
+    let vni = ep.vni;
+    let mut via_for_p2 = ts_magicsock::seal_call_me_maybe_via(&a_disco, &p2_pub, &ep).unwrap();
+    let mut via_for_a = ts_magicsock::seal_call_me_maybe_via(&p2_disco, &a_pub, &ep).unwrap();
+    sock_p2
+        .handle_relayed_disco(
+            &mut via_for_p2,
+            DerpSource {
+                node_key: a_node,
+                region_id: 1,
+            },
+        )
+        .await;
+    sock_a
+        .handle_relayed_disco(
+            &mut via_for_a,
+            DerpSource {
+                node_key: p2_node,
+                region_id: 1,
+            },
+        )
+        .await;
+    for _ in 0..40 {
+        if sock_a.relay_path(&p2_pub) == Some((srv_addr, vni)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 3. Record active data traffic ONLY on Peer 3 (`p3_node`), leaving Peers 4, 5, and Hub idle!
+    let pid3 = super::poisoned_read(&snap.peer_db.upgrade().unwrap())
+        .as_ref()
+        .unwrap()
+        .get(&p3_node)
+        .expect("peer 3 in PeerDb")
+        .0;
+    env.peer_activity.note_peers(&[pid3]);
+
+    assert_eq!(
+        snap.snapshot(),
+        PathHealthCounts {
+            udp_direct_active: 1,
+            peer_relay_active: 1,
+            derp_fallback_active: 1,
+            mtu_blackhole_active: 1,
+        },
+        "idle peers (4, 5, hub) must not inflate derp_fallback_active while active DERP peer 3 reports 1"
+    );
+
+    // 4. Netmap roam (Peer 2 rotates disco key / roams endpoint in netmap) clears `mtu_blackhole_active` to 0!
+    let p2_roamed_pub = DiscoPrivateKey::random().public_key();
+    let mut n2_roamed = n2.clone();
+    n2_roamed.disco_key = Some(p2_roamed_pub);
+    n2_roamed.underlay_addresses = vec!["198.51.100.88:41641".parse().unwrap()];
+    env.publish(Arc::new(ts_control::StateUpdate {
+        node: Some(me.clone()),
+        peer_update: Some(ts_control::PeerUpdate::Full(vec![
+            n1.clone(),
+            n2_roamed,
+            n3.clone(),
+            n4.clone(),
+            n5.clone(),
+            hub.clone(),
+        ])),
+        new_map_session: false,
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    for _ in 0..40 {
+        if snap.snapshot().mtu_blackhole_active == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        snap.snapshot().mtu_blackhole_active,
+        0,
+        "netmap roam must immediately clear stale mtu_blackhole_active"
+    );
+
+    // 5. Induce PMTU blackhole on Peer 1 via unanswered padded probes, then verify `rebind()` clears it!
+    p2_raw_task.abort();
+    // Re-point Peer 2 raw blackhole responder or test `rebind()` & `set_only_tcp_443(true)` on a fresh peer:
+    let p6_disco = DiscoPrivateKey::random();
+    let p6_pub = p6_disco.public_key();
+    let p6_node = NodePrivateKey::random().public_key();
+    let p6_raw = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let p6_ep = p6_raw.local_addr().unwrap();
+    let p6_disco_cl = p6_disco.clone();
+    let p6_task = tokio::spawn({
+        let s = Arc::clone(&p6_raw);
+        async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((len, from)) = s.recv_from(&mut buf).await {
+                if len == 124
+                    && let Ok(ts_magicsock::Inbound::Ping { sender, tx_id, .. }) =
+                        ts_magicsock::open(&p6_disco_cl, &mut buf[..len])
+                    && sender == a_pub
+                {
+                    let pong = ts_magicsock::seal_pong(&p6_disco_cl, &a_pub, tx_id, from).unwrap();
+                    drop(s.send_to(&pong, from).await);
+                }
+            }
+        }
+    });
+    let n6 = mk_peer(60, "peer-6", "100.64.0.60", p6_pub, p6_node);
+    env.publish(Arc::new(ts_control::StateUpdate {
+        node: Some(me),
+        peer_update: Some(ts_control::PeerUpdate::Full(vec![n1, n3, n4, n5, n6, hub])),
+        new_map_session: false,
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    for _ in 0..40 {
+        if direct
+            .ask(InspectPeerPath {
+                target: "100.64.0.60".into(),
+                wake_probe: false,
+            })
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    sock_a.add_peer_endpoints_unfiltered(p6_pub, [p6_ep]);
+    assert!(
+        sock_a
+            .ping_now(&p6_pub, Duration::from_secs(1))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    induce_blackhole(sock_a.clone(), p6_pub).await;
+    assert_eq!(snap.snapshot().mtu_blackhole_active, 1);
+
+    // `rebind()` immediately clears `mtu_blackhole_active` to 0!
+    sock_a.rebind().await.unwrap();
+    assert_eq!(snap.snapshot().mtu_blackhole_active, 0);
+
+    // Re-induce blackhole on `p6_pub` and verify `set_only_tcp_443(true)` clears it to 0!
+    sock_a.add_peer_endpoints_unfiltered(p6_pub, [p6_ep]);
+    assert!(
+        sock_a
+            .ping_now(&p6_pub, Duration::from_secs(1))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    induce_blackhole(sock_a.clone(), p6_pub).await;
+    assert_eq!(snap.snapshot().mtu_blackhole_active, 1);
+
+    env.peer_activity.note_peers(&[pid3]);
+    sock_a.set_only_tcp_443(true);
+    assert_eq!(
+        snap.snapshot(),
+        PathHealthCounts {
+            udp_direct_active: 0,
+            peer_relay_active: 0,
+            derp_fallback_active: 1,
+            mtu_blackhole_active: 0,
+        },
+        "only_tcp_443 must immediately report 0 active UDP/blackhole peers while counting active DERP fallback"
+    );
+
+    // Advancing past `SESSION_ACTIVE_TIMEOUT` (45s) ages out idle DERP fallback to 0.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(46)).await;
+    assert_eq!(snap.snapshot().derp_fallback_active, 0);
+    tokio::time::resume();
+    env.peer_activity.note_peers(&[pid3]);
+    assert_eq!(snap.snapshot().derp_fallback_active, 1);
+
+    // 6. Engine shutdown (`sd_tx.send(true)`) immediately reports `PathHealthCounts::default()`.
+    let _ = sd_tx.send(true);
+    assert_eq!(snap.snapshot(), PathHealthCounts::default());
+
+    pump_p1.abort();
+    pump_p2.abort();
+    p6_task.abort();
+}
+

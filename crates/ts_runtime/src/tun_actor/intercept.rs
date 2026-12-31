@@ -3,6 +3,7 @@
 
 use super::*;
 
+mod mss;
 mod peerapi_datapath;
 mod pumps;
 
@@ -10,7 +11,10 @@ mod pumps;
 pub(super) use self::peerapi_datapath::{
     PeerApiDatapathTable, filter_and_divert_peerapi_down_batch, spawn_tun_peerapi_netstack,
 };
-pub(crate) use self::pumps::{ZeroizingIter, arm_idle_trim, dispatch_plaintext_to_tun_lanes};
+pub(crate) use self::{
+    mss::clamp_tcp_syn_mss_in_place,
+    pumps::{ZeroizingIter, arm_idle_trim, dispatch_plaintext_to_tun_lanes},
+};
 pub(super) use self::{
     peerapi_datapath::PeerApiOutboundTable,
     pumps::{

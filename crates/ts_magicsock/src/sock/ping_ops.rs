@@ -178,8 +178,9 @@ impl MagicSock {
             } else {
                 let mut sent = self.emit_disco_pings_with_padding(to_ping, 0).await?;
                 if !to_mtu_ping.is_empty() {
+                    let padding_len = self.mtu_probe_padding_len();
                     sent += self
-                        .emit_disco_pings_with_padding(to_mtu_ping, disco::MTU_PROBE_PADDING_LEN)
+                        .emit_disco_pings_with_padding(to_mtu_ping, padding_len)
                         .await?;
                 }
                 sent

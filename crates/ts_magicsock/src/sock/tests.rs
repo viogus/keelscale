@@ -12419,11 +12419,12 @@ async fn direct_mtu_blackhole_triggers_relay_standby_shifts_auto_leg_to_peer_rel
     tokio::time::advance(Duration::from_secs(2)).await;
     a.send_pings_at(MagicSock::clock_now()).await.unwrap();
     recv_nonblock_async(&peer_sock, &mut frames).await;
+    let probe_len = a.mtu_probe_udp_payload_len();
     assert!(
         frames
             .iter()
-            .all(|f| f.len() != disco::MTU_PROBE_UDP_PAYLOAD_LEN),
-        "keepalives and WireGuard handshake frames must not schedule 1200B padded MTU probes"
+            .all(|f| f.len() != probe_len),
+        "keepalives and WireGuard handshake frames must not schedule padded MTU probes"
     );
     for mut frame in frames.drain(..) {
         if frame.len() == 124
@@ -12467,9 +12468,9 @@ async fn direct_mtu_blackhole_triggers_relay_standby_shifts_auto_leg_to_peer_rel
                     .await
                     .unwrap();
                 }
-            } else if frame.len() == disco::MTU_PROBE_UDP_PAYLOAD_LEN {
+            } else if frame.len() == probe_len {
                 saw_padded += 1;
-                // Silently drop 1200B padded Ping!
+                // Silently drop padded MTU Ping!
             }
         }
     }
@@ -12543,7 +12544,7 @@ async fn direct_mtu_blackhole_triggers_relay_standby_shifts_auto_leg_to_peer_rel
                     .await
                     .unwrap();
                 }
-            } else if frame.len() == disco::MTU_PROBE_UDP_PAYLOAD_LEN
+            } else if frame.len() == probe_len
                 && let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx.peer, &mut frame)
             {
                 recovery_tx = Some(tx_id);
@@ -12601,7 +12602,7 @@ async fn direct_mtu_blackhole_triggers_relay_standby_shifts_auto_leg_to_peer_rel
                 .await
                 .unwrap();
             }
-        } else if frame.len() == disco::MTU_PROBE_UDP_PAYLOAD_LEN
+        } else if frame.len() == probe_len
             && let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx.peer, &mut frame)
         {
             rec_tx2 = Some(tx_id);
@@ -18454,6 +18455,125 @@ async fn t4_r2_4_multi_port_client_rebind_suppresses_alt_ecmp_ping_and_unconfirm
     assert!(rp_none.in_flight.is_empty());
     assert_eq!(rp_none.generation, 1);
 }
+
+#[tokio::test]
+async fn full_payload_mtu_probe_catches_1360b_blackhole_that_passes_1200b() {
+    tokio::time::pause();
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(1012);
+    let peer = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+
+    // Verify default `expected_tun_mtu` (`1280` -> `1320 B`) and clamping `[1200, 1452]`.
+    assert_eq!(a.mtu_probe_udp_payload_len(), 1320);
+    a.set_expected_tun_mtu(1100);
+    assert_eq!(a.mtu_probe_udp_payload_len(), 1200);
+    a.set_expected_tun_mtu(1500);
+    assert_eq!(a.mtu_probe_udp_payload_len(), 1452);
+    a.set_expected_tun_mtu(1360);
+    assert_eq!(a.mtu_probe_udp_payload_len(), 1400);
+
+    let peer_sock = std::net::UdpSocket::bind(localhost()).unwrap();
+    peer_sock.set_nonblocking(true).unwrap();
+    let direct_ep = peer_sock.local_addr().unwrap();
+    a.add_peer_endpoints_unfiltered(peer, [direct_ep]);
+
+    // 1. Confirm fast 5 ms direct leg via standard 124 B Ping/Pong.
+    let t0 = MagicSock::clock_now();
+    a.note_peer_activity(&peer, t0);
+    a.send_pings_at(t0).await.unwrap();
+    let mut frames = Vec::new();
+    recv_nonblock_async(&peer_sock, &mut frames).await;
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].len(), 124);
+    let tx_init = match disco::open(&fx.peer, &mut frames[0]).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected Ping, got {other:?}"),
+    };
+    tokio::time::advance(Duration::from_millis(5)).await;
+    let pong_init =
+        disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_init, direct_ep).unwrap();
+    a.demux_datagram(crate::receive_batch::Datagram::plain(
+        PacketMut::from(pong_init.as_slice()),
+        direct_ep,
+    ))
+    .await
+    .unwrap();
+    assert!(!a.has_active_mtu_blackhole(&peer, MagicSock::clock_now()));
+
+    // 2. Simulate an underlay path that passes 124 B AND 1200 B datagrams cleanly, but silently
+    // drops datagrams >= 1350 B (such as full-payload 1400 B outer WireGuard+Geneve frames).
+    let tx_1200 = [0x42; 12];
+    let wire_1200 = disco::seal_ping_padded(
+        &our_disco,
+        a.node_key(),
+        &peer,
+        tx_1200,
+        disco::MTU_PROBE_PADDING_LEN,
+    )
+    .unwrap();
+    assert_eq!(wire_1200.len(), 1200);
+    a.send_udp_for_peer(&peer, &wire_1200, direct_ep, None)
+        .await
+        .unwrap();
+    recv_nonblock_async(&peer_sock, &mut frames).await;
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].len(), 1200, "1200 B frame passes the link");
+
+    // Start real WireGuard application data sends (`> 32 B`) and drive 3 pinger ticks:
+    // answer all `< 1350 B` Pings (`124 B` and `1200 B`), drop `>= 1350 B` (`1400 B`).
+    a.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
+    recv_nonblock_async(&peer_sock, &mut frames).await;
+
+    let mut saw_1400 = 0usize;
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let tick_now = MagicSock::clock_now();
+        a.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
+        a.send_pings_at(tick_now).await.unwrap();
+        recv_nonblock_async(&peer_sock, &mut frames).await;
+        for mut frame in frames.drain(..) {
+            if frame.len() >= 1350 {
+                assert_eq!(frame.len(), 1400);
+                saw_1400 += 1;
+                // Silently dropped by carrier/PPPoE 1350 B ceiling!
+            } else if frame.len() >= 124
+                && let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx.peer, &mut frame)
+            {
+                tokio::time::advance(Duration::from_millis(5)).await;
+                let pong =
+                    disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, direct_ep).unwrap();
+                a.demux_datagram(crate::receive_batch::Datagram::plain(
+                    PacketMut::from(pong.as_slice()),
+                    direct_ep,
+                ))
+                .await
+                .unwrap();
+            }
+        }
+    }
+    assert_eq!(saw_1400, 3, "must have emitted three 1400 B full-payload MTU probes");
+
+    // Advance one more 2s tick so the 3rd unanswered 1400 B probe triggers `mtu_blackhole`.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    a.send_pings_at(MagicSock::clock_now()).await.unwrap();
+
+    assert!(
+        a.has_active_mtu_blackhole(&peer, MagicSock::clock_now()),
+        "3 differential 1400 B timeouts must flag active MTU blackhole"
+    );
+    assert!(a.wants_relay_standby(&peer, MagicSock::clock_now()));
+
+    confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
+    assert!(
+        matches!(
+            a.select_udp_leg(&peer, MagicSock::clock_now()),
+            Some(SelectedUdpLeg::PeerRelay { .. })
+        ),
+        "Auto policy must shift from 1400 B-blackholed Direct onto PeerRelay"
+    );
+}
+
 
 
 

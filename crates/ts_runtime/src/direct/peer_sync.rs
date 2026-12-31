@@ -276,6 +276,10 @@ pub(super) async fn handoff_received_inline(
                     } => {
                         if let Some(tun_dev) = weak_tun.upgrade() {
                             use ts_transport::OverlayTransport as _;
+                            let tun_mtu = tun_dev.mtu();
+                            for pkt in tun_pkts.iter_mut() {
+                                crate::tun_actor::clamp_tcp_syn_mss_in_place(pkt.as_mut(), tun_mtu);
+                            }
                             let z_drain =
                                 crate::tun_actor::ZeroizingIter::new(tun_pkts.drain(..));
                             let send_res = tokio::select! {

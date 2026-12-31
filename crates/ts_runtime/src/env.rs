@@ -454,6 +454,10 @@ pub struct Env {
     /// Shared Weak-only zero-channel-hop datapath bridge for `TUN <-> DataPlane <-> MagicSock`.
     pub(crate) direct_bridge: Arc<crate::dataplane::DirectDatapathBridge>,
 
+    /// Expected inner TUN overlay MTU (`1280` default), shared with `DirectManager` to size
+    /// full-payload outer WireGuard+Geneve PMTU probes.
+    pub tun_mtu: Arc<std::sync::atomic::AtomicU16>,
+
     /// Whether the runtime is shutdown.
     ///
     /// This is provided so that actors can check whether a message send has failed because
@@ -516,6 +520,18 @@ impl Env {
     /// Locally configured `--advertise-routes` snapshot, re-read live (`Runtime::set_advertise_routes`).
     pub fn advertised_routes(&self) -> Arc<Vec<ipnet::IpNet>> {
         self.forward_routes_rx.borrow().clone()
+    }
+
+    /// Expected inner TUN overlay MTU (`1280` default).
+    pub fn tun_mtu(&self) -> u16 {
+        self.tun_mtu.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Update expected inner TUN overlay MTU (`0` falls back to `1280`).
+    pub fn set_tun_mtu(&self, mtu: u16) {
+        let sanitized = if mtu == 0 { 1280 } else { mtu };
+        self.tun_mtu
+            .store(sanitized, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether peer-advertised subnet routes are currently accepted (`--accept-routes` / `RouteAll`),
@@ -670,6 +686,7 @@ impl Env {
             auth_udp_rx_hook: Arc::new(std::sync::Mutex::new(None)),
             latest_endpoints: Arc::new(std::sync::Mutex::new(None)),
             direct_bridge: Arc::default(),
+            tun_mtu: Arc::new(std::sync::atomic::AtomicU16::new(1280)),
         };
 
         (

@@ -240,6 +240,13 @@ impl PeerPaths {
         self.last_data_tx_at = Some(self.last_data_tx_at.map_or(now, |t| t.max(now)));
     }
 
+    /// Whether outbound WireGuard application data was sent within [`SESSION_ACTIVE_TIMEOUT`].
+    #[inline]
+    pub fn has_recent_data_tx(&self, now: Instant) -> bool {
+        self.last_data_tx_at
+            .is_some_and(|t| now.saturating_duration_since(t) <= SESSION_ACTIVE_TIMEOUT)
+    }
+
     /// Candidate addresses due for a padded `1200 B` direct-UDP MTU probe as of `now` (`<= 2`:
     /// the trusted `best` path plus at most 1 background recovery candidate every `30s`).
     pub fn mtu_probes_due(&self, now: Instant) -> Vec<SocketAddr> {
