@@ -42,6 +42,7 @@ python3 - "$REPO_ROOT" <<'PY'
 import ipaddress
 import pathlib
 import re
+import subprocess
 import sys
 
 if len(sys.argv) != 2:
@@ -1081,6 +1082,9 @@ HOST_IDENTITY_LABEL_KEYS = {
     "server_name",
     "target",
     "targets",
+    "job",
+    "job_name",
+    "job-name",
 }
 
 
@@ -1562,6 +1566,7 @@ def validate_prom_cfg_doc(doc) -> set:
         jname = sc.get("job_name")
         if not isinstance(jname, str) or not jname.strip():
             raise ValueError("scrape_config missing non-empty job_name")
+        audit_strict_host_label_value("scrape_configs.job_name", jname)
         if jname in seen_jobs:
             raise ValueError(f"duplicate job_name in prometheus.example.yml: {jname!r}")
         seen_jobs.add(jname)
@@ -1686,10 +1691,11 @@ DOMAIN_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?<!(?<=[A-Za-z0-9_])-)"
     r"([A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?"
     r"(?:\.[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*"
-    r"\.[A-Za-z]{2,63})"
+    r"\.(?:[A-Za-z]{2,63}|[Xx][Nn]--[A-Za-z0-9-]{1,58}[A-Za-z0-9]))"
     r"(?![A-Za-z0-9_-])"
 )
-REGEX_ESCAPED_DOT_RE = re.compile(r"\\+\.|\[\.\]")
+REGEX_ESCAPED_DOT_RE = re.compile(r"\[\\*\.\]|\\+\.")
+TRAILING_SUBLABEL_RE = re.compile(r"\.[A-Za-z0-9_-]")
 NON_DOMAIN_SUFFIXES = (
     ".yml",
     ".yaml",
@@ -1711,15 +1717,39 @@ NON_DOMAIN_SUFFIXES = (
 )
 # `.sh`, `.rs`, and `.md` are real two-letter ccTLDs; exempt strictly ACTUAL repository filenames
 # (`REPO_CCTLD_FILENAMES`) used as 2-label bare filenames outside URL authorities, host/instance/target
-# fields, PromQL string literals, and `host:port` / `host/path` / `host?query` targets.
+# fields, PromQL string literals, regex-escaped dots, and `host:port` / `host/path` / `host?query` targets.
 CCTLD_FILE_SUFFIXES = (".sh", ".rs", ".md")
-REPO_CCTLD_FILENAMES = frozenset(
-    p.name.lower()
-    for p in repo_root.rglob("*")
-    if p.is_file()
-    and ".git" not in p.parts
-    and p.suffix.lower() in CCTLD_FILE_SUFFIXES
-)
+
+
+def discover_repo_cctld_filenames(root: pathlib.Path) -> frozenset:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "ls-files"],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        rel_paths = [ln for ln in proc.stdout.splitlines() if ln]
+        if rel_paths:
+            return frozenset(
+                pathlib.PurePosixPath(rel).name.lower()
+                for rel in rel_paths
+                if pathlib.PurePosixPath(rel).suffix.lower() in CCTLD_FILE_SUFFIXES
+            )
+    except (OSError, subprocess.SubprocessError):
+        pass
+    excluded_parts = {".git", "target", ".superpowers"}
+    return frozenset(
+        p.name.lower()
+        for p in root.rglob("*")
+        if p.is_file()
+        and not (excluded_parts & set(p.relative_to(root).parts))
+        and p.suffix.lower() in CCTLD_FILE_SUFFIXES
+    )
+
+
+REPO_CCTLD_FILENAMES = discover_repo_cctld_filenames(repo_root)
 REQUIRED_REPO_CCTLD_SAMPLE = {
     "export-node-metrics.sh",
     "test-prometheus-packaging.sh",
@@ -1733,27 +1763,183 @@ if not REQUIRED_REPO_CCTLD_SAMPLE.issubset(REPO_CCTLD_FILENAMES):
 
 URL_AUTHORITY_PREFIX_RE = re.compile(r"(?:://|(?<!:)//)[^/\s'\"`()\[\]<>]*$")
 AT_HOST_PREFIX_RE = re.compile(r"@[^/\s'\"`()\[\]<>]*$")
-HOST_KEY_NAMES_PAT = r"(?:server_name|server-name|host|hostname|domain|instance|targets?|job)"
+HOST_KEY_NAMES_PAT = (
+    r"(?:server_name|server-name|host|hostname|domain|instance|targets?|job(?:[_-]name)?|expr)"
+)
+YAML_META_ITEM_PAT = r"(?:&[A-Za-z0-9_-]+|!<[^>\s]+>|![!A-Za-z0-9_/-]*)"
+YAML_ANCHOR_OR_TAG_RE = re.compile(rf"^{YAML_META_ITEM_PAT}(?=$|[\s\[\"'`{{])")
+YAML_LEADING_PROPS_PAT = rf"(?:{YAML_META_ITEM_PAT}[ \t]+)*"
+HOST_KEY_TOKEN_PAT = rf"{YAML_LEADING_PROPS_PAT}['\"`]?{HOST_KEY_NAMES_PAT}['\"`]?"
 HOST_ASSIGN_START_RE = re.compile(
     rf"(?:"
-    rf"(?P<yaml_colon>(?:^[ \t]*(?:-\s+)*|[{{,]\s*)['\"`]?{HOST_KEY_NAMES_PAT}['\"`]?\s*:(?!//))"
+    rf"(?P<yaml_colon>"
+    rf"(?:^[ \t]*(?:-(?:[ \t]+|\r?\n[ \t]*))*|[{{,][ \t]*)"
+    rf"(?:"
+    rf"{HOST_KEY_TOKEN_PAT}[ \t]*:(?!//)"
+    rf"|\?[ \t]+{HOST_KEY_TOKEN_PAT}[ \t]*(?:\r?\n[ \t]*)?:(?!//)"
+    rf")"
+    rf")"
     rf"|(?P<eq>(?:(?<![.\w-])|--)['\"`]?{HOST_KEY_NAMES_PAT}['\"`]?\s*(?:=~|!~|!=|=))"
-    rf"|(?P<cli_space>--{HOST_KEY_NAMES_PAT}(?=[ \t]))"
+    rf"|(?P<cli_space>--{HOST_KEY_NAMES_PAT}(?=[ \t]|\\\r?\n))"
     rf")",
     re.IGNORECASE | re.MULTILINE,
 )
-YAML_ANCHOR_OR_TAG_RE = re.compile(r"^(?:&[A-Za-z0-9_-]+|![!A-Za-z0-9_/-]*)(?=\s|$)")
-FLOW_MAP_NEXT_KEY_RE = re.compile(r",\s*['\"`]?[A-Za-z0-9_-]+['\"`]?\s*:")
-PROMQL_LABEL_FN_PREFIX_RE = re.compile(r"\blabel_(?:replace|join)\s*\([^)]*$")
+FLOW_MAP_NEXT_KEY_RE = re.compile(
+    rf",\s*(?:\?[ \t]+)?{YAML_LEADING_PROPS_PAT}['\"`]?[A-Za-z0-9_-]+['\"`]?\s*:"
+)
+PROMQL_LABEL_FN_START_RE = re.compile(r"\blabel_(?:replace|join)\s*\(")
 LEADING_SEQ_DASHES_RE = re.compile(r"^(?:-(?:[ \t]+|$))+")
 ANCESTOR_HOST_KEY_RE = re.compile(
-    rf"^['\"`]?{HOST_KEY_NAMES_PAT}['\"`]?\s*:(?!//)",
+    rf"^(?:\?[ \t]+)?{HOST_KEY_TOKEN_PAT}[ \t]*:(?!//)",
     re.IGNORECASE,
+)
+EXPLICIT_Q_HOST_KEY_LINE_RE = re.compile(
+    rf"^\?[ \t]+{HOST_KEY_TOKEN_PAT}[ \t]*(?:#.*)?$",
+    re.IGNORECASE,
+)
+BLOCK_SCALAR_INDICATOR_RE = re.compile(
+    r"^[|>](?:[1-9][-+]?|[-+][1-9]?|[1-9]|[-+])?(?=$|[ \t\r\n#])"
 )
 
 
 def normalize_regex_escaped_dots(text: str) -> str:
     return REGEX_ESCAPED_DOT_RE.sub(".", text)
+
+
+def normalize_regex_escaped_dots_with_offsets(text: str) -> tuple:
+    """Return `(normalized_text, frozenset_of_normalized_dot_offsets)`."""
+    chunks = []
+    dot_offsets = set()
+    out_len = 0
+    last = 0
+    for m in REGEX_ESCAPED_DOT_RE.finditer(text):
+        prefix_chunk = text[last : m.start()]
+        chunks.append(prefix_chunk)
+        out_len += len(prefix_chunk)
+        dot_offsets.add(out_len)
+        chunks.append(".")
+        out_len += 1
+        last = m.end()
+    chunks.append(text[last:])
+    return "".join(chunks), frozenset(dot_offsets)
+
+
+def find_unquoted_comment_offset(
+    text: str,
+    span_start: int,
+    span_end: int,
+    yaml_single_quote: bool = True,
+) -> int:
+    """Return absolute index in `text` of first unquoted `#` in `[span_start, span_end)`
+    where `j == 0 or text[j - 1].isspace()`, or `-1` if none."""
+    in_sq = in_dq = in_bt = False
+    j = span_start
+    while j < span_end:
+        ch = text[j]
+        if in_dq:
+            if ch == "\\":
+                j += 2
+                continue
+            if ch == '"':
+                in_dq = False
+        elif in_sq:
+            if yaml_single_quote:
+                if text[j : j + 2] == "''":
+                    j += 2
+                    continue
+                if ch == "'":
+                    in_sq = False
+            else:
+                if ch == "\\" and j + 1 < span_end:
+                    j += 2
+                    continue
+                if text[j : j + 2] == "''":
+                    j += 2
+                    continue
+                if ch == "'":
+                    in_sq = False
+        elif in_bt:
+            if ch == "`":
+                in_bt = False
+        else:
+            if ch == '"':
+                in_dq = True
+            elif ch == "'":
+                in_sq = True
+            elif ch == "`":
+                in_bt = True
+            elif ch == "#" and (j == 0 or text[j - 1].isspace()):
+                return j
+        j += 1
+    return -1
+
+
+def is_inside_promql_label_fn(prefix: str) -> bool:
+    """Return True if `len(prefix)` lies inside an unclosed `label_replace(...)` or `label_join(...)`."""
+    n = len(prefix)
+    for m in PROMQL_LABEL_FN_START_RE.finditer(prefix):
+        depth = 1
+        j = m.end()
+        in_dq = in_sq = in_bt = False
+        in_esc_q = ""
+        while j < n and depth > 0:
+            ch = prefix[j]
+            if in_esc_q:
+                if ch == "\\":
+                    bs_end = j
+                    while bs_end < n and prefix[bs_end] == "\\":
+                        bs_end += 1
+                    bs_count = bs_end - j
+                    if bs_end < n and prefix[bs_end] == in_esc_q:
+                        if bs_count % 4 == 3:
+                            j = bs_end + 1
+                            continue
+                        in_esc_q = ""
+                        j = bs_end + 1
+                        continue
+                    j = bs_end
+                    continue
+                if ch == in_esc_q:
+                    in_esc_q = ""
+                j += 1
+                continue
+            if in_dq:
+                if ch == "\\":
+                    j += 2
+                    continue
+                if ch == '"':
+                    in_dq = False
+            elif in_sq:
+                if ch == "\\" and j + 1 < n and prefix[j + 1] in ("'", "\\"):
+                    j += 2
+                    continue
+                if prefix[j : j + 2] == "''":
+                    j += 2
+                    continue
+                if ch == "'":
+                    in_sq = False
+            elif in_bt:
+                if ch == "`":
+                    in_bt = False
+            else:
+                if ch == "\\" and j + 1 < n and prefix[j + 1] in ('"', "'"):
+                    in_esc_q = prefix[j + 1]
+                    j += 2
+                    continue
+                if ch == '"':
+                    in_dq = True
+                elif ch == "'":
+                    in_sq = True
+                elif ch == "`":
+                    in_bt = True
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+            j += 1
+        if depth > 0:
+            return True
+    return False
 
 
 def expand_leading_indent(line: str) -> tuple:
@@ -1788,69 +1974,292 @@ def split_seq_dashes_and_eff_col(line: str) -> tuple:
     return line_col, True, col, stripped[m_dash.end() :]
 
 
-def skip_yaml_meta_and_ws(text: str, pos: int, limit: int, allow_newlines: bool) -> int:
+def skip_yaml_meta_and_ws(
+    text: str,
+    pos: int,
+    limit: int,
+    allow_newlines: bool,
+    allow_yaml_meta: bool = True,
+    allow_shell_backslash_nl: bool = False,
+) -> int:
     i = pos
     while i < limit:
         if text[i] in (" ", "\t") or (allow_newlines and text[i] in ("\n", "\r")):
             i += 1
             continue
+        if allow_shell_backslash_nl and text[i] == "\\":
+            if i + 1 < limit and text[i + 1] == "\n":
+                i += 2
+                continue
+            if i + 2 < limit and text[i + 1 : i + 3] == "\r\n":
+                i += 3
+                continue
         if allow_newlines and text[i] == "#" and (i == 0 or text[i - 1].isspace()):
             nl = text.find("\n", i)
             if nl == -1 or nl >= limit:
-                return limit
+                break
             i = nl + 1
             continue
-        m_meta = YAML_ANCHOR_OR_TAG_RE.match(text[i:limit])
-        if m_meta:
-            i += m_meta.end()
-            continue
+        if allow_yaml_meta:
+            m_meta = YAML_ANCHOR_OR_TAG_RE.match(text[i:limit])
+            if m_meta:
+                i += m_meta.end()
+                continue
         break
     return i
 
 
+def is_brace_unquoted_on_line(text: str, brace_idx: int) -> bool:
+    """Return True if `{` at `brace_idx` is outside quotes and `#` comment on its own line."""
+    line_start = text.rfind("\n", 0, brace_idx) + 1
+    in_sq = in_dq = in_bt = False
+    j = line_start
+    while j < brace_idx:
+        ch = text[j]
+        if in_dq:
+            if ch == "\\":
+                j += 2
+                continue
+            if ch == '"':
+                in_dq = False
+        elif in_sq:
+            if text[j : j + 2] == "''":
+                j += 2
+                continue
+            if ch == "'":
+                in_sq = False
+        elif in_bt:
+            if ch == "`":
+                in_bt = False
+        else:
+            if ch == "#" and (j == 0 or text[j - 1].isspace()):
+                return False
+            if ch == '"':
+                in_dq = True
+            elif ch == "'":
+                in_sq = True
+            elif ch == "`":
+                in_bt = True
+        j += 1
+    return not (in_sq or in_dq or in_bt)
+
+
+def is_pos_in_open_flow_mapping(text: str, pos: int) -> bool:
+    """Return True if `pos` lies inside an unclosed YAML `{ ... }` flow mapping."""
+    search_from = 0
+    while True:
+        brace_idx = text.find("{", search_from, pos)
+        if brace_idx == -1:
+            return False
+        search_from = brace_idx + 1
+        if not is_brace_unquoted_on_line(text, brace_idx):
+            continue
+        depth = 1
+        j = brace_idx + 1
+        in_sq = in_dq = in_bt = False
+        while j < pos and depth > 0:
+            ch = text[j]
+            if in_dq:
+                if ch == "\\":
+                    j += 2
+                    continue
+                if ch == '"':
+                    in_dq = False
+            elif in_sq:
+                if text[j : j + 2] == "''":
+                    j += 2
+                    continue
+                if ch == "'":
+                    in_sq = False
+            elif in_bt:
+                if ch == "`":
+                    in_bt = False
+            else:
+                if ch == "#" and (j == 0 or text[j - 1].isspace()):
+                    nl = text.find("\n", j)
+                    if nl == -1 or nl >= pos:
+                        depth = -1
+                        break
+                    j = nl + 1
+                    continue
+                if ch == '"':
+                    in_dq = True
+                elif ch == "'":
+                    in_sq = True
+                elif ch == "`":
+                    in_bt = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+            j += 1
+        if depth > 0 and not (in_sq or in_dq or in_bt):
+            return True
+        if depth == 0:
+            search_from = max(search_from, j)
+
+
+def flow_mapping_plain_reaches_target(text: str, start_idx: int, target_start: int) -> bool:
+    """Scan a flow-mapping `{ ... }` plain value across newlines until unquoted `,` or `}`."""
+    nested_depth = 0
+    j = start_idx
+    in_sq = in_dq = in_bt = False
+    while j < target_start:
+        ch = text[j]
+        if in_dq:
+            if ch == "\\":
+                j += 2
+                continue
+            if ch == '"':
+                in_dq = False
+        elif in_sq:
+            if text[j : j + 2] == "''":
+                j += 2
+                continue
+            if ch == "'":
+                in_sq = False
+        elif in_bt:
+            if ch == "`":
+                in_bt = False
+        else:
+            if ch == "#" and (j == 0 or text[j - 1].isspace()):
+                nl = text.find("\n", j)
+                if nl == -1 or nl >= target_start:
+                    return False
+                j = nl + 1
+                continue
+            if ch == '"':
+                in_dq = True
+            elif ch == "'":
+                in_sq = True
+            elif ch == "`":
+                in_bt = True
+            elif ch in ("{", "["):
+                nested_depth += 1
+            elif ch in ("}", "]"):
+                if nested_depth == 0:
+                    return False
+                nested_depth -= 1
+            elif ch == "," and nested_depth == 0:
+                return False
+        j += 1
+    return True
+
+
 def host_assignment_reaches_target(text: str, op_kind: str, val_start: int, target_start: int) -> bool:
     """Scan forward strictly from one matched host-key operator `val_start` to `target_start`."""
-    # First check same-line meta/whitespace; if followed by `[` or a quoted literal (or inside `eq`),
-    # allow crossing the newline so `targets:\n  [...]` and `labels: {\nhost:\n"queries.rs"\n}` match
-    # without bleeding past closed quoted sibling keys (`"other_key": ...`).
-    i = skip_yaml_meta_and_ws(text, val_start, target_start, allow_newlines=(op_kind == "eq"))
-    i_nl = skip_yaml_meta_and_ws(text, i, target_start, allow_newlines=True)
-    if i_nl < target_start and (
-        text[i_nl] in ("[", '"', "'", "`") or text[i_nl : i_nl + 2] in ('\\"', "\\'", "''")
-    ):
-        i = i_nl
+    if op_kind == "cli_space":
+        i = skip_yaml_meta_and_ws(
+            text,
+            val_start,
+            target_start,
+            allow_newlines=False,
+            allow_yaml_meta=False,
+            allow_shell_backslash_nl=True,
+        )
+    elif op_kind == "eq":
+        i = skip_yaml_meta_and_ws(
+            text,
+            val_start,
+            target_start,
+            allow_newlines=False,
+            allow_yaml_meta=False,
+            allow_shell_backslash_nl=True,
+        )
+        if i < target_start and text[i] in ("\n", "\r"):
+            i_nl = skip_yaml_meta_and_ws(
+                text,
+                i,
+                target_start,
+                allow_newlines=True,
+                allow_yaml_meta=False,
+                allow_shell_backslash_nl=True,
+            )
+            if i_nl < target_start and (
+                text[i_nl] in ('"', "'", "`")
+                or text[i_nl : i_nl + 2] in ('\\"', "\\'", "''")
+            ):
+                i = i_nl
+    else:
+        i = skip_yaml_meta_and_ws(
+            text,
+            val_start,
+            target_start,
+            allow_newlines=False,
+            allow_yaml_meta=True,
+        )
+        if i < target_start and (
+            text[i] in ("\n", "\r")
+            or (text[i] == "#" and (i == 0 or text[i - 1].isspace()))
+        ):
+            i_nl = skip_yaml_meta_and_ws(
+                text,
+                i,
+                target_start,
+                allow_newlines=True,
+                allow_yaml_meta=True,
+            )
+            if i_nl < target_start and text[i_nl] in ("[", '"', "'", "`"):
+                i = i_nl
 
     if i >= target_start:
         return True
 
-    # 1. Escaped inner quotes: `\"...\"` or `\'...\'` (e.g. `expr: "up{instance=\"queries.rs\"}"`
-    #    or `cmd --host=\"queries.rs\"`).
-    if i + 1 < target_start and text[i] == "\\" and text[i + 1] in ('"', "'"):
+    # 1. Escaped inner quotes (`eq` / `cli_space` only): `\"...\"` or `\'...\'`
+    #    (single-line or multiline, preserving backslash parity `\\\"` vs `\"`).
+    if (
+        op_kind in ("eq", "cli_space")
+        and i + 1 < target_start
+        and text[i] == "\\"
+        and text[i + 1] in ('"', "'")
+    ):
         eq_ch = text[i + 1]
         j = i + 2
         while j < target_start:
-            if text[j] == "\n":
-                return False
-            if text[j] == "\\" and j + 1 < len(text) and text[j + 1] == eq_ch:
-                return False
+            if text[j] == "\\":
+                bs_end = j
+                while bs_end < len(text) and text[bs_end] == "\\":
+                    bs_end += 1
+                bs_count = bs_end - j
+                if bs_end < len(text) and text[bs_end] == eq_ch:
+                    # `\\\"` (3 mod 4) decodes to escaped `\"` inside inner string -> stays open;
+                    # `\"` (1 mod 4) closes inner quote, and even `bs_count` closes outer quote.
+                    if bs_count % 4 == 3:
+                        j = bs_end + 1
+                        continue
+                    return False
+                j = bs_end
+                continue
             if text[j] == eq_ch:
                 return False
             j += 1
         return True
 
-    # 2. Doubled single-quote inner string inside outer YAML single-quoted scalar
-    #    (`expr: 'up{instance=''queries.rs''} == 0'`).
-    if i + 1 < target_start and text[i : i + 2] == "''":
+    # 2. Doubled single-quote inner string (`eq` / `cli_space` only) inside outer YAML single-quoted
+    #    scalar (`expr: 'up{instance=''foo|\n  queries.rs''} == 0'`).
+    if op_kind in ("eq", "cli_space") and i + 1 < target_start and text[i : i + 2] == "''":
         j = i + 2
         while j < target_start:
-            if text[j] == "\n":
-                return False
+            if text[j] == "\\":
+                bs_end = j
+                while bs_end < len(text) and text[bs_end] == "\\":
+                    bs_end += 1
+                bs_count = bs_end - j
+                if text[bs_end : bs_end + 2] == "''":
+                    if bs_count % 2 == 1:
+                        j = bs_end + 2
+                        continue
+                    return False
+                j = bs_end
+                continue
             if text[j : j + 2] == "''" or text[j] == "'":
                 return False
             j += 1
         return True
 
-    # 3. Standard quoted value (`"..."`, `'...'` with YAML `''` & `\'`, or `` `...` ``).
+    # 3. Standard quoted value (`"..."`, `'...'`, or `` `...` ``).
+    #    Under `yaml_colon`, single quotes obey strict YAML 1.2 (`\` is always literal; only `''`
+    #    escapes `'`, and a lone `'` closes the string).
     if text[i] in ('"', "'", "`"):
         q = text[i]
         j = i + 1
@@ -1863,11 +2272,20 @@ def host_assignment_reaches_target(text: str, op_kind: str, val_start: int, targ
                 if ch == '"':
                     return False
             elif q == "'":
-                if text[j : j + 2] == "''" or (ch == "\\" and j + 1 < len(text) and text[j + 1] in ("'", "\\")):
-                    j += 2
-                    continue
-                if ch == "'":
-                    return False
+                if op_kind == "yaml_colon":
+                    if text[j : j + 2] == "''":
+                        j += 2
+                        continue
+                    if ch == "'":
+                        return False
+                else:
+                    if text[j : j + 2] == "''" or (
+                        ch == "\\" and j + 1 < len(text) and text[j + 1] in ("'", "\\")
+                    ):
+                        j += 2
+                        continue
+                    if ch == "'":
+                        return False
             else:
                 if ch == "`":
                     return False
@@ -1900,7 +2318,7 @@ def host_assignment_reaches_target(text: str, op_kind: str, val_start: int, targ
                 if ch == "#" and (j == 0 or text[j - 1].isspace()):
                     nl = text.find("\n", j)
                     if nl == -1 or nl >= target_start:
-                        break
+                        return False
                     j = nl + 1
                     continue
                 if ch == '"':
@@ -1923,29 +2341,23 @@ def host_assignment_reaches_target(text: str, op_kind: str, val_start: int, targ
     if op_kind in ("eq", "cli_space"):
         return re.fullmatch(r"[A-Za-z0-9_.,:|~-]*", span) is not None
 
-    # `yaml_colon`:
+    # `yaml_colon` inside an open `{ ... }` flow mapping continues across newlines until `,` or `}`:
+    if is_pos_in_open_flow_mapping(text, val_start):
+        return flow_mapping_plain_reaches_target(text, i, target_start)
+
     if "\n" not in span:
-        comment_stripped = strip_unquoted_line_comment(span)
-        if len(comment_stripped) != len(span):
+        if find_unquoted_comment_offset(text, i, target_start) != -1:
             return False
         if "}" in span or FLOW_MAP_NEXT_KEY_RE.search(span):
             return False
         return True
 
-    # Multiline unindented/equal-indent value inside `{ ... }` flow mapping (`labels: {\n  host:\n  queries.rs\n}`):
-    if i_nl == target_start:
-        return True
     return False
 
 
 def is_in_host_assigned_context(text: str, start: int) -> bool:
-    """Scan forward strictly from candidate host/target/instance assignments prior to `start`."""
-    window_start = max(0, start - 4096)
-    if window_start > 0:
-        nl = text.find("\n", window_start)
-        if nl != -1 and nl < start:
-            window_start = nl + 1
-    for hm in HOST_ASSIGN_START_RE.finditer(text, window_start, start):
+    """Scan forward strictly from candidate host/target/instance/job/expr assignments prior to `start`."""
+    for hm in HOST_ASSIGN_START_RE.finditer(text, 0, start):
         if hm.group("yaml_colon") is not None:
             op_kind = "yaml_colon"
         elif hm.group("eq") is not None:
@@ -1957,16 +2369,159 @@ def is_in_host_assigned_context(text: str, start: int) -> bool:
     return False
 
 
-def has_enclosing_host_key(text: str, line_start: int, cur_line: str) -> bool:
+def line_has_unquoted_mapping_colon(after_dashes: str) -> bool:
+    """Return True if `after_dashes` has a top-level unquoted YAML `key:` colon outside `#` comments."""
+    if not after_dashes:
+        return False
+    comment_off = find_unquoted_comment_offset(after_dashes, 0, len(after_dashes))
+    end = comment_off if comment_off != -1 else len(after_dashes)
+    in_sq = in_dq = in_bt = False
+    bracket_depth = brace_depth = 0
+    j = 0
+    while j < end:
+        ch = after_dashes[j]
+        if in_dq:
+            if ch == "\\":
+                j += 2
+                continue
+            if ch == '"':
+                in_dq = False
+        elif in_sq:
+            if after_dashes[j : j + 2] == "''":
+                j += 2
+                continue
+            if ch == "'":
+                in_sq = False
+        elif in_bt:
+            if ch == "`":
+                in_bt = False
+        else:
+            if ch == '"':
+                in_dq = True
+            elif ch == "'":
+                in_sq = True
+            elif ch == "`":
+                in_bt = True
+            elif ch == "[":
+                bracket_depth += 1
+            elif ch == "]" and bracket_depth > 0:
+                bracket_depth -= 1
+            elif ch == "{":
+                brace_depth += 1
+            elif ch == "}" and brace_depth > 0:
+                brace_depth -= 1
+            elif (
+                bracket_depth == 0
+                and brace_depth == 0
+                and ch == ":"
+                and (j + 1 == len(after_dashes) or after_dashes[j + 1].isspace())
+            ):
+                return True
+        j += 1
+    return False
+
+
+def is_yaml_comment_from_ancestor(text: str, after_colon_abs: int, target_start: int) -> bool:
+    """Return True if `target_start` lies in an unquoted YAML `#` comment relative to `after_colon_abs`."""
+    anc_line_end = text.find("\n", after_colon_abs)
+    if anc_line_end == -1:
+        anc_line_end = len(text)
+    hdr_idx = skip_yaml_meta_and_ws(
+        text, after_colon_abs, anc_line_end, allow_newlines=False, allow_yaml_meta=True
+    )
+    is_block_scalar = (
+        hdr_idx < anc_line_end
+        and BLOCK_SCALAR_INDICATOR_RE.match(text[hdr_idx:anc_line_end]) is not None
+    )
+    if is_block_scalar:
+        if target_start > anc_line_end:
+            return False
+        return find_unquoted_comment_offset(text, hdr_idx, target_start) != -1
+
+    in_sq = in_dq = in_bt = False
+    j = after_colon_abs
+    while j < target_start:
+        ch = text[j]
+        if in_dq:
+            if ch == "\\":
+                j += 2
+                continue
+            if ch == '"':
+                in_dq = False
+        elif in_sq:
+            if text[j : j + 2] == "''":
+                j += 2
+                continue
+            if ch == "'":
+                in_sq = False
+        elif in_bt:
+            if ch == "`":
+                in_bt = False
+        else:
+            if ch == '"':
+                in_dq = True
+            elif ch == "'":
+                in_sq = True
+            elif ch == "`":
+                in_bt = True
+            elif ch == "#" and (j == 0 or text[j - 1].isspace()):
+                nl = text.find("\n", j)
+                if nl == -1 or nl >= target_start:
+                    return True
+                j = nl + 1
+                continue
+        j += 1
+    return False
+
+
+def match_ancestor_host_key_after_colon(
+    text: str,
+    prev_start: int,
+    prev_line: str,
+    prev_eff_key_col: int,
+    prev_after_dashes: str,
+) -> int:
+    """Return absolute index right after `:` if `prev_line` is a host mapping key, else `-1`."""
+    if not prev_after_dashes:
+        return -1
+    m_anc = ANCESTOR_HOST_KEY_RE.match(prev_after_dashes)
+    if m_anc:
+        return prev_start + (len(prev_line) - len(prev_after_dashes)) + m_anc.end()
+    if prev_after_dashes.startswith(":") and not prev_after_dashes.startswith("://"):
+        q_pos = prev_start - 1
+        while q_pos >= 0:
+            q_start = text.rfind("\n", 0, q_pos) + 1
+            q_line = text[q_start:q_pos]
+            q_pos = q_start - 1
+            _, q_stripped = expand_leading_indent(q_line)
+            if not q_stripped or q_stripped.startswith("#"):
+                continue
+            _, _, q_eff_col, q_after_dashes = split_seq_dashes_and_eff_col(q_line)
+            if q_eff_col == prev_eff_key_col and EXPLICIT_Q_HOST_KEY_LINE_RE.match(q_after_dashes):
+                return prev_start + (len(prev_line) - len(prev_after_dashes)) + 1
+            break
+    return -1
+
+
+def has_enclosing_host_key(text: str, line_start: int, target_start: int, cur_line: str) -> bool:
     """Walk upward across YAML block sequences and indented scalars with exact compact `- key:` columns."""
-    cur_col, is_cur_seq, _, cur_after_dashes = split_seq_dashes_and_eff_col(cur_line)
+    cur_col, is_cur_seq, cur_eff_key_col, cur_after_dashes = split_seq_dashes_and_eff_col(cur_line)
+
+    cur_after_colon = match_ancestor_host_key_after_colon(
+        text, line_start, cur_line, cur_eff_key_col, cur_after_dashes
+    )
+    if cur_after_colon != -1:
+        if (
+            target_start >= cur_after_colon
+            and not is_pos_in_open_flow_mapping(text, cur_after_colon)
+            and not is_yaml_comment_from_ancestor(text, cur_after_colon, target_start)
+        ):
+            return True
+
     if cur_col == 0 and not is_cur_seq:
         return False
 
-    # If `cur_line` itself is a `- <host_key>: ...` compact sequence-item mapping:
-    if is_cur_seq and cur_after_dashes and ANCESTOR_HOST_KEY_RE.match(cur_after_dashes):
-        return True
-
+    has_mapping_boundary = (not is_cur_seq) and line_has_unquoted_mapping_colon(cur_after_dashes)
     ceiling_indent = cur_col
     in_seq_at_indent = cur_col if is_cur_seq else None
     pos = line_start - 1
@@ -1986,8 +2541,17 @@ def has_enclosing_host_key(text: str, line_start: int, cur_line: str) -> bool:
             if prev_col == in_seq_at_indent and prev_is_seq:
                 continue
             if prev_after_dashes and prev_eff_key_col <= in_seq_at_indent:
-                if ANCESTOR_HOST_KEY_RE.match(prev_after_dashes):
+                anc_after_colon = match_ancestor_host_key_after_colon(
+                    text, prev_start, prev_line, prev_eff_key_col, prev_after_dashes
+                )
+                if (
+                    anc_after_colon != -1
+                    and not is_pos_in_open_flow_mapping(text, anc_after_colon)
+                    and not is_yaml_comment_from_ancestor(text, anc_after_colon, target_start)
+                ):
                     return True
+            if line_has_unquoted_mapping_colon(prev_after_dashes):
+                has_mapping_boundary = True
             ceiling_indent = prev_col
             in_seq_at_indent = prev_col if prev_is_seq else None
             if ceiling_indent == 0 and in_seq_at_indent is None:
@@ -1998,13 +2562,23 @@ def has_enclosing_host_key(text: str, line_start: int, cur_line: str) -> bool:
             break
         if prev_col >= ceiling_indent:
             continue
-        # Only test `prev_after_dashes` as an enclosing parent mapping key when its effective key
-        # column is strictly less than `ceiling_indent` (`prev_eff_key_col < ceiling_indent`);
-        # otherwise (`- targets:` at col 2/key-col 4 above sibling `labels:` at col 4) `targets:` is
-        # a sibling key in the same compact sequence-item mapping, not an enclosing parent!
-        if prev_after_dashes and prev_eff_key_col < ceiling_indent:
-            if ANCESTOR_HOST_KEY_RE.match(prev_after_dashes):
+        # For pure scalar continuation lines (`has_mapping_boundary` False), any line indented deeper
+        # than `- host:`'s dash column (`prev_col < ceiling_indent`) belongs to `- host:`; once an
+        # intermediate mapping key boundary is crossed (`has_mapping_boundary` True), require
+        # `prev_eff_key_col < ceiling_indent` so sibling keys under `- targets:` / `- host:` pass.
+        bound_col = prev_eff_key_col if has_mapping_boundary else prev_col
+        if prev_after_dashes and bound_col < ceiling_indent:
+            anc_after_colon = match_ancestor_host_key_after_colon(
+                text, prev_start, prev_line, prev_eff_key_col, prev_after_dashes
+            )
+            if (
+                anc_after_colon != -1
+                and not is_pos_in_open_flow_mapping(text, anc_after_colon)
+                and not is_yaml_comment_from_ancestor(text, anc_after_colon, target_start)
+            ):
                 return True
+        if line_has_unquoted_mapping_colon(prev_after_dashes):
+            has_mapping_boundary = True
         ceiling_indent = prev_col
         in_seq_at_indent = prev_col if prev_is_seq else None
         if ceiling_indent == 0 and in_seq_at_indent is None:
@@ -2022,20 +2596,24 @@ def is_bare_cctld_filename(text: str, start: int, end: int, parts: list, dom: st
         return False
     if URL_AUTHORITY_PREFIX_RE.search(prefix) or AT_HOST_PREFIX_RE.search(prefix):
         return False
+    suffix = text[end:]
+    if (
+        TRAILING_SUBLABEL_RE.match(suffix)
+        or re.match(r"\.?:\d", suffix)
+        or re.match(r"\.?/", suffix)
+        or re.match(r"\.?\?", suffix)
+    ):
+        return False
+    if is_inside_promql_label_fn(prefix):
+        return False
+    if is_in_host_assigned_context(text, start):
+        return False
     line_start = text.rfind("\n", 0, start) + 1
     line_end = text.find("\n", start)
     if line_end == -1:
         line_end = len(text)
     cur_line = text[line_start:line_end]
-    cur_line_prefix = text[line_start:start]
-    if PROMQL_LABEL_FN_PREFIX_RE.search(prefix):
-        return False
-    if is_in_host_assigned_context(text, start):
-        return False
-    if has_enclosing_host_key(text, line_start, cur_line):
-        return False
-    suffix = text[end:]
-    if re.match(r"\.?:\d", suffix) or re.match(r"\.?/", suffix) or re.match(r"\.?\?", suffix):
+    if has_enclosing_host_key(text, line_start, start, cur_line):
         return False
     return True
 
@@ -2068,7 +2646,7 @@ def audit_ip_literals(name: str, text: str) -> None:
 
 
 def audit_strict_host_label_value(name: str, text: str) -> None:
-    """Audit a host/instance/server_name value with zero filename or ccTLD exemptions."""
+    """Audit a host/instance/server_name/job value with zero filename or ccTLD exemptions."""
     audit_ip_literals(name, text)
     for candidate in (
         (text, normalize_regex_escaped_dots(text))
@@ -2083,7 +2661,8 @@ def audit_strict_host_label_value(name: str, text: str) -> None:
             tld = parts[-1]
             if tld.isdigit() or len(tld) < 2:
                 continue
-            if not (
+            has_trailing_sublabel = TRAILING_SUBLABEL_RE.match(candidate[m.end(1) :]) is not None
+            if has_trailing_sublabel or not (
                 dom in ("example.com", "example.net", "example.org", "localhost")
                 or dom.endswith(
                     (".example.com", ".example.net", ".example.org", ".example", ".localhost")
@@ -2110,9 +2689,10 @@ def audit_promql_string_literal(name: str, text: str) -> None:
             tld = parts[-1]
             if tld.isdigit() or len(tld) < 2:
                 continue
-            if dom.endswith(NON_DOMAIN_SUFFIXES):
+            has_trailing_sublabel = TRAILING_SUBLABEL_RE.match(candidate[m.end(1) :]) is not None
+            if not has_trailing_sublabel and dom.endswith(NON_DOMAIN_SUFFIXES):
                 continue
-            if not (
+            if has_trailing_sublabel or not (
                 dom in ("example.com", "example.net", "example.org", "localhost")
                 or dom.endswith(
                     (".example.com", ".example.net", ".example.org", ".example", ".localhost")
@@ -2125,11 +2705,10 @@ def audit_promql_string_literal(name: str, text: str) -> None:
 
 def audit_zero_pii_text(name: str, text: str) -> None:
     audit_ip_literals(name, text)
-    for candidate in (
-        (text, normalize_regex_escaped_dots(text))
-        if REGEX_ESCAPED_DOT_RE.search(text)
-        else (text,)
-    ):
+    scan_views = [(text, frozenset())]
+    if REGEX_ESCAPED_DOT_RE.search(text):
+        scan_views.append(normalize_regex_escaped_dots_with_offsets(text))
+    for candidate, escaped_dot_offsets in scan_views:
         for m in DOMAIN_RE.finditer(candidate):
             dom = m.group(1).lower()
             parts = dom.split(".")
@@ -2140,15 +2719,21 @@ def audit_zero_pii_text(name: str, text: str) -> None:
                 continue
             if dom.endswith(NON_DOMAIN_SUFFIXES) or tld == "xxxxxx":
                 continue
-            if is_bare_cctld_filename(candidate, m.start(1), m.end(1), parts, dom):
+            span_has_escaped_dot = any(
+                m.start(1) <= off < m.end(1) for off in escaped_dot_offsets
+            )
+            if not span_has_escaped_dot and is_bare_cctld_filename(
+                candidate, m.start(1), m.end(1), parts, dom
+            ):
                 continue
             if dom.startswith(
                 ("labels.", "annotations.", "global.", "authorization.", "tls_config.", "collector.")
             ):
                 continue
-            if dom in ("github.com", "prometheus.io"):
+            has_trailing_sublabel = TRAILING_SUBLABEL_RE.match(candidate[m.end(1) :]) is not None
+            if not has_trailing_sublabel and dom in ("github.com", "prometheus.io"):
                 continue
-            if not (
+            if has_trailing_sublabel or not (
                 dom in ("example.com", "example.net", "example.org", "localhost")
                 or dom.endswith(
                     (".example.com", ".example.net", ".example.org", ".example", ".localhost")
@@ -2299,6 +2884,55 @@ NEGATIVE_RULE_CASES = [
         "repo filename abused in up{job=...}",
         make_single_rule_yaml('up{job="queries.rs"} == 0'),
         "queries.rs",
+    ),
+    (
+        "repo filename abused in rule.labels.job",
+        make_single_rule_yaml("keelscaled_up == 0").replace(
+            "severity: critical", "severity: critical\n          job: queries.rs"
+        ),
+        "queries.rs",
+    ),
+    (
+        "bracket-backslash-escaped dot [\\\\.] ccTLD in PromQL instance=~",
+        make_single_rule_yaml('up{instance=~"corp[\\\\.]sh:9100"} == 0'),
+        "corp.sh",
+    ),
+    (
+        "backtick bracket-escaped dot [\\.] ccTLD in PromQL instance=~",
+        make_single_rule_yaml("up{instance=~`corp[\\.]rs:9093`} == 0"),
+        "corp.rs",
+    ),
+    (
+        "bracket-backslash-escaped RFC1918 IP in PromQL instance=~",
+        make_single_rule_yaml('up{instance=~"10[\\\\.]20[\\\\.]30[\\\\.]40:9100"} == 0'),
+        "10.20.30.40",
+    ),
+    (
+        "Punycode IDN TLD in PromQL instance=",
+        make_single_rule_yaml('up{instance="edge_hk.xn--fiqs8s:9100"} == 0'),
+        "edge_hk.xn--fiqs8s",
+    ),
+    (
+        "nested label_replace(rate(...), ...) abusing repo filename",
+        make_single_rule_yaml(
+            'label_replace(rate(keel_control_reloads_total[5m]), "instance", "queries.rs", "job", ".*") > 0'
+        ),
+        "queries.rs",
+    ),
+    (
+        "nested label_join(sum(...), ...) abusing repo filename",
+        make_single_rule_yaml('label_join(sum(up), "host", ".", "queries.rs") > 0'),
+        "queries.rs",
+    ),
+    (
+        "repo filename in non-host label matcher inside expr",
+        make_single_rule_yaml('keelscaled_build_info{version="queries.rs"} == 0'),
+        "queries.rs",
+    ),
+    (
+        "repo script filename in node_textfile_mtime_seconds{file=...}",
+        make_single_rule_yaml('node_textfile_mtime_seconds{file="export-node-metrics.sh"} > 300'),
+        "export-node-metrics.sh",
     ),
 ]
 
@@ -2503,6 +3137,76 @@ for neg_cctld_case in (
     "bad-.queries.rs",
     "export-node-metrics.sh?token=abc",
     "export-node-metrics.sh.?token=abc",
+    # Fix Round 4: `#` comment edge cases & multi-word plain host values
+    "server_name:#queries.rs",
+    "host: primary queries.rs",
+    "host: primary, queries.rs",
+    "# https://queries.rs",
+    "# root@queries.rs",
+    "# queries.rs:9093",
+    "# queries.rs/metrics",
+    "# queries.rs?x=1",
+    "# corp.sh",
+    "server_name: |-\n  # queries.rs",
+    'targets:\n  - "foo\n    # export-node-metrics.sh"',
+    # Fix Round 4: Punycode IDN TLDs (`xn--...`) & 3rd+ label suffixes after 2-label repo filenames
+    "https://corp.xn--fiqs8s",
+    "relay.xn--j6w193g:9093",
+    'up{instance="edge_hk.xn--fiqs8s:9100"} == 0',
+    "labels:\n  host: corp.xn--p1ai",
+    "https://evil.example.com.xn--fiqs8s",
+    "queries.rs.xn--fiqs8s",
+    "relay.rs.node_1",
+    "derp.rs.s3-ap",
+    "queries.rs.123",
+    "evil.example.com.node_1",
+    # Fix Round 4: `[\\.]` / `[\.]` escaped dots & escaped dots inside repo filenames
+    'up{instance=~"corp[\\\\.]sh:9100"} == 0',
+    "up{instance=~`corp[\\.]rs:9093`} == 0",
+    "10[\\.]20[\\.]30[\\.]40",
+    "queries\\\\.rs",
+    "relay[.]rs",
+    "derp[\\\\.]rs",
+    "see export-node-metrics.sh and queries\\\\.rs",
+    # Fix Round 4: `job` / `job_name` / `expr` & nested `label_replace` / `label_join`
+    "job_name: corp.sh",
+    "job_name: relay.rs",
+    "job-name: queries.rs",
+    "labels:\n  job: queries.rs",
+    "expr: 'keelscaled_build_info{version=\"queries.rs\"} == 0'",
+    'expr: "up{instance=\\"foo|\n  queries.rs\\"} == 0"',
+    "expr: 'up{instance=''foo|\n  queries.rs''} == 0'",
+    '"up{instance=\\"foo|\n  queries.rs\\"} == 0"',
+    '"up{instance=\\"a\\\\\\"b|\n  queries.rs\\"} == 0"',
+    "'up{instance=''foo\\''s|\n  queries.rs''} == 0'",
+    'label_replace(rate(keel_control_reloads_total[5m]), "instance", "queries.rs", "job", ".*")',
+    'label_join(sum(up), "host", ".", "queries.rs")',
+    'label_join(sum(up), "host", ")", "queries.rs")',
+    # Fix Round 4: > 4 KiB flow sequence, YAML single-quote '''queries.rs', anchors/tags, `? key`, shell `\\\n`
+    'targets: [\n' + '  "127.0.0.1:9091",\n' * 300 + '  "queries.rs"\n]',
+    "host: '''queries.rs'",
+    'targets: !!seq[\n  "queries.rs"\n]',
+    'targets: &t[\n  "queries.rs"\n]',
+    'targets: !<seq> [\n  "queries.rs"\n]',
+    'server_name: !!str"foo\nqueries.rs"',
+    'server_name: !!str"queries.rs"',
+    "&h host: queries.rs",
+    "!!str server_name: |-\n  queries.rs",
+    "&t targets:\n  - queries.rs",
+    "? host\n: queries.rs",
+    "? host\n: |-\n  queries.rs",
+    "? targets\n:\n  - queries.rs",
+    "keel --host \\\n  queries.rs",
+    'keel --host \\\n  "queries.rs"',
+    "HOST=\\\nqueries.rs",
+    # Fix Round 4: flow-mapping `{ ... }` multiline plain values & compact `- host: |-` continuations
+    "labels: { host: primary\n  queries.rs }",
+    "labels: {\n  host:\n  relay\n  queries.rs\n}",
+    "Prometheus node's config:\nlabels: {\n  host: primary\n  queries.rs\n}",
+    "items:\n  - host: |-\n   queries.rs",
+    "items:\n  - host: |-\n    queries.rs",
+    "items:\n  - host: relay\n    queries.rs",
+    "items:\n  -   host: |-\n     queries.rs",
 ):
     try:
         audit_zero_pii_text("neg-cctld", neg_cctld_case)
@@ -2532,6 +3236,36 @@ for pos_filename_case in (
         "      labels:\n"
         "        collector_script: export-node-metrics.sh\n"
     ),
+    # Fix Round 4 positive cases: YAML `#` comments, YAML 1.2 `''` / `'foo\'`, flow-mapping siblings,
+    # compact `- targets:` / `- host:` sibling keys, and mixed unescaped repo filename + escaped RFC 2606
+    "server_name: control.example.com # see README.md",
+    "labels: { host: localhost, collector_script: export-node-metrics.sh }",
+    "labels: {\n  host: localhost,\n  collector_script: export-node-metrics.sh\n}",
+    (
+        "static_configs:\n"
+        "  - targets:\n"
+        "      # populated via export-node-metrics.sh\n"
+        '      - "127.0.0.1:9100"\n'
+    ),
+    'static_configs:\n  - targets: ["127.0.0.1:9100"] # via export-node-metrics.sh\n',
+    "expr: 'keelscaled_up == 0' # verified by test-prometheus-packaging.sh",
+    "server_name: '' # see README.md",
+    "labels: { host: '', collector_script: export-node-metrics.sh }",
+    "labels: { host: 'foo\\', collector_script: export-node-metrics.sh }",
+    (
+        "static_configs:\n"
+        "  - targets:\n"
+        '      - "127.0.0.1:9100"\n'
+        "    note: |-\n"
+        "      export-node-metrics.sh\n"
+    ),
+    (
+        "static_configs:\n"
+        "  - host: localhost\n"
+        "    collector_script: export-node-metrics.sh\n"
+    ),
+    "see export-node-metrics.sh and derp\\.example\\.com",
+    "HOST=\n./export-node-metrics.sh",
 ):
     audit_zero_pii_text("pos-filename", pos_filename_case)
 
@@ -2605,6 +3339,35 @@ for bad_prom_host_cfg, expected_err in (
             "  evaluation_interval: 15s\n  external_labels:\n    host: corp.sh",
         ),
         "global.external_labels.host",
+    ),
+    (
+        base_valid_prom_cfg.replace(
+            "  evaluation_interval: 15s",
+            "  evaluation_interval: 15s\n  external_labels:\n    job: queries.rs",
+        ),
+        "global.external_labels.job",
+    ),
+    (
+        base_valid_prom_cfg.replace(
+            'targets: ["127.0.0.1:9100"]',
+            'targets: ["127.0.0.1:9100"]\n        labels:\n          job: queries.rs',
+        ),
+        "static_configs.labels.job",
+    ),
+    (
+        base_valid_prom_cfg.replace(
+            'targets: ["127.0.0.1:9100"]',
+            'targets: ["127.0.0.1:9100"]\n        labels:\n          host: corp.xn--p1ai',
+        ),
+        "static_configs.labels.host",
+    ),
+    (
+        base_valid_prom_cfg.replace("job_name: node-exporter", "job_name: corp.sh"),
+        "scrape_configs.job_name",
+    ),
+    (
+        base_valid_prom_cfg.replace("job_name: node-exporter", "job_name: relay.rs"),
+        "scrape_configs.job_name",
     ),
 ):
     try:
