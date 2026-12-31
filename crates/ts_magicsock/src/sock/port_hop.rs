@@ -925,8 +925,7 @@ impl MagicSock {
                 Some(SelectedUdpLeg::PeerRelay { .. }) => {
                     let degraded = relay_degraded_peers.contains(&peer)
                         || lock(&self.relay_paths)
-                            .best_usable(&peer, now)
-                            .is_some_and(|win| win.confirmed_consecutive_losses() >= 2);
+                            .periodic_winner_eligible_for_port_hop(&peer, now);
                     if degraded {
                         should_hop = true;
                         break;

@@ -439,20 +439,27 @@ impl RelayPath {
     }
 
     /// Reset an unconfirmed (`confirmed.is_none()`) relay slot across a local client source-port
-    /// hop: drops pre-hop `in_flight` pings so a late `Pong` from a previous `answered_addr`
-    /// cannot mismatch `server_bound_addr` vs `confirmed.addr` (`T4-R2-4`).
+    /// hop: drops pre-hop `in_flight` pings and unconditionally returns the slot to
+    /// `HandshakeState::BindSent` with `server_bound_addr = None` so `AnswerSent => answered_addr.is_some()`
+    /// always holds and a late `Pong` from a previous `answered_addr` cannot mismatch
+    /// `server_bound_addr` vs `confirmed.addr` (`T4-R2-4`, `T4-R3-3`).
     pub(crate) fn reset_unconfirmed_for_port_hop(&mut self, generation: Option<u32>) {
         self.in_flight.clear();
         self.clear_fast_failover_state();
+        self.state = HandshakeState::BindSent;
+        self.server_bound_addr = None;
         self.rebind_pending = None;
         self.client_port_rebind = false;
         self.rebind_cached_answer = None;
         self.answered_addr = None;
         self.clear_cached_bind_answer();
-        if let Some(g) = generation {
-            self.generation = g;
-            self.state = HandshakeState::BindSent;
-        }
+        self.generation = match generation {
+            Some(g) => g,
+            None => {
+                let next = self.generation.wrapping_add(1);
+                if next == 0 { 1 } else { next }
+            }
+        };
     }
 
     pub(crate) fn unconfirmed_bind_answer(&self) -> Option<&[u8]> {

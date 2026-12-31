@@ -17466,6 +17466,166 @@ async fn t4_r2_1_ecmp_port_failover_and_unidirectional_settlement_past_60s_do_no
     assert_eq!(p443_0x06_count, 3, "must complete 1 initial 0x06 + 2 spaced retries");
     assert!(saw_settled_idle, "unidirectional ECMP promotion must settle cleanly");
     assert_eq!(a.local_addr().unwrap().port(), initial_client_port);
+
+    // T4-R3-1: Multi-port ECMP `[dead p_dead (20 ms), live p_live (30 ms)]` entering a fast-failover
+    // episode ALREADY carrying `addr_consecutive_losses[p_dead] == 1` from a prior disarmed episode
+    // (with 16 healthy samples so Tick 1 reaches `addr_consecutive_losses[p_dead] == 2` without
+    // `became_relay_degraded`): neither `drive_fast_failover_at` nor periodic `send_pings_at` /
+    // `send_relay_pings_at` may bypass the ECMP race guard to hop the client source port!
+    let fx2 = RelayFixture::new(1321);
+    let peer2 = fx2.peer.public_key();
+    let p_dead: SocketAddr = "127.0.0.1:43500".parse().unwrap();
+    let p_live: SocketAddr = "127.0.0.1:43543".parse().unwrap();
+    let mut ep2 = fx2.endpoint(our_disco.public_key());
+    ep2.addr_ports = vec![p_dead, p_live];
+    let mut via2 = disco::seal_call_me_maybe_via(&fx2.peer, &our_disco.public_key(), &ep2).unwrap();
+    drop(a.handle_relayed_disco(&mut via2, derp_src()).await);
+    let mut g_init2 = None;
+    while let Ok((dst, wire)) = sends.try_recv() {
+        if dst == p_dead
+            && let Some((_, GeneveKind::Disco { control: true }, off)) =
+                disco::geneve_prefix(&wire)
+        {
+            let mut body = wire[off..].to_vec();
+            if let Ok(Inbound::BindUdpRelayEndpoint { common, .. }) =
+                disco::open(&fx2.server, &mut body)
+            {
+                g_init2 = Some(common.generation);
+            }
+        }
+    }
+    let mut ch_init2 =
+        fx2.challenge(our_disco.public_key(), fx2.vni, g_init2.expect("0x04"), 21);
+    a.handle_relay_disco(&mut ch_init2, p_dead, fx2.vni, true)
+        .await;
+    let mut tx_init2 = None;
+    while let Ok((dst, wire)) = sends.try_recv() {
+        if dst == p_dead
+            && let Some((_, GeneveKind::Disco { control: false }, off)) =
+                disco::geneve_prefix(&wire)
+        {
+            let mut body = wire[off..].to_vec();
+            if let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx2.peer, &mut body) {
+                tx_init2 = Some(tx_id);
+            }
+        }
+    }
+    tokio::time::advance(Duration::from_millis(20)).await;
+    let mut po_init2 = disco::seal_pong(
+        &fx2.peer,
+        &our_disco.public_key(),
+        tx_init2.expect("initial Ping"),
+        p_dead,
+    )
+    .unwrap();
+    a.handle_relay_disco(&mut po_init2, p_dead, fx2.vni, false)
+        .await;
+    for _ in 0..15 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let now_s = MagicSock::clock_now();
+        a.note_peer_activity(&peer2, now_s);
+        assert!(
+            a.send_relay_ping_for_slot_at(peer2, fx2.server.public_key(), p_dead, fx2.vni, now_s)
+                .await
+                .unwrap()
+        );
+        let mut tx_s = None;
+        while let Ok((dst, wire)) = sends.try_recv() {
+            if dst == p_dead
+                && let Some((_, GeneveKind::Disco { control: false }, off)) =
+                    disco::geneve_prefix(&wire)
+            {
+                let mut body = wire[off..].to_vec();
+                if let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx2.peer, &mut body) {
+                    tx_s = Some(tx_id);
+                }
+            }
+        }
+        tokio::time::advance(Duration::from_millis(20)).await;
+        let mut po_s = disco::seal_pong(
+            &fx2.peer,
+            &our_disco.public_key(),
+            tx_s.expect("refresh Ping"),
+            p_dead,
+        )
+        .unwrap();
+        a.handle_relay_disco(&mut po_s, p_dead, fx2.vni, false)
+            .await;
+    }
+
+    // Seed `addr_consecutive_losses[p_dead] = 1` from a prior disarmed episode, then blackhole
+    // `p_dead` while `p_live` answers at `30 ms > 20 ms`.
+    {
+        let mut relay = lock(&a.relay_paths);
+        let slot = relay
+            .get_slot_mut(&peer2, &fx2.server.public_key(), fx2.vni)
+            .unwrap();
+        slot.addr_consecutive_losses.insert(p_dead, 1);
+    }
+    tokio::time::advance(Duration::from_millis(150)).await;
+    for _ in 0..8 {
+        a.send_wireguard(&peer2, &[4u8; 64]).await.unwrap();
+        let wait = a
+            .drive_fast_failover_at(MagicSock::clock_now())
+            .await
+            .unwrap();
+        a.send_pings_at(MagicSock::clock_now()).await.unwrap();
+        assert_eq!(
+            a.local_addr().unwrap().port(),
+            initial_client_port,
+            "seeded prior loss + ECMP race [dead p_dead (20ms), live p_live (30ms)] MUST NOT hop client source port"
+        );
+        let mut batch_out = Vec::new();
+        while let Ok(item) = sends.try_recv() {
+            batch_out.push(item);
+        }
+        for (dst, wire) in batch_out {
+            if dst != p_live {
+                continue;
+            }
+            match disco::geneve_prefix(&wire) {
+                Some((_, GeneveKind::Disco { control: true }, off)) => {
+                    let mut body = wire[off..].to_vec();
+                    if let Ok(Inbound::BindUdpRelayEndpoint { common, .. }) =
+                        disco::open(&fx2.server, &mut body)
+                    {
+                        let mut ch = fx2.challenge(
+                            our_disco.public_key(),
+                            fx2.vni,
+                            common.generation,
+                            22,
+                        );
+                        a.handle_relay_disco(&mut ch, p_live, fx2.vni, true).await;
+                    }
+                }
+                Some((_, GeneveKind::Disco { control: false }, off)) => {
+                    let mut body = wire[off..].to_vec();
+                    if let Ok(Inbound::Ping { tx_id, .. }) = disco::open(&fx2.peer, &mut body) {
+                        tokio::time::advance(Duration::from_millis(30)).await;
+                        let mut po = disco::seal_pong(
+                            &fx2.peer,
+                            &our_disco.public_key(),
+                            tx_id,
+                            p_live,
+                        )
+                        .unwrap();
+                        a.handle_relay_disco(&mut po, p_live, fx2.vni, false).await;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if a.relay_path(&peer2) == Some((p_live, fx2.vni)) {
+            break;
+        }
+        tokio::time::advance(wait.unwrap_or(Duration::from_millis(60))).await;
+    }
+    assert_eq!(
+        a.relay_path(&peer2),
+        Some((p_live, fx2.vni)),
+        "live sibling ECMP port_2 must promote cleanly without a client port hop"
+    );
+    assert_eq!(a.local_addr().unwrap().port(), initial_client_port);
 }
 
 #[tokio::test]
@@ -17701,19 +17861,52 @@ async fn t4_r2_1_failed_hop_immediately_expires_deferred_relay_slot_and_hop_pres
             .await;
     }
 
-    // Remove `warm_relay` on a third peer or check `warm_relay` post-hop `0x04` + `relay_standby_notify`:
-    // With 1 active slot + 1 warm-standby slot (`< MAX_CONCURRENT_RELAY_SLOTS_PER_PEER = 3`, and
-    // `wants_relay_standby` checks usable/waking slots), drop `warm_relay` so `wants_relay_standby`
-    // is `true` on hop!
-    {
-        let mut relay = lock(&a.relay_paths);
-        relay.remove_slot(&peer2, &fx_warm.server.public_key(), fx_warm.vni);
+    // T4-R3-2: Keep `warm_relay` in lapsed warm-standby AND add an unconfirmed `AnswerSent`
+    // runner-up slot `fx_aged` aged past `bind_cap` (`>= 2s`, `< 5s`) carrying pre-hop `0x06`
+    // wire bytes. When `primary2_addr` triggers a degradation hop:
+    // - `relay_standby_notify` MUST still fire unconditionally (`!batch.degraded_peers.is_empty()`),
+    // - `drive_fast_failover_at` MUST NOT replay pre-hop `batch.prewakes` (`0` stale `0x06` or
+    //   pre-`0x06` 2-hop `Ping`s to `warm_relay` or `aged_relay`)!
+    let mut fx_aged = RelayFixture::new(1305);
+    fx_aged.peer = fx_p2.peer.clone();
+    fx_aged.peer_node = fx_p2.peer_node;
+    let aged_relay: SocketAddr = "127.0.0.1:43105".parse().unwrap();
+    let mut ep_aged = fx_aged.endpoint(our_disco.public_key());
+    ep_aged.addr_ports = vec![aged_relay];
+    let mut via_aged =
+        disco::seal_call_me_maybe_via(&fx_aged.peer, &our_disco.public_key(), &ep_aged).unwrap();
+    drop(a.handle_relayed_disco(&mut via_aged, derp_src()).await);
+    let mut gen_aged = None;
+    while let Ok((dst, wire)) = sends.try_recv() {
+        if dst == aged_relay
+            && let Some((_, GeneveKind::Disco { control: true }, off)) =
+                disco::geneve_prefix(&wire)
+        {
+            let mut body = wire[off..].to_vec();
+            if let Ok(Inbound::BindUdpRelayEndpoint { common, .. }) =
+                disco::open(&fx_aged.server, &mut body)
+            {
+                gen_aged = Some(common.generation);
+            }
+        }
     }
+    let mut ch_aged = fx_aged.challenge(
+        our_disco.public_key(),
+        fx_aged.vni,
+        gen_aged.expect("aged 0x04"),
+        11,
+    );
+    a.handle_relay_disco(&mut ch_aged, aged_relay, fx_aged.vni, true)
+        .await;
+    while sends.try_recv().is_ok() {}
+    // Advance 2.5s so `fx_aged.age(now) >= bind_cap (2s)` while `< HANDSHAKE_TIMEOUT (5s)` and
+    // `primary2_addr`'s 6.5s trust remains active.
+    tokio::time::advance(Duration::from_millis(2500)).await;
+
     let standby_wait = a.relay_standby_notify.notified();
     tokio::pin!(standby_wait);
     standby_wait.as_mut().enable();
 
-    tokio::time::advance(Duration::from_millis(150)).await;
     a.send_wireguard(&peer2, &[4u8; 64]).await.unwrap();
     while sends.try_recv().is_ok() {}
     for _ in 0..4 {
@@ -17722,6 +17915,34 @@ async fn t4_r2_1_failed_hop_immediately_expires_deferred_relay_slot_and_hop_pres
             .await
             .unwrap();
         if a.local_addr().unwrap().port() != pinned_port {
+            while let Ok((dst, wire)) = sends.try_recv() {
+                if dst == warm_relay || dst == aged_relay {
+                    match disco::geneve_prefix(&wire) {
+                        Some((_, GeneveKind::Disco { control: false }, _)) => {
+                            panic!(
+                                "T4-R3-2: hop tick must NOT replay pre-hop prewake 2-hop Ping to {dst}!"
+                            );
+                        }
+                        Some((_, GeneveKind::Disco { control: true }, off)) => {
+                            let mut body = wire[off..].to_vec();
+                            let srv = if dst == warm_relay {
+                                &fx_warm.server
+                            } else {
+                                &fx_aged.server
+                            };
+                            if matches!(
+                                disco::open(srv, &mut body),
+                                Ok(Inbound::BindUdpRelayEndpointAnswer { .. })
+                            ) {
+                                panic!(
+                                    "T4-R3-2: hop tick must NOT replay stale pre-hop 0x06 Answer to {dst}!"
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             break;
         }
         while sends.try_recv().is_ok() {}
@@ -17732,8 +17953,22 @@ async fn t4_r2_1_failed_hop_immediately_expires_deferred_relay_slot_and_hop_pres
         tokio::time::timeout(Duration::from_millis(10), &mut standby_wait)
             .await
             .is_ok(),
-        "relay degradation hop must still fire relay_standby_notify so backup relays allocate"
+        "relay degradation hop must still fire relay_standby_notify even when warm/runner-up slots exist"
     );
+    // T4-R3-3: `fx_aged` (`age >= bind_cap`, `generation == None` in `reset_unconfirmed_for_port_hop`)
+    // MUST have reset cleanly to `HandshakeState::BindSent` with `answered_addr == None`,
+    // `server_bound_addr == None`, and `in_flight.is_empty()`.
+    {
+        let relay = lock(&a.relay_paths);
+        let aged_slot = relay
+            .get_slot(&peer2, &fx_aged.server.public_key(), fx_aged.vni)
+            .expect("aged slot still present (< 5s)");
+        assert_eq!(aged_slot.state, crate::relay::HandshakeState::BindSent);
+        assert_eq!(aged_slot.answered_addr, None);
+        assert_eq!(aged_slot.server_bound_addr, None);
+        assert!(aged_slot.unconfirmed_bind_answer().is_none());
+        assert!(aged_slot.in_flight.is_empty());
+    }
 }
 
 #[tokio::test]
@@ -18198,6 +18433,26 @@ async fn t4_r2_4_multi_port_client_rebind_suppresses_alt_ecmp_ping_and_unconfirm
             .server_bound_addr,
         Some(p2_b)
     );
+
+    // T4-R3-3 direct invariant check on `RelayPath::reset_unconfirmed_for_port_hop(None)` (including
+    // `u32::MAX` generation wraparound to non-zero `1` and clearing `server_bound_addr`):
+    let now_r3 = MagicSock::clock_now();
+    let mut rp_none =
+        crate::relay::RelayPath::new(fx2.endpoint(our_disco.public_key()), u32::MAX);
+    rp_none.note_answered_with_wire(p2_a, vec![0xaa, 0xbb]);
+    rp_none.server_bound_addr = Some(p2_a);
+    rp_none.note_ping_sent(disco::random_tx_id(), p2_a, now_r3);
+    assert_eq!(rp_none.state, crate::relay::HandshakeState::AnswerSent);
+    assert_eq!(rp_none.answered_addr, Some(p2_a));
+    assert!(!rp_none.in_flight.is_empty());
+
+    rp_none.reset_unconfirmed_for_port_hop(None);
+    assert_eq!(rp_none.state, crate::relay::HandshakeState::BindSent);
+    assert_eq!(rp_none.answered_addr, None);
+    assert_eq!(rp_none.server_bound_addr, None);
+    assert!(rp_none.unconfirmed_bind_answer().is_none());
+    assert!(rp_none.in_flight.is_empty());
+    assert_eq!(rp_none.generation, 1);
 }
 
 

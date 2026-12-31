@@ -308,59 +308,18 @@ impl MagicSock {
         }
 
         let mut batch = batch;
-        let hopped = self.maybe_hop_on_degradation_at(&[], &batch.hop_trigger_peers, now);
+        let hopped = !batch.hop_trigger_peers.is_empty()
+            && self.maybe_hop_on_degradation_at(&[], &batch.hop_trigger_peers, now);
         if hopped {
-            // Execute any runner-up prewakes that are not currently awaiting their post-hop `0x04`
-            // challenge (`emit_post_hop_refreshes` already sent `0x04` for confirmed warm-standby
-            // and unconfirmed `BindSent` runner-up slots, and `handle_relay_challenge` emits their
-            // 2-hop wake `Ping` immediately upon `0x05 -> 0x06`).
-            let mut prewoke_count = 0usize;
-            for (peer, cand) in batch.prewakes {
-                let can_ping_now = {
-                    let relay = lock(&self.relay_paths);
-                    relay
-                        .get_slot(&peer, &cand.server_disco, cand.vni)
-                        .is_some_and(|s| {
-                            !s.is_awaiting_client_port_rebind()
-                                && s.state != crate::relay::HandshakeState::BindSent
-                        })
-                };
-                if !can_ping_now {
-                    continue;
-                }
-                if let Ok(true) = self
-                    .send_relay_ping_for_slot_inner(
-                        peer,
-                        cand.server_disco,
-                        cand.addr,
-                        cand.vni,
-                        cand.cached_answer.as_deref(),
-                        None,
-                        now,
-                        true,
-                        false,
-                    )
-                    .await
-                {
-                    prewoke_count += 1;
-                }
+            // `emit_post_hop_refreshes` inside `hop_ephemeral_port_at` already re-bound every
+            // allowed warm-standby and `< bind_cap` unconfirmed runner-up slot from `new_port`
+            // (and `handle_relay_challenge` emits `0x06` + immediate 2-hop wake `Ping` on `0x05`),
+            // so do not replay pre-hop `batch.prewakes` snapshots (`T4-R3-2`).
+            if batch.any_expired || batch.any_lapsed_all_relay || batch.any_promoted_port {
+                self.path_confirmed_notify.notify_one();
             }
-            if prewoke_count > 0 {
-                crate::metrics::metrics()
-                    .peer_relay_warm_wake_sent
-                    .add(i64::try_from(prewoke_count).unwrap_or(i64::MAX));
-            }
-            if batch.any_lapsed_all_relay {
+            if batch.any_lapsed_all_relay || !batch.degraded_peers.is_empty() {
                 self.relay_standby_notify.notify_one();
-            } else {
-                for peer in &batch.degraded_peers {
-                    if !self.is_relay_alloc_cooldown_full(peer, now)
-                        && self.wants_relay_standby(peer, now)
-                    {
-                        self.relay_standby_notify.notify_one();
-                        break;
-                    }
-                }
             }
             return Ok(self.post_hop_relay_fast_wait(now));
         }

@@ -1077,4 +1077,52 @@ impl RelayPaths {
         }
         (any_expired, any_lapsed_all, self.has_any_unanswered_relay_tx())
     }
+
+    /// Whether `peer`'s currently active winning `RelayPath` is eligible for a periodic-probe
+    /// degradation port hop (`T4-R3-1`): requires `confirmed_consecutive_losses() >= 2`, disarmed
+    /// fast-failover (`!has_unanswered_relay_tx()`, since `step_peer_fast_failover` ->
+    /// `hop_trigger_peers` is authoritative whenever fast-failover is armed), a settled rebind on
+    /// `confirmed.addr`, no usable backup relay slot, and no viable sibling ECMP `addr_port`.
+    pub(crate) fn periodic_winner_eligible_for_port_hop(
+        &self,
+        peer: &DiscoPublicKey,
+        now: Instant,
+    ) -> bool {
+        let Some(win) = self.best_usable(peer, now) else {
+            return false;
+        };
+        if win.confirmed_consecutive_losses() < 2 || win.has_unanswered_relay_tx() {
+            return false;
+        }
+        let Some(c) = win.confirmed else {
+            return false;
+        };
+        if !win.is_rebind_settled(c.addr) {
+            return false;
+        }
+        let win_key = win.slot_key();
+        let has_usable_backup = self.by_peer.get(peer).is_some_and(|slots| {
+            slots
+                .iter()
+                .any(|s| s.slot_key() != win_key && s.usable(now).is_some())
+        });
+        if has_usable_backup {
+            return false;
+        }
+        let has_viable_ecmp_alt = win.endpoint.addr_ports.iter().any(|&a| {
+            let canon = canonical_socket_addr(a);
+            canon != c.addr
+                && win
+                    .addr_consecutive_losses
+                    .get(&canon)
+                    .copied()
+                    .unwrap_or(0)
+                    < 2
+                && !win
+                    .addr_qualities
+                    .get(&canon)
+                    .is_some_and(|q| q.is_relay_degraded())
+        });
+        !has_viable_ecmp_alt
+    }
 }
