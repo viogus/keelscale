@@ -1424,6 +1424,11 @@ def validate_rules_doc(doc) -> tuple:
                 raise ValueError(f"alert {alert}: missing non-empty 'expr'")
             check_quotes_and_balance(expr, alert)
             validate_promql_selectors(expr, alert)
+            for sm_lit in STRING_LITERAL_RE.finditer(expr):
+                audit_promql_string_literal(
+                    f"alert {alert} expr string literal",
+                    unquote_promql_str(sm_lit.group(0)),
+                )
             referenced_metrics.update(validate_promql_tokens_and_types(expr, alert))
 
             dur = rule.get("for")
@@ -1523,6 +1528,19 @@ def validate_prom_cfg_doc(doc) -> set:
         v = glob.get(k)
         if not isinstance(v, str) or not PROM_DURATION_RE.fullmatch(v):
             raise ValueError(f"prometheus.example.yml global.{k} invalid duration: {v!r}")
+    if "external_labels" in glob:
+        ext_labels = glob["external_labels"]
+        if not isinstance(ext_labels, dict):
+            raise ValueError("prometheus.example.yml global.external_labels must be a mapping")
+        for lk, lv in ext_labels.items():
+            if not isinstance(lk, str) or not LABEL_NAME_RE.fullmatch(lk) or not isinstance(lv, str):
+                raise ValueError(
+                    f"prometheus.example.yml invalid global.external_labels entry {lk!r}: {lv!r}"
+                )
+            if lk.lower() in HOST_IDENTITY_LABEL_KEYS:
+                audit_strict_host_label_value(f"global.external_labels.{lk}", lv)
+            else:
+                audit_zero_pii_text(f"global.external_labels.{lk}", lv)
 
     rfiles = doc.get("rule_files")
     if not isinstance(rfiles, list) or not any(
@@ -1665,9 +1683,13 @@ ALLOWED_V6_NETS = [
 IPV4_RE = re.compile(r"(?<![0-9.])((?:[0-9]{1,3}\.){3}[0-9]{1,3})(?![0-9.])")
 IPV6_CAND_RE = re.compile(r"(?<![A-Za-z0-9:])([0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7})(?![A-Za-z0-9:])")
 DOMAIN_RE = re.compile(
-    r"\b([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)\b",
-    re.IGNORECASE,
+    r"(?<![A-Za-z0-9_])(?<!(?<=[A-Za-z0-9_])-)"
+    r"([A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?"
+    r"(?:\.[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*"
+    r"\.[A-Za-z]{2,63})"
+    r"(?![A-Za-z0-9_-])"
 )
+REGEX_ESCAPED_DOT_RE = re.compile(r"\\+\.|\[\.\]")
 NON_DOMAIN_SUFFIXES = (
     ".yml",
     ".yaml",
@@ -1687,160 +1709,304 @@ NON_DOMAIN_SUFFIXES = (
     ".lock",
     ".pid",
 )
-# `.sh`, `.rs`, and `.md` are real two-letter ccTLDs; allow them strictly as 2-label bare filenames
-# (`foo.sh`, `bar.rs`, `README.md`) outside URL authorities, host/instance/target fields, and
-# `host:port` / `host/path` / `host?query` targets.
+# `.sh`, `.rs`, and `.md` are real two-letter ccTLDs; exempt strictly ACTUAL repository filenames
+# (`REPO_CCTLD_FILENAMES`) used as 2-label bare filenames outside URL authorities, host/instance/target
+# fields, PromQL string literals, and `host:port` / `host/path` / `host?query` targets.
 CCTLD_FILE_SUFFIXES = (".sh", ".rs", ".md")
+REPO_CCTLD_FILENAMES = frozenset(
+    p.name.lower()
+    for p in repo_root.rglob("*")
+    if p.is_file()
+    and ".git" not in p.parts
+    and p.suffix.lower() in CCTLD_FILE_SUFFIXES
+)
+REQUIRED_REPO_CCTLD_SAMPLE = {
+    "export-node-metrics.sh",
+    "test-prometheus-packaging.sh",
+    "readme.md",
+    "queries.rs",
+}
+if not REQUIRED_REPO_CCTLD_SAMPLE.issubset(REPO_CCTLD_FILENAMES):
+    raise SystemExit(
+        f"REPO_CCTLD_FILENAMES missing expected repo files: {REQUIRED_REPO_CCTLD_SAMPLE - REPO_CCTLD_FILENAMES}"
+    )
+
 URL_AUTHORITY_PREFIX_RE = re.compile(r"(?:://|(?<!:)//)[^/\s'\"`()\[\]<>]*$")
 AT_HOST_PREFIX_RE = re.compile(r"@[^/\s'\"`()\[\]<>]*$")
-HOST_KEY_NAMES_PAT = r"(?:server_name|server-name|host|hostname|domain|instance|targets?)"
-HOST_INLINE_PREFIX_RE = re.compile(
+HOST_KEY_NAMES_PAT = r"(?:server_name|server-name|host|hostname|domain|instance|targets?|job)"
+HOST_ASSIGN_START_RE = re.compile(
     rf"(?:"
-    rf"(?<![.\w-])['\"`]?{HOST_KEY_NAMES_PAT}['\"`]?\s*:(?!//)[^,}}\n]*"
-    rf"|(?:(?<![.\w-])|--)['\"`]?{HOST_KEY_NAMES_PAT}['\"`]?\s*(?:=~|!~|!=|=)\s*"
-    rf"(?:\"(?:\\.|[^\"\\\n])*|'(?:\\.|[^'\\\n])*|`[^`\n]*|[^\s,'\"`}}\])\n]*)"
-    rf"|--{HOST_KEY_NAMES_PAT}\s+['\"`]?"
-    rf")$",
-    re.IGNORECASE,
+    rf"(?P<yaml_colon>(?:^[ \t]*(?:-\s+)*|[{{,]\s*)['\"`]?{HOST_KEY_NAMES_PAT}['\"`]?\s*:(?!//))"
+    rf"|(?P<eq>(?:(?<![.\w-])|--)['\"`]?{HOST_KEY_NAMES_PAT}['\"`]?\s*(?:=~|!~|!=|=))"
+    rf"|(?P<cli_space>--{HOST_KEY_NAMES_PAT}(?=[ \t]))"
+    rf")",
+    re.IGNORECASE | re.MULTILINE,
 )
-HOST_FLOW_SEQ_PREFIX_RE = re.compile(
-    rf"(?:(?<![.\w-])|--)['\"`]?{HOST_KEY_NAMES_PAT}['\"`]?\s*(?::|=~|!~|!=|=)\s*$",
-    re.IGNORECASE,
-)
+YAML_ANCHOR_OR_TAG_RE = re.compile(r"^(?:&[A-Za-z0-9_-]+|![!A-Za-z0-9_/-]*)(?=\s|$)")
+FLOW_MAP_NEXT_KEY_RE = re.compile(r",\s*['\"`]?[A-Za-z0-9_-]+['\"`]?\s*:")
+PROMQL_LABEL_FN_PREFIX_RE = re.compile(r"\blabel_(?:replace|join)\s*\([^)]*$")
+LEADING_SEQ_DASHES_RE = re.compile(r"^(?:-(?:[ \t]+|$))+")
 ANCESTOR_HOST_KEY_RE = re.compile(
-    rf"^(?:-\s+)?['\"`]?{HOST_KEY_NAMES_PAT}['\"`]?\s*:"
-    r"(?:\s*[|>](?:[1-9][-+]?|[-+][1-9]?)?)?\s*(?:#.*)?$",
+    rf"^['\"`]?{HOST_KEY_NAMES_PAT}['\"`]?\s*:(?!//)",
     re.IGNORECASE,
 )
 
 
-def strip_unquoted_line_comment(line: str) -> str:
-    in_sq = in_dq = in_bt = esc = False
-    for idx, ch in enumerate(line):
-        if esc:
-            esc = False
-            continue
-        if in_dq:
-            if ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_dq = False
-        elif in_sq:
-            if ch == "'":
-                in_sq = False
-        elif in_bt:
-            if ch == "`":
-                in_bt = False
+def normalize_regex_escaped_dots(text: str) -> str:
+    return REGEX_ESCAPED_DOT_RE.sub(".", text)
+
+
+def expand_leading_indent(line: str) -> tuple:
+    """Return `(visual_col, stripped_content)` expanding leading tabs to 8-column stops."""
+    col = 0
+    idx = 0
+    n = len(line)
+    while idx < n:
+        ch = line[idx]
+        if ch == " ":
+            col += 1
+        elif ch == "\t":
+            col = (col // 8 + 1) * 8
         else:
-            if ch == '"':
-                in_dq = True
-            elif ch == "'":
-                in_sq = True
-            elif ch == "`":
-                in_bt = True
-            elif ch == "#" and (idx == 0 or line[idx - 1].isspace()):
-                return line[:idx]
-    return line
+            break
+        idx += 1
+    return col, line[idx:]
 
 
-def is_in_host_flow_or_quoted_value(text: str, start: int) -> bool:
-    """Return True if `start` lies inside an open `[...]` flow sequence or quoted value of a host/targets key."""
-    raw_prefix = text[:start]
-    lines = raw_prefix.split("\n")
-    cleaned_lines = [strip_unquoted_line_comment(ln) for ln in lines[:-1]]
-    cleaned_lines.append(lines[-1])
-    cleaned = "\n".join(cleaned_lines)
-
-    bracket_stack = []
-    in_sq = in_dq = in_bt = esc = False
-    quote_open_idx = None
-    for idx, ch in enumerate(cleaned):
-        if esc:
-            esc = False
-            continue
-        if in_dq:
-            if ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_dq = False
-                quote_open_idx = None
-        elif in_sq:
-            if ch == "'":
-                in_sq = False
-                quote_open_idx = None
-        elif in_bt:
-            if ch == "`":
-                in_bt = False
-                quote_open_idx = None
+def split_seq_dashes_and_eff_col(line: str) -> tuple:
+    """Return `(line_col, is_seq, eff_key_col, after_dashes)` with tab-aware column accounting."""
+    line_col, stripped = expand_leading_indent(line)
+    m_dash = LEADING_SEQ_DASHES_RE.match(stripped)
+    if not m_dash:
+        return line_col, False, line_col, stripped
+    col = line_col
+    for ch in m_dash.group(0):
+        if ch == "\t":
+            col = (col // 8 + 1) * 8
         else:
-            if ch == '"':
-                in_dq = True
-                quote_open_idx = idx
-            elif ch == "'":
-                in_sq = True
-                quote_open_idx = idx
-            elif ch == "`":
-                in_bt = True
-                quote_open_idx = idx
-            elif ch == "[":
-                is_host_seq = bool(HOST_FLOW_SEQ_PREFIX_RE.search(cleaned[:idx]))
-                bracket_stack.append(is_host_seq)
-            elif ch == "]" and bracket_stack:
-                bracket_stack.pop()
-    if any(bracket_stack):
+            col += 1
+    return line_col, True, col, stripped[m_dash.end() :]
+
+
+def skip_yaml_meta_and_ws(text: str, pos: int, limit: int, allow_newlines: bool) -> int:
+    i = pos
+    while i < limit:
+        if text[i] in (" ", "\t") or (allow_newlines and text[i] in ("\n", "\r")):
+            i += 1
+            continue
+        if allow_newlines and text[i] == "#" and (i == 0 or text[i - 1].isspace()):
+            nl = text.find("\n", i)
+            if nl == -1 or nl >= limit:
+                return limit
+            i = nl + 1
+            continue
+        m_meta = YAML_ANCHOR_OR_TAG_RE.match(text[i:limit])
+        if m_meta:
+            i += m_meta.end()
+            continue
+        break
+    return i
+
+
+def host_assignment_reaches_target(text: str, op_kind: str, val_start: int, target_start: int) -> bool:
+    """Scan forward strictly from one matched host-key operator `val_start` to `target_start`."""
+    # First check same-line meta/whitespace; if followed by `[` or a quoted literal (or inside `eq`),
+    # allow crossing the newline so `targets:\n  [...]` and `labels: {\nhost:\n"queries.rs"\n}` match
+    # without bleeding past closed quoted sibling keys (`"other_key": ...`).
+    i = skip_yaml_meta_and_ws(text, val_start, target_start, allow_newlines=(op_kind == "eq"))
+    i_nl = skip_yaml_meta_and_ws(text, i, target_start, allow_newlines=True)
+    if i_nl < target_start and (
+        text[i_nl] in ("[", '"', "'", "`") or text[i_nl : i_nl + 2] in ('\\"', "\\'", "''")
+    ):
+        i = i_nl
+
+    if i >= target_start:
         return True
-    if quote_open_idx is not None and HOST_FLOW_SEQ_PREFIX_RE.search(cleaned[:quote_open_idx]):
+
+    # 1. Escaped inner quotes: `\"...\"` or `\'...\'` (e.g. `expr: "up{instance=\"queries.rs\"}"`
+    #    or `cmd --host=\"queries.rs\"`).
+    if i + 1 < target_start and text[i] == "\\" and text[i + 1] in ('"', "'"):
+        eq_ch = text[i + 1]
+        j = i + 2
+        while j < target_start:
+            if text[j] == "\n":
+                return False
+            if text[j] == "\\" and j + 1 < len(text) and text[j + 1] == eq_ch:
+                return False
+            if text[j] == eq_ch:
+                return False
+            j += 1
+        return True
+
+    # 2. Doubled single-quote inner string inside outer YAML single-quoted scalar
+    #    (`expr: 'up{instance=''queries.rs''} == 0'`).
+    if i + 1 < target_start and text[i : i + 2] == "''":
+        j = i + 2
+        while j < target_start:
+            if text[j] == "\n":
+                return False
+            if text[j : j + 2] == "''" or text[j] == "'":
+                return False
+            j += 1
+        return True
+
+    # 3. Standard quoted value (`"..."`, `'...'` with YAML `''` & `\'`, or `` `...` ``).
+    if text[i] in ('"', "'", "`"):
+        q = text[i]
+        j = i + 1
+        while j < target_start:
+            ch = text[j]
+            if q == '"':
+                if ch == "\\":
+                    j += 2
+                    continue
+                if ch == '"':
+                    return False
+            elif q == "'":
+                if text[j : j + 2] == "''" or (ch == "\\" and j + 1 < len(text) and text[j + 1] in ("'", "\\")):
+                    j += 2
+                    continue
+                if ch == "'":
+                    return False
+            else:
+                if ch == "`":
+                    return False
+            j += 1
+        return True
+
+    # 4. Flow sequence `[...]` (single-line or multiline).
+    if text[i] == "[":
+        depth = 0
+        j = i
+        in_sq = in_dq = in_bt = False
+        while j < target_start:
+            ch = text[j]
+            if in_dq:
+                if ch == "\\":
+                    j += 2
+                    continue
+                if ch == '"':
+                    in_dq = False
+            elif in_sq:
+                if text[j : j + 2] == "''":
+                    j += 2
+                    continue
+                if ch == "'":
+                    in_sq = False
+            elif in_bt:
+                if ch == "`":
+                    in_bt = False
+            else:
+                if ch == "#" and (j == 0 or text[j - 1].isspace()):
+                    nl = text.find("\n", j)
+                    if nl == -1 or nl >= target_start:
+                        break
+                    j = nl + 1
+                    continue
+                if ch == '"':
+                    in_dq = True
+                elif ch == "'":
+                    in_sq = True
+                elif ch == "`":
+                    in_bt = True
+                elif ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+                    if depth <= 0:
+                        return False
+            j += 1
+        return depth > 0
+
+    # 5. Unquoted value.
+    span = text[i:target_start]
+    if op_kind in ("eq", "cli_space"):
+        return re.fullmatch(r"[A-Za-z0-9_.,:|~-]*", span) is not None
+
+    # `yaml_colon`:
+    if "\n" not in span:
+        comment_stripped = strip_unquoted_line_comment(span)
+        if len(comment_stripped) != len(span):
+            return False
+        if "}" in span or FLOW_MAP_NEXT_KEY_RE.search(span):
+            return False
+        return True
+
+    # Multiline unindented/equal-indent value inside `{ ... }` flow mapping (`labels: {\n  host:\n  queries.rs\n}`):
+    if i_nl == target_start:
         return True
     return False
 
 
+def is_in_host_assigned_context(text: str, start: int) -> bool:
+    """Scan forward strictly from candidate host/target/instance assignments prior to `start`."""
+    window_start = max(0, start - 4096)
+    if window_start > 0:
+        nl = text.find("\n", window_start)
+        if nl != -1 and nl < start:
+            window_start = nl + 1
+    for hm in HOST_ASSIGN_START_RE.finditer(text, window_start, start):
+        if hm.group("yaml_colon") is not None:
+            op_kind = "yaml_colon"
+        elif hm.group("eq") is not None:
+            op_kind = "eq"
+        else:
+            op_kind = "cli_space"
+        if host_assignment_reaches_target(text, op_kind, hm.end(), start):
+            return True
+    return False
+
+
 def has_enclosing_host_key(text: str, line_start: int, cur_line: str) -> bool:
-    """Walk upward across YAML block sequences and indented block/folded/multiline scalars."""
-    cur_stripped = cur_line.lstrip(" \t")
-    cur_indent = len(cur_line) - len(cur_stripped)
-    is_cur_seq = (
-        cur_stripped == "-" or cur_stripped.startswith("- ") or cur_stripped.startswith("-\t")
-    )
-    if cur_indent == 0 and not is_cur_seq:
+    """Walk upward across YAML block sequences and indented scalars with exact compact `- key:` columns."""
+    cur_col, is_cur_seq, _, cur_after_dashes = split_seq_dashes_and_eff_col(cur_line)
+    if cur_col == 0 and not is_cur_seq:
         return False
 
-    ceiling_indent = cur_indent
-    in_seq_at_indent = cur_indent if is_cur_seq else None
+    # If `cur_line` itself is a `- <host_key>: ...` compact sequence-item mapping:
+    if is_cur_seq and cur_after_dashes and ANCESTOR_HOST_KEY_RE.match(cur_after_dashes):
+        return True
+
+    ceiling_indent = cur_col
+    in_seq_at_indent = cur_col if is_cur_seq else None
     pos = line_start - 1
     while pos >= 0:
         prev_start = text.rfind("\n", 0, pos) + 1
         prev_line = text[prev_start:pos]
         pos = prev_start - 1
-        prev_stripped = prev_line.lstrip(" \t")
+        _, prev_stripped = expand_leading_indent(prev_line)
         if not prev_stripped or prev_stripped.startswith("#"):
             continue
-        prev_indent = len(prev_line) - len(prev_stripped)
-        prev_is_seq = (
-            prev_stripped == "-"
-            or prev_stripped.startswith("- ")
-            or prev_stripped.startswith("-\t")
+        prev_col, prev_is_seq, prev_eff_key_col, prev_after_dashes = split_seq_dashes_and_eff_col(
+            prev_line
         )
         if in_seq_at_indent is not None:
-            if prev_indent > in_seq_at_indent:
+            if prev_col > in_seq_at_indent:
                 continue
-            if prev_indent == in_seq_at_indent and prev_is_seq:
+            if prev_col == in_seq_at_indent and prev_is_seq:
                 continue
-            if ANCESTOR_HOST_KEY_RE.match(prev_stripped):
-                return True
-            ceiling_indent = prev_indent
-            in_seq_at_indent = prev_indent if prev_is_seq else None
+            if prev_after_dashes and prev_eff_key_col <= in_seq_at_indent:
+                if ANCESTOR_HOST_KEY_RE.match(prev_after_dashes):
+                    return True
+            ceiling_indent = prev_col
+            in_seq_at_indent = prev_col if prev_is_seq else None
             if ceiling_indent == 0 and in_seq_at_indent is None:
                 break
             continue
 
         if ceiling_indent == 0:
             break
-        if prev_indent >= ceiling_indent:
+        if prev_col >= ceiling_indent:
             continue
-        if ANCESTOR_HOST_KEY_RE.match(prev_stripped):
-            return True
-        ceiling_indent = prev_indent
-        in_seq_at_indent = prev_indent if prev_is_seq else None
+        # Only test `prev_after_dashes` as an enclosing parent mapping key when its effective key
+        # column is strictly less than `ceiling_indent` (`prev_eff_key_col < ceiling_indent`);
+        # otherwise (`- targets:` at col 2/key-col 4 above sibling `labels:` at col 4) `targets:` is
+        # a sibling key in the same compact sequence-item mapping, not an enclosing parent!
+        if prev_after_dashes and prev_eff_key_col < ceiling_indent:
+            if ANCESTOR_HOST_KEY_RE.match(prev_after_dashes):
+                return True
+        ceiling_indent = prev_col
+        in_seq_at_indent = prev_col if prev_is_seq else None
         if ceiling_indent == 0 and in_seq_at_indent is None:
             break
     return False
@@ -1848,6 +2014,8 @@ def has_enclosing_host_key(text: str, line_start: int, cur_line: str) -> bool:
 
 def is_bare_cctld_filename(text: str, start: int, end: int, parts: list, dom: str) -> bool:
     if not dom.endswith(CCTLD_FILE_SUFFIXES) or len(parts) != 2:
+        return False
+    if dom not in REPO_CCTLD_FILENAMES:
         return False
     prefix = text[:start]
     if prefix.endswith("."):
@@ -1860,9 +2028,9 @@ def is_bare_cctld_filename(text: str, start: int, end: int, parts: list, dom: st
         line_end = len(text)
     cur_line = text[line_start:line_end]
     cur_line_prefix = text[line_start:start]
-    if HOST_INLINE_PREFIX_RE.search(cur_line_prefix):
+    if PROMQL_LABEL_FN_PREFIX_RE.search(prefix):
         return False
-    if is_in_host_flow_or_quoted_value(text, start):
+    if is_in_host_assigned_context(text, start):
         return False
     if has_enclosing_host_key(text, line_start, cur_line):
         return False
@@ -1873,66 +2041,120 @@ def is_bare_cctld_filename(text: str, start: int, end: int, parts: list, dom: st
 
 
 def audit_ip_literals(name: str, text: str) -> None:
-    for m in IPV4_RE.finditer(text):
-        cand = m.group(1)
-        try:
-            ip = ipaddress.IPv4Address(cand)
-        except ValueError:
-            continue
-        if not any(ip in net for net in ALLOWED_V4_NETS):
-            raise ValueError(f"{name}: non-RFC5737/loopback/overlay IPv4 literal forbidden: {cand}")
+    for candidate in (
+        (text, normalize_regex_escaped_dots(text))
+        if REGEX_ESCAPED_DOT_RE.search(text)
+        else (text,)
+    ):
+        for m in IPV4_RE.finditer(candidate):
+            cand = m.group(1)
+            try:
+                ip = ipaddress.IPv4Address(cand)
+            except ValueError:
+                continue
+            if not any(ip in net for net in ALLOWED_V4_NETS):
+                raise ValueError(
+                    f"{name}: non-RFC5737/loopback/overlay IPv4 literal forbidden: {cand}"
+                )
 
-    for m in IPV6_CAND_RE.finditer(text):
-        cand6 = m.group(1)
-        try:
-            ip6 = ipaddress.IPv6Address(cand6)
-        except ValueError:
-            continue
-        if not any(ip6 in net for net in ALLOWED_V6_NETS):
-            raise ValueError(f"{name}: non-RFC3849/loopback/ULA IPv6 literal forbidden: {cand6}")
+        for m in IPV6_CAND_RE.finditer(candidate):
+            cand6 = m.group(1)
+            try:
+                ip6 = ipaddress.IPv6Address(cand6)
+            except ValueError:
+                continue
+            if not any(ip6 in net for net in ALLOWED_V6_NETS):
+                raise ValueError(f"{name}: non-RFC3849/loopback/ULA IPv6 literal forbidden: {cand6}")
 
 
 def audit_strict_host_label_value(name: str, text: str) -> None:
     """Audit a host/instance/server_name value with zero filename or ccTLD exemptions."""
     audit_ip_literals(name, text)
-    for m in DOMAIN_RE.finditer(text):
-        dom = m.group(1).lower()
-        parts = dom.split(".")
-        if all(part.isdigit() for part in parts):
-            continue
-        tld = parts[-1]
-        if tld.isdigit() or len(tld) < 2:
-            continue
-        if not (
-            dom in ("example.com", "example.net", "example.org", "localhost")
-            or dom.endswith((".example.com", ".example.net", ".example.org", ".example", ".localhost"))
-        ):
-            raise ValueError(f"{name}: non-RFC2606 domain identifier forbidden in host/instance field: {dom!r}")
+    for candidate in (
+        (text, normalize_regex_escaped_dots(text))
+        if REGEX_ESCAPED_DOT_RE.search(text)
+        else (text,)
+    ):
+        for m in DOMAIN_RE.finditer(candidate):
+            dom = m.group(1).lower()
+            parts = dom.split(".")
+            if all(part.isdigit() for part in parts):
+                continue
+            tld = parts[-1]
+            if tld.isdigit() or len(tld) < 2:
+                continue
+            if not (
+                dom in ("example.com", "example.net", "example.org", "localhost")
+                or dom.endswith(
+                    (".example.com", ".example.net", ".example.org", ".example", ".localhost")
+                )
+            ):
+                raise ValueError(
+                    f"{name}: non-RFC2606 domain identifier forbidden in host/instance field: {dom!r}"
+                )
+
+
+def audit_promql_string_literal(name: str, text: str) -> None:
+    """Audit a PromQL string literal (allowing `.prom` textfile suffixes, zero `.sh`/`.rs`/`.md` exemptions)."""
+    audit_ip_literals(name, text)
+    for candidate in (
+        (text, normalize_regex_escaped_dots(text))
+        if REGEX_ESCAPED_DOT_RE.search(text)
+        else (text,)
+    ):
+        for m in DOMAIN_RE.finditer(candidate):
+            dom = m.group(1).lower()
+            parts = dom.split(".")
+            if all(part.isdigit() for part in parts):
+                continue
+            tld = parts[-1]
+            if tld.isdigit() or len(tld) < 2:
+                continue
+            if dom.endswith(NON_DOMAIN_SUFFIXES):
+                continue
+            if not (
+                dom in ("example.com", "example.net", "example.org", "localhost")
+                or dom.endswith(
+                    (".example.com", ".example.net", ".example.org", ".example", ".localhost")
+                )
+            ):
+                raise ValueError(
+                    f"{name}: non-RFC2606 domain identifier forbidden in PromQL string literal: {dom!r}"
+                )
 
 
 def audit_zero_pii_text(name: str, text: str) -> None:
     audit_ip_literals(name, text)
-    for m in DOMAIN_RE.finditer(text):
-        dom = m.group(1).lower()
-        parts = dom.split(".")
-        if all(part.isdigit() for part in parts):
-            continue
-        tld = parts[-1]
-        if tld.isdigit() or len(tld) < 2:
-            continue
-        if dom.endswith(NON_DOMAIN_SUFFIXES) or tld == "xxxxxx":
-            continue
-        if is_bare_cctld_filename(text, m.start(1), m.end(1), parts, dom):
-            continue
-        if dom.startswith(("labels.", "annotations.", "global.", "authorization.", "tls_config.", "collector.")):
-            continue
-        if dom in ("github.com", "prometheus.io"):
-            continue
-        if not (
-            dom in ("example.com", "example.net", "example.org", "localhost")
-            or dom.endswith((".example.com", ".example.net", ".example.org", ".example", ".localhost"))
-        ):
-            raise ValueError(f"{name}: non-RFC2606 domain identifier forbidden: {dom!r}")
+    for candidate in (
+        (text, normalize_regex_escaped_dots(text))
+        if REGEX_ESCAPED_DOT_RE.search(text)
+        else (text,)
+    ):
+        for m in DOMAIN_RE.finditer(candidate):
+            dom = m.group(1).lower()
+            parts = dom.split(".")
+            if all(part.isdigit() for part in parts):
+                continue
+            tld = parts[-1]
+            if tld.isdigit() or len(tld) < 2:
+                continue
+            if dom.endswith(NON_DOMAIN_SUFFIXES) or tld == "xxxxxx":
+                continue
+            if is_bare_cctld_filename(candidate, m.start(1), m.end(1), parts, dom):
+                continue
+            if dom.startswith(
+                ("labels.", "annotations.", "global.", "authorization.", "tls_config.", "collector.")
+            ):
+                continue
+            if dom in ("github.com", "prometheus.io"):
+                continue
+            if not (
+                dom in ("example.com", "example.net", "example.org", "localhost")
+                or dom.endswith(
+                    (".example.com", ".example.net", ".example.org", ".example", ".localhost")
+                )
+            ):
+                raise ValueError(f"{name}: non-RFC2606 domain identifier forbidden: {dom!r}")
 
 
 CHANGELOG_RULE_COUNT_RE = re.compile(
@@ -2032,6 +2254,51 @@ NEGATIVE_RULE_CASES = [
             "severity: critical", "severity: critical\n          host: >-\n            relay\n            corp.sh"
         ),
         "corp.sh",
+    ),
+    (
+        "regex-escaped dot ccTLD in PromQL instance=~",
+        make_single_rule_yaml('up{instance=~"corp\\\\.sh:9100"} == 0'),
+        "corp.sh",
+    ),
+    (
+        "backtick regex-escaped dot 3-label ccTLD in PromQL instance=~",
+        make_single_rule_yaml("up{instance=~`control\\.corp\\.rs:9093`} == 0"),
+        "control.corp.rs",
+    ),
+    (
+        "bracket-escaped dot ccTLD in PromQL instance!~",
+        make_single_rule_yaml('up{instance!~"corp[.]rs:9093"} == 0'),
+        "corp.rs",
+    ),
+    (
+        "regex-escaped RFC1918 IP in PromQL instance=~",
+        make_single_rule_yaml('up{instance=~"10\\\\.20\\\\.30\\\\.40:9100"} == 0'),
+        "10.20.30.40",
+    ),
+    (
+        "underscore ccTLD host in PromQL instance=",
+        make_single_rule_yaml('up{instance="edge_hk.sh:9100"} == 0'),
+        "edge_hk.sh",
+    ),
+    (
+        "private ccTLD in label_replace()",
+        make_single_rule_yaml('label_replace(up, "instance", "corp.sh", "job", ".*") == 0'),
+        "corp.sh",
+    ),
+    (
+        "repo filename abused in label_replace()",
+        make_single_rule_yaml('label_replace(up, "instance", "queries.rs", "job", ".*") == 0'),
+        "queries.rs",
+    ),
+    (
+        "private ccTLD in up{job=...}",
+        make_single_rule_yaml('up{job="corp.sh"} == 0'),
+        "corp.sh",
+    ),
+    (
+        "repo filename abused in up{job=...}",
+        make_single_rule_yaml('up{job="queries.rs"} == 0'),
+        "queries.rs",
     ),
 ]
 
@@ -2139,60 +2406,103 @@ except ValueError:
 else:
     raise SystemExit("zero-PII auditor failed to reject public IPv6 2606:4700:4700::1111!")
 
-# Negative self-tests for ccTLD domains/URLs/targets (`.sh`, `.rs`, `.md`) and positive bare-filename checks.
+# Negative self-tests for ccTLD domains/URLs/targets (`.sh`, `.rs`, `.md`) — testing BOTH non-repo
+# ccTLDs (`corp.sh`, `edge_hk.sh`, `api_1.rs`) AND real repo filenames (`queries.rs`, `README.md`)
+# abused in host/URL/target/PromQL positions — plus positive bare-repo-filename checks.
 for neg_cctld_case in (
     "https://control.corp.sh",
     "https://corp.sh",
+    "https://queries.rs",
     "http://corp.rs/metrics",
     "wss://relay.md/derp",
     "//corp.sh/metrics",
+    "//readme.md/api",
     "derp.corp.rs:9093",
     "corp.rs:9093",
+    "queries.rs:9093",
     '"relay.sh.:9093"',
+    '"queries.rs.:9093"',
     "corp.rs./metrics",
+    "readme.md./metrics",
     "api.internal.md",
     "control.corp.sh",
+    "bare unreferenced non-repo domain corp.sh in prose",
     "server_name: corp.sh",
+    "server_name: queries.rs",
     '"server_name": corp.sh',
-    '\'server_name\': "corp.rs"',
+    '\'server_name\': "queries.rs"',
     "server_name: |-\n  corp.sh",
-    "server_name: |2-\n  corp.sh",
-    "server_name: |-2\n  corp.sh",
-    "server_name: >2+\n  corp.sh",
+    "server_name: |2-\n  queries.rs",
+    "server_name: |-2\n  queries.rs",
+    "server_name: >2+\n  queries.rs",
+    "server_name: !!str |-\n  corp.sh",
+    "server_name: !!str |-\n  queries.rs",
+    "  server_name: |-\n\tqueries.rs",
     "server_name:\n  corp.rs",
-    'server_name:\n  "corp.rs"',
-    "server_name:\n  'corp.sh'",
-    'labels:\n  host: |-\n    "corp.sh"',
-    "labels:\n  host: >-\n    relay\n    corp.sh",
-    "labels:\n  host: >-\n    relay corp.sh",
-    "labels:\n  instance: corp.sh",
-    'targets: ["corp.sh"]',
-    'targets: ["127.0.0.1:9091", "corp.rs"]',
-    'targets: [\n  "127.0.0.1:9091",\n  "corp.rs"\n]',
-    'targets:\n  ["127.0.0.1:9091", "corp.rs"]',
-    "targets:\n  - corp.md",
-    'targets:\n  - "127.0.0.1:9091"\n  - corp.md',
-    'targets:\n  - "127.0.0.1:9091"\n  - "corp.rs"',
-    'targets:\n- "127.0.0.1:9091"\n- corp.sh',
-    "static_configs:\n  - targets:\n      - '127.0.0.1:9091'\n      - corp.md",
-    "expr: 'up{instance=\"corp.sh\"} == 0'",
-    "expr: 'up{instance=~\"foo|corp.rs\"} == 0'",
-    "expr: 'up{instance!=\"corp.sh\"} == 0'",
-    "expr: 'up{instance!~\"foo|corp.md\"} == 0'",
-    'up{\ninstance=~\n"foo|corp.rs"\n} == 0',
-    'labels: {\nhost:\n"corp.sh"\n}',
-    "--host=corp.sh",
-    "--host corp.sh",
-    'HOST="corp.sh"',
-    'INSTANCE="corp.rs"',
+    'server_name:\n  "queries.rs"',
+    "server_name:\n  'queries.rs'",
+    'labels:\n  host: |-\n    "queries.rs"',
+    "labels:\n  host: >-\n    relay\n    queries.rs",
+    "labels:\n  host: >-\n    relay queries.rs",
+    "labels:\n  host: primary\n    corp.sh",
+    "labels:\n  host: primary\n    queries.rs",
+    "host: 'relay''s\n  corp.sh'",
+    "host: 'relay''s\n  queries.rs'",
+    "labels: {\n  host:\n  corp.sh\n}",
+    "labels: {\n  host:\n  queries.rs\n}",
+    "labels:\n  instance: queries.rs",
+    'Prometheus node\'s config:\ntargets: [\n  "127.0.0.1:9091",\n  "corp.rs"\n]',
+    'Prometheus node\'s config:\ntargets: [\n  "127.0.0.1:9091",\n  "queries.rs"\n]',
+    'targets: ["queries.rs"]',
+    'targets: ["127.0.0.1:9091", "queries.rs"]',
+    'targets: [\n  "127.0.0.1:9091",\n  "queries.rs"\n]',
+    'targets:\n  ["127.0.0.1:9091", "queries.rs"]',
+    'targets: !!seq [\n  "corp.rs"\n]',
+    'targets: !!seq [\n  "queries.rs"\n]',
+    "targets: &t\n  - \"127.0.0.1:9091\"\n  - corp.md",
+    "targets: &t\n  - \"127.0.0.1:9091\"\n  - readme.md",
+    "- - targets:\n      - queries.rs",
+    "targets:\n  - readme.md",
+    'targets:\n  - "127.0.0.1:9091"\n  - readme.md',
+    'targets:\n  - "127.0.0.1:9091"\n  - "queries.rs"',
+    'targets:\n- "127.0.0.1:9091"\n- export-node-metrics.sh',
+    "static_configs:\n  - targets:\n      - '127.0.0.1:9091'\n      - readme.md",
+    "expr: 'up{instance=\"queries.rs\"} == 0'",
+    "expr: 'up{instance=~\"foo|queries.rs\"} == 0'",
+    "expr: 'up{instance!=\"queries.rs\"} == 0'",
+    "expr: 'up{instance!~\"foo|readme.md\"} == 0'",
+    'expr: "up{instance=\\"corp.sh\\"} == 0"',
+    'expr: "up{instance=\\"queries.rs\\"} == 0"',
+    "expr: 'up{instance=''corp.sh''} == 0'",
+    "expr: 'up{instance=''queries.rs''} == 0'",
+    'up{\ninstance=~\n"foo|queries.rs"\n} == 0',
+    'labels: {\nhost:\n"queries.rs"\n}',
+    "expr: 'up{instance=~\"corp\\\\.sh:9100\"} == 0'",
+    "expr: 'up{instance=~`control\\.corp\\.rs:9093`} == 0'",
+    "expr: 'up{instance=~\"corp[.]rs:9093\"} == 0'",
+    "expr: 'up{instance=~\"10\\\\.20\\\\.30\\\\.40:9100\"} == 0'",
+    "expr: 'up{instance=\"edge_hk.sh:9100\"} == 0'",
+    "expr: 'label_replace(up, \"instance\", \"corp.sh\", \"job\", \".*\") == 0'",
+    "expr: 'label_replace(up, \"instance\", \"queries.rs\", \"job\", \".*\") == 0'",
+    "expr: 'up{job=\"corp.sh\"} == 0'",
+    "expr: 'up{job=\"queries.rs\"} == 0'",
+    "--host=queries.rs",
+    "--host=foo,queries.rs",
+    "--host queries.rs",
+    '--host "relay queries.rs"',
+    'cmd --host=\\"queries.rs\\"',
+    'HOST="queries.rs"',
+    'INSTANCE="queries.rs"',
+    "https://api_1.rs",
     "https://api_1.corp.rs",
     "https://node_1.foo.sh?x=1",
     "ssh root@node_1.corp.sh",
-    "node_1.corp.sh",
-    ".corp.sh",
-    "bad-.corp.rs",
-    "foo.sh?token=abc",
-    "foo.sh.?token=abc",
+    "ssh root@queries.rs",
+    "node_1.queries.rs",
+    ".queries.rs",
+    "bad-.queries.rs",
+    "export-node-metrics.sh?token=abc",
+    "export-node-metrics.sh.?token=abc",
 ):
     try:
         audit_zero_pii_text("neg-cctld", neg_cctld_case)
@@ -2202,12 +2512,26 @@ for neg_cctld_case in (
         raise SystemExit(f"zero-PII auditor failed to reject ccTLD domain/URL/target: {neg_cctld_case!r}")
 
 for pos_filename_case in (
-    "run `sh scripts/test-prometheus-packaging.sh` and `/usr/local/bin/export-keelscale-metrics.sh`",
-    "relative `./foo.sh` and `../README.md` and `my_helper.sh`",
+    "run `sh scripts/test-prometheus-packaging.sh` and `/usr/local/bin/export-node-metrics.sh`",
+    "relative `./export-node-metrics.sh` and `../README.md` and `crates/ts_magicsock/src/relay_server.rs`",
     "defined in `src/derper/metrics.rs` and See queries.rs. End of sentence. README.md explains more.",
     "documented in `packaging/prometheus/README.md#threshold-tuning-notes`",
     "upstream docs at https://github.com/viogus/keelscale/blob/main/README.md",
-    "// Rust comment referencing queries.rs",
+    "// Rust comment referencing queries.rs and node's ARCHITECTURE.md",
+    (
+        "static_configs:\n"
+        "  - targets:\n"
+        '      - "127.0.0.1:9100"\n'
+        "    labels:\n"
+        "      collector_script: export-node-metrics.sh\n"
+    ),
+    (
+        "items:\n"
+        "  - - targets:\n"
+        '        - "127.0.0.1:9100"\n'
+        "      labels:\n"
+        "        collector_script: export-node-metrics.sh\n"
+    ),
 ):
     audit_zero_pii_text("pos-filename", pos_filename_case)
 
@@ -2274,6 +2598,13 @@ for bad_prom_host_cfg, expected_err in (
             'targets: ["127.0.0.1:9100"]\n        labels:\n          instance: corp.rs',
         ),
         "static_configs.labels.instance",
+    ),
+    (
+        base_valid_prom_cfg.replace(
+            "  evaluation_interval: 15s",
+            "  evaluation_interval: 15s\n  external_labels:\n    host: corp.sh",
+        ),
+        "global.external_labels.host",
     ),
 ):
     try:

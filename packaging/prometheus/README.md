@@ -30,11 +30,11 @@ In addition to cumulative datapath counters, `keelscaled` computes four zero-PII
 Using `export-node-metrics.sh` avoids opening any TCP metrics port on edge hosts or OpenWrt routers that already run `prometheus-node-exporter-lua` / `node_exporter` (bind `node_exporter` to `127.0.0.1:9100` or the node's encrypted `100.64.0.x:9100` Keelscale overlay IP rather than an unencrypted public WAN interface). Keep the textfile collector directory owned by `root:root` with mode `0755` (never group/world-writable `0775`/`0777` or sticky `1777`; `node_exporter` only needs `0755` directory traversal and `0644` read access on `keelscale.prom`):
 
 ```sh
-sudo install -m 0755 packaging/prometheus/export-node-metrics.sh /usr/local/bin/export-keelscale-metrics.sh
+sudo install -m 0755 packaging/prometheus/export-node-metrics.sh /usr/local/bin/export-node-metrics.sh
 sudo install -d -o root -g root -m 0755 /var/lib/node_exporter/textfile_collector
 
 # One-shot verification
-sudo /usr/local/bin/export-keelscale-metrics.sh \
+sudo /usr/local/bin/export-node-metrics.sh \
   --out /var/lib/node_exporter/textfile_collector/keelscale.prom \
   --keel-bin /usr/local/bin/keel
 ```
@@ -42,7 +42,7 @@ sudo /usr/local/bin/export-keelscale-metrics.sh \
 ### Cron (`OpenWrt` / `Alpine` / `FreeBSD` / `Linux`)
 
 ```cron
-* * * * * /usr/local/bin/export-keelscale-metrics.sh >/dev/null
+* * * * * /usr/local/bin/export-node-metrics.sh >/dev/null
 ```
 
 If `export-node-metrics.sh` runs every `60s`, keep `KeelscaledTextfileMetricsStale`'s `(time() - node_textfile_mtime_seconds{file="keelscale.prom"}) > 300` threshold (`5m`) so a single missed tick never pages while a stopped or wedged `keelscaled` daemon surfaces promptly.
