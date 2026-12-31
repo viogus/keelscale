@@ -1029,6 +1029,9 @@ impl MagicSock {
             self.has_probe_maintenance.store(false, Ordering::Release);
             had
         };
+        // Symmetric with `hop_ephemeral_port_at`: drop stale pre-rebind direct RX attributions
+        // (`DM-25`).
+        self.clear_direct_rx_cache();
         lock(&self.stun_in_flight).clear();
         let had_relay = {
             let mut relay = lock(&self.relay_paths);

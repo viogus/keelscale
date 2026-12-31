@@ -1496,6 +1496,10 @@ impl PeerPaths {
                 self.trust_until = None;
                 self.was_trusted_on_last_tick = false;
                 self.last_mtu_recovery_probe_at = None;
+                // Disarm fast-failover / degraded-verify synchronously rather than waiting for
+                // the next tick to notice the untrusted best (`DM-19`).
+                self.clear_fast_failover_state();
+                self.clear_degraded_verify_state();
             }
         }
 

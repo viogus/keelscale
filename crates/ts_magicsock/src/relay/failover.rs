@@ -541,12 +541,19 @@ impl RelayPaths {
     }
 
     /// Collect due `0x04` / `0x06` re-bind retries across all active slots (`R2-1`).
+    ///
+    /// Peers for which `is_active` returns `false` are skipped before any slot is touched, so an
+    /// inactive peer's `rebind_cached_answer` retry budget is not consumed (`DM-10`).
     pub(crate) fn take_periodic_rebind_retries(
         &mut self,
         now: Instant,
+        is_active: impl Fn(&DiscoPublicKey) -> bool,
     ) -> Vec<(DiscoPublicKey, RelayRebindAction)> {
         let mut out = Vec::new();
         for (&peer, slots) in &mut self.by_peer {
+            if !is_active(&peer) {
+                continue;
+            }
             for slot in slots {
                 if let Some(act) = slot.take_due_rebind_retry(peer, now) {
                     out.push((peer, act));

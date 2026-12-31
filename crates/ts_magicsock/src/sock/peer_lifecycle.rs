@@ -72,6 +72,9 @@ impl MagicSock {
         // peer keeps its other slots and a dead key's relay state cannot outlive the key
         // (`Dual 2B-3`).
         lock(&self.relay_paths).remove_slots_with_peer_disco(transferred);
+        // A cached relay RX attribution may still map to a transferred key; zero the lock-free
+        // cache here rather than relying on a later `retain_peers_with_inactive` (`DM-9`).
+        self.clear_relay_rx_cache();
         self.leg_memory_epoch.fetch_add(1, Ordering::AcqRel);
         {
             let mut legs = lock(&self.udp_legs);

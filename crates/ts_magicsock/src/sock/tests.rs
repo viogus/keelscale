@@ -17863,8 +17863,13 @@ async fn t4_r2_1_failed_hop_immediately_expires_deferred_relay_slot_and_hop_pres
     }
 
     // T4-R3-2: Keep `warm_relay` in lapsed warm-standby AND add an unconfirmed `AnswerSent`
-    // runner-up slot `fx_aged` aged past `bind_cap` (`>= 2s`, `< 5s`) carrying pre-hop `0x06`
-    // wire bytes. When `primary2_addr` triggers a degradation hop:
+    // runner-up slot `fx_aged` aged `2s <= age < 5s` (past `ANSWERSENT_WAKE_RETRY_INTERVAL` but
+    // still inside the fixture's `30s` `bind_cap`, so the hop takes the `age < bind_cap` re-`0x04`
+    // branch) carrying pre-hop `0x06` wire bytes. The `age >= bind_cap` branch is covered
+    // separately by the T4-R3-3 direct invariant check in
+    // `t4_r2_4_multi_port_client_rebind_suppresses_alt_ecmp_ping_and_unconfirmed_hop_clears_inflight`
+    // (and `dm15_aged_unconfirmed_port_hop_reset_draws_global_handshake_generation`).
+    // When `primary2_addr` triggers a degradation hop:
     // - `relay_standby_notify` MUST still fire unconditionally (`!batch.degraded_peers.is_empty()`),
     // - `drive_fast_failover_at` MUST NOT replay pre-hop `batch.prewakes` (`0` stale `0x06` or
     //   pre-`0x06` 2-hop `Ping`s to `warm_relay` or `aged_relay`)!
@@ -17900,7 +17905,7 @@ async fn t4_r2_1_failed_hop_immediately_expires_deferred_relay_slot_and_hop_pres
     a.handle_relay_disco(&mut ch_aged, aged_relay, fx_aged.vni, true)
         .await;
     while sends.try_recv().is_ok() {}
-    // Advance 2.5s so `fx_aged.age(now) >= bind_cap (2s)` while `< HANDSHAKE_TIMEOUT (5s)` and
+    // Advance 2.5s so `fx_aged` sits in `2s <= age < 5s` (still `< bind_cap`, `30s` here) while
     // `primary2_addr`'s 6.5s trust remains active.
     tokio::time::advance(Duration::from_millis(2500)).await;
 
@@ -17956,8 +17961,9 @@ async fn t4_r2_1_failed_hop_immediately_expires_deferred_relay_slot_and_hop_pres
             .is_ok(),
         "relay degradation hop must still fire relay_standby_notify even when warm/runner-up slots exist"
     );
-    // T4-R3-3: `fx_aged` (`age >= bind_cap`, `generation == None` in `reset_unconfirmed_for_port_hop`)
-    // MUST have reset cleanly to `HandshakeState::BindSent` with `answered_addr == None`,
+    // T4-R3-3: `fx_aged` (`2s <= age < 5s`, i.e. the `age < bind_cap` re-`0x04` branch of
+    // `reset_unconfirmed_for_port_hop`; `age >= bind_cap` is covered by the T4-R3-3 direct
+    // invariant check in `t4_r2_4_...`) MUST have reset cleanly to `HandshakeState::BindSent` with `answered_addr == None`,
     // `server_bound_addr == None`, and `in_flight.is_empty()`.
     {
         let relay = lock(&a.relay_paths);
@@ -18708,5 +18714,150 @@ async fn dm15_aged_unconfirmed_port_hop_reset_draws_global_handshake_generation(
         slot.generation > 5000 && slot.generation <= issued_max,
         "post-hop generation {} must come from the global counter (> 5000, <= {issued_max}), not slot-local +1",
         slot.generation
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn dm9_detach_transferred_inactive_disco_clears_relay_rx_cache_on_its_own() {
+    let our_disco = DiscoPrivateKey::random();
+    let (a, _sends) = relay_client(&our_disco).await;
+    let transferred = DiscoPrivateKey::random().public_key();
+    a.relay_rx_slots[3][0].store(0xdead_beef, Ordering::Relaxed);
+    a.relay_rx_slots[7][1].store(0xfeed, Ordering::Relaxed);
+
+    a.detach_transferred_inactive_disco(&std::collections::HashSet::from([transferred]));
+    assert!(
+        a.relay_rx_slots
+            .iter()
+            .all(|s| s[0].load(Ordering::Relaxed) == 0 && s[1].load(Ordering::Relaxed) == 0),
+        "detach_transferred_inactive_disco alone must clear relay_rx_slots"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn dm10_periodic_relay_tick_keeps_rebind_answer_budget_for_inactive_peer() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(1510);
+    let peer = fx.peer.public_key();
+    let (a, _sends) = relay_client(&our_disco).await;
+    a.set_path_policy(crate::PathPolicy::RelayOnly);
+    let t0 = MagicSock::clock_now();
+    {
+        let mut relay = lock(&a.relay_paths);
+        assert!(relay.insert_at_for(peer, peer, fx.endpoint(our_disco.public_key()), 7, true, t0));
+        let slot = relay
+            .get_slot_mut(&peer, &fx.server.public_key(), fx.vni)
+            .unwrap();
+        slot.note_answered(fx.addr);
+        assert!(slot.note_ping_sent([1u8; 12], fx.addr, t0));
+        assert!(
+            slot.note_pong([1u8; 12], t0 + Duration::from_millis(20))
+                .is_some()
+        );
+        slot.begin_rebind(78, fx.addr);
+        slot.note_answered_with_wire(fx.addr, vec![0x06, 0xbb]);
+    }
+    let left = || {
+        lock(&a.relay_paths)
+            .get_slot(&peer, &fx.server.public_key(), fx.vni)
+            .and_then(|s| s.rebind_cached_answer.as_ref().map(|(_, _, l)| *l))
+    };
+    let before = left();
+    assert!(
+        before.is_some_and(|l| l > 0),
+        "precondition: 0x06 retry budget armed"
+    );
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let now = MagicSock::clock_now();
+    assert!(!a.is_peer_active(&peer, now), "precondition: peer inactive");
+
+    drop(a.send_relay_pings_at(now).await);
+    assert_eq!(
+        left(),
+        before,
+        "an inactive peer's periodic tick must not consume the 0x06 retry budget"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn dm24_relay_only_data_tx_counts_as_recent_for_path_health() {
+    let our_disco = DiscoPrivateKey::random();
+    let fx = RelayFixture::new(1511);
+    let peer = fx.peer.public_key();
+    let (a, mut sends) = relay_client(&our_disco).await;
+    a.set_path_policy(crate::PathPolicy::RelayOnly);
+
+    let generation = begin_handshake(&a, &fx, &our_disco, &mut sends).await;
+    let mut chal = fx.challenge(our_disco.public_key(), fx.vni, generation, 1);
+    a.handle_relay_disco(&mut chal, fx.addr, fx.vni, true).await;
+    drop(sends.recv().await.expect("bind answer"));
+    let (_, ping_wire) = sends.recv().await.expect("initial ping");
+    let mut ping_inner = expect_relay_frame(&ping_wire, fx.vni, false);
+    let Inbound::Ping { tx_id, .. } = disco::open(&fx.peer, &mut ping_inner).unwrap() else {
+        panic!("expected Ping");
+    };
+    tokio::time::advance(Duration::from_millis(35)).await;
+    let mut pong = disco::seal_pong(&fx.peer, &our_disco.public_key(), tx_id, fx.addr).unwrap();
+    a.handle_relay_disco(&mut pong, fx.addr, fx.vni, false)
+        .await;
+    a.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
+    while sends.try_recv().is_ok() {}
+
+    // Mirror of `ts_runtime`'s `DirectMetricsSnapshotHandle::snapshot` per-peer classification,
+    // with no external activity hint (`path_health_counts(None)`).
+    let counts = |now: Instant| {
+        let mut c = PathHealthCounts::default();
+        match a.peek_udp_leg(&peer, now) {
+            Some(SelectedUdpLeg::Direct { .. }) => c.udp_direct_active += 1,
+            Some(SelectedUdpLeg::PeerRelay { .. }) => c.peer_relay_active += 1,
+            None => {
+                if a.has_recent_data_tx(&peer, now) {
+                    c.derp_fallback_active += 1;
+                }
+            }
+        }
+        c
+    };
+    let now = MagicSock::clock_now();
+    assert_eq!(
+        counts(now).peer_relay_active,
+        1,
+        "live relay leg counts as peer_relay_active"
+    );
+    assert!(
+        a.has_recent_data_tx(&peer, now),
+        "RelayOnly data TX recorded on the relay slot must count as recent data TX"
+    );
+
+    // The relay leg lapses (client trust expiry) while the session is still active: the peer is
+    // now falling back to DERP with recent data traffic and must be counted as such.
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let now = MagicSock::clock_now();
+    assert_eq!(
+        a.peek_udp_leg(&peer, now),
+        None,
+        "precondition: relay leg lapsed"
+    );
+    let c = counts(now);
+    assert_eq!(c.peer_relay_active, 0);
+    assert_eq!(
+        c.derp_fallback_active, 1,
+        "RelayOnly peer with recent relay data TX and no live leg must count as derp_fallback_active"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn dm25_rebind_clears_direct_rx_cache() {
+    let our_disco = DiscoPrivateKey::random();
+    let (a, _sends) = relay_client(&our_disco).await;
+    a.direct_rx_slots[5][0].store(0xdead_beef, Ordering::Relaxed);
+    a.direct_rx_slots[9][1].store(0xfeed, Ordering::Relaxed);
+
+    a.rebind().await.unwrap();
+    assert!(
+        a.direct_rx_slots
+            .iter()
+            .all(|s| s[0].load(Ordering::Relaxed) == 0 && s[1].load(Ordering::Relaxed) == 0),
+        "rebind must clear direct_rx_slots like hop_ephemeral_port_at does"
     );
 }

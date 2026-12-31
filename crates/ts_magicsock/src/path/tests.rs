@@ -3030,3 +3030,41 @@ fn v099_stale_latency_reset_and_fast_to_slow_roam_fall_back_to_5s_ping_timeout()
         assert_eq!(cq.loss_pct(), 50, "is_mtu={is_mtu}");
     }
 }
+
+#[test]
+fn dm19_roam_dropping_blackholed_best_trust_disarms_fast_failover_and_degraded_verify() {
+    let mut p = PeerPaths::default();
+    let learned: SocketAddr = "198.51.100.19:55000".parse().unwrap();
+    let roamed: SocketAddr = "203.0.113.19:41641".parse().unwrap();
+    let now = Instant::now();
+    p.add_learned_candidates([learned]);
+    p.note_ping_sent(tx(1), learned, now);
+    p.note_pong(tx(1), learned, now + Duration::from_millis(10));
+    // Past `DIRECT_RX_FRESH_WINDOW` (`100 ms`) so an outbound send can arm unanswered TX.
+    let t = now + Duration::from_millis(200);
+    assert_eq!(p.best_addr(t), Some(learned));
+
+    // The trusted learned best is PMTU-blackholed, an outbound send armed the unanswered-TX
+    // fast-failover window, and a degraded quality-verify episode targets it.
+    p.candidates.get_mut(&learned).unwrap().mtu.blackhole = true;
+    assert!(p.note_direct_tx(t));
+    assert!(p.has_unanswered_direct_tx());
+    p.degraded_verify_addr = Some(learned);
+    p.degraded_verify_probes_sent = 1;
+    p.last_degraded_verify_at = Some(t);
+
+    // Same-disco netmap roam onto a disjoint IP drops the blackholed best's trust.
+    p.reconcile_netmap_candidates([roamed]);
+    assert_eq!(
+        p.best_addr(t),
+        None,
+        "precondition: blackholed best trust dropped"
+    );
+    assert!(
+        !p.has_unanswered_direct_tx(),
+        "dropping blackholed best trust must disarm unanswered direct TX immediately"
+    );
+    assert_eq!(p.degraded_verify_addr, None);
+    assert_eq!(p.degraded_verify_probes_sent, 0);
+    assert_eq!(p.last_degraded_verify_at, None);
+}

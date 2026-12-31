@@ -936,11 +936,20 @@ impl MagicSock {
         if self.only_tcp_443() {
             return Ok(0);
         }
+        // Snapshot peer activity BEFORE taking `relay_paths` (`is_peer_active` locks `paths`) so
+        // inactive peers' re-bind retry budgets are not consumed and discarded (`DM-10`).
+        let relay_peers: Vec<DiscoPublicKey> =
+            lock(&self.relay_paths).by_peer.keys().copied().collect();
+        let active_relay_peers: std::collections::HashSet<DiscoPublicKey> = relay_peers
+            .into_iter()
+            .filter(|p| self.is_peer_active(p, now))
+            .collect();
         let (candidates, rebind_retries, relay_lapsed) = {
             let mut relay = lock(&self.relay_paths);
             relay.prune_stale_slots(now);
             let lapsed = relay.take_lapsed_usable(now);
-            let retries = relay.take_periodic_rebind_retries(now);
+            let retries =
+                relay.take_periodic_rebind_retries(now, |p| active_relay_peers.contains(p));
             (relay.wanting_ping(now, RELAY_REFRESH_LEAD), retries, lapsed)
         };
         if relay_lapsed {

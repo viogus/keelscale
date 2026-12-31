@@ -1648,3 +1648,48 @@ fn dm6_timed_out_warm_wake_retries_alternate_ecmp_port_once() {
         Some(p2)
     );
 }
+
+#[test]
+fn dm10_periodic_rebind_retries_skip_inactive_peer_without_consuming_budget() {
+    let peer = key(2);
+    let srv = key(47);
+    let p1: SocketAddr = "198.51.100.47:443".parse().unwrap();
+    let p2: SocketAddr = "198.51.100.47:8443".parse().unwrap();
+    let t0 = Instant::now();
+    let mut paths = RelayPaths::default();
+    let t1 = insert_confirmed_ecmp_slot(&mut paths, peer, srv, 934, vec![p1, p2], t0);
+    {
+        let slot = paths.get_slot_mut(&peer, &srv, 934).unwrap();
+        slot.begin_rebind(78, p1);
+        slot.note_answered_with_wire(p1, vec![0x06, 0xbb]);
+    }
+    let left = |paths: &RelayPaths| {
+        paths
+            .get_slot(&peer, &srv, 934)
+            .unwrap()
+            .rebind_cached_answer
+            .as_ref()
+            .map(|(_, _, left)| *left)
+    };
+    let before = left(&paths);
+    assert!(
+        before.is_some_and(|l| l > 0),
+        "precondition: 0x06 retry budget armed"
+    );
+
+    let t = t1 + Duration::from_millis(50);
+    let out = paths.take_periodic_rebind_retries(t, |_| false);
+    assert!(
+        out.is_empty(),
+        "inactive peer must not yield rebind retries"
+    );
+    assert_eq!(
+        left(&paths),
+        before,
+        "inactive peer's periodic tick must not consume the 0x06 retry budget"
+    );
+
+    let out = paths.take_periodic_rebind_retries(t, |p| *p == peer);
+    assert_eq!(out.len(), 1, "active peer still gets its due 0x06 resend");
+    assert_eq!(left(&paths), before.map(|l| l - 1));
+}

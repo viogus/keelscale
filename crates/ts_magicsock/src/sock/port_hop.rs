@@ -230,7 +230,7 @@ impl MagicSock {
         *lock(&self.port_hop_cooldown_until) = now + PORT_HOP_COOLDOWN;
     }
 
-    fn clear_direct_rx_cache(&self) {
+    pub(in crate::sock) fn clear_direct_rx_cache(&self) {
         for set in &self.direct_rx_slots {
             set[0].store(0, Ordering::Relaxed);
             set[1].store(0, Ordering::Relaxed);

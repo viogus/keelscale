@@ -1440,13 +1440,28 @@ impl MagicSock {
     }
 
     /// Whether `peer` recorded outbound WireGuard application data TX within `SESSION_ACTIVE_TIMEOUT`.
+    ///
+    /// Falls back to the peer's relay slots (as `peer_has_recent_data_tx` does) so data sent only
+    /// over `PeerRelay`, e.g. under [`PathPolicy::RelayOnly`](crate::PathPolicy::RelayOnly), still
+    /// counts (`DM-24`).
     pub fn has_recent_data_tx(&self, peer: &DiscoPublicKey, now: Instant) -> bool {
         if self.only_tcp_443() {
             return false;
         }
-        lock(&self.paths)
+        if lock(&self.paths)
             .get(peer)
             .is_some_and(|pp| pp.has_recent_data_tx(now))
+        {
+            return true;
+        }
+        lock(&self.relay_paths)
+            .by_peer
+            .get(peer)
+            .is_some_and(|slots| {
+                slots
+                    .iter()
+                    .any(|s| s.has_recent_data_tx_within(now, crate::path::SESSION_ACTIVE_TIMEOUT))
+            })
     }
 
     /// Our candidate self-endpoints: the bound local address plus every reflexive address peers
