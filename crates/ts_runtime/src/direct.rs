@@ -773,11 +773,12 @@ impl Message<ConfigureRelayServer> for DirectManager {
         let Some(sock) = self.sock.as_ref() else {
             return (Ok(()),);
         };
+        let ports = msg.effective_ports();
         (relay_driver::apply_relay_server_config(
             sock,
             &self.disco_private,
             self.enable_ipv6,
-            msg.port,
+            &ports,
             msg.static_endpoints,
         )
         .await,)
@@ -805,77 +806,14 @@ impl Message<PortmapClient> for DirectManager {
     }
 }
 
-/// The disco<->node-key binding verifier installed on the [`MagicSock`] (see
-/// [`ts_magicsock::BindingVerifier`]). A live read of the peer db (it is replaced as netmaps
-/// arrive), so revocations take effect immediately.
-///
-/// - For a disco **Ping** (`claimed_node_key == Some`): returns `true` only if a peer with this
-///   disco key exists in the netmap *and* its control-advertised node key equals the claimed one.
-///   A peer must not open a direct path under a node key control did not bind to its disco key.
-/// - For a **CallMeMaybe**/**CallMeMaybeVia** relayed over DERP (`claimed_node_key == Some`, the
-///   node key of the DERP connection it was delivered on — neither message carries one of its
-///   own): the same check, so the sealing disco key must be one the netmap gives *that* node. This
-///   stops an unknown/spoofed disco key — or a member's key replayed down somebody else's
-///   connection — from steering us into host-probing attacker-chosen endpoints.
-/// - For a **Pong** (`claimed_node_key == None`, no node key on the wire and no DERP sender to
-///   bind to): returns `true` only if the disco key is a current netmap member, which is the most
-///   that can be asked of it. It gates only the reflexive-address harvest.
-///
-/// **Either** of a peer's two known disco keys is accepted — Go
-/// [`endpoint.checkAndUpdateDiscoKey`], which every inbound disco comparison in
-/// `Conn.handleDiscoMessage` goes through. A peer mid-rotation is still sending under the key it
-/// has not switched away from, and refusing that frame costs it its direct path until control
-/// catches up. A key belonging to neither slot of any peer is still refused, which is the whole
-/// security value of the check.
-///
-/// When the frame arrived under the peer's *inactive* key — and only after it has passed the
-/// binding check above — the sighting is reported on `observed` so the peer tracker can make that
-/// key the one we send to (Go's compare-and-swap of `endpointDisco.tsmpActive`). The switch and the
-/// path invalidation it triggers both happen there; see [`DiscoKeyObserved`].
-///
-/// [`endpoint.checkAndUpdateDiscoKey`]: https://github.com/tailscale/tailscale/blob/9ea7cba44591e0cd840c6c94d23274dd222059bf/wgengine/magicsock/endpoint.go
 mod peer_sync;
 #[cfg(test)]
 use peer_sync::CachedDiscoToPeer;
 pub(crate) use peer_sync::CachedPeerToDisco;
-use peer_sync::{reconcile_peer_db_to_sock, run_direct_rx_queue, verify_binding};
-
-/// Resolve a peer's advertised capability version (`tailcfg.Node.Cap`) from its node key.
-///
-/// Backs the [`PeerCapVersionLookup`] the direct manager installs on the magicsock, which is the
-/// only route by which `Node.Cap` reaches the disco layer. `None` — no netmap loaded yet, or the
-/// node key is not a current peer — is what makes the inbound `CallMeMaybeVia` gate fail closed.
-///
-/// Deliberately keyed on the **node key**, not the disco key: the gate it feeds runs on the node
-/// whose DERP connection delivered the message (Go's `derpNodeSrc`), before that node's disco keys
-/// are consulted at all.
-fn peer_cap_version_of(
-    peer_db: &RwLock<Option<Arc<PeerDb>>>,
-    node_key: &NodePublicKey,
-) -> Option<CapabilityVersion> {
-    let db = poisoned_read(peer_db);
-    let db = db.as_ref()?;
-    let (id, node) = db.get(node_key)?;
-    (!node.expired && !node.unsigned_peer_api_only && db.is_tunnel_peer_owner(id))
-        .then_some(node.cap)
-}
-
-/// Read an [`RwLock`] guarding the peer db, recovering from poisoning rather than propagating the
-/// panic. The peer db is a snapshot replaced wholesale on each netmap update with no cross-field
-/// invariant a mid-write panic could leave half-applied, so reading the inner value is safe. A
-/// single panic while a writer held this lock must not poison it and cascade-kill the pinger, the
-/// binding verifier, and the relayed-disco demux — that would take the dataplane down instead of
-/// failing closed to DERP.
-fn poisoned_read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-    lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Write-lock counterpart of [`poisoned_read`]. Same rationale: recover the inner snapshot rather
-/// than let one panicking writer poison the lock and cascade-kill every reader.
-fn poisoned_write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
-    lock.write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+use peer_sync::{
+    peer_cap_version_of, poisoned_read, poisoned_write, reconcile_peer_db_to_sock,
+    run_direct_rx_queue, verify_binding,
+};
 
 /// Bridge outbound WireGuard packets from the dataplane directly to [`MagicSock`].
 async fn run_direct_tx(

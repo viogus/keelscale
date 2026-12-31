@@ -27,11 +27,30 @@ use crate::{packetfilter::CapGrants, peer_tracker::PeerDb};
 /// Cadence on which active peers wanting a Peer Relay path request endpoint allocations (`0x08`).
 const RELAY_ALLOC_TICK: Duration = Duration::from_secs(2);
 
-/// Runtime actor message updating the built-in UDP Peer Relay server (`keel set --relay-server-port`).
+/// Runtime actor message updating the built-in UDP Peer Relay server (`keel set --relay-server-port[s]`).
 #[derive(Debug, Clone)]
 pub struct ConfigureRelayServer {
     pub port: Option<u16>,
+    pub ports: Vec<u16>,
     pub static_endpoints: Vec<SocketAddr>,
+}
+
+impl ConfigureRelayServer {
+    /// Deduplicated, order-preserving non-zero UDP ports (`ports` when non-empty, else `port`).
+    pub fn effective_ports(&self) -> Vec<u16> {
+        let mut out = Vec::with_capacity(self.ports.len());
+        for &p in &self.ports {
+            if p != 0 && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        if out.is_empty()
+            && let Some(p) = self.port.filter(|&p| p != 0)
+        {
+            out.push(p);
+        }
+        out
+    }
 }
 
 /// Runtime actor message updating smart UDP path-selection policy & cost knobs.
@@ -237,26 +256,31 @@ fn self_grants_cap_to_peer(
     false
 }
 
-/// Start, update, or stop the `UdpRelayServer` attached to `sock`.
+/// Start, update, or stop the `UdpRelayServer` pool attached to `sock`.
 pub(super) async fn apply_relay_server_config(
     sock: &Arc<MagicSock>,
     our_disco: &DiscoPrivateKey,
     enable_ipv6: bool,
-    port: Option<u16>,
+    ports: &[u16],
     static_endpoints: Vec<SocketAddr>,
 ) -> Result<(), std::io::Error> {
-    let target_port = port.filter(|p| *p != 0);
-    let Some(target_port) = target_port else {
+    let mut target_ports = Vec::with_capacity(ports.len());
+    for &p in ports {
+        if p != 0 && !target_ports.contains(&p) {
+            target_ports.push(p);
+        }
+    }
+    if target_ports.is_empty() {
         if let Some(prev) = sock.relay_server() {
             sock.set_relay_server(None);
             prev.shutdown().await;
             tracing::info!("stopped built-in UDP peer relay server");
         }
         return Ok(());
-    };
+    }
 
     if let Some(existing) = sock.relay_server()
-        && existing.port() == target_port
+        && existing.ports() == target_ports
     {
         existing.set_allow_private_addrs(sock.allow_private_relay_addrs());
         existing.set_static_endpoints(static_endpoints);
@@ -278,8 +302,8 @@ pub(super) async fn apply_relay_server_config(
             .map(|s| s.local_non_loopback_ips())
             .unwrap_or_default()
     });
-    let srv = UdpRelayServer::bind(
-        target_port,
+    let srv = UdpRelayServer::bind_ports(
+        &target_ports,
         enable_ipv6,
         our_disco.clone(),
         static_endpoints,
@@ -289,6 +313,7 @@ pub(super) async fn apply_relay_server_config(
     srv.set_local_self_ips(local_ips);
     tracing::info!(
         addr = %srv.local_addr(),
+        ports = ?srv.ports(),
         "built-in UDP peer relay server listening"
     );
     sock.set_relay_server(Some(srv));

@@ -113,6 +113,7 @@ pub(super) async fn build_status(ctx: &Arc<DaemonCtx>) -> Result<StatusPayload, 
         let guard = ctx.device.read().await;
         let Some(ref running) = *guard else {
             let is_starting = ctx.starting.load(Ordering::Acquire);
+            let relay_ports = prefs_snapshot.effective_relay_server_ports();
             return Ok(StatusPayload {
                 backend_state: if is_starting { "Starting" } else { "Stopped" }.to_string(),
                 control_url,
@@ -149,7 +150,8 @@ pub(super) async fn build_status(ctx: &Arc<DaemonCtx>) -> Result<StatusPayload, 
                 exit_node: prefs_snapshot.exit_node,
                 active_exit_node_id: None,
                 exit_node_allow_lan_access: prefs_snapshot.exit_node_allow_lan_access,
-                relay_server_port: prefs_snapshot.relay_server_port,
+                relay_server_port: relay_ports.first().copied(),
+                relay_server_ports: relay_ports,
                 path_policy: prefs_snapshot
                     .path_policy
                     .clone()
@@ -190,6 +192,7 @@ pub(super) async fn build_status(ctx: &Arc<DaemonCtx>) -> Result<StatusPayload, 
         .map(|a| a.to_string())
         .collect();
 
+    let relay_ports = prefs_snapshot.effective_relay_server_ports();
     Ok(StatusPayload {
         backend_state: format!("{:?}", qh.device_state()),
         control_url,
@@ -210,7 +213,8 @@ pub(super) async fn build_status(ctx: &Arc<DaemonCtx>) -> Result<StatusPayload, 
         exit_node,
         active_exit_node_id: qh.active_exit_node().map(|id| id.0),
         exit_node_allow_lan_access,
-        relay_server_port: prefs_snapshot.relay_server_port,
+        relay_server_port: relay_ports.first().copied(),
+        relay_server_ports: relay_ports,
         path_policy: prefs_snapshot
             .path_policy
             .unwrap_or_else(|| "auto".to_string()),

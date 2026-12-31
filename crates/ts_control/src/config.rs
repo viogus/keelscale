@@ -650,6 +650,12 @@ pub struct Config {
     #[serde(default)]
     pub relay_server_port: Option<u16>,
 
+    /// Multi-port UDP listener pool for the built-in Geneve Peer Relay server
+    /// (`--relay-server-ports`). When non-empty, supersedes single-port [`relay_server_port`]
+    /// while keeping `relay_server_port` synchronized to the first configured port.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relay_server_ports: Vec<u16>,
+
     /// Optional static `addr:port` endpoints advertised by the built-in Peer Relay server instead
     /// of dynamic STUN/interface IP discovery (`--relay-server-static-endpoints`).
     #[serde(default)]
@@ -704,6 +710,23 @@ pub trait LocalApi: Send + Sync {
 }
 
 impl Config {
+    /// Deduplicated, order-preserving non-zero UDP ports configured for the built-in Geneve Peer
+    /// Relay server (`relay_server_ports` when non-empty, else `relay_server_port`).
+    pub fn effective_relay_server_ports(&self) -> Vec<u16> {
+        let mut out = Vec::with_capacity(self.relay_server_ports.len());
+        for &p in &self.relay_server_ports {
+            if p != 0 && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        if out.is_empty()
+            && let Some(p) = self.relay_server_port.filter(|&p| p != 0)
+        {
+            out.push(p);
+        }
+        out
+    }
+
     /// Report whether an exit node is currently configured (consulting the live runtime preference
     /// callback when present, otherwise falling back to the startup `exit_node` field; `[M-04]`).
     pub fn is_exit_node_configured(&self) -> bool {
@@ -956,6 +979,7 @@ impl Default for Config {
             preferred_derp: None,
             host_fallback_resolvers: Vec::new(),
             relay_server_port: None,
+            relay_server_ports: Vec::new(),
             relay_server_static_endpoints: Vec::new(),
             allow_private_relay_addrs: false,
             path_policy: None,

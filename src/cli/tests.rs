@@ -1,4 +1,5 @@
 use super::*;
+use crate::ipc::{RelayCostUpdate, RelayPortUpdate};
 
 #[test]
 fn parses_gate2_up_flags_both_equals_and_bare() {
@@ -431,6 +432,7 @@ async fn run_cli_executes_set_ip_whois_and_debug_drops_over_socket() {
                         active_exit_node_id: None,
                         exit_node_allow_lan_access: false,
                         relay_server_port: None,
+                        relay_server_ports: vec![],
                         path_policy: "auto".into(),
                         relay_cost_permille: None,
                         allow_private_relay_addrs: false,
@@ -485,6 +487,7 @@ async fn run_cli_executes_set_ip_whois_and_debug_drops_over_socket() {
                     active_exit_node_id: None,
                     exit_node_allow_lan_access: false,
                     relay_server_port: None,
+                    relay_server_ports: vec![],
                     path_policy: "auto".into(),
                     relay_cost_permille: None,
                     allow_private_relay_addrs: false,
@@ -1046,6 +1049,7 @@ fn print_status_formats_peer_relay_hub_name_with_raw_vni_and_legacy_fallback() {
         active_exit_node_id: None,
         exit_node_allow_lan_access: false,
         relay_server_port: None,
+        relay_server_ports: vec![],
         path_policy: "auto".into(),
         relay_cost_permille: None,
         allow_private_relay_addrs: false,
@@ -1094,4 +1098,73 @@ fn print_status_formats_peer_relay_hub_name_with_raw_vni_and_legacy_fallback() {
     assert_eq!(decoded.peer_relay_name, None);
     let reencoded = serde_json::to_string(&decoded).unwrap();
     assert!(!reencoded.contains("peer_relay_name"));
+}
+
+#[test]
+fn parse_relay_ports_spec_validates_lists_ranges_dedup_and_cap() {
+    assert_eq!(
+        ts_magicsock::parse_relay_ports_spec("443,8443,40000-40002").unwrap(),
+        vec![443, 8443, 40000, 40001, 40002]
+    );
+    assert_eq!(
+        ts_magicsock::parse_relay_ports_spec(" 443 , 8443 , 443 , 40000-40001 , 40000 ").unwrap(),
+        vec![443, 8443, 40000, 40001]
+    );
+    assert_eq!(
+        ts_magicsock::parse_relay_ports_spec("none").unwrap(),
+        Vec::<u16>::new()
+    );
+    assert_eq!(
+        ts_magicsock::parse_relay_ports_spec("0").unwrap(),
+        Vec::<u16>::new()
+    );
+
+    // Reject reversed ranges, `0` inside multi-port specs, empty tokens, and > 8 ports.
+    assert!(ts_magicsock::parse_relay_ports_spec("40005-40000").is_err());
+    assert!(ts_magicsock::parse_relay_ports_spec("443,0").is_err());
+    assert!(ts_magicsock::parse_relay_ports_spec("40000-40008").is_err());
+    assert!(ts_magicsock::parse_relay_ports_spec("").is_err());
+    assert!(ts_magicsock::parse_relay_ports_spec("443,").is_err());
+
+    // CLI `--relay-server-ports` alias on `up` and `set`.
+    let up = CliArgs::try_parse_from(["keel", "up", "--relay-server-ports=443,8443,40000-40001"])
+        .unwrap();
+    match up.command {
+        CliCommand::Up(args) => {
+            assert_eq!(
+                args.relay_server_port.as_deref(),
+                Some("443,8443,40000-40001")
+            );
+        }
+        _ => panic!("expected Up subcommand"),
+    }
+    let set = CliArgs::try_parse_from(["keel", "set", "--relay-server-ports", "none"]).unwrap();
+    match set.command {
+        CliCommand::Set(args) => {
+            assert_eq!(args.relay_server_port.as_deref(), Some("none"));
+        }
+        _ => panic!("expected Set subcommand"),
+    }
+
+    // Legacy state/IPC JSON with only `relay_server_port` normalizes `relay_server_ports`.
+    let legacy_prefs: crate::state::PersistedPrefs =
+        serde_json::from_str(r#"{"relay_server_port":40000}"#).unwrap();
+    assert_eq!(legacy_prefs.relay_server_port, Some(40000));
+    assert_eq!(legacy_prefs.relay_server_ports, vec![40000]);
+
+    let legacy_set: crate::ipc::SetParams =
+        serde_json::from_str(r#"{"relay_server_port":{"Port":40000}}"#).unwrap();
+    assert_eq!(legacy_set.relay_server_ports, vec![40000]);
+
+    let multi_prefs: crate::state::PersistedPrefs =
+        serde_json::from_str(r#"{"relay_server_ports":[443,8443,40000]}"#).unwrap();
+    assert_eq!(multi_prefs.relay_server_port, Some(443));
+    assert_eq!(multi_prefs.relay_server_ports, vec![443, 8443, 40000]);
+
+    let parsed_multi =
+        super::parse_relay_ports_cli(Some("443,8443,40000-40001")).unwrap();
+    assert_eq!(
+        parsed_multi,
+        (RelayPortUpdate::Port(443), vec![443, 8443, 40000, 40001])
+    );
 }

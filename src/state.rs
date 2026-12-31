@@ -28,6 +28,7 @@ pub const DEFAULT_WG_PORT: u16 = 41641;
 const STATE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "PersistedPrefsWire")]
 pub struct PersistedPrefs {
     #[serde(default = "default_control_url")]
     pub control_url: String,
@@ -63,6 +64,8 @@ pub struct PersistedPrefs {
     pub has_logged_in: bool,
     #[serde(default)]
     pub relay_server_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relay_server_ports: Vec<u16>,
     #[serde(default)]
     pub relay_server_static_endpoints: Vec<core::net::SocketAddr>,
     #[serde(default)]
@@ -72,6 +75,107 @@ pub struct PersistedPrefs {
     #[serde(default)]
     pub relay_cost_permille: Option<u32>,
 }
+
+#[derive(Deserialize)]
+struct PersistedPrefsWire {
+    #[serde(default = "default_control_url")]
+    control_url: String,
+    #[serde(default)]
+    hostname: Option<String>,
+    #[serde(default)]
+    advertise_tags: Vec<String>,
+    #[serde(default)]
+    advertise_routes: Vec<ipnet::IpNet>,
+    #[serde(default)]
+    advertise_exit_node: bool,
+    #[serde(default)]
+    exit_node: Option<String>,
+    #[serde(default)]
+    exit_node_allow_lan_access: bool,
+    #[serde(default)]
+    accept_routes: bool,
+    #[serde(default)]
+    accept_dns: bool,
+    #[serde(default = "default_true")]
+    snat_subnet_routes: bool,
+    #[serde(default)]
+    shields_up: bool,
+    #[serde(default = "default_true")]
+    want_running: bool,
+    #[serde(default)]
+    preferred_derp: Option<u16>,
+    #[serde(default = "default_tun_name")]
+    tun_name: String,
+    #[serde(default = "default_wg_port")]
+    wg_port: u16,
+    #[serde(default)]
+    has_logged_in: bool,
+    #[serde(default)]
+    relay_server_port: Option<u16>,
+    #[serde(default)]
+    relay_server_ports: Vec<u16>,
+    #[serde(default)]
+    relay_server_static_endpoints: Vec<core::net::SocketAddr>,
+    #[serde(default)]
+    allow_private_relay_addrs: bool,
+    #[serde(default)]
+    path_policy: Option<String>,
+    #[serde(default)]
+    relay_cost_permille: Option<u32>,
+}
+
+impl From<PersistedPrefsWire> for PersistedPrefs {
+    fn from(mut w: PersistedPrefsWire) -> Self {
+        crate::ipc::normalize_relay_ports_pair(
+            &mut w.relay_server_port,
+            &mut w.relay_server_ports,
+        );
+        Self {
+            control_url: w.control_url,
+            hostname: w.hostname,
+            advertise_tags: w.advertise_tags,
+            advertise_routes: w.advertise_routes,
+            advertise_exit_node: w.advertise_exit_node,
+            exit_node: w.exit_node,
+            exit_node_allow_lan_access: w.exit_node_allow_lan_access,
+            accept_routes: w.accept_routes,
+            accept_dns: w.accept_dns,
+            snat_subnet_routes: w.snat_subnet_routes,
+            shields_up: w.shields_up,
+            want_running: w.want_running,
+            preferred_derp: w.preferred_derp,
+            tun_name: w.tun_name,
+            wg_port: w.wg_port,
+            has_logged_in: w.has_logged_in,
+            relay_server_port: w.relay_server_port,
+            relay_server_ports: w.relay_server_ports,
+            relay_server_static_endpoints: w.relay_server_static_endpoints,
+            allow_private_relay_addrs: w.allow_private_relay_addrs,
+            path_policy: w.path_policy,
+            relay_cost_permille: w.relay_cost_permille,
+        }
+    }
+}
+
+impl PersistedPrefs {
+    /// Deduplicated, order-preserving non-zero UDP ports configured for the built-in Geneve Peer
+    /// Relay server (`relay_server_ports` when non-empty, else `relay_server_port`).
+    pub fn effective_relay_server_ports(&self) -> Vec<u16> {
+        let mut out = Vec::with_capacity(self.relay_server_ports.len());
+        for &p in &self.relay_server_ports {
+            if p != 0 && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        if out.is_empty()
+            && let Some(p) = self.relay_server_port.filter(|&p| p != 0)
+        {
+            out.push(p);
+        }
+        out
+    }
+}
+
 fn default_control_url() -> String {
     DEFAULT_CONTROL_URL.to_string()
 }
@@ -105,6 +209,7 @@ impl Default for PersistedPrefs {
             wg_port: default_wg_port(),
             has_logged_in: false,
             relay_server_port: None,
+            relay_server_ports: Vec::new(),
             relay_server_static_endpoints: Vec::new(),
             allow_private_relay_addrs: false,
             path_policy: None,

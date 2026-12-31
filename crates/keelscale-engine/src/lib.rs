@@ -1207,6 +1207,18 @@ impl Device {
         self.runtime.set_relay_server(port, static_endpoints).await
     }
 
+    /// Start, reconfigure, or stop the built-in multi-port Geneve UDP Peer Relay server pool at
+    /// runtime and update `Hostinfo.PeerRelay` at control without restarting active WireGuard sessions.
+    pub async fn set_relay_server_ports(
+        &self,
+        ports: Vec<u16>,
+        static_endpoints: Vec<SocketAddr>,
+    ) -> Result<(), std::io::Error> {
+        self.runtime
+            .set_relay_server_ports(ports, static_endpoints)
+            .await
+    }
+
     /// Update UDP leg selection policy, relay cost multiplier, and RFC 1918 private relay
     /// candidate admission at runtime.
     pub async fn set_path_policy(

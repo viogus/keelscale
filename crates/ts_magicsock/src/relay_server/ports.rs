@@ -1,0 +1,282 @@
+//! Multi-port `PeerRelay` specification parser (`--relay-server-ports`) and multi-socket pool
+//! helpers for [`super::UdpRelayServer`].
+
+use core::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+
+use tokio::net::UdpSocket;
+
+use crate::{
+    relay::MAX_RELAY_ADDR_PORTS,
+    sock::{canonical_socket_addr, tune_socket_buffers},
+};
+
+/// Parse a compact relay server port specification into a deduplicated, order-preserving list of
+/// `1..=MAX_RELAY_ADDR_PORTS` (`8`) non-zero UDP ports (or empty `Ok(vec![])` when disabled).
+///
+/// Accepted forms:
+/// - `"none"`, `"off"`, `"false"`, `"0"` -> `Ok(vec![])`
+/// - single port: `"40000"` -> `Ok(vec![40000])`
+/// - comma-separated list: `"443,8443,40000"` -> `Ok(vec![443, 8443, 40000])`
+/// - inclusive range(s): `"40000-40002"` or `"443,8443,40000-40002"`
+///
+/// Rejects empty tokens (`""`, `"443,"`, `",443"`), reversed ranges (`"40005-40000"`), port `0`
+/// inside multi-port or range specifications (`"443,0"`, `"0-443"`), and specifications expanding
+/// to more than `MAX_RELAY_ADDR_PORTS` (`8`) unique ports.
+pub fn parse_relay_ports_spec(spec: &str) -> Result<Vec<u16>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("invalid relay port specification '': expected port, list, range, or 'none'".into());
+    }
+    if trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("false")
+    {
+        return Ok(Vec::new());
+    }
+
+    let mut out = Vec::with_capacity(MAX_RELAY_ADDR_PORTS);
+    for raw_part in trimmed.split(',') {
+        let tok = raw_part.trim();
+        if tok.is_empty() {
+            return Err(format!(
+                "invalid relay port specification '{spec}': empty port token"
+            ));
+        }
+        if let Some((start_raw, end_raw)) = tok.split_once('-') {
+            let start_s = start_raw.trim();
+            let end_s = end_raw.trim();
+            if start_s.is_empty() || end_s.is_empty() || end_s.contains('-') {
+                return Err(format!(
+                    "invalid relay port range '{tok}' in '{spec}': expected START-END"
+                ));
+            }
+            let start: u16 = start_s
+                .parse()
+                .map_err(|e| format!("invalid relay port '{start_s}' in '{spec}': {e}"))?;
+            let end: u16 = end_s
+                .parse()
+                .map_err(|e| format!("invalid relay port '{end_s}' in '{spec}': {e}"))?;
+            if start == 0 || end == 0 {
+                return Err(format!(
+                    "invalid relay port range '{tok}' in '{spec}': port 0 is not allowed"
+                ));
+            }
+            if start > end {
+                return Err(format!(
+                    "invalid relay port range '{start}-{end}' in '{spec}': range start exceeds end"
+                ));
+            }
+            for port in start..=end {
+                if !out.contains(&port) {
+                    if out.len() >= MAX_RELAY_ADDR_PORTS {
+                        return Err(format!(
+                            "relay port specification '{spec}' exceeds maximum of {MAX_RELAY_ADDR_PORTS} ports"
+                        ));
+                    }
+                    out.push(port);
+                }
+            }
+        } else {
+            let port: u16 = tok
+                .parse()
+                .map_err(|e| format!("invalid relay port '{tok}' in '{spec}': {e}"))?;
+            if port == 0 {
+                return Err(format!(
+                    "invalid relay port specification '{spec}': port 0 cannot be combined with other ports"
+                ));
+            }
+            if !out.contains(&port) {
+                if out.len() >= MAX_RELAY_ADDR_PORTS {
+                    return Err(format!(
+                        "relay port specification '{spec}' exceeds maximum of {MAX_RELAY_ADDR_PORTS} ports"
+                    ));
+                }
+                out.push(port);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// One bound UDP socket in a [`super::UdpRelayServer`] multi-port pool.
+pub(super) struct RelaySocketSlot {
+    pub(super) sock: Arc<UdpSocket>,
+    pub(super) bound_addr: SocketAddr,
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "linux")),
+        allow(dead_code)
+    )]
+    pub(super) udp_gro: bool,
+}
+
+/// Deduplicate non-zero ports while preserving any `0` (OS-ephemeral) entries for unit tests,
+/// binding all sockets sequentially and dropping all already-bound sockets cleanly if any port
+/// fails to bind.
+pub(super) fn bind_relay_socket_pool(
+    ports: &[u16],
+    enable_ipv6: bool,
+) -> std::io::Result<Vec<UdpSocket>> {
+    if ports.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "UdpRelayServer::bind_ports requires at least one port",
+        ));
+    }
+    let mut target_ports = Vec::with_capacity(ports.len().min(MAX_RELAY_ADDR_PORTS));
+    for &port in ports {
+        if port == 0 || !target_ports.contains(&port) {
+            if target_ports.len() >= MAX_RELAY_ADDR_PORTS {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "UdpRelayServer::bind_ports exceeds maximum of {MAX_RELAY_ADDR_PORTS} ports"
+                    ),
+                ));
+            }
+            target_ports.push(port);
+        }
+    }
+    let mut bound = Vec::with_capacity(target_ports.len());
+    for port in target_ports {
+        match super::bind_relay_socket(port, enable_ipv6) {
+            Ok(sock) => bound.push(sock),
+            Err(err) => {
+                drop(bound);
+                return Err(err);
+            }
+        }
+    }
+    Ok(bound)
+}
+
+/// Configure kernel socket buffers, `IP_PKTINFO`/`IPV6_RECVPKTINFO`, and optional `UDP_GRO` on
+/// every socket in `socks`.
+pub(super) fn prepare_socket_slots(
+    socks: Vec<UdpSocket>,
+    should_enable_gro: bool,
+) -> std::io::Result<Vec<RelaySocketSlot>> {
+    if socks.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "at least one bound UDP socket is required",
+        ));
+    }
+    let mut slots = Vec::with_capacity(socks.len());
+    for sock in socks {
+        tune_socket_buffers(&sock);
+        let bound_addr = sock.local_addr()?;
+        crate::pktinfo::enable_pktinfo(&sock, bound_addr.is_ipv6());
+        let udp_gro = should_enable_gro && crate::pktinfo::enable_udp_gro(&sock);
+        slots.push(RelaySocketSlot {
+            sock: Arc::new(sock),
+            bound_addr,
+            udp_gro,
+        });
+    }
+    Ok(slots)
+}
+
+#[inline]
+pub(super) fn can_socket_send_to(bound_addr: SocketAddr, dst: SocketAddr) -> bool {
+    if bound_addr.is_ipv4() {
+        dst.is_ipv4()
+    } else {
+        dst.is_ipv6() || bound_addr.ip().is_unspecified()
+    }
+}
+
+/// Select the egress socket for `dst`, preferring `preferred_idx` (the exact socket the destination
+/// peer bound against) and falling back to the first address-family-compatible socket only if
+/// `preferred_idx` cannot transmit to `dst`'s address family.
+#[inline]
+pub(super) fn select_egress_socket(
+    sockets: &[RelaySocketSlot],
+    preferred_idx: usize,
+    dst: SocketAddr,
+) -> (usize, &RelaySocketSlot) {
+    if let Some(slot) = sockets.get(preferred_idx)
+        && can_socket_send_to(slot.bound_addr, dst)
+    {
+        return (preferred_idx, slot);
+    }
+    for (idx, slot) in sockets.iter().enumerate() {
+        if can_socket_send_to(slot.bound_addr, dst) {
+            return (idx, slot);
+        }
+    }
+    (0, &sockets[0])
+}
+
+/// Compute up to `MAX_RELAY_ADDR_PORTS` (`8`) advertised `addr:port` candidates across all bound
+/// sockets (iterating `(ip, port)` so every bound port is represented on the primary host IP(s)).
+pub(super) fn compute_advertised_addrs_multi(
+    static_endpoints: &[SocketAddr],
+    dynamic_ips: &[IpAddr],
+    sockets: &[RelaySocketSlot],
+    allow_loopback: bool,
+    allow_private_dynamic: bool,
+) -> Vec<SocketAddr> {
+    let mut out = Vec::with_capacity(MAX_RELAY_ADDR_PORTS);
+    let using_dynamic = static_endpoints.is_empty();
+    let any_sends_v6 = sockets.iter().any(|s| s.bound_addr.is_ipv6());
+
+    let mut try_push = |raw: SocketAddr, sends_v6: bool| -> bool {
+        let addr = canonical_socket_addr(raw);
+        if addr.port() == 0 {
+            return false;
+        }
+        let usable = match addr.ip() {
+            IpAddr::V4(v4) => {
+                let oct = v4.octets();
+                !v4.is_unspecified()
+                    && !v4.is_multicast()
+                    && !v4.is_broadcast()
+                    && !v4.is_link_local()
+                    && oct[0] != 0
+                    && oct[0] < 240
+                    && oct != [168, 63, 129, 16]
+                    && oct != [100, 100, 100, 100]
+                    && !crate::local_addrs::is_tailscale_ip(IpAddr::V4(v4))
+                    && (!v4.is_loopback() || allow_loopback)
+                    && (!using_dynamic || allow_private_dynamic || !v4.is_private())
+            }
+            IpAddr::V6(v6) => {
+                let is_ula = (v6.segments()[0] & 0xfe00) == 0xfc00;
+                sends_v6
+                    && !v6.is_unspecified()
+                    && !v6.is_multicast()
+                    && !v6.is_unicast_link_local()
+                    && !crate::local_addrs::is_forbidden_v6_special(v6)
+                    && (!v6.is_loopback() || allow_loopback)
+                    && (!using_dynamic || allow_private_dynamic || !is_ula)
+            }
+        };
+        if usable && !out.contains(&addr) {
+            out.push(addr);
+        }
+        out.len() >= MAX_RELAY_ADDR_PORTS
+    };
+
+    if !using_dynamic {
+        for &raw in static_endpoints {
+            if try_push(raw, any_sends_v6) {
+                break;
+            }
+        }
+        return out;
+    }
+
+    for &ip in dynamic_ips {
+        for slot in sockets {
+            if try_push(
+                SocketAddr::new(ip, slot.bound_addr.port()),
+                slot.bound_addr.is_ipv6(),
+            ) {
+                return out;
+            }
+        }
+    }
+    out
+}

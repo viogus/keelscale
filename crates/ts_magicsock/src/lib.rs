@@ -61,8 +61,8 @@ pub use path::{
 pub use quality::{ActiveUdpLeg, PathPolicy, ProbeQuality, choose_udp_leg};
 /// Bounded kernel receive batch counters (Apple recvmsg_x / Linux recvmmsg).
 pub use receive_batch::{Snapshot as ReceiveBatchSnapshot, snapshot as receive_batch_snapshot};
-pub use relay::RelayServerEndpoint;
-pub use relay_server::{DynamicRelayIps, UdpRelayServer};
+pub use relay::{MAX_RELAY_ADDR_PORTS, RelayServerEndpoint};
+pub use relay_server::{DynamicRelayIps, UdpRelayServer, parse_relay_ports_spec};
 pub use sock::{
     ActiveDiscoPong, BindingVerifier, DerpSource, DirectTransport, DiscoPingLeg, MAX_UDP_QUEUES,
     MagicSock, MemberVerifier, PeerCapVersionLookup, PeerPathDiag, PeerUdpPathSummary,

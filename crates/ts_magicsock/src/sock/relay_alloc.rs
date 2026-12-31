@@ -586,13 +586,22 @@ impl MagicSock {
                 None
             };
 
-        let relay_snap: Option<(SocketAddr, u32, bool, ProbeQuality)> = {
+        let mut needs_relay_tx_arm = false;
+        let silent = self.silent_disco.load(Ordering::Relaxed);
+        let relay_snap: Option<(DiscoPublicKey, SocketAddr, u32, bool, ProbeQuality)> = {
             let mut relay = lock(&self.relay_paths);
             relay.select_best_usable(peer, now).and_then(|rp| {
                 let (addr, vni) = rp.usable(now)?;
                 let allow_gso = !rp.confirmed_gso_disabled(addr);
                 let quality = rp.usable_quality(now).unwrap_or_default();
-                Some((addr, vni, allow_gso, quality))
+                if mark_tx
+                    && !silent
+                    && !rp.has_unanswered_relay_tx()
+                    && !rp.is_relay_rx_fresh(now)
+                {
+                    needs_relay_tx_arm = true;
+                }
+                Some((rp.endpoint.server_disco, addr, vni, allow_gso, quality))
             })
         };
 
@@ -609,7 +618,7 @@ impl MagicSock {
                 relay_cost_override,
                 direct_snap.map(|(_, _, _, q, _)| q),
                 direct_snap.is_some_and(|(_, _, _, _, bh)| bh),
-                relay_snap.map(|(_, _, _, q)| q),
+                relay_snap.map(|(_, _, _, _, q)| q),
                 prev,
             );
             match chosen {
@@ -682,7 +691,26 @@ impl MagicSock {
                 ))
             }
             ActiveUdpLeg::PeerRelay => {
-                let (addr, vni, allow_gso, _) = relay_snap?;
+                let (srv_disco, addr, vni, allow_gso, _) = relay_snap?;
+                if needs_relay_tx_arm {
+                    let armed = {
+                        let mut relay = lock(&self.relay_paths);
+                        if self.only_tcp_443() || self.silent_disco.load(Ordering::Relaxed) {
+                            false
+                        } else {
+                            let armed = relay
+                                .get_slot_mut(peer, &srv_disco, vni)
+                                .is_some_and(|rp| rp.note_relay_tx(now, false));
+                            if armed {
+                                self.has_unanswered_relay_tx.store(true, Ordering::Release);
+                            }
+                            armed
+                        }
+                    };
+                    if armed {
+                        self.fast_failover_notify.notify_one();
+                    }
+                }
                 Some((SelectedUdpLeg::PeerRelay { addr, vni }, allow_gso))
             }
         }

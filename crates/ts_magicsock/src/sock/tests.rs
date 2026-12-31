@@ -14912,6 +14912,191 @@ async fn probe_relay_targets_now_preserves_first_pong_across_first_wait_to_retry
     assert!(a.relay_ping_waiters_is_empty());
 }
 
+#[tokio::test]
+async fn active_relay_dead_hub_fails_over_to_warm_standby_under_450ms() {
+    tokio::time::pause();
+    let our_disco = DiscoPrivateKey::random();
+    let mut fx_a = RelayFixture::new(9101);
+    fx_a.addr = "127.0.0.1:41701".parse().unwrap();
+    let mut fx_b = RelayFixture::new(9102);
+    fx_b.peer = fx_a.peer.clone();
+    fx_b.peer_node = fx_a.peer_node;
+    fx_b.addr = "127.0.0.1:41702".parse().unwrap();
+    let peer = fx_a.peer.public_key();
+
+    let (a, mut sends) = relay_client(&our_disco).await;
+    a.set_path_policy(crate::PathPolicy::RelayOnly);
+
+    // 1. Bind & confirm Hub A at 30 ms (2 pongs so Hub A settles as winning incumbent).
+    let gen_a = begin_handshake(&a, &fx_a, &our_disco, &mut sends).await;
+    let mut chal_a = fx_a.challenge(our_disco.public_key(), fx_a.vni, gen_a, 1);
+    a.handle_relay_disco(&mut chal_a, fx_a.addr, fx_a.vni, true)
+        .await;
+    let _ans_a = sends.recv().await.expect("Hub A bind answer");
+    let (_, ping_a1_wire) = sends.recv().await.expect("Hub A initial ping");
+    let mut ping_a1 = expect_relay_frame(&ping_a1_wire, fx_a.vni, false);
+    let tx_a1 = match disco::open(&fx_a.peer, &mut ping_a1).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected Ping, got {other:?}"),
+    };
+    tokio::time::advance(Duration::from_millis(30)).await;
+    let mut pong_a1 =
+        disco::seal_pong(&fx_a.peer, &our_disco.public_key(), tx_a1, fx_a.addr).unwrap();
+    a.handle_relay_disco(&mut pong_a1, fx_a.addr, fx_a.vni, false)
+        .await;
+
+    assert!(a.send_relay_ping(peer, fx_a.addr, fx_a.vni).await.unwrap());
+    let (_, ping_a2_wire) = sends.recv().await.expect("Hub A 2nd ping");
+    let mut ping_a2 = expect_relay_frame(&ping_a2_wire, fx_a.vni, false);
+    let tx_a2 = match disco::open(&fx_a.peer, &mut ping_a2).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected Ping, got {other:?}"),
+    };
+    tokio::time::advance(Duration::from_millis(30)).await;
+    let mut pong_a2 =
+        disco::seal_pong(&fx_a.peer, &our_disco.public_key(), tx_a2, fx_a.addr).unwrap();
+    a.handle_relay_disco(&mut pong_a2, fx_a.addr, fx_a.vni, false)
+        .await;
+
+    // 2. Bind & confirm Hub B at 45 ms (runner-up standby).
+    let mut ep_b = fx_b.endpoint(our_disco.public_key());
+    ep_b.lamport_id = 8;
+    let mut via_b = disco::seal_call_me_maybe_via(&fx_b.peer, &our_disco.public_key(), &ep_b).unwrap();
+    assert_eq!(
+        a.handle_relayed_disco(&mut via_b, derp_src()).await,
+        RelayedDisco::Consumed
+    );
+    let (_, bind_b_wire) = sends.recv().await.expect("Hub B bind");
+    let mut bind_b = expect_relay_frame(&bind_b_wire, fx_b.vni, true);
+    let gen_b = match disco::open(&fx_b.server, &mut bind_b).unwrap() {
+        Inbound::BindUdpRelayEndpoint { common, .. } => common.generation,
+        other => panic!("expected Bind, got {other:?}"),
+    };
+    let mut chal_b = fx_b.challenge(our_disco.public_key(), fx_b.vni, gen_b, 2);
+    a.handle_relay_disco(&mut chal_b, fx_b.addr, fx_b.vni, true)
+        .await;
+    let _ans_b = sends.recv().await.expect("Hub B bind answer");
+    let (_, ping_b1_wire) = sends.recv().await.expect("Hub B initial ping");
+    let mut ping_b1 = expect_relay_frame(&ping_b1_wire, fx_b.vni, false);
+    let tx_b1 = match disco::open(&fx_b.peer, &mut ping_b1).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected Ping, got {other:?}"),
+    };
+    tokio::time::advance(Duration::from_millis(45)).await;
+    let mut pong_b1 =
+        disco::seal_pong(&fx_b.peer, &our_disco.public_key(), tx_b1, fx_b.addr).unwrap();
+    a.handle_relay_disco(&mut pong_b1, fx_b.addr, fx_b.vni, false)
+        .await;
+    while sends.try_recv().is_ok() {}
+    assert_eq!(a.relay_path(&peer), Some((fx_a.addr, fx_a.vni)));
+
+    // 3. Quiet Hub B past 7s into dormant warm-standby while keeping Hub A refreshed at +4s.
+    a.note_peer_activity(&peer, MagicSock::clock_now());
+    tokio::time::advance(Duration::from_secs(4)).await;
+    a.send_pings_at(MagicSock::clock_now()).await.unwrap();
+    let (ref_to, ref_wire) = sends.recv().await.expect("Hub A refresh ping at +4s");
+    assert_eq!(ref_to, fx_a.addr);
+    assert!(
+        sends.try_recv().is_err(),
+        "settled winner Hub A must quiet runner-up Hub B"
+    );
+    let mut ref_inner = expect_relay_frame(&ref_wire, fx_a.vni, false);
+    let tx_ref = match disco::open(&fx_a.peer, &mut ref_inner).unwrap() {
+        Inbound::Ping { tx_id, .. } => tx_id,
+        other => panic!("expected refresh Ping, got {other:?}"),
+    };
+    tokio::time::advance(Duration::from_millis(30)).await;
+    let mut pong_ref =
+        disco::seal_pong(&fx_a.peer, &our_disco.public_key(), tx_ref, fx_a.addr).unwrap();
+    a.handle_relay_disco(&mut pong_ref, fx_a.addr, fx_a.vni, false)
+        .await;
+
+    // Advance another 3.1s (total > 7.1s since Hub B's last pong, ~3.1s since Hub A's refresh):
+    // Hub A still has > 3.3s of TRUST_DURATION left, while Hub B is now dormant warm-standby.
+    tokio::time::advance(Duration::from_millis(3100)).await;
+    assert_eq!(a.relay_path(&peer), Some((fx_a.addr, fx_a.vni)));
+    while sends.try_recv().is_ok() {}
+
+    // 4. Blackhole Hub A while pumping outbound WireGuard traffic.
+    let t_blackhole = MagicSock::clock_now();
+    a.note_peer_activity(&peer, t_blackhole);
+    a.send_wireguard(&peer, &[4u8; 96]).await.unwrap();
+    let (wg1_to, _) = sends.recv().await.expect("outbound WG over Hub A");
+    assert_eq!(wg1_to, fx_a.addr);
+
+    let wait0 = a
+        .drive_fast_failover_at(MagicSock::clock_now())
+        .await
+        .unwrap();
+    assert!(
+        wait0.is_some_and(|w| w <= Duration::from_millis(160)),
+        "outbound relay TX must arm sub-second suspect timer (~150ms), got {wait0:?}"
+    );
+
+    // At ~150 ms suspect silence, MagicSock must rapid-probe Hub A AND pre-wake dormant Hub B!
+    tokio::time::advance(wait0.unwrap()).await;
+    let wait1 = a
+        .drive_fast_failover_at(MagicSock::clock_now())
+        .await
+        .unwrap();
+    assert!(
+        wait1.is_some_and(|w| w <= Duration::from_millis(160)),
+        "first suspect tick must schedule rapid follow-up check (~120ms), got {wait1:?}"
+    );
+
+    let mut saw_probe_a = false;
+    let mut wake_tx_b = None;
+    while let Ok((dst, wire)) = sends.try_recv() {
+        if dst == fx_a.addr {
+            drop(expect_relay_frame(&wire, fx_a.vni, false));
+            saw_probe_a = true;
+        } else if dst == fx_b.addr {
+            let mut inner_b = expect_relay_frame(&wire, fx_b.vni, false);
+            if let Inbound::Ping { tx_id, .. } = disco::open(&fx_b.peer, &mut inner_b).unwrap() {
+                wake_tx_b = Some(tx_id);
+            }
+        }
+    }
+    assert!(saw_probe_a, "must emit rapid 2-hop Disco Ping to suspect incumbent Hub A");
+    let wake_tx_b =
+        wake_tx_b.expect("must concurrently pre-wake dormant standby Hub B on first suspect tick");
+
+    // Hub B answers its pre-wake Ping in 1 RTT (45 ms -> t = +195 ms), while Hub A stays dead.
+    tokio::time::advance(Duration::from_millis(45)).await;
+    let mut pong_b_wake =
+        disco::seal_pong(&fx_b.peer, &our_disco.public_key(), wake_tx_b, fx_b.addr).unwrap();
+    a.handle_relay_disco(&mut pong_b_wake, fx_b.addr, fx_b.vni, false)
+        .await;
+
+    // Advance the rest of `wait1` (+75 ms -> t = +270 ms) and drive fast failover:
+    // dead Hub A's `trust_until` must expire immediately and cut traffic over to Hub B (< 450 ms)!
+    let rem_wait = wait1.unwrap().saturating_sub(Duration::from_millis(45));
+    tokio::time::advance(rem_wait).await;
+    let _ = a
+        .drive_fast_failover_at(MagicSock::clock_now())
+        .await
+        .unwrap();
+
+    let elapsed = MagicSock::clock_now().saturating_duration_since(t_blackhole);
+    assert!(
+        elapsed < Duration::from_millis(450),
+        "dead relay failover must complete in < 450ms, took {elapsed:?}"
+    );
+    assert_eq!(
+        a.relay_path(&peer),
+        Some((fx_b.addr, fx_b.vni)),
+        "MagicSock must cut over from blackholed Hub A to woken standby Hub B in < 450ms"
+    );
+
+    while sends.try_recv().is_ok() {}
+    a.send_wireguard(&peer, &[4u8; 96]).await.unwrap();
+    let (wg2_to, wg2_wire) = sends.recv().await.expect("outbound WG over Hub B");
+    assert_eq!(wg2_to, fx_b.addr);
+    let (got_vni, got_kind, _) = disco::geneve_prefix(&wg2_wire).unwrap();
+    assert_eq!(got_vni, fx_b.vni);
+    assert_eq!(got_kind, GeneveKind::WireGuard);
+}
+
 
 
 

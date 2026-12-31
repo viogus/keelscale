@@ -466,6 +466,13 @@ impl MagicSock {
                                     continue;
                                 };
                                 dgram.data.truncate_front(offset);
+                                if looks_like_wireguard_datagram(dgram.data.as_ref()) {
+                                    let canon_from = canonical_socket_addr(from);
+                                    let canonical_rx_ip = self.sanitize_local_ip(dgram.local_ip);
+                                    dgram
+                                        .data
+                                        .set_direct_udp_src(Some((canon_from, canonical_rx_ip)));
+                                }
                                 relay_pkts += 1;
                                 relay_bytes += dgram.data.len() as i64;
                                 out.push(ReceivedData {
@@ -968,15 +975,17 @@ impl MagicSock {
                     };
                     let m = crate::metrics::metrics();
                     m.recv_data_peer_relay.inc();
-                    let payload = &datagram[offset..];
-                    m.recv_data_peer_relay_bytes.add(payload.len() as i64);
+                    buf.truncate_front(offset);
+                    m.recv_data_peer_relay_bytes.add(buf.len() as i64);
+                    if looks_like_wireguard_datagram(buf.as_ref()) {
+                        let canon_from = canonical_socket_addr(from);
+                        let canonical_rx_ip = self.sanitize_local_ip(local_ip);
+                        buf.set_direct_udp_src(Some((canon_from, canonical_rx_ip)));
+                    }
                     return Ok(Some(ReceivedData {
                         from_disco,
                         from_addr: from,
-                        data: {
-                            buf.truncate_front(offset);
-                            buf
-                        },
+                        data: buf,
                     }));
                 }
             }

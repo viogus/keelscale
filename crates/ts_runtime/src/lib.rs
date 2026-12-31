@@ -63,6 +63,8 @@ mod packetfilter;
 pub mod peer_tracker;
 mod peerapi;
 mod peerapi_doh;
+mod runtime_helpers;
+use runtime_helpers::*;
 #[cfg(feature = "portmapper")]
 mod portmap;
 mod route_updater;
@@ -392,10 +394,12 @@ impl Runtime {
                 allow_private_relay_addrs: config.allow_private_relay_addrs,
             })
             .await?;
-        if config.relay_server_port.is_some_and(|p| p != 0)
+        let initial_relay_ports = config.effective_relay_server_ports();
+        if !initial_relay_ports.is_empty()
             && let Err(e) = direct
                 .ask(direct::ConfigureRelayServer {
-                    port: config.relay_server_port,
+                    port: initial_relay_ports.first().copied(),
+                    ports: initial_relay_ports,
                     static_endpoints: config.relay_server_static_endpoints.clone(),
                 })
                 .await?
@@ -403,7 +407,7 @@ impl Runtime {
         {
             tracing::error!(
                 error = %e,
-                port = ?config.relay_server_port,
+                ports = ?config.effective_relay_server_ports(),
                 "failed to bind built-in UDP peer relay server"
             );
             return Err(Error {
@@ -1610,15 +1614,33 @@ impl Runtime {
         port: Option<u16>,
         static_endpoints: Vec<core::net::SocketAddr>,
     ) -> Result<(), std::io::Error> {
+        let ports = port.filter(|&p| p != 0).into_iter().collect();
+        self.set_relay_server_ports(ports, static_endpoints).await
+    }
+
+    /// Start, reconfigure, or stop the built-in multi-port Geneve UDP Peer Relay server pool at
+    /// runtime and update `Hostinfo.PeerRelay` at control without tearing down active WireGuard tunnels.
+    pub async fn set_relay_server_ports(
+        &self,
+        ports: Vec<u16>,
+        static_endpoints: Vec<core::net::SocketAddr>,
+    ) -> Result<(), std::io::Error> {
+        let mut clean_ports = Vec::with_capacity(ports.len());
+        for p in ports {
+            if p != 0 && !clean_ports.contains(&p) {
+                clean_ports.push(p);
+            }
+        }
+        let enabled = !clean_ports.is_empty();
         self.direct
             .ask(direct::ConfigureRelayServer {
-                port,
+                port: clean_ports.first().copied(),
+                ports: clean_ports,
                 static_endpoints,
             })
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))?
             .0?;
-        let enabled = port.is_some_and(|p| p != 0);
         let _ = self
             .control
             .ask(control_runner::SetPeerRelay { enabled })
@@ -2135,252 +2157,6 @@ const _: () = assert!(
     DEFAULT_OVERLAY_MTU as usize + 32 + 8 + 20 <= 1500,
     "inner overlay MTU + WireGuard(32) + UDP(8) + outer-IP(20) must fit a 1500-byte physical path"
 );
-
-/// Build the netstack config shared by the application userspace netstack from the per-deployment
-/// `tcp_buffer_size` and `mtu` knobs.
-///
-/// `tcp_buffer_size`: `None` keeps the netstack default (`64 KiB`/direction); `Some(n)` overrides it
-/// (e.g. a smaller or larger window on a memory-constrained or high-BDP node — see
-/// [`netstack::netcore::Config::tcp_buffer_size`]).
-///
-/// `mtu`: the overlay/tunnel MTU. `None` (and a stray `0`) falls back to [`DEFAULT_OVERLAY_MTU`]
-/// (1280), exactly as the TUN device does, so the netstack's advertised MSS fits the tunnel. Leaving
-/// this at the netstack's generic 1500 default (the prior behavior) made smoltcp advertise MSS ~1460
-/// and segment to ~1500 B, which then overflowed the 1280 TUN — a PMTU black-hole / throughput cliff.
-///
-/// Factored out of [`Runtime::spawn`] so the mapping is unit-testable without standing up the actors.
-fn netstack_config_from(
-    tcp_buffer_size: Option<usize>,
-    mtu: Option<u16>,
-) -> netstack::netcore::Config {
-    let mut c = netstack::netcore::Config::default();
-    if let Some(tcp_buffer_size) = tcp_buffer_size {
-        c.tcp_buffer_size = tcp_buffer_size;
-    }
-    // `0` is not a usable MTU; treat it like `None` and fall back to the overlay default, mirroring
-    // the TUN's `and_then(NonZeroU16::new).unwrap_or(1280)`.
-    let mtu = mtu.filter(|&m| m != 0).unwrap_or(DEFAULT_OVERLAY_MTU);
-    c.mtu = usize::from(mtu);
-    c
-}
-
-/// Derive the dedicated forwarder netstack config from [`netstack_config_from`], raising
-/// `tcp_buffer_size` to `128 KiB` (`win_shift = 1` in `smoltcp 0.14`) **only** when the caller
-/// left `tcp_buffer_size` unset (`None`), so an operator's explicit `Some(64 * 1024)` cap is
-/// honored verbatim.
-fn forwarder_netstack_config_from(
-    base: &netstack::netcore::Config,
-    explicit_tcp_buffer_size: Option<usize>,
-) -> netstack::netcore::Config {
-    let mut c = base.clone();
-    let default_cfg = netstack::netcore::Config::default();
-    if c.udp_buffer_size == default_cfg.udp_buffer_size {
-        c.udp_buffer_size = 16_384;
-    }
-    if explicit_tcp_buffer_size.is_none() {
-        c.tcp_buffer_size = 128 * 1024;
-    }
-    c
-}
-
-/// Filter a requested advertise-route set to the IPv4-only, deduplicated set this fork can honor,
-/// mirroring [`ts_control::Config::advertised_routes`] so a runtime `set_advertise_routes` feeds the
-/// wire (control grant) and the forwarder (accept/dial table) the identical final set. IPv6 prefixes
-/// are dropped under the IPv6-off posture — we never advertise a route we won't forward. Order is
-/// preserved (first occurrence wins). Factored out so the filter is unit-testable without an actor.
-fn filter_advertise_routes(routes: Vec<ipnet::IpNet>) -> Vec<ipnet::IpNet> {
-    let mut filtered: Vec<ipnet::IpNet> = Vec::new();
-    for net in routes {
-        if net.prefix_len() == 1 || ts_control::is_forbidden_non_exit_prefix(&net) {
-            tracing::warn!(
-                prefix = %net,
-                "dropping split-default /1 or forbidden host-local/infra advertise route"
-            );
-            continue;
-        }
-        if matches!(net, ipnet::IpNet::V4(_)) {
-            if !filtered.contains(&net) {
-                filtered.push(net);
-            }
-        } else {
-            tracing::warn!(prefix = %net, "dropping IPv6 advertise route (IPv6-off posture)");
-        }
-    }
-    filtered
-}
-
-/// Compose the final advertised-route set from the explicit subnet `routes` and the exit-node flag,
-/// mirroring [`ts_control::Config::advertised_routes`]: the IPv4-only, deduplicated subnet prefixes,
-/// plus the exit-node pair `0.0.0.0/0` + `::/0` appended when `exit_node` is set. This is the
-/// single source of truth both runtime advertise mutators (`set_advertise_routes`,
-/// `set_advertise_exit_node`) feed, so the two compose instead of clobbering. Factored out so the composition is unit-testable without an actor.
-fn compose_advertised_routes(routes: Vec<ipnet::IpNet>, exit_node: bool) -> Vec<ipnet::IpNet> {
-    let mut filtered = filter_advertise_routes(routes);
-    if exit_node {
-        for net in ts_control::exit_node_routes() {
-            if !filtered.contains(&net) {
-                filtered.push(net);
-            }
-        }
-    }
-    filtered
-}
-
-/// The runtime's live advertised-route preference: the explicit subnet routes plus whether this node
-/// advertises itself as an exit node. Held behind a `Mutex` on the [`Runtime`] so
-/// [`Runtime::set_advertise_routes`] and [`Runtime::set_advertise_exit_node`] each mutate their own
-/// part and re-send the composed set — they compose rather than clobber (Go `EditPrefs` keeps
-/// `AdvertiseRoutes` and the exit-node advertisement as independent prefs that both feed
-/// `Hostinfo.RoutableIPs`).
-#[derive(Debug, Default, Clone)]
-struct AdvertiseState {
-    /// The explicit subnet prefixes (pre-filter; the last value passed to `set_advertise_routes`).
-    routes: Vec<ipnet::IpNet>,
-    /// Whether this node advertises the exit-node default routes (`0.0.0.0/0` + `::/0`).
-    exit_node: bool,
-}
-
-/// Flatten a [`SendError`](actor::SendError) from the `Logout` ask into a [`ts_control::LogoutError`].
-///
-/// A `HandlerError` carries the real `LogoutError` from the control RPC and is surfaced verbatim;
-/// any other send failure (actor not running / stopped, mailbox full, send timeout) — a delivery
-/// problem, not a logout result — collapses to the transient [`ts_control::LogoutError::NetworkError`]
-/// (logout is idempotent, so a retry after a delivery failure is safe). Factored out of
-/// [`Runtime::logout`] so the mapping is unit-testable without standing up an actor.
-fn flatten_logout_send_err<M>(
-    e: actor::SendError<M, ts_control::LogoutError>,
-) -> ts_control::LogoutError {
-    match e {
-        actor::SendError::HandlerError(err) => err,
-        _ => ts_control::LogoutError::NetworkError,
-    }
-}
-
-fn peer_whois_caps(
-    grants: &[ts_packetfilter::serde_state::CapGrant],
-    peer_node: &ts_control::Node,
-    peer_ip: core::net::IpAddr,
-    self_node: &ts_control::Node,
-) -> std::collections::BTreeMap<String, Vec<String>> {
-    if peer_node.expired
-        || peer_node.unsigned_peer_api_only
-        || self_node.expired
-        || self_node.unsigned_peer_api_only
-        || node_owns_single_ip(self_node, peer_ip)
-    {
-        return std::collections::BTreeMap::new();
-    }
-    let self_ip: core::net::IpAddr = if peer_ip.is_ipv6() {
-        if !ts_control::is_valid_self_v6_prefix(self_node.tailnet_address.ipv6) {
-            return std::collections::BTreeMap::new();
-        }
-        self_node.tailnet_address.ipv6.addr().into()
-    } else {
-        if !ts_control::is_valid_self_v4_prefix(self_node.tailnet_address.ipv4) {
-            return std::collections::BTreeMap::new();
-        }
-        self_node.tailnet_address.ipv4.addr().into()
-    };
-    ts_packetfilter::serde_state::caps_for(grants, peer_ip, self_ip, |cap| {
-        peer_node.has_node_attr(cap)
-    })
-}
-
-pub(crate) fn node_owns_single_ip(node: &ts_control::Node, dst: core::net::IpAddr) -> bool {
-    if dst.is_unspecified() {
-        return false;
-    }
-    if ts_control::is_valid_self_v4_prefix(node.tailnet_address.ipv4)
-        && core::net::IpAddr::V4(node.tailnet_address.ipv4.addr()) == dst
-    {
-        return true;
-    }
-    if ts_control::is_valid_self_v6_prefix(node.tailnet_address.ipv6)
-        && core::net::IpAddr::V6(node.tailnet_address.ipv6.addr()) == dst
-    {
-        return true;
-    }
-    if ts_control::is_tailscale_ip(dst)
-        && !ts_control::is_reserved_infra_ip(dst)
-        && node.service_addresses().contains(&dst)
-    {
-        return true;
-    }
-    node.addresses.iter().any(|prefix| match prefix {
-        ipnet::IpNet::V4(v4) => {
-            ts_control::is_valid_self_v4_prefix(*v4) && core::net::IpAddr::V4(v4.addr()) == dst
-        }
-        ipnet::IpNet::V6(v6) => {
-            ts_control::is_valid_self_v6_prefix(*v6) && core::net::IpAddr::V6(v6.addr()) == dst
-        }
-    })
-}
-
-fn build_whois_for_self_node(
-    self_node: ts_control::Node,
-    user_profile: Option<ts_control::UserProfile>,
-    grants: &[ts_packetfilter::serde_state::CapGrant],
-    dst: core::net::IpAddr,
-) -> Option<WhoIs> {
-    if !node_owns_single_ip(&self_node, dst) {
-        return None;
-    }
-    let src: core::net::IpAddr = if dst.is_ipv6() {
-        if ts_control::is_valid_self_v6_prefix(self_node.tailnet_address.ipv6) {
-            self_node.tailnet_address.ipv6.addr().into()
-        } else {
-            dst
-        }
-    } else if ts_control::is_valid_self_v4_prefix(self_node.tailnet_address.ipv4) {
-        self_node.tailnet_address.ipv4.addr().into()
-    } else {
-        dst
-    };
-    let cap_map = ts_packetfilter::serde_state::caps_for(grants, src, dst, |cap| {
-        self_node.has_node_attr(cap)
-    });
-    let mut whois = WhoIs::from_node_with_profile(self_node, user_profile);
-    whois.cap_map = cap_map;
-    Some(whois)
-}
-
-fn sanitize_host_fallback_resolvers(
-    addrs: &[core::net::SocketAddr],
-) -> Vec<ts_control::DnsResolver> {
-    let mut out: Vec<ts_control::DnsResolver> = Vec::new();
-    for addr in addrs {
-        let v4 = match addr.ip().to_canonical() {
-            core::net::IpAddr::V4(ip) if addr.port() != 0 => {
-                core::net::SocketAddrV4::new(ip, addr.port())
-            }
-            _ => continue,
-        };
-        let ip = *v4.ip();
-        if ip.is_loopback()
-            || ip.is_unspecified()
-            || ip.is_multicast()
-            || ip.is_broadcast()
-            || ip == core::net::Ipv4Addr::new(100, 100, 100, 100)
-        {
-            continue;
-        }
-        let sock = core::net::SocketAddr::V4(v4);
-        if out
-            .iter()
-            .any(|r| matches!(r.transport, ts_control::ResolverTransport::Udp(s) if s == sock))
-        {
-            continue;
-        }
-        out.push(ts_control::DnsResolver {
-            transport: ts_control::ResolverTransport::Udp(sock),
-            use_with_exit_node: false,
-        });
-        if out.len() == 3 {
-            break;
-        }
-    }
-    out
-}
 
 #[cfg(test)]
 mod tests;

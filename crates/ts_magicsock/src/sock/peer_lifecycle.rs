@@ -161,7 +161,15 @@ impl MagicSock {
                 live_relay_servers.insert(slot.endpoint.server_disco);
             }
         }
+        let relay_fast_drained = self.has_unanswered_relay_tx.load(Ordering::Acquire)
+            && !relay.has_any_unanswered_relay_tx();
+        if relay_fast_drained {
+            self.has_unanswered_relay_tx.store(false, Ordering::Release);
+        }
         drop(relay);
+        if relay_fast_drained && !self.has_fast_work() {
+            self.fast_idle_notify.notify_one();
+        }
 
         // Advance `leg_memory_epoch` and prune `udp_legs` strictly AFTER both `paths` and
         // `relay_paths` have removed non-live peers so a concurrent `select_udp_leg_inner`

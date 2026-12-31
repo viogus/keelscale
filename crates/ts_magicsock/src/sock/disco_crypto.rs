@@ -316,6 +316,8 @@ impl MagicSock {
                 paths.disarm_all_transient_probe_state();
                 self.has_unanswered_direct_tx
                     .store(false, Ordering::Release);
+                self.has_unanswered_relay_tx
+                    .store(false, Ordering::Release);
                 self.has_probe_maintenance.store(false, Ordering::Release);
                 had
             } else {

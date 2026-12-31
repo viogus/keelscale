@@ -1,6 +1,8 @@
 //! `keel` CLI subcommands (`up`, `set`, `down`, `status`, `path`, `ip`, `whois`, `debug`, `netcheck`, `ping`, `migrate-state`, `cleanup-net`, `version`).
 
 mod path_cmd;
+mod relay_opts;
+use relay_opts::*;
 
 use std::{
     fmt,
@@ -13,9 +15,8 @@ use zeroize::Zeroize as _;
 
 use crate::{
     ipc::{
-        AclDropsPayload, DEFAULT_SOCKET_PATH, DerpPinUpdate, ExitNodeUpdate, IpcRequest,
-        IpcResponse, RelayCostUpdate, RelayPortUpdate, ResponsePayload, SetParams,
-        StatusNodePayload, UpParams, WhoIsPayload, send_request,
+        AclDropsPayload, DEFAULT_SOCKET_PATH, ExitNodeUpdate, IpcRequest, IpcResponse,
+        ResponsePayload, SetParams, StatusNodePayload, UpParams, WhoIsPayload, send_request,
     },
     state::{DEFAULT_STATE_DIR, DEFAULT_TAILSCALED_STATE, DEFAULT_TUN_NAME, state_file_path},
 };
@@ -111,7 +112,7 @@ pub(crate) fn parse_bool_flag(flag: &str, inline: Option<&str>) -> Result<bool, 
     }
 }
 
-fn take_opt_bool(
+pub(super) fn take_opt_bool(
     args: &[String],
     idx: &mut usize,
     flag: &str,
@@ -191,7 +192,8 @@ Options:
       --exit-node <IP_OR_NAME_OR_AUTO>
       --exit-node-allow-lan-access [BOOL]
       --preferred-derp <ID>
-      --relay-server-port <PORT|none>
+      --relay-server-port <PORTS|none>
+      --relay-server-ports <PORTS|none>
       --relay-server-static-endpoints <ADDR:PORT,...|none>
       --allow-private-relay-addrs [BOOL]
       --path-policy <auto|direct-first|relay-preferred|relay-only>
@@ -218,7 +220,8 @@ Options:
       --exit-node <IP_OR_NAME_OR_AUTO>
       --exit-node-allow-lan-access [BOOL]
       --preferred-derp <ID>
-      --relay-server-port <PORT|none>
+      --relay-server-port <PORTS|none>
+      --relay-server-ports <PORTS|none>
       --relay-server-static-endpoints <ADDR:PORT,...|none>
       --allow-private-relay-addrs [BOOL]
       --path-policy <auto|direct-first|relay-preferred|relay-only>
@@ -1032,106 +1035,6 @@ fn parse_cleanup_net(
     Ok((tun, state_dir, force))
 }
 
-struct CommonPrefFields<'a> {
-    hostname: &'a mut Option<String>,
-    advertise_tags: &'a mut Option<Vec<String>>,
-    advertise_routes: &'a mut Option<Vec<String>>,
-    advertise_exit_node: &'a mut Option<bool>,
-    accept_routes: &'a mut Option<bool>,
-    accept_dns: &'a mut Option<bool>,
-    snat_subnet_routes: &'a mut Option<bool>,
-    exit_node: &'a mut Option<String>,
-    exit_node_allow_lan_access: &'a mut Option<bool>,
-    preferred_derp: &'a mut Option<String>,
-    relay_server_port: &'a mut Option<String>,
-    relay_server_static_endpoints: &'a mut Option<Vec<String>>,
-    allow_private_relay_addrs: &'a mut Option<bool>,
-    path_policy: &'a mut Option<String>,
-    relay_cost: &'a mut Option<String>,
-}
-
-fn try_parse_common_pref_flag(
-    flag: &str,
-    inline: Option<&str>,
-    args: &[String],
-    idx: &mut usize,
-    fields: &mut CommonPrefFields<'_>,
-) -> Result<bool, CliParseError> {
-    match flag {
-        "--hostname" => {
-            *fields.hostname = Some(take_value(args, idx, "--hostname", inline)?);
-        }
-        "--advertise-tags" => {
-            let raw = take_value(args, idx, "--advertise-tags", inline)?;
-            fields
-                .advertise_tags
-                .get_or_insert_with(Vec::new)
-                .extend(raw.split(',').map(str::to_string));
-        }
-        "--advertise-routes" => {
-            let raw = take_value(args, idx, "--advertise-routes", inline)?;
-            fields
-                .advertise_routes
-                .get_or_insert_with(Vec::new)
-                .extend(raw.split(',').map(str::to_string));
-        }
-        "--advertise-exit-node" => {
-            *fields.advertise_exit_node =
-                Some(take_opt_bool(args, idx, "--advertise-exit-node", inline)?);
-        }
-        "--accept-routes" => {
-            *fields.accept_routes = Some(take_opt_bool(args, idx, "--accept-routes", inline)?);
-        }
-        "--accept-dns" => {
-            *fields.accept_dns = Some(take_opt_bool(args, idx, "--accept-dns", inline)?);
-        }
-        "--snat-subnet-routes" => {
-            *fields.snat_subnet_routes =
-                Some(take_opt_bool(args, idx, "--snat-subnet-routes", inline)?);
-        }
-        "--exit-node" => {
-            *fields.exit_node = Some(take_value(args, idx, "--exit-node", inline)?);
-        }
-        "--exit-node-allow-lan-access" => {
-            *fields.exit_node_allow_lan_access = Some(take_opt_bool(
-                args,
-                idx,
-                "--exit-node-allow-lan-access",
-                inline,
-            )?);
-        }
-        "--preferred-derp" => {
-            *fields.preferred_derp = Some(take_value(args, idx, "--preferred-derp", inline)?);
-        }
-        "--relay-server-port" => {
-            *fields.relay_server_port = Some(take_value(args, idx, "--relay-server-port", inline)?);
-        }
-        "--relay-server-static-endpoints" => {
-            let raw = take_value(args, idx, "--relay-server-static-endpoints", inline)?;
-            fields
-                .relay_server_static_endpoints
-                .get_or_insert_with(Vec::new)
-                .extend(raw.split(',').map(str::to_string));
-        }
-        "--allow-private-relay-addrs" => {
-            *fields.allow_private_relay_addrs = Some(take_opt_bool(
-                args,
-                idx,
-                "--allow-private-relay-addrs",
-                inline,
-            )?);
-        }
-        "--path-policy" => {
-            *fields.path_policy = Some(take_value(args, idx, "--path-policy", inline)?);
-        }
-        "--relay-cost" => {
-            *fields.relay_cost = Some(take_value(args, idx, "--relay-cost", inline)?);
-        }
-        _ => return Ok(false),
-    }
-    Ok(true)
-}
-
 fn parse_up(
     args: &[String],
     idx: &mut usize,
@@ -1645,92 +1548,10 @@ pub async fn run_cli(argv: Vec<String>) -> Result<(), String> {
     }
 }
 
-fn parse_preferred_derp_cli(raw: Option<&str>) -> Result<DerpPinUpdate, String> {
-    match raw.map(str::trim) {
-        None => Ok(DerpPinUpdate::Keep),
-        Some("auto") | Some("none") | Some("0") | Some("") => Ok(DerpPinUpdate::Auto),
-        Some(v) => {
-            let id: u16 = v
-                .parse()
-                .map_err(|e| format!("invalid --preferred-derp '{v}': {e}"))?;
-            Ok(DerpPinUpdate::Pin(id))
-        }
-    }
-}
-
-fn normalize_advertise_tags_cli(raw: Option<Vec<String>>) -> Option<Vec<String>> {
-    raw.map(|tags| {
-        tags.into_iter()
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .collect()
-    })
-}
-
-fn parse_exit_node_cli(raw: Option<&str>) -> ExitNodeUpdate {
-    match raw.map(str::trim) {
-        None => ExitNodeUpdate::Keep,
-        Some(v)
-            if v.is_empty()
-                || v.eq_ignore_ascii_case("none")
-                || v.eq_ignore_ascii_case("off")
-                || v.eq_ignore_ascii_case("false") =>
-        {
-            ExitNodeUpdate::Clear
-        }
-        Some(v) => ExitNodeUpdate::Set(v.to_string()),
-    }
-}
-
-fn parse_relay_port_cli(raw: Option<&str>) -> Result<RelayPortUpdate, String> {
-    match raw.map(str::trim) {
-        None => Ok(RelayPortUpdate::Keep),
-        Some(v)
-            if v.is_empty()
-                || v == "0"
-                || v.eq_ignore_ascii_case("none")
-                || v.eq_ignore_ascii_case("off")
-                || v.eq_ignore_ascii_case("false") =>
-        {
-            Ok(RelayPortUpdate::Disable)
-        }
-        Some(v) => {
-            let port: u16 = v
-                .parse()
-                .map_err(|e| format!("invalid --relay-server-port '{v}': {e}"))?;
-            Ok(RelayPortUpdate::Port(port))
-        }
-    }
-}
-
-fn parse_relay_cost_cli(raw: Option<&str>) -> Result<RelayCostUpdate, String> {
-    match raw.map(str::trim) {
-        None => Ok(RelayCostUpdate::Keep),
-        Some(v)
-            if v.is_empty()
-                || v.eq_ignore_ascii_case("auto")
-                || v.eq_ignore_ascii_case("default")
-                || v.eq_ignore_ascii_case("none") =>
-        {
-            Ok(RelayCostUpdate::Auto)
-        }
-        Some(v) => {
-            let permille: u32 = v
-                .parse()
-                .map_err(|e| format!("invalid --relay-cost '{v}': {e}"))?;
-            if !(100..=10_000).contains(&permille) {
-                return Err(format!(
-                    "invalid --relay-cost '{permille}': expected permille in 100..=10000 (1000 = 1.00x)"
-                ));
-            }
-            Ok(RelayCostUpdate::Permille(permille))
-        }
-    }
-}
-
 async fn run_up(socket: &Path, up: UpCliArgs) -> Result<(), String> {
     let preferred_derp = parse_preferred_derp_cli(up.preferred_derp.as_deref())?;
-    let relay_server_port = parse_relay_port_cli(up.relay_server_port.as_deref())?;
+    let (relay_server_port, relay_server_ports) =
+        parse_relay_ports_cli(up.relay_server_port.as_deref())?;
     let relay_cost_permille = parse_relay_cost_cli(up.relay_cost.as_deref())?;
     let advertise_tags = normalize_advertise_tags_cli(up.advertise_tags);
     let exit_node = parse_exit_node_cli(up.exit_node.as_deref());
@@ -1749,6 +1570,7 @@ async fn run_up(socket: &Path, up: UpCliArgs) -> Result<(), String> {
         exit_node_allow_lan_access: up.exit_node_allow_lan_access,
         preferred_derp,
         relay_server_port,
+        relay_server_ports,
         relay_server_static_endpoints: up.relay_server_static_endpoints,
         allow_private_relay_addrs: up.allow_private_relay_addrs,
         path_policy: up.path_policy,
@@ -1774,7 +1596,8 @@ async fn run_up(socket: &Path, up: UpCliArgs) -> Result<(), String> {
 
 async fn run_set(socket: &Path, set: SetCliArgs) -> Result<(), String> {
     let preferred_derp = parse_preferred_derp_cli(set.preferred_derp.as_deref())?;
-    let relay_server_port = parse_relay_port_cli(set.relay_server_port.as_deref())?;
+    let (relay_server_port, relay_server_ports) =
+        parse_relay_ports_cli(set.relay_server_port.as_deref())?;
     let relay_cost_permille = parse_relay_cost_cli(set.relay_cost.as_deref())?;
     let advertise_tags = normalize_advertise_tags_cli(set.advertise_tags);
     let exit_node = parse_exit_node_cli(set.exit_node.as_deref());
@@ -1792,6 +1615,7 @@ async fn run_set(socket: &Path, set: SetCliArgs) -> Result<(), String> {
         preferred_derp,
         shields_up: set.shields_up,
         relay_server_port,
+        relay_server_ports,
         relay_server_static_endpoints: set.relay_server_static_endpoints,
         allow_private_relay_addrs: set.allow_private_relay_addrs,
         path_policy: set.path_policy,
@@ -2225,7 +2049,18 @@ pub(crate) fn format_status_table(s: &crate::ipc::StatusPayload) -> String {
             .unwrap_or_else(|| "none".to_string()),
         s.acl_drops
     );
-    if s.relay_server_port.is_some()
+    let relay_ports_display = if !s.relay_server_ports.is_empty() {
+        Some(
+            s.relay_server_ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        )
+    } else {
+        s.relay_server_port.map(|p| p.to_string())
+    };
+    if relay_ports_display.is_some()
         || (!s.path_policy.is_empty() && s.path_policy != "auto")
         || s.relay_cost_permille.is_some()
         || s.allow_private_relay_addrs
@@ -2238,9 +2073,7 @@ pub(crate) fn format_status_table(s: &crate::ipc::StatusPayload) -> String {
             } else {
                 clean_term(&s.path_policy)
             },
-            s.relay_server_port
-                .map(|p| p.to_string())
-                .unwrap_or_else(|| "none".to_string()),
+            relay_ports_display.unwrap_or_else(|| "none".to_string()),
             s.relay_cost_permille
                 .map(|c| format!("{c}‰"))
                 .unwrap_or_else(|| "auto".to_string()),

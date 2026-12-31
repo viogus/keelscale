@@ -466,6 +466,9 @@ pub struct Config {
     /// UDP port for the built-in Geneve Peer Relay server (`--relay-server-port`), or `None` (default).
     pub relay_server_port: Option<u16>,
 
+    /// Multi-port UDP pool for the built-in Geneve Peer Relay server (`--relay-server-ports`).
+    pub relay_server_ports: Vec<u16>,
+
     /// Static `addr:port` endpoints advertised by the built-in Peer Relay server instead of dynamic
     /// STUN/interface IP discovery (`--relay-server-static-endpoints`).
     pub relay_server_static_endpoints: Vec<core::net::SocketAddr>,
@@ -646,6 +649,21 @@ impl From<&Config> for ts_control::Config {
                     .map(|h| h.split('.').next().unwrap_or(&h).trim().to_string())
                     .filter(|h| !h.is_empty())
             });
+        let mut relay_server_ports = Vec::with_capacity(value.relay_server_ports.len());
+        for &p in &value.relay_server_ports {
+            if p != 0 && !relay_server_ports.contains(&p) {
+                relay_server_ports.push(p);
+            }
+        }
+        if relay_server_ports.is_empty()
+            && let Some(p) = value.relay_server_port.filter(|&p| p != 0)
+        {
+            relay_server_ports.push(p);
+        }
+        let relay_server_port = relay_server_ports
+            .first()
+            .copied()
+            .or(value.relay_server_port);
         ts_control::Config {
             client_name: value.client_name.clone(),
             hostname,
@@ -691,7 +709,8 @@ impl From<&Config> for ts_control::Config {
             local_api: value.c2n_local_api.clone(),
             preferred_derp: value.preferred_derp,
             host_fallback_resolvers: value.host_fallback_resolvers.clone(),
-            relay_server_port: value.relay_server_port,
+            relay_server_port,
+            relay_server_ports,
             relay_server_static_endpoints: value.relay_server_static_endpoints.clone(),
             allow_private_relay_addrs: value.allow_private_relay_addrs,
             path_policy: value.path_policy.clone(),
@@ -751,6 +770,7 @@ impl Default for Config {
             preferred_derp: None,
             host_fallback_resolvers: vec![],
             relay_server_port: None,
+            relay_server_ports: vec![],
             relay_server_static_endpoints: vec![],
             allow_private_relay_addrs: false,
             path_policy: None,
@@ -814,6 +834,7 @@ mod tests {
                 auth: Some(("u".to_owned(), "p".to_owned())),
             }),
             relay_server_port: Some(40000),
+            relay_server_ports: vec![40000, 40001],
             relay_server_static_endpoints: vec!["198.51.100.9:40000".parse().unwrap()],
             allow_private_relay_addrs: true,
             path_policy: Some("relay-preferred".to_owned()),
@@ -895,6 +916,7 @@ mod tests {
             "the installed LocalAPI is the one that crossed, not a stand-in"
         );
         assert_eq!(control.relay_server_port, Some(40000));
+        assert_eq!(control.relay_server_ports, vec![40000, 40001]);
         assert_eq!(
             control.relay_server_static_endpoints,
             vec!["198.51.100.9:40000".parse().unwrap()]

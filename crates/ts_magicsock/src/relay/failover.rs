@@ -1,0 +1,561 @@
+//! Sub-second (`200–450 ms`) active `PeerRelay` dead-hub fast failover, concurrent standby
+//! pre-warming, and per-`addr_port` ECMP port-probe selection for [`super::RelayPath`] and
+//! [`super::RelayPaths`].
+
+use core::{net::SocketAddr, time::Duration};
+use std::time::Instant;
+
+use ts_keys::DiscoPublicKey;
+
+use super::{
+    ANSWERSENT_WAKE_RETRY_INTERVAL, DormantWakeCandidate, HandshakeState, MAX_RELAY_PINGS_IN_FLIGHT,
+    RELAY_PING_TIMEOUT, RelayPath, RelayPaths, RelaySlotKey,
+};
+use crate::{
+    path::{SESSION_ACTIVE_TIMEOUT, TRUST_DURATION},
+    quality::{DEFAULT_DIRECT_COST_PERMILLE, ProbeQuality},
+    sock::canonical_socket_addr,
+};
+
+/// Minimum interval (`50 ms`) between relay-UDP receive timestamp updates so high-PPS
+/// bidirectional traffic avoids locking `relay_paths` on every batch while keeping the
+/// unanswered-relay-TX detector continuously disarmed.
+pub(crate) const RELAY_RX_STAMP_THROTTLE: Duration = Duration::from_millis(50);
+
+/// Window (`100 ms`, `2 * RELAY_RX_STAMP_THROTTLE`) during which a recent authenticated inbound
+/// Geneve packet keeps outbound relay sends from arming rapid dead-hub probing.
+const RELAY_RX_FRESH_WINDOW: Duration = Duration::from_millis(100);
+
+/// Bounds (`150ms..=500ms`) on `2 * two_hop_rtt` of outbound silence without any inbound
+/// authenticated Geneve packet before emitting the first rapid 2-hop probe and pre-waking standby
+/// relays.
+const RELAY_FAST_SUSPECT_MIN: Duration = Duration::from_millis(150);
+const RELAY_FAST_SUSPECT_MAX: Duration = Duration::from_millis(500);
+const RELAY_FAST_SUSPECT_RTT_PAD: Duration = Duration::from_millis(80);
+
+/// Bounds (`120ms..=400ms`) on `2 * two_hop_rtt` spacing between rapid 2-hop dead-hub probes.
+const RELAY_FAST_PROBE_MIN: Duration = Duration::from_millis(120);
+const RELAY_FAST_PROBE_MAX: Duration = Duration::from_millis(400);
+const RELAY_FAST_PROBE_RTT_PAD: Duration = Duration::from_millis(60);
+
+/// Consecutive unanswered rapid probes (`2`) after which a dead incumbent `RelayPath`'s
+/// `trust_until` is immediately expired even when no alternate standby relay is usable yet.
+const RELAY_FAST_MAX_UNANSWERED: u8 = 2;
+
+/// One rapid 2-hop probe scheduled by [`RelayPaths::step_all_fast_failover`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RelayFastProbeTarget {
+    pub(crate) peer: DiscoPublicKey,
+    pub(crate) server_disco: DiscoPublicKey,
+    pub(crate) addr: SocketAddr,
+    pub(crate) vni: u32,
+    pub(crate) is_primary_fast_probe: bool,
+}
+
+/// Aggregated actions across all active peers produced by [`RelayPaths::step_all_fast_failover`].
+#[derive(Debug, Default)]
+pub(crate) struct RelayFastFailoverBatch {
+    pub(crate) any_armed: bool,
+    pub(crate) next_wait: Option<Duration>,
+    pub(crate) fast_probes: Vec<RelayFastProbeTarget>,
+    pub(crate) prewakes: Vec<(DiscoPublicKey, DormantWakeCandidate)>,
+    pub(crate) any_expired: bool,
+    pub(crate) any_lapsed_all_relay: bool,
+    pub(crate) degraded_peers: Vec<DiscoPublicKey>,
+}
+
+impl RelayPath {
+    #[inline]
+    pub(crate) fn clear_fast_failover_state(&mut self) {
+        self.unanswered_relay_tx_since = None;
+        self.fast_probes_sent = 0;
+        self.last_fast_probe_at = None;
+        self.pending_fast_probe_txid = None;
+    }
+
+    #[inline]
+    pub(crate) fn has_unanswered_relay_tx(&self) -> bool {
+        self.unanswered_relay_tx_since.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn is_relay_rx_fresh(&self, now: Instant) -> bool {
+        self.last_relay_rx_at
+            .is_some_and(|rx| now.saturating_duration_since(rx) < RELAY_RX_FRESH_WINDOW)
+    }
+
+    /// Record authenticated inbound Geneve activity (WireGuard data or relayed Disco `Ping`/`Pong`)
+    /// on this slot at `now`, immediately clearing `unanswered_relay_tx_since` and rapid-probe state.
+    #[inline]
+    pub(crate) fn note_relay_rx(&mut self, now: Instant) {
+        self.last_relay_rx_at = Some(self.last_relay_rx_at.map_or(now, |t| t.max(now)));
+        self.clear_fast_failover_state();
+    }
+
+    /// Record an outbound Geneve WireGuard send on this slot at `now`. Arms
+    /// `unanswered_relay_tx_since` and returns `true` on the leading edge when this slot is
+    /// currently trusted, heartbeats are enabled (`!heartbeat_disabled`), no fresh inbound relay RX
+    /// was seen within `RELAY_RX_FRESH_WINDOW`, and no unanswered-TX window is already active.
+    #[inline]
+    pub(crate) fn note_relay_tx(&mut self, now: Instant, heartbeat_disabled: bool) -> bool {
+        if heartbeat_disabled
+            || self.unanswered_relay_tx_since.is_some()
+            || self.usable(now).is_none()
+            || self.is_relay_rx_fresh(now)
+        {
+            return false;
+        }
+        self.unanswered_relay_tx_since = Some(now);
+        self.fast_probes_sent = 0;
+        self.last_fast_probe_at = None;
+        self.pending_fast_probe_txid = None;
+        true
+    }
+
+    /// Select an alternate advertised `addr_port` (`alt != c.addr`) on this VNI for ECMP quality
+    /// probing when the active port is degraded/lossy or due for periodic evaluation.
+    pub(crate) fn ecmp_alt_target(&self, now: Instant, refresh_lead: Duration) -> Option<SocketAddr> {
+        let c = self.confirmed?;
+        if self.endpoint.addr_ports.len() <= 1 {
+            return None;
+        }
+        let live_in_flight = self
+            .in_flight
+            .values()
+            .filter(|&&(_, sent, _)| now.saturating_duration_since(sent) < RELAY_PING_TIMEOUT)
+            .count();
+        if live_in_flight >= MAX_RELAY_PINGS_IN_FLIGHT.saturating_sub(1) {
+            return None;
+        }
+        let cur_q = self
+            .addr_qualities
+            .get(&c.addr)
+            .copied()
+            .unwrap_or(self.quality);
+        let cur_losses = self.addr_consecutive_losses.get(&c.addr).copied().unwrap_or(0);
+        let cur_degraded = cur_q.is_degraded() || cur_losses >= 1;
+
+        if cur_degraded {
+            return self.best_ecmp_challenger_addr(c.addr, now, Duration::from_secs(1));
+        }
+
+        if c.trust_until <= now || !self.wants_ping(now, refresh_lead) {
+            return None;
+        }
+
+        // Probe any unmeasured alternate `addr_port` once so every port gets a baseline RTT sample.
+        for &raw_alt in &self.endpoint.addr_ports {
+            let alt = canonical_socket_addr(raw_alt);
+            if alt == c.addr {
+                continue;
+            }
+            let unmeasured = self
+                .addr_qualities
+                .get(&alt)
+                .is_none_or(|q| q.sample_count() == 0);
+            let in_flight = self.in_flight.values().any(|&(to, sent, _)| {
+                to == alt && now.saturating_duration_since(sent) < RELAY_PING_TIMEOUT
+            });
+            if unmeasured && !in_flight {
+                return Some(alt);
+            }
+        }
+
+        // Periodically (~every 15s) re-evaluate one alternate `addr_port` in round-robin order.
+        let age_secs = now.saturating_duration_since(self.created_at).as_secs();
+        if (age_secs % 15) >= 3 {
+            return None;
+        }
+        let alts: Vec<SocketAddr> = self
+            .endpoint
+            .addr_ports
+            .iter()
+            .map(|&a| canonical_socket_addr(a))
+            .filter(|&a| a != c.addr)
+            .collect();
+        if alts.is_empty() {
+            return None;
+        }
+        let pick = alts[((age_secs / 15) as usize) % alts.len()];
+        let in_flight = self.in_flight.values().any(|&(to, sent, _)| {
+            to == pick && now.saturating_duration_since(sent) < RELAY_PING_TIMEOUT
+        });
+        (!in_flight).then_some(pick)
+    }
+
+    /// Pick the most promising alternate `addr_port` (`!= cur_addr`) without a recent probe within
+    /// `min_spacing`.
+    pub(super) fn best_ecmp_challenger_addr(
+        &self,
+        cur_addr: SocketAddr,
+        now: Instant,
+        min_spacing: Duration,
+    ) -> Option<SocketAddr> {
+        self.endpoint
+            .addr_ports
+            .iter()
+            .map(|&a| canonical_socket_addr(a))
+            .filter(|&alt| {
+                alt != cur_addr
+                    && !self.in_flight.values().any(|&(to, sent, _)| {
+                        to == alt && now.saturating_duration_since(sent) < min_spacing
+                    })
+            })
+            .min_by_key(|alt| {
+                let losses = self.addr_consecutive_losses.get(alt).copied().unwrap_or(0);
+                let (unmeasured_first, score) = match self.addr_qualities.get(alt) {
+                    Some(q) if q.sample_count() > 0 => (
+                        1u8,
+                        q.effective_score_ms(DEFAULT_DIRECT_COST_PERMILLE, 0)
+                            .unwrap_or(u64::MAX),
+                    ),
+                    _ => (0u8, 0u64),
+                };
+                (losses, unmeasured_first, score)
+            })
+    }
+
+    fn fast_failover_timings(&self, now: Instant) -> (Duration, Duration) {
+        let rtt = self
+            .usable_quality(now)
+            .and_then(|q| q.ewma_rtt())
+            .or_else(|| self.latency())
+            .unwrap_or(Duration::from_millis(40))
+            .min(RELAY_PING_TIMEOUT);
+        let suspect_silence = rtt
+            .saturating_mul(2)
+            .clamp(RELAY_FAST_SUSPECT_MIN, RELAY_FAST_SUSPECT_MAX)
+            .max(rtt.saturating_add(RELAY_FAST_SUSPECT_RTT_PAD));
+        let probe_spacing = rtt
+            .saturating_mul(2)
+            .clamp(RELAY_FAST_PROBE_MIN, RELAY_FAST_PROBE_MAX)
+            .max(rtt.saturating_add(RELAY_FAST_PROBE_RTT_PAD));
+        (suspect_silence, probe_spacing)
+    }
+
+    fn attribute_unanswered_fast_probe(&mut self, now: Instant) {
+        let Some(prev_tx) = self.pending_fast_probe_txid.take() else {
+            return;
+        };
+        let Some((to, _sent, track_loss)) = self.in_flight.get_mut(&prev_tx) else {
+            return;
+        };
+        if !*track_loss {
+            return;
+        }
+        *track_loss = false;
+        let to_addr = *to;
+        let aq = self.addr_qualities.entry(to_addr).or_default();
+        if self
+            .addr_quality_at
+            .get(&to_addr)
+            .is_some_and(|&at| now.saturating_duration_since(at) > TRUST_DURATION.saturating_mul(2))
+        {
+            *aq = ProbeQuality::default();
+        }
+        self.addr_quality_at.insert(to_addr, now);
+        aq.record_loss();
+        let updated_q = *aq;
+        let losses = self.addr_consecutive_losses.entry(to_addr).or_insert(0);
+        *losses = losses.saturating_add(1);
+        if self.confirmed.is_some_and(|c| c.addr == to_addr) {
+            self.quality = updated_q;
+            self.last_probe_timed_out = true;
+        }
+    }
+}
+
+impl RelayPaths {
+    #[inline]
+    pub(crate) fn has_any_unanswered_relay_tx(&self) -> bool {
+        self.by_peer
+            .values()
+            .any(|slots| slots.iter().any(RelayPath::has_unanswered_relay_tx))
+    }
+
+    pub(crate) fn disarm_all_fast_failover_state(&mut self) {
+        for slots in self.by_peer.values_mut() {
+            for slot in slots {
+                slot.clear_fast_failover_state();
+            }
+        }
+    }
+
+    /// Record authenticated inbound Geneve activity from `from` for `peer`, returning
+    /// `(matched_relay_slot, disarmed_active_tx)`.
+    pub(crate) fn note_authenticated_rx_from(
+        &mut self,
+        peer: &DiscoPublicKey,
+        from: SocketAddr,
+        now: Instant,
+    ) -> (bool, bool) {
+        let from = canonical_socket_addr(from);
+        let Some(slots) = self.by_peer.get_mut(peer) else {
+            return (false, false);
+        };
+        let mut matched = false;
+        let mut disarmed = false;
+        for slot in slots {
+            let owns_addr = slot.confirmed.is_some_and(|c| c.addr == from)
+                || slot.answered_addr == Some(from)
+                || slot
+                    .endpoint
+                    .addr_ports
+                    .iter()
+                    .any(|&a| canonical_socket_addr(a) == from)
+                || self
+                    .by_addr_vni
+                    .get(&(from, slot.endpoint.vni))
+                    .is_some_and(|&(owner, srv)| {
+                        owner == *peer && srv == slot.endpoint.server_disco
+                    });
+            if owns_addr {
+                matched = true;
+                disarmed |= slot.has_unanswered_relay_tx();
+                slot.note_relay_rx(now);
+            }
+        }
+        (matched, disarmed)
+    }
+
+    /// Collect dormant warm-standby or unconfirmed `AnswerSent` runner-up slots (`!= exclude_key`)
+    /// for `peer` to pre-wake concurrently when the incumbent slot enters suspect silence.
+    fn collect_runner_up_prewakes(
+        slots: &mut [RelayPath],
+        exclude_key: RelaySlotKey,
+        now: Instant,
+    ) -> Vec<DormantWakeCandidate> {
+        let mut due = Vec::new();
+        for slot in slots {
+            if slot.slot_key() == exclude_key {
+                continue;
+            }
+            if slot.is_warm_standby(now)
+                && !slot.quality.is_relay_degraded()
+                && !slot.is_warm_refresh_stalled(now)
+            {
+                let Some(c) = slot.confirmed else {
+                    continue;
+                };
+                let target_addr = c.addr;
+                let grace = slot.warm_wake_grace();
+                let recent_attempt = slot.last_wake_attempt_at.is_some_and(|t| {
+                    t >= c.trust_until && now.saturating_duration_since(t) < grace
+                });
+                let already_probing = recent_attempt
+                    || slot.in_flight.values().any(|&(to, sent, _)| {
+                        to == target_addr
+                            && sent >= c.trust_until
+                            && now.saturating_duration_since(sent) < grace
+                    });
+                if !already_probing {
+                    slot.last_wake_attempt_at = Some(now);
+                    due.push(DormantWakeCandidate {
+                        server_disco: slot.endpoint.server_disco,
+                        addr: target_addr,
+                        vni: slot.endpoint.vni,
+                        cached_answer: None,
+                    });
+                }
+            } else if slot.confirmed.is_none()
+                && slot.state == HandshakeState::AnswerSent
+                && slot.age(now) < RELAY_PING_TIMEOUT
+                && !slot.last_probe_timed_out
+                && let Some(addr) = slot.answered_addr
+            {
+                let live_in_flight = slot
+                    .in_flight
+                    .values()
+                    .filter(|&&(_, sent, _)| now.saturating_duration_since(sent) < RELAY_PING_TIMEOUT)
+                    .count();
+                if live_in_flight >= MAX_RELAY_PINGS_IN_FLIGHT {
+                    continue;
+                }
+                let recent_attempt = slot.last_wake_attempt_at.is_some_and(|t| {
+                    now.saturating_duration_since(t) < ANSWERSENT_WAKE_RETRY_INTERVAL
+                });
+                let already_probing = recent_attempt
+                    || slot.in_flight.values().any(|&(to, sent, _)| {
+                        to == addr
+                            && now.saturating_duration_since(sent) < ANSWERSENT_WAKE_RETRY_INTERVAL
+                    });
+                if !already_probing {
+                    slot.last_wake_attempt_at = Some(now);
+                    due.push(DormantWakeCandidate {
+                        server_disco: slot.endpoint.server_disco,
+                        addr,
+                        vni: slot.endpoint.vni,
+                        cached_answer: slot.unconfirmed_bind_answer().map(<[u8]>::to_vec),
+                    });
+                }
+            }
+        }
+        due
+    }
+
+    /// Advance sub-second active `PeerRelay` dead-hub fast failover across all armed peers.
+    pub(crate) fn step_all_fast_failover(&mut self, now: Instant) -> RelayFastFailoverBatch {
+        let mut out = RelayFastFailoverBatch::default();
+        let peers: Vec<DiscoPublicKey> = self
+            .by_peer
+            .iter()
+            .filter_map(|(&peer, slots)| {
+                slots
+                    .iter()
+                    .any(RelayPath::has_unanswered_relay_tx)
+                    .then_some(peer)
+            })
+            .collect();
+
+        for peer in peers {
+            self.step_peer_fast_failover(peer, now, &mut out);
+        }
+        out
+    }
+
+    fn step_peer_fast_failover(
+        &mut self,
+        peer: DiscoPublicKey,
+        now: Instant,
+        out: &mut RelayFastFailoverBatch,
+    ) {
+        self.prune_stale_slots_for_peer(&peer, now);
+        let best_key = self.best_usable(&peer, now).map(RelayPath::slot_key);
+        let Some(slots) = self.by_peer.get_mut(&peer) else {
+            return;
+        };
+
+        let mut armed_idx: Option<usize> = None;
+        for (idx, slot) in slots.iter_mut().enumerate() {
+            let Some(tx_since) = slot.unanswered_relay_tx_since else {
+                continue;
+            };
+            if now.saturating_duration_since(tx_since) > SESSION_ACTIVE_TIMEOUT
+                || slot.usable(now).is_none()
+                || slot.last_relay_rx_at.is_some_and(|rx| rx >= tx_since)
+                || best_key != Some(slot.slot_key())
+            {
+                slot.clear_fast_failover_state();
+                continue;
+            }
+            armed_idx = Some(idx);
+            break;
+        }
+
+        let Some(idx) = armed_idx else {
+            return;
+        };
+
+        let (slot_key, srv_disco, cur_addr, vni, tx_since, probes_sent, last_probe_at) = {
+            let slot = &slots[idx];
+            let Some(tx_since) = slot.unanswered_relay_tx_since else {
+                return;
+            };
+            let Some((addr, vni)) = slot.usable(now) else {
+                return;
+            };
+            (
+                slot.slot_key(),
+                slot.endpoint.server_disco,
+                addr,
+                vni,
+                tx_since,
+                slot.fast_probes_sent,
+                slot.last_fast_probe_at,
+            )
+        };
+        let (suspect_silence, probe_spacing) = slots[idx].fast_failover_timings(now);
+
+        if probes_sent == 0 {
+            let elapsed = now.saturating_duration_since(tx_since);
+            if elapsed < suspect_silence {
+                let wait = (suspect_silence - elapsed).max(Duration::from_millis(1));
+                out.any_armed = true;
+                out.next_wait = Some(out.next_wait.map_or(wait, |cur| cur.min(wait)));
+                return;
+            }
+            slots[idx].fast_probes_sent = 1;
+            slots[idx].last_fast_probe_at = Some(now);
+            out.any_armed = true;
+            out.next_wait = Some(
+                out.next_wait
+                    .map_or(probe_spacing, |cur| cur.min(probe_spacing)),
+            );
+            out.fast_probes.push(RelayFastProbeTarget {
+                peer,
+                server_disco: srv_disco,
+                addr: cur_addr,
+                vni,
+                is_primary_fast_probe: true,
+            });
+            for cand in Self::collect_runner_up_prewakes(slots, slot_key, now) {
+                out.prewakes.push((peer, cand));
+            }
+            return;
+        }
+
+        let last_probe = last_probe_at.unwrap_or(tx_since);
+        let since_probe = now.saturating_duration_since(last_probe);
+        if since_probe < probe_spacing {
+            let wait = (probe_spacing - since_probe).max(Duration::from_millis(1));
+            out.any_armed = true;
+            out.next_wait = Some(out.next_wait.map_or(wait, |cur| cur.min(wait)));
+            return;
+        }
+
+        // Rapid probe went unanswered across `probe_spacing`: attribute loss immediately and disarm
+        // `track_loss` in `in_flight` so 5s pruning never double-counts it.
+        slots[idx].attribute_unanswered_fast_probe(now);
+
+        let has_usable_alternate = slots
+            .iter()
+            .enumerate()
+            .any(|(i, s)| i != idx && s.usable(now).is_some());
+
+        if has_usable_alternate || probes_sent >= RELAY_FAST_MAX_UNANSWERED {
+            if let Some(ref mut c) = slots[idx].confirmed {
+                c.trust_until = now;
+            }
+            slots[idx].last_probe_timed_out = true;
+            slots[idx].clear_fast_failover_state();
+            out.any_expired = true;
+            let _ = self.select_best_usable(&peer, now);
+            if self.take_lapsed_usable_for_peer(&peer, now) || !has_usable_alternate {
+                out.any_lapsed_all_relay = true;
+            }
+            return;
+        }
+
+        // 1st rapid probe timed out and no alternate relay server is usable yet: emit rapid probe
+        // #2 on the incumbent, probe any alternate ECMP `addr_port` on the same VNI, pre-wake any
+        // newly-available standby slot, and notify standby allocation.
+        let alt_ecmp = slots[idx].best_ecmp_challenger_addr(cur_addr, now, probe_spacing);
+        slots[idx].fast_probes_sent = probes_sent.saturating_add(1);
+        slots[idx].last_fast_probe_at = Some(now);
+        out.any_armed = true;
+        out.next_wait = Some(
+            out.next_wait
+                .map_or(probe_spacing, |cur| cur.min(probe_spacing)),
+        );
+        out.fast_probes.push(RelayFastProbeTarget {
+            peer,
+            server_disco: srv_disco,
+            addr: cur_addr,
+            vni,
+            is_primary_fast_probe: true,
+        });
+        if let Some(alt_addr) = alt_ecmp {
+            out.fast_probes.push(RelayFastProbeTarget {
+                peer,
+                server_disco: srv_disco,
+                addr: alt_addr,
+                vni,
+                is_primary_fast_probe: false,
+            });
+        }
+        for cand in Self::collect_runner_up_prewakes(slots, slot_key, now) {
+            out.prewakes.push((peer, cand));
+        }
+        out.degraded_peers.push(peer);
+    }
+}

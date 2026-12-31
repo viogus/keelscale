@@ -1,0 +1,257 @@
+//! Sub-second (`200–450 ms`) `MagicSock` driver for active `PeerRelay` dead-hub fast failover,
+//! concurrent dormant standby pre-warming, and lock-free `50 ms` inbound Geneve RX stamping.
+
+use core::{net::SocketAddr, time::Duration};
+use std::{sync::atomic::Ordering, time::Instant};
+
+use ts_keys::DiscoPublicKey;
+
+use super::*;
+
+const MS40_MASK: u64 = (1u64 << 40) - 1;
+
+impl MagicSock {
+    #[inline]
+    fn relay_rx_cache_key(&self, peer: &DiscoPublicKey, src: SocketAddr) -> (usize, u64) {
+        let h = self
+            .disco_src_hasher
+            .hash_one((peer.to_bytes(), canonical_socket_addr(src)));
+        let idx = (h as usize) & 63;
+        let tag24 = ((h >> 16) & 0x00FF_FFFF) | 1;
+        (idx, tag24)
+    }
+
+    #[inline]
+    fn pack_now_ms40(&self, now: Instant) -> u64 {
+        let raw = (now.saturating_duration_since(self.created_at).as_millis() as u64)
+            .saturating_add(1)
+            & MS40_MASK;
+        raw.max(1)
+    }
+
+    /// Lock-free fast-path check returning `true` when `(peer, confirmed_src)` was already stamped
+    /// as an authenticated relay RX source within `RELAY_RX_STAMP_THROTTLE` (`50 ms`) and no peer
+    /// currently has an unanswered outbound relay TX armed.
+    #[inline]
+    pub(in crate::sock) fn try_fast_relay_rx_cache(
+        &self,
+        peer: &DiscoPublicKey,
+        confirmed_src: SocketAddr,
+        now: Instant,
+    ) -> bool {
+        if self.has_unanswered_relay_tx.load(Ordering::Acquire) {
+            return false;
+        }
+        let throttle_ms = crate::relay::RELAY_RX_STAMP_THROTTLE.as_millis() as u64;
+        let (idx, tag24) = self.relay_rx_cache_key(peer, confirmed_src);
+        let now_ms40 = self.pack_now_ms40(now);
+        let set = &self.relay_rx_slots[idx];
+        let w0 = set[0].load(Ordering::Relaxed);
+        if (w0 >> 40) == tag24 && now_ms40.saturating_sub(w0 & MS40_MASK) < throttle_ms {
+            return true;
+        }
+        let w1 = set[1].load(Ordering::Relaxed);
+        (w1 >> 40) == tag24 && now_ms40.saturating_sub(w1 & MS40_MASK) < throttle_ms
+    }
+
+    /// Slow-path authenticated relay WireGuard RX stamp (runs at most once per `50 ms` per peer or
+    /// immediately on the first inbound packet that disarms `has_unanswered_relay_tx`).
+    pub(in crate::sock) fn note_authenticated_relay_rx_slow(
+        &self,
+        peer: &DiscoPublicKey,
+        confirmed_src: SocketAddr,
+        now: Instant,
+    ) -> bool {
+        let mut notify_idle = false;
+        let matched = {
+            let mut relay = lock(&self.relay_paths);
+            let (matched, disarmed) = relay.note_authenticated_rx_from(peer, confirmed_src, now);
+            if disarmed
+                && self.has_unanswered_relay_tx.load(Ordering::Acquire)
+                && !relay.has_any_unanswered_relay_tx()
+            {
+                self.has_unanswered_relay_tx.store(false, Ordering::Release);
+                notify_idle = !self.has_fast_work();
+            }
+            matched
+        };
+        if notify_idle {
+            self.fast_idle_notify.notify_one();
+        }
+        if matched {
+            let (idx, tag24) = self.relay_rx_cache_key(peer, confirmed_src);
+            let now_ms40 = self.pack_now_ms40(now);
+            let set = &self.relay_rx_slots[idx];
+            let w0 = set[0].load(Ordering::Relaxed);
+            let w1 = set[1].load(Ordering::Relaxed);
+            let packed = (tag24 << 40) | now_ms40;
+            let way = if (w0 >> 40) == tag24 {
+                0
+            } else if (w1 >> 40) == tag24 {
+                1
+            } else if (w0 & MS40_MASK) <= (w1 & MS40_MASK) {
+                0
+            } else {
+                1
+            };
+            set[way].store(packed, Ordering::Relaxed);
+        }
+        matched
+    }
+
+    /// Record authenticated inbound relayed Disco `Ping` activity on `(path_owner, server_disco, vni)`.
+    pub(super) fn note_authenticated_relay_ping_rx(
+        &self,
+        path_owner: &DiscoPublicKey,
+        server_disco: &DiscoPublicKey,
+        from: SocketAddr,
+        vni: u32,
+    ) {
+        let now = Self::clock_now();
+        let mut notify_idle = false;
+        {
+            let mut relay = lock(&self.relay_paths);
+            if let Some(path) = relay.get_slot_mut(path_owner, server_disco, vni)
+                && matches!(
+                    path.binding(),
+                    RelayBinding::Confirmed | RelayBinding::Handshake(_)
+                )
+            {
+                let accept = match path.binding() {
+                    RelayBinding::Confirmed => true,
+                    RelayBinding::Handshake(addr) => addr == from,
+                    RelayBinding::Unanswered => false,
+                };
+                if accept {
+                    let was_armed = path.has_unanswered_relay_tx();
+                    path.note_relay_rx(now);
+                    if was_armed
+                        && self.has_unanswered_relay_tx.load(Ordering::Acquire)
+                        && !relay.has_any_unanswered_relay_tx()
+                    {
+                        self.has_unanswered_relay_tx.store(false, Ordering::Release);
+                        notify_idle = !self.has_fast_work();
+                    }
+                }
+            }
+        }
+        if notify_idle {
+            self.fast_idle_notify.notify_one();
+        }
+    }
+
+    /// Drive sub-second (`200–450 ms`) dead-relay probing and concurrent dormant-standby
+    /// pre-warming across all active `PeerRelay` legs with unanswered outbound traffic.
+    pub(in crate::sock) async fn drive_relay_fast_failover_at(
+        &self,
+        now: Instant,
+    ) -> Result<Option<Duration>, Error> {
+        if !self.has_unanswered_relay_tx.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        if self.only_tcp_443() || self.is_silent_disco() {
+            let notify_idle = {
+                let mut relay = lock(&self.relay_paths);
+                if self.only_tcp_443() || self.is_silent_disco() {
+                    relay.disarm_all_fast_failover_state();
+                    let had = self.has_unanswered_relay_tx.swap(false, Ordering::AcqRel);
+                    had && !self.has_fast_work()
+                } else {
+                    false
+                }
+            };
+            if notify_idle {
+                self.fast_idle_notify.notify_one();
+            }
+            return Ok(None);
+        }
+
+        let batch = {
+            let mut relay = lock(&self.relay_paths);
+            let step = relay.step_all_fast_failover(now);
+            if !step.any_armed {
+                self.has_unanswered_relay_tx.store(false, Ordering::Release);
+            }
+            step
+        };
+
+        for probe in batch.fast_probes {
+            match self
+                .send_relay_ping_for_slot_inner(
+                    probe.peer,
+                    probe.server_disco,
+                    probe.addr,
+                    probe.vni,
+                    None,
+                    None,
+                    now,
+                    true,
+                    probe.is_primary_fast_probe,
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::debug!(
+                        error = %e,
+                        addr = %probe.addr,
+                        vni = probe.vni,
+                        "rapid relay dead-hub probe failed"
+                    );
+                }
+            }
+        }
+
+        let mut prewoke_count = 0usize;
+        for (peer, cand) in batch.prewakes {
+            match self
+                .send_relay_ping_for_slot_inner(
+                    peer,
+                    cand.server_disco,
+                    cand.addr,
+                    cand.vni,
+                    cand.cached_answer.as_deref(),
+                    None,
+                    now,
+                    true,
+                    false,
+                )
+                .await
+            {
+                Ok(true) => prewoke_count += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::debug!(
+                        error = %e,
+                        addr = %cand.addr,
+                        vni = cand.vni,
+                        "concurrent standby relay pre-wake ping failed"
+                    );
+                }
+            }
+        }
+        if prewoke_count > 0 {
+            crate::metrics::metrics()
+                .peer_relay_warm_wake_sent
+                .add(i64::try_from(prewoke_count).unwrap_or(i64::MAX));
+        }
+
+        if batch.any_expired || batch.any_lapsed_all_relay {
+            self.path_confirmed_notify.notify_one();
+        }
+        if batch.any_lapsed_all_relay {
+            self.relay_standby_notify.notify_one();
+        } else {
+            for peer in &batch.degraded_peers {
+                if !self.is_relay_alloc_cooldown_full(peer, now)
+                    && self.wants_relay_standby(peer, now)
+                {
+                    self.relay_standby_notify.notify_one();
+                    break;
+                }
+            }
+        }
+
+        Ok(batch.next_wait)
+    }
+}

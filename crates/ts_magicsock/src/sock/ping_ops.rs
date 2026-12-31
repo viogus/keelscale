@@ -209,26 +209,49 @@ impl MagicSock {
         if !self.has_fast_work() {
             return Ok(None);
         }
-        if self.only_tcp_443() || !self.path_policy().allows_direct() {
-            let cleared = {
+        if self.only_tcp_443() {
+            let mut had = false;
+            {
                 let mut paths = lock(&self.paths);
-                if self.only_tcp_443() || !self.path_policy().allows_direct() {
-                    let had = self.has_fast_work();
+                if self.only_tcp_443() {
+                    had = self.has_fast_work();
                     paths.disarm_all_transient_probe_state();
                     self.has_unanswered_direct_tx
                         .store(false, Ordering::Release);
                     self.has_probe_maintenance.store(false, Ordering::Release);
-                    Some(had)
-                } else {
-                    None
                 }
-            };
-            if let Some(had) = cleared {
+            }
+            if self.only_tcp_443() {
+                let mut relay = lock(&self.relay_paths);
+                relay.disarm_all_fast_failover_state();
+                had |= self.has_unanswered_relay_tx.swap(false, Ordering::AcqRel);
+                drop(relay);
                 if had {
                     self.fast_idle_notify.notify_one();
                 }
                 return Ok(None);
             }
+        }
+
+        if !self.path_policy().allows_direct() {
+            let notify_idle = {
+                let mut paths = lock(&self.paths);
+                if !self.path_policy().allows_direct() {
+                    let had_direct = self.has_unanswered_direct_tx.load(Ordering::Acquire)
+                        || self.has_probe_maintenance.load(Ordering::Acquire);
+                    paths.disarm_all_transient_probe_state();
+                    self.has_unanswered_direct_tx
+                        .store(false, Ordering::Release);
+                    self.has_probe_maintenance.store(false, Ordering::Release);
+                    had_direct && !self.has_fast_work()
+                } else {
+                    false
+                }
+            };
+            if notify_idle {
+                self.fast_idle_notify.notify_one();
+            }
+            return self.drive_relay_fast_failover_at(now).await;
         }
 
         let allow_degraded_verify = self.path_policy() == crate::quality::PathPolicy::Auto;
@@ -344,7 +367,11 @@ impl MagicSock {
         if !to_ping.is_empty() {
             self.emit_disco_pings(to_ping).await?;
         }
-        Ok(next_wait)
+        let relay_wait = self.drive_relay_fast_failover_at(now).await?;
+        Ok(match (next_wait, relay_wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        })
     }
 
     #[inline]
@@ -593,7 +620,10 @@ impl MagicSock {
                 drained_any = true;
             }
         }
-        drained_any && !any_urgent && !any_maint
+        drained_any
+            && !any_urgent
+            && !any_maint
+            && !self.has_unanswered_relay_tx.load(Ordering::Acquire)
     }
 
     pub(super) fn cancel_inflight_for_peer(
@@ -947,6 +977,7 @@ impl MagicSock {
     pub fn has_fast_work(&self) -> bool {
         self.has_unanswered_direct_tx.load(Ordering::Acquire)
             || self.has_probe_maintenance.load(Ordering::Acquire)
+            || self.has_unanswered_relay_tx.load(Ordering::Acquire)
     }
 
     /// Whether any peer currently has active probe maintenance (`in_flight` small probe on a

@@ -83,7 +83,41 @@ pub enum RelayCostUpdate {
     Permille(u32),
 }
 
+pub(crate) fn normalize_relay_ports_pair(port: &mut Option<u16>, ports: &mut Vec<u16>) {
+    let mut clean = Vec::with_capacity(ports.len());
+    for &p in ports.iter() {
+        if p != 0 && !clean.contains(&p) {
+            clean.push(p);
+        }
+    }
+    if clean.is_empty()
+        && let Some(p) = port.filter(|&p| p != 0)
+    {
+        clean.push(p);
+    }
+    *port = clean.first().copied();
+    *ports = clean;
+}
+
+fn normalize_relay_port_update_fields(port: &mut RelayPortUpdate, ports: &mut Vec<u16>) {
+    let mut clean = Vec::with_capacity(ports.len());
+    for &p in ports.iter() {
+        if p != 0 && !clean.contains(&p) {
+            clean.push(p);
+        }
+    }
+    *ports = clean;
+    match (*port, ports.is_empty()) {
+        (RelayPortUpdate::Disable, _) => ports.clear(),
+        (RelayPortUpdate::Port(p), true) if p != 0 => ports.push(p),
+        (RelayPortUpdate::Port(_), true) => *port = RelayPortUpdate::Disable,
+        (_, false) => *port = RelayPortUpdate::Port(ports[0]),
+        (RelayPortUpdate::Keep, true) => {}
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SetParamsWire")]
 pub struct SetParams {
     #[serde(default)]
     pub hostname: Option<String>,
@@ -109,6 +143,8 @@ pub struct SetParams {
     pub shields_up: Option<bool>,
     #[serde(default)]
     pub relay_server_port: RelayPortUpdate,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relay_server_ports: Vec<u16>,
     #[serde(default)]
     pub relay_server_static_endpoints: Option<Vec<String>>,
     #[serde(default)]
@@ -117,6 +153,69 @@ pub struct SetParams {
     pub path_policy: Option<String>,
     #[serde(default)]
     pub relay_cost_permille: RelayCostUpdate,
+}
+
+#[derive(Default, Deserialize)]
+struct SetParamsWire {
+    #[serde(default)]
+    hostname: Option<String>,
+    #[serde(default)]
+    advertise_tags: Option<Vec<String>>,
+    #[serde(default)]
+    advertise_routes: Option<Vec<String>>,
+    #[serde(default)]
+    advertise_exit_node: Option<bool>,
+    #[serde(default)]
+    accept_routes: Option<bool>,
+    #[serde(default)]
+    accept_dns: Option<bool>,
+    #[serde(default)]
+    snat_subnet_routes: Option<bool>,
+    #[serde(default)]
+    exit_node: ExitNodeUpdate,
+    #[serde(default)]
+    exit_node_allow_lan_access: Option<bool>,
+    #[serde(default)]
+    preferred_derp: DerpPinUpdate,
+    #[serde(default)]
+    shields_up: Option<bool>,
+    #[serde(default)]
+    relay_server_port: RelayPortUpdate,
+    #[serde(default)]
+    relay_server_ports: Vec<u16>,
+    #[serde(default)]
+    relay_server_static_endpoints: Option<Vec<String>>,
+    #[serde(default)]
+    allow_private_relay_addrs: Option<bool>,
+    #[serde(default)]
+    path_policy: Option<String>,
+    #[serde(default)]
+    relay_cost_permille: RelayCostUpdate,
+}
+
+impl From<SetParamsWire> for SetParams {
+    fn from(mut w: SetParamsWire) -> Self {
+        normalize_relay_port_update_fields(&mut w.relay_server_port, &mut w.relay_server_ports);
+        Self {
+            hostname: w.hostname,
+            advertise_tags: w.advertise_tags,
+            advertise_routes: w.advertise_routes,
+            advertise_exit_node: w.advertise_exit_node,
+            accept_routes: w.accept_routes,
+            accept_dns: w.accept_dns,
+            snat_subnet_routes: w.snat_subnet_routes,
+            exit_node: w.exit_node,
+            exit_node_allow_lan_access: w.exit_node_allow_lan_access,
+            preferred_derp: w.preferred_derp,
+            shields_up: w.shields_up,
+            relay_server_port: w.relay_server_port,
+            relay_server_ports: w.relay_server_ports,
+            relay_server_static_endpoints: w.relay_server_static_endpoints,
+            allow_private_relay_addrs: w.allow_private_relay_addrs,
+            path_policy: w.path_policy,
+            relay_cost_permille: w.relay_cost_permille,
+        }
+    }
 }
 
 impl SetParams {
@@ -134,6 +233,7 @@ impl SetParams {
             && self.preferred_derp == DerpPinUpdate::Keep
             && self.shields_up.is_none()
             && self.relay_server_port == RelayPortUpdate::Keep
+            && self.relay_server_ports.is_empty()
             && self.relay_server_static_endpoints.is_none()
             && self.allow_private_relay_addrs.is_none()
             && self.path_policy.is_none()
@@ -142,6 +242,7 @@ impl SetParams {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(from = "UpParamsWire")]
 pub struct UpParams {
     pub control_url: Option<String>,
     pub hostname: Option<String>,
@@ -162,6 +263,8 @@ pub struct UpParams {
     pub preferred_derp: DerpPinUpdate,
     #[serde(default)]
     pub relay_server_port: RelayPortUpdate,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relay_server_ports: Vec<u16>,
     #[serde(default)]
     pub relay_server_static_endpoints: Option<Vec<String>>,
     #[serde(default)]
@@ -177,6 +280,83 @@ pub struct UpParams {
     pub force_reauth: Option<bool>,
     /// One-time pre-auth key passed from CLI env (`KEEL_AUTHKEY` / `TS_AUTHKEY`). Zeroized on drop.
     pub auth_key: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct UpParamsWire {
+    #[serde(default)]
+    control_url: Option<String>,
+    #[serde(default)]
+    hostname: Option<String>,
+    #[serde(default)]
+    advertise_tags: Option<Vec<String>>,
+    #[serde(default)]
+    advertise_routes: Option<Vec<String>>,
+    #[serde(default)]
+    advertise_exit_node: Option<bool>,
+    #[serde(default)]
+    accept_routes: Option<bool>,
+    #[serde(default)]
+    accept_dns: Option<bool>,
+    #[serde(default)]
+    snat_subnet_routes: Option<bool>,
+    #[serde(default)]
+    exit_node: ExitNodeUpdate,
+    #[serde(default)]
+    exit_node_allow_lan_access: Option<bool>,
+    #[serde(default)]
+    preferred_derp: DerpPinUpdate,
+    #[serde(default)]
+    relay_server_port: RelayPortUpdate,
+    #[serde(default)]
+    relay_server_ports: Vec<u16>,
+    #[serde(default)]
+    relay_server_static_endpoints: Option<Vec<String>>,
+    #[serde(default)]
+    allow_private_relay_addrs: Option<bool>,
+    #[serde(default)]
+    path_policy: Option<String>,
+    #[serde(default)]
+    relay_cost_permille: RelayCostUpdate,
+    #[serde(default)]
+    force_reauth: Option<bool>,
+    #[serde(default)]
+    auth_key: Option<String>,
+}
+
+impl Drop for UpParamsWire {
+    fn drop(&mut self) {
+        if let Some(ref mut key) = self.auth_key {
+            key.zeroize();
+        }
+    }
+}
+
+impl From<UpParamsWire> for UpParams {
+    fn from(mut w: UpParamsWire) -> Self {
+        normalize_relay_port_update_fields(&mut w.relay_server_port, &mut w.relay_server_ports);
+        Self {
+            control_url: w.control_url.take(),
+            hostname: w.hostname.take(),
+            advertise_tags: w.advertise_tags.take(),
+            advertise_routes: w.advertise_routes.take(),
+            advertise_exit_node: w.advertise_exit_node,
+            accept_routes: w.accept_routes,
+            accept_dns: w.accept_dns,
+            snat_subnet_routes: w.snat_subnet_routes,
+            exit_node: std::mem::take(&mut w.exit_node),
+            exit_node_allow_lan_access: w.exit_node_allow_lan_access,
+            preferred_derp: w.preferred_derp,
+            relay_server_port: w.relay_server_port,
+            relay_server_ports: std::mem::take(&mut w.relay_server_ports),
+            relay_server_static_endpoints: w.relay_server_static_endpoints.take(),
+            allow_private_relay_addrs: w.allow_private_relay_addrs,
+            path_policy: w.path_policy.take(),
+            relay_cost_permille: w.relay_cost_permille,
+            force_reauth: w.force_reauth,
+            auth_key: w.auth_key.take(),
+        }
+    }
 }
 
 impl Drop for UpParams {
@@ -205,6 +385,7 @@ impl fmt::Debug for UpParams {
             )
             .field("preferred_derp", &self.preferred_derp)
             .field("relay_server_port", &self.relay_server_port)
+            .field("relay_server_ports", &self.relay_server_ports)
             .field(
                 "relay_server_static_endpoints",
                 &self.relay_server_static_endpoints,
@@ -295,6 +476,7 @@ pub struct AclDropEntryPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "StatusPayloadWire")]
 pub struct StatusPayload {
     pub backend_state: String,
     pub control_url: String,
@@ -322,12 +504,84 @@ pub struct StatusPayload {
     pub exit_node_allow_lan_access: bool,
     #[serde(default)]
     pub relay_server_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relay_server_ports: Vec<u16>,
     #[serde(default)]
     pub path_policy: String,
     #[serde(default)]
     pub relay_cost_permille: Option<u32>,
     #[serde(default)]
     pub allow_private_relay_addrs: bool,
+}
+
+#[derive(Deserialize)]
+struct StatusPayloadWire {
+    backend_state: String,
+    control_url: String,
+    tun_name: String,
+    #[serde(default = "default_tun_mtu")]
+    tun_mtu: u16,
+    self_node: Option<StatusNodePayload>,
+    peers: Vec<StatusNodePayload>,
+    magic_dns_suffix: Option<String>,
+    preferred_derp: Option<u32>,
+    reflexive_addrs: Vec<String>,
+    acl_drops: u64,
+    health: Vec<String>,
+    accept_routes: bool,
+    accept_dns: bool,
+    snat_subnet_routes: bool,
+    advertise_routes: Vec<String>,
+    #[serde(default)]
+    advertise_exit_node: bool,
+    #[serde(default)]
+    exit_node: Option<String>,
+    #[serde(default)]
+    active_exit_node_id: Option<String>,
+    #[serde(default)]
+    exit_node_allow_lan_access: bool,
+    #[serde(default)]
+    relay_server_port: Option<u16>,
+    #[serde(default)]
+    relay_server_ports: Vec<u16>,
+    #[serde(default)]
+    path_policy: String,
+    #[serde(default)]
+    relay_cost_permille: Option<u32>,
+    #[serde(default)]
+    allow_private_relay_addrs: bool,
+}
+
+impl From<StatusPayloadWire> for StatusPayload {
+    fn from(mut w: StatusPayloadWire) -> Self {
+        normalize_relay_ports_pair(&mut w.relay_server_port, &mut w.relay_server_ports);
+        Self {
+            backend_state: w.backend_state,
+            control_url: w.control_url,
+            tun_name: w.tun_name,
+            tun_mtu: w.tun_mtu,
+            self_node: w.self_node,
+            peers: w.peers,
+            magic_dns_suffix: w.magic_dns_suffix,
+            preferred_derp: w.preferred_derp,
+            reflexive_addrs: w.reflexive_addrs,
+            acl_drops: w.acl_drops,
+            health: w.health,
+            accept_routes: w.accept_routes,
+            accept_dns: w.accept_dns,
+            snat_subnet_routes: w.snat_subnet_routes,
+            advertise_routes: w.advertise_routes,
+            advertise_exit_node: w.advertise_exit_node,
+            exit_node: w.exit_node,
+            active_exit_node_id: w.active_exit_node_id,
+            exit_node_allow_lan_access: w.exit_node_allow_lan_access,
+            relay_server_port: w.relay_server_port,
+            relay_server_ports: w.relay_server_ports,
+            path_policy: w.path_policy,
+            relay_cost_permille: w.relay_cost_permille,
+            allow_private_relay_addrs: w.allow_private_relay_addrs,
+        }
+    }
 }
 
 fn default_tun_mtu() -> u16 {

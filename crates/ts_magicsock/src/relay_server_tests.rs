@@ -1237,6 +1237,7 @@ async fn post_7f7a06a_relay_bound_bad_aead_preserves_slot_and_uncontested_reserv
         let mut st = lock_state(&srv.inner.state);
         st.sessions_by_vni.get_mut(&ep.vni).unwrap().slots[0].bound = Some(BoundPeer {
             addr: bound_addr,
+            socket_idx: 0,
             local_ip: None,
             generation: 1,
             gso_disabled: false,
@@ -1349,6 +1350,7 @@ async fn post_35f8b10_relay_exact_bound_port_and_aggregate_soft_unbound_reserve(
         let mut st = lock_state(&srv.inner.state);
         st.sessions_by_vni.get_mut(&ep.vni).unwrap().slots[0].bound = Some(BoundPeer {
             addr: bound_addr,
+            socket_idx: 0,
             local_ip: None,
             generation: 1,
             gso_disabled: false,
@@ -2072,6 +2074,185 @@ async fn relay_server_batch_splits_oversized_64_run_and_invalidates_after_contro
         assert_eq!(pkt.from_disco, a_pub);
         assert_eq!(&pkt.data.as_ref()[8..12], &(idx as u32).to_be_bytes());
     }
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn multi_port_relay_server_replies_from_each_peer_bound_port_and_rolls_back_on_bind_conflict()
+{
+    let srv_disco = DiscoPrivateKey::random();
+
+    // 1. Bind conflict on the 2nd port must cleanly drop and release the 1st bound port.
+    let conflict_holder = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    let occupied_port = conflict_holder.local_addr().unwrap().port();
+    let mut verified_rollback = false;
+    for _ in 0..8 {
+        let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let free_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        if free_port == occupied_port {
+            continue;
+        }
+        let err = UdpRelayServer::bind_ports(
+            &[free_port, occupied_port],
+            false,
+            srv_disco.clone(),
+            Vec::new(),
+            Arc::new(|| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+        )
+        .await;
+        assert!(err.is_err(), "bind_ports must fail when 2nd port is occupied");
+        if let Ok(rebound_first) = tokio::net::UdpSocket::bind(("0.0.0.0", free_port)).await {
+            drop(rebound_first);
+            verified_rollback = true;
+            break;
+        }
+    }
+    assert!(
+        verified_rollback,
+        "1st port must be immediately released when 2nd port bind fails"
+    );
+    drop(conflict_holder);
+
+    // 2. Bind a 2-port UdpRelayServer where Client A binds to port 1 and Client B binds to port 2.
+    let srv = UdpRelayServer::bind_ports(
+        &[0, 0],
+        false,
+        srv_disco.clone(),
+        Vec::new(),
+        Arc::new(|| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+    )
+    .await
+    .unwrap();
+    srv.allow_loopback_for_test();
+    let ports = srv.ports();
+    assert_eq!(ports.len(), 2);
+    assert_ne!(ports[0], ports[1]);
+    let srv_addr_1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ports[0]);
+    let srv_addr_2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ports[1]);
+
+    let a_disco = DiscoPrivateKey::random();
+    let b_disco = DiscoPrivateKey::random();
+    let a_pub = a_disco.public_key();
+    let b_pub = b_disco.public_key();
+    let ep = srv
+        .allocate_endpoint([a_pub, b_pub])
+        .expect("multi-port endpoint allocated");
+    assert_eq!(ep.addr_ports, vec![srv_addr_1, srv_addr_2]);
+
+    let client_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    // Client A binds on server port 1; `0x05` challenge MUST arrive from `srv_addr_1`.
+    let bind_a = disco::seal_relay_bind(
+        &a_disco,
+        &srv_disco.public_key(),
+        RelayHandshakeCommon {
+            vni: ep.vni,
+            generation: 1,
+            remote_key: b_pub,
+            challenge: [0u8; BIND_UDP_RELAY_CHALLENGE_LEN],
+        },
+    )
+    .unwrap();
+    client_a
+        .send_to(&disco::geneve_encap_disco(ep.vni, true, &bind_a), srv_addr_1)
+        .await
+        .unwrap();
+    let mut buf = [0u8; 1024];
+    let (n, from_a_chal) = tokio::time::timeout(Duration::from_secs(2), client_a.recv_from(&mut buf))
+        .await
+        .expect("0x05 challenge for client A")
+        .unwrap();
+    assert_eq!(
+        from_a_chal, srv_addr_1,
+        "0x05 challenge for client A must egress from server port 1"
+    );
+    let (_, _, off) = disco::geneve_prefix(&buf[..n]).unwrap();
+    let Inbound::BindUdpRelayEndpointChallenge { common: chal_a, .. } =
+        disco::open(&a_disco, &mut buf[off..n]).unwrap()
+    else {
+        panic!("expected challenge for A");
+    };
+    let ans_a = disco::seal_relay_bind_answer(&a_disco, &srv_disco.public_key(), chal_a).unwrap();
+    client_a
+        .send_to(&disco::geneve_encap_disco(ep.vni, true, &ans_a), srv_addr_1)
+        .await
+        .unwrap();
+
+    // Client B binds on server port 2; `0x05` challenge MUST arrive from `srv_addr_2`.
+    let bind_b = disco::seal_relay_bind(
+        &b_disco,
+        &srv_disco.public_key(),
+        RelayHandshakeCommon {
+            vni: ep.vni,
+            generation: 1,
+            remote_key: a_pub,
+            challenge: [0u8; BIND_UDP_RELAY_CHALLENGE_LEN],
+        },
+    )
+    .unwrap();
+    client_b
+        .send_to(&disco::geneve_encap_disco(ep.vni, true, &bind_b), srv_addr_2)
+        .await
+        .unwrap();
+    let (n, from_b_chal) = tokio::time::timeout(Duration::from_secs(2), client_b.recv_from(&mut buf))
+        .await
+        .expect("0x05 challenge for client B")
+        .unwrap();
+    assert_eq!(
+        from_b_chal, srv_addr_2,
+        "0x05 challenge for client B must egress from server port 2"
+    );
+    let (_, _, off) = disco::geneve_prefix(&buf[..n]).unwrap();
+    let Inbound::BindUdpRelayEndpointChallenge { common: chal_b, .. } =
+        disco::open(&b_disco, &mut buf[off..n]).unwrap()
+    else {
+        panic!("expected challenge for B");
+    };
+    let ans_b = disco::seal_relay_bind_answer(&b_disco, &srv_disco.public_key(), chal_b).unwrap();
+    client_b
+        .send_to(&disco::geneve_encap_disco(ep.vni, true, &ans_b), srv_addr_2)
+        .await
+        .unwrap();
+
+    // Forwarded Disco frame A (via port 1) -> B MUST egress from B's bound server port 2!
+    let ping_ab = disco::seal_ping(
+        &a_disco,
+        NodePrivateKey::random().public_key(),
+        &b_pub,
+        [0x11; 12],
+    )
+    .unwrap();
+    client_a
+        .send_to(&disco::geneve_encap_disco(ep.vni, false, &ping_ab), srv_addr_1)
+        .await
+        .unwrap();
+    let (n, fwd_to_b_from) =
+        tokio::time::timeout(Duration::from_secs(2), client_b.recv_from(&mut buf))
+            .await
+            .expect("forwarded Disco Ping to client B")
+            .unwrap();
+    assert_eq!(
+        fwd_to_b_from, srv_addr_2,
+        "forwarded Disco frame to client B must egress from client B's bound port 2"
+    );
+    assert!(n > 8);
+
+    // Forwarded WireGuard frame B (via port 2) -> A MUST egress from A's bound server port 1!
+    let wg_ba = disco::geneve_encap_wireguard(ep.vni, &[4u8; 64]);
+    client_b.send_to(&wg_ba, srv_addr_2).await.unwrap();
+    let (n, fwd_to_a_from) =
+        tokio::time::timeout(Duration::from_secs(2), client_a.recv_from(&mut buf))
+            .await
+            .expect("forwarded WireGuard frame to client A")
+            .unwrap();
+    assert_eq!(
+        fwd_to_a_from, srv_addr_1,
+        "forwarded WireGuard frame to client A must egress from client A's bound port 1"
+    );
+    assert_eq!(&buf[..n], wg_ba.as_slice());
 
     srv.shutdown().await;
 }

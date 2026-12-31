@@ -714,3 +714,30 @@ pub(super) async fn reconcile_peer_db_to_sock(
         );
     }
 }
+
+/// Resolve a peer's advertised capability version (`tailcfg.Node.Cap`) from its node key.
+///
+/// Backs the [`PeerCapVersionLookup`] the direct manager installs on the magicsock (`None` fails
+/// closed for inbound `CallMeMaybeVia`). Keyed on the DERP sender's **node key**, not disco key.
+pub(super) fn peer_cap_version_of(
+    peer_db: &RwLock<Option<Arc<PeerDb>>>,
+    node_key: &NodePublicKey,
+) -> Option<CapabilityVersion> {
+    let db = poisoned_read(peer_db);
+    let db = db.as_ref()?;
+    let (id, node) = db.get(node_key)?;
+    (!node.expired && !node.unsigned_peer_api_only && db.is_tunnel_peer_owner(id))
+        .then_some(node.cap)
+}
+
+/// Read an [`RwLock`] guarding the peer db, recovering from poisoning rather than cascade-killing
+/// dataplane readers on a single mid-write panic.
+pub(super) fn poisoned_read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Write-lock counterpart of [`poisoned_read`].
+pub(super) fn poisoned_write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    lock.write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}

@@ -40,6 +40,7 @@ mod ping_ops;
 mod relay_alloc;
 mod relay_disco;
 mod replay;
+mod stun_ops;
 
 pub(crate) use self::{
     bind::{canonical_socket_addr, try_set_so_mark, tune_socket_buffers},
@@ -332,6 +333,13 @@ pub struct MagicSock {
     /// very first inbound authenticated packet disarms it immediately without waiting for the 50ms
     /// throttle window.
     has_unanswered_direct_tx: AtomicBool,
+    /// Lock-free 64-set × 2-way cache (`1 KiB`) throttling `RelayPaths::note_authenticated_rx_from`
+    /// updates to [`crate::relay::RELAY_RX_STAMP_THROTTLE`] (`50 ms`) during steady-state
+    /// bidirectional relayed WireGuard traffic.
+    relay_rx_slots: Box<[[std::sync::atomic::AtomicU64; 2]; 64]>,
+    /// Fast-path flag indicating at least one peer has armed `unanswered_relay_tx_since` on its
+    /// active `PeerRelay` leg.
+    has_unanswered_relay_tx: AtomicBool,
     /// `true` while any peer has a tracked small direct probe in flight or an active bounded
     /// degraded verification episode needing prompt RTT-adaptive timeout/verify wakeups.
     has_probe_maintenance: AtomicBool,
@@ -657,6 +665,13 @@ impl MagicSock {
                 ]
             })),
             has_unanswered_direct_tx: AtomicBool::new(false),
+            relay_rx_slots: Box::new(core::array::from_fn(|_| {
+                [
+                    std::sync::atomic::AtomicU64::new(0),
+                    std::sync::atomic::AtomicU64::new(0),
+                ]
+            })),
+            has_unanswered_relay_tx: AtomicBool::new(false),
             has_probe_maintenance: AtomicBool::new(false),
             only_tcp_443: AtomicBool::new(false),
             ping_waiters: Default::default(),
@@ -1191,6 +1206,7 @@ impl MagicSock {
             let had = paths.invalidate_all_best();
             self.has_pending_udp_rx.store(false, Ordering::Release);
             self.has_unanswered_direct_tx.store(false, Ordering::Release);
+            self.has_unanswered_relay_tx.store(false, Ordering::Release);
             self.has_probe_maintenance.store(false, Ordering::Release);
             had
         };
@@ -1796,7 +1812,8 @@ impl MagicSock {
     /// Nothing is torn down here — an existing confirmed path keeps its best address, its trust and
     /// its candidates either way.
     pub fn set_silent_disco(&self, silent: bool) {
-        let notify_idle = {
+        let mut had_relay_fast = false;
+        let notify_direct_idle = {
             let mut paths = lock(&self.paths);
             if self.silent_disco.swap(silent, Ordering::AcqRel) == silent {
                 return;
@@ -1809,7 +1826,12 @@ impl MagicSock {
                 self.sync_fast_flags_locked(&paths, Self::clock_now())
             }
         };
-        if notify_idle {
+        if silent {
+            let mut relay = lock(&self.relay_paths);
+            relay.disarm_all_fast_failover_state();
+            had_relay_fast = self.has_unanswered_relay_tx.swap(false, Ordering::AcqRel);
+        }
+        if (notify_direct_idle || had_relay_fast) && !self.has_fast_work() {
             self.fast_idle_notify.notify_one();
         }
     }
@@ -1912,6 +1934,13 @@ impl MagicSock {
         }
         let confirmed_src = canonical_socket_addr(confirmed_src);
         let now = Self::clock_now();
+        if self.try_fast_relay_rx_cache(peer, confirmed_src, now) {
+            return;
+        }
+        let is_direct_a2d = lock(&self.addr_to_disco).get(&confirmed_src).copied() == Some(*peer);
+        if !is_direct_a2d && self.note_authenticated_relay_rx_slow(peer, confirmed_src, now) {
+            return;
+        }
         let mut fresh_confirm = false;
         let mut newly_retrusted = false;
         if self.silent_disco.load(Ordering::Relaxed)
@@ -1935,7 +1964,7 @@ impl MagicSock {
             self.path_confirmed_notify.notify_one();
         }
         self.note_authenticated_direct_rx(peer, confirmed_src, confirmed_local_ip, now);
-        if lock(&self.addr_to_disco).get(&confirmed_src).copied() != Some(*peer) {
+        if !is_direct_a2d {
             let _owners = lock(&self.endpoint_owners);
             let existing = lock(&self.addr_to_disco).get(&confirmed_src).copied();
             if existing != Some(*peer) {

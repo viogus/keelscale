@@ -1,4 +1,6 @@
-//! Peer-relay handshakes/pings, STUN probes, and inbound DISCO handling.
+//! Peer-relay handshakes/pings and inbound DISCO handling.
+
+mod failover;
 
 #[cfg(test)]
 use super::RelaySendTapRx;
@@ -466,6 +468,7 @@ impl MagicSock {
         if self.record_disco_nonce(sender, rx_nonce) {
             return Ok(());
         }
+        self.note_authenticated_relay_ping_rx(&path_owner, &server_disco, from, vni);
 
         m.disco_ping_recv.inc();
         let pong = match self.get_or_cache_disco_box(sender, false, None) {
@@ -584,6 +587,8 @@ impl MagicSock {
         // endpoint — and folding `usable` into that match would silently reclassify a solicited
         // pong as an unknown one whenever the endpoint happens to hold no trusted address.
         let had_usable = path.usable(now).is_some();
+        let was_armed = path.has_unanswered_relay_tx();
+        let slot_addrs = path.endpoint.addr_ports.clone();
         let matched = path
             .note_pong(tx_id, now)
             .map(|(to, latency)| (to, latency, path.usable(now)));
@@ -627,14 +632,29 @@ impl MagicSock {
             self.notify_relay_ping_waiter(server_disco, to, vni, tx_id, latency);
             return;
         }
-        // Attribute both the address we send to and the source we actually observed: a relay may
-        // legitimately answer from a different port than it listens on, and inbound relayed
-        // WireGuard data is attributed by observed source. Set, not add — this runs on every
-        // refresh pong for as long as the path lives, so accumulating would let one peer's relay
-        // grow the attribution map without bound by varying its source port.
-        relay.set_confirmed_addrs(path_owner, server_disco, [addr, from], vni);
+        // Attribute all bounded advertised `addr_ports` of this multi-port VNI slot plus the
+        // confirmed send target and observed source so inbound relayed WireGuard frames arriving
+        // from any port in the server pool attribute seamlessly without accumulating unbounded
+        // ephemeral source ports across refresh pongs.
+        relay.set_confirmed_addrs(
+            path_owner,
+            server_disco,
+            slot_addrs.into_iter().chain([addr, from]),
+            vni,
+        );
         relay.mark_usable(path_owner);
+        let mut notify_fast_idle = false;
+        if was_armed
+            && self.has_unanswered_relay_tx.load(Ordering::Acquire)
+            && !relay.has_any_unanswered_relay_tx()
+        {
+            self.has_unanswered_relay_tx.store(false, Ordering::Release);
+            notify_fast_idle = !self.has_fast_work();
+        }
         drop(relay);
+        if notify_fast_idle {
+            self.fast_idle_notify.notify_one();
+        }
         self.notify_relay_ping_waiter(server_disco, addr, vni, tx_id, latency);
         m.peer_relay_bound.inc();
         if !had_usable {
@@ -696,6 +716,33 @@ impl MagicSock {
         now: Instant,
         notify_on_stall: bool,
     ) -> Result<bool, Error> {
+        self.send_relay_ping_for_slot_inner(
+            path_owner,
+            server_disco,
+            addr,
+            vni,
+            pre_answer_wire,
+            tx_id_override,
+            now,
+            notify_on_stall,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn send_relay_ping_for_slot_inner(
+        &self,
+        path_owner: DiscoPublicKey,
+        server_disco: DiscoPublicKey,
+        addr: SocketAddr,
+        vni: u32,
+        pre_answer_wire: Option<&[u8]>,
+        tx_id_override: Option<disco::TxId>,
+        now: Instant,
+        notify_on_stall: bool,
+        is_fast_probe: bool,
+    ) -> Result<bool, Error> {
         if self.only_tcp_443() {
             return Ok(false);
         }
@@ -705,7 +752,12 @@ impl MagicSock {
             match relay.get_slot_mut(&path_owner, &server_disco, vni) {
                 Some(path) => {
                     let peer_disco = path.peer_disco;
-                    (path.note_ping_sent(tx_id, addr, now), peer_disco)
+                    let ok = if is_fast_probe {
+                        path.note_fast_probe_sent(tx_id, addr, now)
+                    } else {
+                        path.note_ping_sent(tx_id, addr, now)
+                    };
+                    (ok, peer_disco)
                 }
                 None => (false, path_owner),
             }
@@ -969,12 +1021,20 @@ impl MagicSock {
     /// Forget `peer`\'s relay path (it left the netmap, or the caller is tearing it down).
     pub fn forget_relay_path(&self, peer: &DiscoPublicKey) {
         let now = Self::clock_now();
-        let had_usable = {
+        let (had_usable, notify_fast_idle) = {
             let mut relay = lock(&self.relay_paths);
             let had = relay.best_usable(peer, now).is_some();
             relay.remove(peer);
-            had
+            let drained = self.has_unanswered_relay_tx.load(Ordering::Acquire)
+                && !relay.has_any_unanswered_relay_tx();
+            if drained {
+                self.has_unanswered_relay_tx.store(false, Ordering::Release);
+            }
+            (had, drained && !self.has_fast_work())
         };
+        if notify_fast_idle {
+            self.fast_idle_notify.notify_one();
+        }
         if had_usable {
             self.path_confirmed_notify.notify_one();
         }
@@ -1521,243 +1581,6 @@ impl MagicSock {
                 "call-me-maybe-via dropped: no peer capability-version lookup installed; the route \
                  layer must call with_peer_cap_version or no peer-relay path is ever accepted"
             );
-        }
-    }
-
-    /// Record that `source` observed this socket's traffic arriving from `addr`, a reflexive
-    /// endpoint we may advertise, bounded by
-    /// [`MAX_REFLEXIVE_ADDRS`](crate::reflexive::MAX_REFLEXIVE_ADDRS) and aged per [`ReflexiveSet`].
-    ///
-    /// This is the single insertion point shared by the disco pong-harvest path (the peer echoes
-    /// the `src` it saw our ping arrive from) and the active-STUN path
-    /// ([`MagicSock::handle_stun_response`]). Locked disjointly from every other map.
-    ///
-    /// A pong's `src` is recorded only when it is an address a remote peer would accept as a
-    /// candidate ([`is_pingable_candidate`](Self::is_pingable_candidate)) and not in the shared
-    /// `100.64.0.0/10` space. A pong that hairpinned through our own router (the peer is on our
-    /// LAN, or reached us at our public address from behind the same NAT) reports a LAN-side
-    /// address such as `192.168.1.1:1024`; advertising it to every peer is wrong, and it is no
-    /// evidence of how the NAT maps traffic to the internet. Go advertises no pong `src` at all
-    /// (see [`crate::reflexive`]).
-    pub(super) fn note_reflexive(&self, addr: SocketAddr, source: ReflexiveSource) {
-        self.note_reflexive_at(addr, source, Instant::now());
-    }
-
-    /// [`note_reflexive`](Self::note_reflexive) at `now`.
-    pub(super) fn note_reflexive_at(
-        &self,
-        addr: SocketAddr,
-        source: ReflexiveSource,
-        now: Instant,
-    ) {
-        if self.only_tcp_443() {
-            return;
-        }
-        let addr = canonical_socket_addr(addr);
-        if addr.port() == 0 {
-            return;
-        }
-        match source {
-            ReflexiveSource::PeerPong => {
-                if !self.is_global_peer_observation(&addr) {
-                    tracing::debug!(
-                        %addr,
-                        "not advertising a pong-observed address that is not global"
-                    );
-                    return;
-                }
-            }
-            ReflexiveSource::Stun => {
-                // Reject spoofed/malformed STUN XOR-MAPPED-ADDRESS classes (`[M-12]`): loopback
-                // (unless the socket itself is bound to loopback in localhost unit tests), all
-                // link-local/IMDS (`169.254.0.0/16`, `fe80::/10`), multicast, broadcast,
-                // unspecified, `0.0.0.0/8`, `240.0.0.0/4`, NAT64 well-known, and Tailscale overlay IPs.
-                let is_link_local = match addr.ip() {
-                    IpAddr::V4(v4) => v4.is_link_local(),
-                    IpAddr::V6(v6) => v6.is_unicast_link_local(),
-                };
-                if is_link_local
-                    || !crate::local_addrs::is_advertisable(addr.ip(), self.is_bound_to_loopback())
-                {
-                    tracing::debug!(
-                        %addr,
-                        "rejecting STUN reflexive address in non-advertisable address class"
-                    );
-                    return;
-                }
-                if addr.is_ipv6() && (!self.enable_ipv6 || !self.sends_ipv6()) {
-                    return;
-                }
-            }
-        }
-        let mut refl = lock(&self.reflexive);
-        if self.only_tcp_443() {
-            return;
-        }
-        let inserted = refl.note(addr, source, now);
-        drop(refl);
-        if inserted {
-            crate::metrics::metrics().reflexive_learned.inc();
-        }
-    }
-
-    /// Send a STUN Binding Request to `server` from the one bound underlay socket, recording its
-    /// transaction id so the matching response (demuxed on the same socket) can be attributed.
-    ///
-    /// Leak-safe by construction: the request is emitted from the single bound socket — never a
-    /// second socket and never IPv6 — so the reflexive address the response reports is the mapping
-    /// of the only egress path. A non-IPv4 `server` is refused (debug log + `Ok` no-op), mirroring
-    /// the IPv4-only check in `MagicSock::is_pingable_candidate`; the underlay is IPv4-only in
-    /// this deployment, so an IPv6 STUN server can only be noise or a leak attempt.
-    ///
-    /// STUN stays IPv4-only even when the IPv6 candidate gate is enabled: IPv6 reflexive discovery
-    /// is out of scope. Globally-routable IPv6 GUA candidates need no STUN — they arrive from
-    /// local-address enumeration and peer `CallMeMaybe` advertisements, not from a STUN exchange.
-    ///
-    /// Before recording the transaction we prune transactions older than `STUN_TX_TTL`; if the
-    /// in-flight set is still at `MAX_STUN_IN_FLIGHT` we drop this request fail-safe (return
-    /// `Ok`) rather than evict a live transaction. A caller with a *list* of servers to sweep
-    /// should size its round with [`MagicSock::stun_in_flight_remaining`] first — the drop here is
-    /// silent, so a blind fan-out longer than the cap probes only its head.
-    ///
-    /// This is the fork's netcheck-shaped UDP send, so it carries Go `sendUDPNetcheck`'s refusal
-    /// rather than `sendUDPStd`'s: with control's `only-tcp-443` attribute set it returns
-    /// [`Error::OnlyTcp443`] — an **explicit** error, so the sweep records the probe as *skipped*
-    /// rather than as one it attempted and lost. Nothing is mutated on that path: no transaction id
-    /// is minted and none is entered in the in-flight set, so the refusal cannot consume a slot of
-    /// the budget [`stun_in_flight_remaining`](Self::stun_in_flight_remaining) hands out, and a
-    /// later netmap that withdraws the attribute resumes STUN with a clean in-flight set.
-    pub async fn send_stun_request(&self, server: SocketAddr) -> Result<(), Error> {
-        if self.only_tcp_443() {
-            return Err(Error::OnlyTcp443);
-        }
-
-        if server.is_ipv6() && (!self.enable_ipv6 || !self.sends_ipv6()) {
-            // IPv6 underlay is disabled (or the socket fell back to v4-only); skip IPv6 STUN.
-            tracing::debug!(%server, "refusing STUN request to IPv6 server");
-            return Ok(());
-        }
-
-        // Random 12-byte transaction id, matching disco's `random_tx_id` pattern.
-        let mut tx_id: crate::stun::StunTxId = [0u8; 12];
-        rand::rng().fill_bytes(&mut tx_id);
-
-        {
-            let now = Instant::now();
-            let mut in_flight = lock(&self.stun_in_flight);
-            if self.only_tcp_443() {
-                return Err(Error::OnlyTcp443);
-            }
-            // Drop transactions whose responses can no longer be trusted. Note the count cap below
-            // — not this TTL — is the hard memory bound: we only insert on our own sends, so a
-            // bursty caller can fill the map within one TTL window and the cap is what stops it.
-            in_flight.retain(|_, sent| now.duration_since(*sent) < STUN_TX_TTL);
-            if in_flight.len() >= MAX_STUN_IN_FLIGHT {
-                tracing::debug!(
-                    %server,
-                    "STUN in-flight set full, dropping new request (fail-safe)"
-                );
-                return Ok(());
-            }
-            in_flight.insert(tx_id, now);
-        }
-
-        let req = crate::stun::encode_binding_request(tx_id);
-        let sock = self.try_sock().await?;
-        if self.only_tcp_443() {
-            lock(&self.stun_in_flight).remove(&tx_id);
-            return Err(Error::OnlyTcp443);
-        }
-        let bound_addr = *lock(&self.bound_addr);
-        crate::pktinfo::send_to_dual_stack(&sock, &req, server, bound_addr).await?;
-        Ok(())
-    }
-
-    /// How many further STUN Binding Requests [`send_stun_request`][Self::send_stun_request] will
-    /// admit right now, i.e. `MAX_STUN_IN_FLIGHT` minus the live in-flight transactions.
-    ///
-    /// Exists so a caller sweeping a *list* of STUN servers can size the round to what the socket
-    /// will actually accept. `send_stun_request` drops silently once the set is full, so a sweep
-    /// that fans out blindly over a server list longer than the cap emits nothing for every entry
-    /// past the cap — and, because the list order is stable, starves the same tail every round. The
-    /// budget lets the caller stop at the cap and resume there next round instead.
-    ///
-    /// Prunes expired transactions first (same `STUN_TX_TTL` sweep `send_stun_request` does), so the
-    /// answer counts only transactions whose responses we would still trust. It is a *lower bound*
-    /// for a caller that keeps its own rounds serialized: with one round in flight nothing else
-    /// inserts, so between this call and the sends the budget can only grow (a response arriving
-    /// frees a slot), and sizing a round by it never trips the fail-safe drop. Two rounds running
-    /// concurrently break that premise — they read the same budget and then both spend it, so the
-    /// later sends hit the silent drop. A caller with more than one sweep path must serialize them
-    /// across the query *and* the sends it sizes.
-    pub fn stun_in_flight_remaining(&self) -> usize {
-        let now = Instant::now();
-        let mut in_flight = lock(&self.stun_in_flight);
-        in_flight.retain(|_, sent| now.duration_since(*sent) < STUN_TX_TTL);
-        MAX_STUN_IN_FLIGHT.saturating_sub(in_flight.len())
-    }
-
-    /// Demux a datagram that [`crate::stun::looks_like_stun_success`] flagged as a STUN Binding
-    /// Success Response.
-    ///
-    /// Returns `true` if the datagram was a response to a request we actually sent (so the caller
-    /// must not forward it onward), and `false` if its transaction id is unknown — a stale or
-    /// spoofed response — in which case it falls through to the normal demux (and is dropped there
-    /// as undecodable). Fail-closed: an unknown transaction id inserts **nothing** into the
-    /// reflexive set; only a known transaction whose response parses into a valid IPv4 reflexive
-    /// address is recorded via [`MagicSock::note_reflexive`].
-    ///
-    /// `_src` (the datagram's source address) is intentionally not matched against the request
-    /// target: the 96-bit transaction id is the authoritative anti-spoof check, and a STUN reply
-    /// can legitimately arrive from a different source under some NAT/hairpin configurations, so
-    /// pinning to the server address would reject valid responses without adding real security.
-    pub(super) fn handle_stun_response(&self, src: SocketAddr, buf: &[u8]) -> bool {
-        // The transaction id occupies bytes[8..20] of every STUN message.
-        let src_ip = src.ip().to_canonical();
-        let src_link_local = match src_ip {
-            IpAddr::V4(v4) => v4.is_link_local(),
-            IpAddr::V6(v6) => v6.is_unicast_link_local(),
-        };
-        if buf.len() < 20
-            || src.port() == 0
-            || src_link_local
-            || !crate::local_addrs::is_advertisable(src_ip, self.is_bound_to_loopback())
-        {
-            return false;
-        }
-        let mut tx_id = [0u8; 12];
-        tx_id.copy_from_slice(&buf[8..20]);
-
-        // Remove the transaction: a response is single-use, must arrive within `STUN_TX_TTL`
-        // (`[L-07]`), and an unknown/expired txid means we never sent (or already timed out) this
-        // request — let it fall through, learning nothing.
-        let now = Instant::now();
-        let known = {
-            let mut in_flight = lock(&self.stun_in_flight);
-            in_flight
-                .remove(&tx_id)
-                .is_some_and(|sent| now.saturating_duration_since(sent) < STUN_TX_TTL)
-        };
-        if !known {
-            return false;
-        }
-
-        // A response matched to a transaction we sent (the txid was in flight). Count it as a
-        // processed STUN binding response regardless of whether its mapped address is usable —
-        // `stun_recv` measures matched responses we consumed, mirroring the `true` return.
-        crate::metrics::metrics().stun_recv.inc();
-        match crate::stun::parse_binding_response(buf, tx_id) {
-            Some(addr) if addr.is_ipv6() && !self.enable_ipv6 => {
-                // Consume the matched txid response, but withhold IPv6 reflexive addresses when
-                // overlay/underlay IPv6 is disabled.
-                true
-            }
-            Some(_) if self.only_tcp_443() => true,
-            Some(addr) => {
-                self.note_reflexive(addr, ReflexiveSource::Stun);
-                true
-            }
-            None => true,
         }
     }
 

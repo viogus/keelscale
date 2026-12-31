@@ -26,8 +26,15 @@ use ts_keys::{DiscoPrivateKey, DiscoPublicKey};
 
 use crate::{
     disco::{self, GeneveKind, Inbound, RelayHandshakeCommon},
-    relay::{MAX_RELAY_ADDR_PORTS, RelayServerEndpoint},
-    sock::{canonical_socket_addr, try_set_so_mark, tune_socket_buffers},
+    relay::RelayServerEndpoint,
+    sock::{canonical_socket_addr, try_set_so_mark},
+};
+
+mod ports;
+pub use ports::parse_relay_ports_spec;
+use ports::{
+    RelaySocketSlot, bind_relay_socket_pool, compute_advertised_addrs_multi, prepare_socket_slots,
+    select_egress_socket,
 };
 
 /// Maximum concurrent VNI relay sessions held by one `UdpRelayServer`.
@@ -90,6 +97,7 @@ const MAX_PENDING_CHALLENGES_PER_SLOT: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PendingChallenge {
+    socket_idx: usize,
     addr: SocketAddr,
     local_ip: Option<IpAddr>,
     generation: u32,
@@ -98,6 +106,7 @@ struct PendingChallenge {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BoundPeer {
+    socket_idx: usize,
     addr: SocketAddr,
     local_ip: Option<IpAddr>,
     generation: u32,
@@ -144,20 +153,38 @@ impl ClientSlot {
         self.bound.map(|b| b.addr)
     }
 
+    fn bound_socket_target_with_gso(&self) -> Option<(usize, SocketAddr, Option<IpAddr>, bool)> {
+        self.bound
+            .map(|b| (b.socket_idx, b.addr, b.local_ip, !b.gso_disabled))
+    }
+
+    #[cfg(test)]
     fn bound_target_with_gso(&self) -> Option<(SocketAddr, Option<IpAddr>, bool)> {
         self.bound.map(|b| (b.addr, b.local_ip, !b.gso_disabled))
     }
 
-    fn set_bound_peer(&mut self, addr: SocketAddr, local_ip: Option<IpAddr>, generation: u32) {
-        let preserve_gso_disabled = self
-            .bound
-            .is_some_and(|prev| prev.addr == addr && prev.gso_disabled);
+    fn set_bound_peer_on_socket(
+        &mut self,
+        socket_idx: usize,
+        addr: SocketAddr,
+        local_ip: Option<IpAddr>,
+        generation: u32,
+    ) {
+        let preserve_gso_disabled = self.bound.is_some_and(|prev| {
+            prev.addr == addr && prev.socket_idx == socket_idx && prev.gso_disabled
+        });
         self.bound = Some(BoundPeer {
+            socket_idx,
             addr,
             local_ip,
             generation,
             gso_disabled: preserve_gso_disabled,
         });
+    }
+
+    #[cfg(test)]
+    fn set_bound_peer(&mut self, addr: SocketAddr, local_ip: Option<IpAddr>, generation: u32) {
+        self.set_bound_peer_on_socket(0, addr, local_ip, generation);
     }
 
     #[cfg_attr(
@@ -423,16 +450,10 @@ fn lock_state(m: &Mutex<RelayServerState>) -> std::sync::MutexGuard<'_, RelaySer
 }
 
 /// Shared state of a [`UdpRelayServer`] held by both the outer server handle and the background
-/// receive pump (`[H-03]`), avoiding any `Arc<UdpRelayServer>` self-reference cycle so dropping the
-/// last outer `Arc<UdpRelayServer>` always runs `Drop` and releases the UDP port immediately.
+/// receive pumps (`[H-03]`), avoiding any `Arc<UdpRelayServer>` self-reference cycle so dropping the
+/// last outer `Arc<UdpRelayServer>` always runs `Drop` and releases all UDP ports immediately.
 struct UdpRelayServerInner {
-    sock: Arc<UdpSocket>,
-    bound_addr: SocketAddr,
-    #[cfg_attr(
-        not(any(target_vendor = "apple", target_os = "linux")),
-        allow(dead_code)
-    )]
-    udp_gro: bool,
+    sockets: Vec<RelaySocketSlot>,
     our_disco: DiscoPrivateKey,
     our_disco_pub: DiscoPublicKey,
     our_disco_cofactor_id: Option<[u8; 32]>,
@@ -447,11 +468,11 @@ struct UdpRelayServerInner {
     state: Arc<Mutex<RelayServerState>>,
 }
 
-/// Built-in Geneve UDP Peer Relay server.
+/// Built-in Geneve UDP Peer Relay server (supporting 1..=`MAX_RELAY_ADDR_PORTS` bound UDP ports).
 pub struct UdpRelayServer {
     inner: Arc<UdpRelayServerInner>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
-    pump: Mutex<Option<JoinHandle<()>>>,
+    pumps: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl UdpRelayServer {
@@ -464,8 +485,21 @@ impl UdpRelayServer {
         static_endpoints: Vec<SocketAddr>,
         dynamic_ips: DynamicRelayIps,
     ) -> std::io::Result<Arc<Self>> {
-        let sock = bind_relay_socket(port, enable_ipv6)?;
-        Self::from_bound_socket(sock, our_disco, static_endpoints, dynamic_ips)
+        Self::bind_ports(&[port], enable_ipv6, our_disco, static_endpoints, dynamic_ips).await
+    }
+
+    /// Bind a multi-port UDP relay server pool across `ports` (`1..=MAX_RELAY_ADDR_PORTS`) sharing
+    /// one `RelayServerState` VNI session table. Rolls back and closes all already-bound sockets
+    /// if any port fails to bind.
+    pub async fn bind_ports(
+        ports: &[u16],
+        enable_ipv6: bool,
+        our_disco: DiscoPrivateKey,
+        static_endpoints: Vec<SocketAddr>,
+        dynamic_ips: DynamicRelayIps,
+    ) -> std::io::Result<Arc<Self>> {
+        let socks = bind_relay_socket_pool(ports, enable_ipv6)?;
+        Self::from_bound_sockets(socks, our_disco, static_endpoints, dynamic_ips)
     }
 
     /// Bind a UDP relay server on an explicit `bind_addr` (used by localhost unit tests).
@@ -476,28 +510,26 @@ impl UdpRelayServer {
         dynamic_ips: DynamicRelayIps,
     ) -> std::io::Result<Arc<Self>> {
         let sock = bind_exact_relay_socket(bind_addr)?;
-        Self::from_bound_socket(sock, our_disco, static_endpoints, dynamic_ips)
+        Self::from_bound_sockets(vec![sock], our_disco, static_endpoints, dynamic_ips)
     }
 
-    fn from_bound_socket(
-        sock: UdpSocket,
+    fn from_bound_sockets(
+        socks: Vec<UdpSocket>,
         our_disco: DiscoPrivateKey,
         static_endpoints: Vec<SocketAddr>,
         dynamic_ips: DynamicRelayIps,
     ) -> std::io::Result<Arc<Self>> {
-        tune_socket_buffers(&sock);
-        let bound_addr = sock.local_addr()?;
-        crate::pktinfo::enable_pktinfo(&sock, bound_addr.is_ipv6());
-        let udp_gro = UdpRelayServerInner::should_enable_udp_gro(crate::receive_batch::enabled())
-            && crate::pktinfo::enable_udp_gro(&sock);
-        let is_loopback = bound_addr.ip().to_canonical().is_loopback();
+        let should_gro = UdpRelayServerInner::should_enable_udp_gro(crate::receive_batch::enabled());
+        let sockets = prepare_socket_slots(socks, should_gro)?;
+        let is_loopback = sockets
+            .iter()
+            .all(|s| s.bound_addr.ip().to_canonical().is_loopback());
         let has_private_static = static_endpoints.iter().any(|ep| is_private_or_ula(ep.ip()));
         let our_disco_pub = our_disco.public_key();
         let our_disco_cofactor_id = ts_keys::x25519_cofactor_id(&our_disco_pub.to_bytes());
+        let num_sockets = sockets.len();
         let inner = Arc::new(UdpRelayServerInner {
-            sock: Arc::new(sock),
-            bound_addr,
-            udp_gro,
+            sockets,
             our_disco,
             our_disco_pub,
             our_disco_cofactor_id,
@@ -512,37 +544,54 @@ impl UdpRelayServer {
             state: Arc::new(Mutex::new(RelayServerState::new(static_endpoints))),
         });
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let runner = Arc::clone(&inner);
-        let handle = tokio::spawn(async move {
-            runner.run_pump(shutdown_rx).await;
-        });
-        let srv = Arc::new(Self {
+        let mut handles = Vec::with_capacity(num_sockets);
+        for socket_idx in 0..num_sockets {
+            let runner = Arc::clone(&inner);
+            let rx = shutdown_rx.clone();
+            handles.push(tokio::spawn(async move {
+                runner.run_pump(socket_idx, rx).await;
+            }));
+        }
+        Ok(Arc::new(Self {
             inner,
             shutdown_tx,
-            pump: Mutex::new(Some(handle)),
-        });
-        Ok(srv)
+            pumps: Mutex::new(handles),
+        }))
     }
 
-    /// Gracefully stop the background Geneve pump task and await its completion so the bound UDP
-    /// port is guaranteed closed and immediately rebindable before returning (`[H-03]`).
+    /// Gracefully stop all background Geneve pump tasks and await their completion so all bound UDP
+    /// ports are guaranteed closed and immediately rebindable before returning (`[H-03]`).
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
-        let handle = self.pump.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(h) = handle {
+        let handles: Vec<JoinHandle<()>> = {
+            let mut guard = self.pumps.lock().unwrap_or_else(|p| p.into_inner());
+            core::mem::take(&mut *guard)
+        };
+        for h in &handles {
             h.abort();
+        }
+        for h in handles {
             drop(h.await);
         }
     }
 
-    /// Local `SocketAddr` the relay UDP socket is bound to.
+    /// Primary local `SocketAddr` the first relay UDP socket is bound to.
     pub fn local_addr(&self) -> SocketAddr {
-        self.inner.bound_addr
+        self.inner.sockets[0].bound_addr
     }
 
-    /// Bound UDP port of this relay server.
+    /// Primary bound UDP port of this relay server (first port in the pool).
     pub fn port(&self) -> u16 {
-        self.inner.bound_addr.port()
+        self.inner.sockets[0].bound_addr.port()
+    }
+
+    /// All bound UDP ports in this relay server pool, in configured order.
+    pub fn ports(&self) -> Vec<u16> {
+        self.inner
+            .sockets
+            .iter()
+            .map(|s| s.bound_addr.port())
+            .collect()
     }
 
     /// Replace static advertised relay `addr:port`s at runtime without rebinding the socket.
@@ -693,8 +742,7 @@ impl UdpRelayServerInner {
         {
             return None;
         }
-        let port = self.bound_addr.port();
-        let sends_v6 = self.bound_addr.is_ipv6();
+        let port = self.sockets[0].bound_addr.port();
         let allow_loopback = self.allow_loopback.load(Ordering::Relaxed);
         let allow_private = self.allow_private_addrs.load(Ordering::Relaxed);
         let (need_dynamic, need_box_a, need_box_b) = {
@@ -733,11 +781,10 @@ impl UdpRelayServerInner {
             dyn_ips
         };
 
-        let addr_ports = compute_advertised_addrs(
+        let addr_ports = compute_advertised_addrs_multi(
             &st.static_endpoints,
             &dyn_ips,
-            port,
-            sends_v6,
+            &self.sockets,
             allow_loopback,
             allow_private,
         );
@@ -845,52 +892,63 @@ impl UdpRelayServerInner {
         })
     }
 
-    fn client_addr_allowed(&self, from: &SocketAddr) -> bool {
+    fn client_addr_allowed_on(&self, rx_socket_idx: usize, from: &SocketAddr) -> bool {
         let addr = canonical_socket_addr(*from);
         if addr.port() == 0 {
             return false;
         }
-        let bound = canonical_socket_addr(self.bound_addr);
-        if addr.port() == bound.port() {
-            if !bound.ip().is_unspecified() && addr.ip() == bound.ip() {
+        let mut matches_any_unspecified_port = false;
+        for slot in &self.sockets {
+            let bound = canonical_socket_addr(slot.bound_addr);
+            if addr.port() == bound.port() {
+                if !bound.ip().is_unspecified() && addr.ip() == bound.ip() {
+                    return false;
+                }
+                if bound.ip().is_unspecified() {
+                    matches_any_unspecified_port = true;
+                }
+            }
+        }
+        if matches_any_unspecified_port {
+            if lock_state(&self.state)
+                .static_endpoint_ips
+                .contains(&addr.ip())
+            {
                 return false;
             }
-            if bound.ip().is_unspecified() {
-                if lock_state(&self.state)
-                    .static_endpoint_ips
-                    .contains(&addr.ip())
-                {
-                    return false;
-                }
-                let now = Instant::now();
-                let mut cache = self
-                    .cached_self_ips
+            let now = Instant::now();
+            let mut cache = self
+                .cached_self_ips
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache
+                .0
+                .is_none_or(|ts| now.saturating_duration_since(ts) >= Duration::from_secs(2))
+            {
+                let provider = self
+                    .local_self_ips
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if cache
-                    .0
-                    .is_none_or(|ts| now.saturating_duration_since(ts) >= Duration::from_secs(2))
-                {
-                    let provider = self
-                        .local_self_ips
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone();
-                    let ips = match provider {
-                        Some(p) => p(),
-                        None => (self.dynamic_ips)(),
-                    };
-                    cache.1 = ips.into_iter().map(|ip| ip.to_canonical()).collect();
-                    cache.0 = Some(now);
-                }
-                if cache.1.contains(&addr.ip()) {
-                    return false;
-                }
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let ips = match provider {
+                    Some(p) => p(),
+                    None => (self.dynamic_ips)(),
+                };
+                cache.1 = ips.into_iter().map(|ip| ip.to_canonical()).collect();
+                cache.0 = Some(now);
+            }
+            if cache.1.contains(&addr.ip()) {
+                return false;
             }
         }
         let allow_loopback = self.allow_loopback.load(Ordering::Relaxed);
         let allow_private = self.allow_private_addrs.load(Ordering::Relaxed)
             || self.has_private_static_endpoints.load(Ordering::Relaxed);
+        let rx_bound = self
+            .sockets
+            .get(rx_socket_idx)
+            .unwrap_or(&self.sockets[0])
+            .bound_addr;
         match addr.ip() {
             IpAddr::V4(v4) => {
                 let oct = v4.octets();
@@ -910,7 +968,7 @@ impl UdpRelayServerInner {
                 !v4.is_loopback() || allow_loopback
             }
             IpAddr::V6(v6) => {
-                if !self.bound_addr.is_ipv6() {
+                if !rx_bound.is_ipv6() {
                     return false;
                 }
                 if v6.is_unspecified()
@@ -926,12 +984,17 @@ impl UdpRelayServerInner {
         }
     }
 
-    async fn run_pump(&self, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
+    async fn run_pump(
+        &self,
+        rx_socket_idx: usize,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
         #[cfg(any(target_vendor = "apple", target_os = "linux"))]
         if crate::receive_batch::enabled() {
-            self.run_pump_batched(shutdown_rx).await;
+            self.run_pump_batched(rx_socket_idx, shutdown_rx).await;
             return;
         }
+        let slot = &self.sockets[rx_socket_idx];
         let mut buf = vec![0u8; RELAY_RECV_BUF + 1];
         let mut errors: u32 = 0;
         loop {
@@ -940,7 +1003,7 @@ impl UdpRelayServerInner {
             }
             let recv_res = tokio::select! {
                 biased;
-                res = crate::pktinfo::recv_from_info_flags(&self.sock, &mut buf) => res,
+                res = crate::pktinfo::recv_from_info_flags(&slot.sock, &mut buf) => res,
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
                         break;
@@ -959,8 +1022,9 @@ impl UdpRelayServerInner {
                         continue;
                     }
                     let from = canonical_socket_addr(raw_from);
-                    let local_ip = sanitize_rx_local_ip(self.bound_addr.ip(), info.local_ip);
-                    self.handle_datagram(&mut buf[..n], from, local_ip).await;
+                    let local_ip = sanitize_rx_local_ip(slot.bound_addr.ip(), info.local_ip);
+                    self.handle_datagram_on(rx_socket_idx, &mut buf[..n], from, local_ip)
+                        .await;
                 }
                 Err(e) => {
                     errors = errors.saturating_add(1);
@@ -982,12 +1046,17 @@ impl UdpRelayServerInner {
     }
 
     #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    async fn run_pump_batched(&self, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
+    async fn run_pump_batched(
+        &self,
+        rx_socket_idx: usize,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
         const MAX_BURST_READS: usize = 4;
         const MAX_BATCH_PKTS: usize = 128;
 
+        let slot = &self.sockets[rx_socket_idx];
         let mut receiver =
-            crate::receive_batch::Receiver::with_gro_and_max_datagram(self.udp_gro, RELAY_RECV_BUF);
+            crate::receive_batch::Receiver::with_gro_and_max_datagram(slot.udp_gro, RELAY_RECV_BUF);
         let mut rx_batch: Vec<crate::receive_batch::Datagram> = Vec::with_capacity(MAX_BATCH_PKTS);
         let mut errors: u32 = 0;
         let mut turns: u8 = 0;
@@ -1004,8 +1073,8 @@ impl UdpRelayServerInner {
                 if rx_batch.len() >= MAX_BATCH_PKTS {
                     break;
                 }
-                match self.sock.try_io(tokio::io::Interest::READABLE, || {
-                    receiver.try_recv_into(&self.sock, None, &mut rx_batch)
+                match slot.sock.try_io(tokio::io::Interest::READABLE, || {
+                    receiver.try_recv_into(&slot.sock, None, &mut rx_batch)
                 }) {
                     Ok(0) => {
                         did_read = true;
@@ -1027,7 +1096,8 @@ impl UdpRelayServerInner {
 
             if !rx_batch.is_empty() {
                 errors = 0;
-                self.handle_datagram_batch(&mut rx_batch).await;
+                self.handle_datagram_batch_on(rx_socket_idx, &mut rx_batch)
+                    .await;
                 if rx_batch.capacity() > MAX_BATCH_PKTS * 2 {
                     rx_batch.shrink_to(MAX_BATCH_PKTS * 2);
                 }
@@ -1070,7 +1140,7 @@ impl UdpRelayServerInner {
             turns = 0;
             tokio::select! {
                 biased;
-                r = self.sock.readable() => {
+                r = slot.sock.readable() => {
                     if r.is_err() {
                         errors = errors.saturating_add(1);
                         let wait_ms = (1u64 << errors.min(10)).min(1000);
@@ -1087,10 +1157,12 @@ impl UdpRelayServerInner {
     }
 
     #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[allow(clippy::too_many_arguments)]
     async fn flush_relay_fwd_run(
         &self,
         vni: u32,
         peer_idx: usize,
+        dst_socket_idx: usize,
         dst: SocketAddr,
         dst_local_ip: Option<IpAddr>,
         allow_gso: bool,
@@ -1103,15 +1175,20 @@ impl UdpRelayServerInner {
             ts_packet::pool::recycle_batch(pkts.drain(..));
             return;
         }
+        let (chosen_idx, egress) = select_egress_socket(&self.sockets, dst_socket_idx, dst);
         let mut sent = 0usize;
-        let mut cur_local_ip = dst_local_ip;
+        let mut cur_local_ip = if chosen_idx == dst_socket_idx {
+            dst_local_ip
+        } else {
+            None
+        };
         if pkts.len() > 1 && crate::batch::unconnected_usable() {
             let (n, invalidated, gso_disabled) = crate::batch::send_to_from_batch(
-                &self.sock,
+                &egress.sock,
                 pkts,
                 dst,
                 cur_local_ip,
-                self.bound_addr,
+                egress.bound_addr,
                 allow_gso,
                 &self.only_tcp_443,
             )
@@ -1122,7 +1199,7 @@ impl UdpRelayServerInner {
                 }
                 let mut st = lock_state(&self.state);
                 if let Some(sess) = st.sessions_by_vni.get_mut(&vni) {
-                    if invalidated {
+                    if invalidated && chosen_idx == dst_socket_idx {
                         sess.slots[peer_idx].clear_bound_local_ip(dst);
                     }
                     if gso_disabled {
@@ -1137,26 +1214,37 @@ impl UdpRelayServerInner {
                 break;
             }
             if let Ok(true) = crate::pktinfo::send_to_from(
-                &self.sock,
+                &egress.sock,
                 pkt.as_ref(),
                 dst,
                 cur_local_ip,
-                self.bound_addr,
+                egress.bound_addr,
             )
             .await
             {
                 cur_local_ip = None;
-                let mut st = lock_state(&self.state);
-                if let Some(sess) = st.sessions_by_vni.get_mut(&vni) {
-                    sess.slots[peer_idx].clear_bound_local_ip(dst);
+                if chosen_idx == dst_socket_idx {
+                    let mut st = lock_state(&self.state);
+                    if let Some(sess) = st.sessions_by_vni.get_mut(&vni) {
+                        sess.slots[peer_idx].clear_bound_local_ip(dst);
+                    }
                 }
             }
         }
         ts_packet::pool::recycle_batch(pkts.drain(..));
     }
 
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[cfg(all(test, any(target_vendor = "apple", target_os = "linux")))]
     async fn handle_datagram_batch(&self, rx_batch: &mut Vec<crate::receive_batch::Datagram>) {
+        self.handle_datagram_batch_on(0, rx_batch).await;
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    async fn handle_datagram_batch_on(
+        &self,
+        rx_socket_idx: usize,
+        rx_batch: &mut Vec<crate::receive_batch::Datagram>,
+    ) {
         if self.only_tcp_443.load(Ordering::Acquire) {
             for d in rx_batch.drain(..) {
                 ts_packet::pool::recycle_packet(d.data);
@@ -1168,14 +1256,14 @@ impl UdpRelayServerInner {
             vni: u32,
             from: SocketAddr,
             local_ip: Option<IpAddr>,
-            target: Option<(usize, SocketAddr, Option<IpAddr>, bool)>,
+            target: Option<(usize, usize, SocketAddr, Option<IpAddr>, bool)>,
         }
 
         let mut now = Instant::now();
-        let bound_ip = self.bound_addr.ip();
+        let bound_ip = self.sockets[rx_socket_idx].bound_addr.ip();
         let mut cached_route: Option<CachedRelayRoute> = None;
         let mut last_addr_allowed: Option<(SocketAddr, bool)> = None;
-        let mut active_run: Option<(u32, usize, SocketAddr, Option<IpAddr>, bool)> = None;
+        let mut active_run: Option<(u32, usize, usize, SocketAddr, Option<IpAddr>, bool)> = None;
         let mut fwd_pkts =
             ts_packet::pool::acquire_packet_vec(rx_batch.len().min(crate::batch::MAX_BATCH));
 
@@ -1202,7 +1290,7 @@ impl UdpRelayServerInner {
             {
                 ok
             } else {
-                let ok = self.client_addr_allowed(&from);
+                let ok = self.client_addr_allowed_on(rx_socket_idx, &from);
                 last_addr_allowed = Some((from, ok));
                 ok
             };
@@ -1212,20 +1300,24 @@ impl UdpRelayServerInner {
             }
             match kind {
                 GeneveKind::Disco { control: true } => {
-                    if let Some((rvni, rpeer_idx, rdst, rlip, rgso)) = active_run.take() {
-                        self.flush_relay_fwd_run(rvni, rpeer_idx, rdst, rlip, rgso, &mut fwd_pkts)
-                            .await;
+                    if let Some((rvni, rpeer_idx, rsock_idx, rdst, rlip, rgso)) = active_run.take()
+                    {
+                        self.flush_relay_fwd_run(
+                            rvni, rpeer_idx, rsock_idx, rdst, rlip, rgso, &mut fwd_pkts,
+                        )
+                        .await;
                     }
                     cached_route = None;
                     last_addr_allowed = None;
                     now = Instant::now();
                     if self.only_tcp_443.load(Ordering::Acquire)
-                        || !self.client_addr_allowed(&from)
+                        || !self.client_addr_allowed_on(rx_socket_idx, &from)
                     {
                         ts_packet::pool::recycle_packet(dgram.data);
                         continue;
                     }
-                    self.handle_control_disco(
+                    self.handle_control_disco_on(
+                        rx_socket_idx,
                         &mut dgram.data.as_mut()[offset..],
                         from,
                         local_ip,
@@ -1244,10 +1336,13 @@ impl UdpRelayServerInner {
                         continue;
                     }
                     if fwd_pkts.len() >= crate::batch::MAX_BATCH
-                        && let Some((rvni, rpeer_idx, rdst, rlip, rgso)) = active_run.take()
+                        && let Some((rvni, rpeer_idx, rsock_idx, rdst, rlip, rgso)) =
+                            active_run.take()
                     {
-                        self.flush_relay_fwd_run(rvni, rpeer_idx, rdst, rlip, rgso, &mut fwd_pkts)
-                            .await;
+                        self.flush_relay_fwd_run(
+                            rvni, rpeer_idx, rsock_idx, rdst, rlip, rgso, &mut fwd_pkts,
+                        )
+                        .await;
                         now = Instant::now();
                         cached_route = None;
                         last_addr_allowed = None;
@@ -1255,7 +1350,7 @@ impl UdpRelayServerInner {
                             ts_packet::pool::recycle_packet(dgram.data);
                             continue;
                         }
-                        let ok = self.client_addr_allowed(&from);
+                        let ok = self.client_addr_allowed_on(rx_socket_idx, &from);
                         last_addr_allowed = Some((from, ok));
                         if !ok {
                             ts_packet::pool::recycle_packet(dgram.data);
@@ -1269,7 +1364,13 @@ impl UdpRelayServerInner {
                     {
                         cached.target
                     } else {
-                        let target = self.resolve_steady_state_target(from, local_ip, vni, now);
+                        let target = self.resolve_steady_state_target(
+                            rx_socket_idx,
+                            from,
+                            local_ip,
+                            vni,
+                            now,
+                        );
                         cached_route = Some(CachedRelayRoute {
                             vni,
                             from,
@@ -1278,18 +1379,26 @@ impl UdpRelayServerInner {
                         });
                         target
                     };
-                    let Some((mut peer_idx, mut dst, mut dst_local_ip, mut allow_gso)) = route
+                    let Some((
+                        mut peer_idx,
+                        mut dst_sock_idx,
+                        mut dst,
+                        mut dst_local_ip,
+                        mut allow_gso,
+                    )) = route
                     else {
                         ts_packet::pool::recycle_packet(dgram.data);
                         continue;
                     };
-                    let mut run_key = (vni, peer_idx, dst, dst_local_ip, allow_gso);
-                    if let Some((rvni, rpeer_idx, rdst, rlip, rgso)) = active_run
-                        && (rvni, rpeer_idx, rdst, rlip, rgso) != run_key
+                    let mut run_key = (vni, peer_idx, dst_sock_idx, dst, dst_local_ip, allow_gso);
+                    if let Some((rvni, rpeer_idx, rsock_idx, rdst, rlip, rgso)) = active_run
+                        && (rvni, rpeer_idx, rsock_idx, rdst, rlip, rgso) != run_key
                     {
                         active_run = None;
-                        self.flush_relay_fwd_run(rvni, rpeer_idx, rdst, rlip, rgso, &mut fwd_pkts)
-                            .await;
+                        self.flush_relay_fwd_run(
+                            rvni, rpeer_idx, rsock_idx, rdst, rlip, rgso, &mut fwd_pkts,
+                        )
+                        .await;
                         now = Instant::now();
                         cached_route = None;
                         last_addr_allowed = None;
@@ -1297,43 +1406,51 @@ impl UdpRelayServerInner {
                             ts_packet::pool::recycle_packet(dgram.data);
                             continue;
                         }
-                        let ok = self.client_addr_allowed(&from);
+                        let ok = self.client_addr_allowed_on(rx_socket_idx, &from);
                         last_addr_allowed = Some((from, ok));
                         if !ok {
                             ts_packet::pool::recycle_packet(dgram.data);
                             continue;
                         }
-                        let fresh = self.resolve_steady_state_target(from, local_ip, vni, now);
+                        let fresh = self.resolve_steady_state_target(
+                            rx_socket_idx,
+                            from,
+                            local_ip,
+                            vni,
+                            now,
+                        );
                         cached_route = Some(CachedRelayRoute {
                             vni,
                             from,
                             local_ip,
                             target: fresh,
                         });
-                        let Some((fp_idx, f_dst, f_lip, f_gso)) = fresh else {
+                        let Some((fp_idx, f_sidx, f_dst, f_lip, f_gso)) = fresh else {
                             ts_packet::pool::recycle_packet(dgram.data);
                             continue;
                         };
                         peer_idx = fp_idx;
+                        dst_sock_idx = f_sidx;
                         dst = f_dst;
                         dst_local_ip = f_lip;
                         allow_gso = f_gso;
-                        run_key = (vni, peer_idx, dst, dst_local_ip, allow_gso);
+                        run_key = (vni, peer_idx, dst_sock_idx, dst, dst_local_ip, allow_gso);
                     }
                     active_run = Some(run_key);
                     fwd_pkts.push(dgram.data);
                 }
             }
         }
-        if let Some((rvni, rpeer_idx, rdst, rlip, rgso)) = active_run {
-            self.flush_relay_fwd_run(rvni, rpeer_idx, rdst, rlip, rgso, &mut fwd_pkts)
+        if let Some((rvni, rpeer_idx, rsock_idx, rdst, rlip, rgso)) = active_run {
+            self.flush_relay_fwd_run(rvni, rpeer_idx, rsock_idx, rdst, rlip, rgso, &mut fwd_pkts)
                 .await;
         }
         ts_packet::pool::recycle_packet_vec(fwd_pkts);
     }
 
-    async fn handle_datagram(
+    async fn handle_datagram_on(
         &self,
+        rx_socket_idx: usize,
         datagram: &mut [u8],
         from: SocketAddr,
         local_ip: Option<IpAddr>,
@@ -1344,17 +1461,24 @@ impl UdpRelayServerInner {
         let Some((vni, kind, offset)) = disco::geneve_prefix(datagram) else {
             return;
         };
-        if !self.client_addr_allowed(&from) {
+        if !self.client_addr_allowed_on(rx_socket_idx, &from) {
             return;
         }
         let now = Instant::now();
         match kind {
             GeneveKind::Disco { control: true } => {
-                self.handle_control_disco(&mut datagram[offset..], from, local_ip, vni, now)
-                    .await;
+                self.handle_control_disco_on(
+                    rx_socket_idx,
+                    &mut datagram[offset..],
+                    from,
+                    local_ip,
+                    vni,
+                    now,
+                )
+                .await;
             }
             GeneveKind::Disco { control: false } => {
-                self.forward_steady_state(datagram, from, local_ip, vni, now)
+                self.forward_steady_state_on(rx_socket_idx, datagram, from, local_ip, vni, now)
                     .await;
             }
             GeneveKind::WireGuard => {
@@ -1362,7 +1486,7 @@ impl UdpRelayServerInner {
                 if datagram.get(1).is_none_or(|b| (b & 0xC0) != 0) {
                     return;
                 }
-                self.forward_steady_state(datagram, from, local_ip, vni, now)
+                self.forward_steady_state_on(rx_socket_idx, datagram, from, local_ip, vni, now)
                     .await;
             }
         }
@@ -1380,8 +1504,22 @@ impl UdpRelayServerInner {
         }
     }
 
+    #[cfg(test)]
     async fn handle_control_disco(
         &self,
+        inner: &mut [u8],
+        from: SocketAddr,
+        rx_local_ip: Option<IpAddr>,
+        vni: u32,
+        now: Instant,
+    ) {
+        self.handle_control_disco_on(0, inner, from, rx_local_ip, vni, now)
+            .await;
+    }
+
+    async fn handle_control_disco_on(
+        &self,
+        rx_socket_idx: usize,
         inner: &mut [u8],
         from: SocketAddr,
         rx_local_ip: Option<IpAddr>,
@@ -1565,11 +1703,11 @@ impl UdpRelayServerInner {
                         }
                         slot.recent_bind_nonces.push_back((rx_nonce, from));
                     }
-                    let existing_pending = slot
-                        .pending
-                        .iter_mut()
-                        .flatten()
-                        .find(|p| p.addr == from && p.generation == common.generation);
+                    let existing_pending = slot.pending.iter_mut().flatten().find(|p| {
+                        p.socket_idx == rx_socket_idx
+                            && p.addr == from
+                            && p.generation == common.generation
+                    });
                     let (challenge, use_local_ip) = if let Some(p) = existing_pending {
                         let merged_lip = rx_local_ip.or(p.local_ip);
                         p.local_ip = merged_lip;
@@ -1583,6 +1721,7 @@ impl UdpRelayServerInner {
                             .position(Option::is_none)
                             .unwrap_or(slot.pending_cursor % MAX_PENDING_CHALLENGES_PER_SLOT);
                         slot.pending[target_idx] = Some(PendingChallenge {
+                            socket_idx: rx_socket_idx,
                             addr: from,
                             local_ip: rx_local_ip,
                             generation: common.generation,
@@ -1611,13 +1750,14 @@ impl UdpRelayServerInner {
                         return;
                     }
                     let wire = disco::geneve_encap_disco(vni, true, &frame);
+                    let reply_slot = self.sockets.get(rx_socket_idx).unwrap_or(&self.sockets[0]);
                     drop(
                         crate::pktinfo::send_to_from(
-                            &self.sock,
+                            &reply_slot.sock,
                             &wire,
                             from,
                             reply_local_ip,
-                            self.bound_addr,
+                            reply_slot.bound_addr,
                         )
                         .await,
                     );
@@ -1646,13 +1786,15 @@ impl UdpRelayServerInner {
                     }
                     if let Some(bound) = slot.bound
                         && (common.generation < bound.generation
-                            || (common.generation == bound.generation && bound.addr != from))
+                            || (common.generation == bound.generation
+                                && (bound.addr != from || bound.socket_idx != rx_socket_idx)))
                     {
                         return;
                     }
                     slot.pending.iter().position(|entry| {
                         entry.is_some_and(|p| {
-                            p.addr == from
+                            p.socket_idx == rx_socket_idx
+                                && p.addr == from
                                 && p.generation == common.generation
                                 && ct_eq_32(&p.challenge, &common.challenge)
                         })
@@ -1666,7 +1808,12 @@ impl UdpRelayServerInner {
                 }
                 let slot = &mut sess.slots[idx];
                 if let Some(p) = slot.pending[pidx].take() {
-                    slot.set_bound_peer(p.addr, rx_local_ip.or(p.local_ip), p.generation);
+                    slot.set_bound_peer_on_socket(
+                        p.socket_idx,
+                        p.addr,
+                        rx_local_ip.or(p.local_ip),
+                        p.generation,
+                    );
                     // Only promote session TTL to `steady_state_lifetime` (`300s`) once BOTH
                     // authorized clients have completed their 3-way bind (`H-3c` + `[H-04]`); a
                     // unilateral bind never extends `expires_at` past the initial bind deadline.
@@ -1677,6 +1824,7 @@ impl UdpRelayServerInner {
                         %from,
                         vni,
                         slot = idx,
+                        socket_idx = p.socket_idx,
                         "udp relay server: client bound to endpoint"
                     );
                 }
@@ -1687,11 +1835,12 @@ impl UdpRelayServerInner {
 
     fn resolve_steady_state_target(
         &self,
+        rx_socket_idx: usize,
         from: SocketAddr,
         rx_local_ip: Option<IpAddr>,
         vni: u32,
         now: Instant,
-    ) -> Option<(usize, SocketAddr, Option<IpAddr>, bool)> {
+    ) -> Option<(usize, usize, SocketAddr, Option<IpAddr>, bool)> {
         let mut st = lock_state(&self.state);
         let sess = st.sessions_by_vni.get_mut(&vni)?;
         if sess.expires_at <= now {
@@ -1706,20 +1855,39 @@ impl UdpRelayServerInner {
         } else {
             return None;
         };
-        if let Some(lip) = rx_local_ip
-            && let Some(ref mut b) = sess.slots[src_idx].bound
-            && b.local_ip.is_none()
-        {
-            b.local_ip = Some(lip);
+        if let Some(ref mut b) = sess.slots[src_idx].bound {
+            if b.socket_idx != rx_socket_idx {
+                b.socket_idx = rx_socket_idx;
+                b.local_ip = rx_local_ip;
+            } else if let Some(lip) = rx_local_ip
+                && b.local_ip.is_none()
+            {
+                b.local_ip = Some(lip);
+            }
         }
         let peer_idx = 1 - src_idx;
-        let (peer_addr, peer_lip, allow_gso) = sess.slots[peer_idx].bound_target_with_gso()?;
+        let (peer_sock_idx, peer_addr, peer_lip, allow_gso) =
+            sess.slots[peer_idx].bound_socket_target_with_gso()?;
         sess.expires_at = now + sess.steady_state_lifetime;
-        Some((peer_idx, peer_addr, peer_lip, allow_gso))
+        Some((peer_idx, peer_sock_idx, peer_addr, peer_lip, allow_gso))
     }
 
+    #[cfg(test)]
     async fn forward_steady_state(
         &self,
+        datagram: &[u8],
+        from: SocketAddr,
+        rx_local_ip: Option<IpAddr>,
+        vni: u32,
+        now: Instant,
+    ) {
+        self.forward_steady_state_on(0, datagram, from, rx_local_ip, vni, now)
+            .await;
+    }
+
+    async fn forward_steady_state_on(
+        &self,
+        rx_socket_idx: usize,
         datagram: &[u8],
         from: SocketAddr,
         rx_local_ip: Option<IpAddr>,
@@ -1729,17 +1897,29 @@ impl UdpRelayServerInner {
         if self.only_tcp_443.load(Ordering::Acquire) {
             return;
         }
-        let Some((peer_idx, dst, dst_local_ip, _)) =
-            self.resolve_steady_state_target(from, rx_local_ip, vni, now)
+        let Some((peer_idx, dst_socket_idx, dst, dst_local_ip, _)) =
+            self.resolve_steady_state_target(rx_socket_idx, from, rx_local_ip, vni, now)
         else {
             return;
         };
         if self.only_tcp_443.load(Ordering::Acquire) {
             return;
         }
-        if let Ok(true) =
-            crate::pktinfo::send_to_from(&self.sock, datagram, dst, dst_local_ip, self.bound_addr)
-                .await
+        let (chosen_idx, egress) = select_egress_socket(&self.sockets, dst_socket_idx, dst);
+        let eff_local_ip = if chosen_idx == dst_socket_idx {
+            dst_local_ip
+        } else {
+            None
+        };
+        if let Ok(true) = crate::pktinfo::send_to_from(
+            &egress.sock,
+            datagram,
+            dst,
+            eff_local_ip,
+            egress.bound_addr,
+        )
+        .await
+            && chosen_idx == dst_socket_idx
         {
             let mut st = lock_state(&self.state);
             if let Some(sess) = st.sessions_by_vni.get_mut(&vni) {
@@ -1752,72 +1932,11 @@ impl UdpRelayServerInner {
 impl Drop for UdpRelayServer {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
-        if let Some(handle) = self.pump.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        let handles = self.pumps.lock().unwrap_or_else(|p| p.into_inner());
+        for handle in handles.iter() {
             handle.abort();
         }
     }
-}
-
-fn compute_advertised_addrs(
-    static_endpoints: &[SocketAddr],
-    dynamic_ips: &[IpAddr],
-    port: u16,
-    sends_v6: bool,
-    allow_loopback: bool,
-    allow_private_dynamic: bool,
-) -> Vec<SocketAddr> {
-    let mut out = Vec::with_capacity(MAX_RELAY_ADDR_PORTS);
-    let using_dynamic = static_endpoints.is_empty();
-    let candidates: Box<dyn Iterator<Item = SocketAddr> + '_> = if !using_dynamic {
-        Box::new(static_endpoints.iter().copied())
-    } else {
-        Box::new(
-            dynamic_ips
-                .iter()
-                .copied()
-                .map(move |ip| SocketAddr::new(ip, port)),
-        )
-    };
-
-    for raw in candidates {
-        let addr = canonical_socket_addr(raw);
-        if addr.port() == 0 {
-            continue;
-        }
-        let usable = match addr.ip() {
-            IpAddr::V4(v4) => {
-                let oct = v4.octets();
-                !v4.is_unspecified()
-                    && !v4.is_multicast()
-                    && !v4.is_broadcast()
-                    && !v4.is_link_local()
-                    && oct[0] != 0
-                    && oct[0] < 240
-                    && oct != [168, 63, 129, 16]
-                    && oct != [100, 100, 100, 100]
-                    && !crate::local_addrs::is_tailscale_ip(IpAddr::V4(v4))
-                    && (!v4.is_loopback() || allow_loopback)
-                    && (!using_dynamic || allow_private_dynamic || !v4.is_private())
-            }
-            IpAddr::V6(v6) => {
-                let is_ula = (v6.segments()[0] & 0xfe00) == 0xfc00;
-                sends_v6
-                    && !v6.is_unspecified()
-                    && !v6.is_multicast()
-                    && !v6.is_unicast_link_local()
-                    && !crate::local_addrs::is_forbidden_v6_special(v6)
-                    && (!v6.is_loopback() || allow_loopback)
-                    && (!using_dynamic || allow_private_dynamic || !is_ula)
-            }
-        };
-        if usable && !out.contains(&addr) {
-            out.push(addr);
-            if out.len() >= MAX_RELAY_ADDR_PORTS {
-                break;
-            }
-        }
-    }
-    out
 }
 
 fn bind_relay_socket(port: u16, enable_ipv6: bool) -> std::io::Result<UdpSocket> {

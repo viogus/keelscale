@@ -850,3 +850,94 @@ fn relay_path_gso_disabled_tracks_confirmed_addr_and_resets_on_addr_change() {
     }
     assert!(!paths.is_relay_gso_disabled(&peer, 777, addr_b));
 }
+
+#[test]
+fn relay_path_switches_to_healthier_ecmp_port_within_same_vni() {
+    let t0 = Instant::now();
+    let peer = key(2);
+    let srv = key(9);
+    let port_1: SocketAddr = "198.51.100.10:40000".parse().unwrap();
+    let port_2: SocketAddr = "198.51.100.10:443".parse().unwrap();
+    let ep = RelayServerEndpoint {
+        server_disco: srv,
+        client_disco: [key(1), peer],
+        lamport_id: 1,
+        vni: 88,
+        bind_lifetime: Duration::from_secs(30),
+        steady_state_lifetime: Duration::from_secs(300),
+        addr_ports: vec![port_1, port_2],
+    };
+
+    let mut paths = RelayPaths::default();
+    assert!(paths.insert_at(peer, ep, 1, t0));
+
+    // Port 1 initially confirms, then degrades to 180 ms RTT with 25% loss (6 pongs + 2 timeouts).
+    let mut now = t0;
+    {
+        let slot = paths.get_slot_mut(&peer, &srv, 88).unwrap();
+        slot.note_answered(port_1);
+        for i in 0..6u8 {
+            let tx = [10 + i; 12];
+            assert!(slot.note_ping_sent(tx, port_1, now));
+            now += Duration::from_millis(180);
+            assert!(slot.note_pong(tx, now).is_some());
+        }
+        // Two lost probes on port_1 pruned past RELAY_PING_TIMEOUT while keeping port_1 confirmed.
+        now += Duration::from_millis(500);
+        assert!(slot.note_ping_sent([30; 12], port_1, now));
+        assert!(slot.note_ping_sent([31; 12], port_1, now + Duration::from_millis(500)));
+        now += RELAY_PING_TIMEOUT + Duration::from_millis(600);
+        // Refresh pong on port_1 at 180 ms so port_1 is still within trust_until (`usable`)
+        // while carrying 2 losses out of 8 recent probes (`25%` loss, `180 ms` EWMA RTT).
+        assert!(slot.note_ping_sent([32; 12], port_1, now));
+        assert!(
+            slot.note_pong([32; 12], now + Duration::from_millis(180))
+                .is_some()
+        );
+        now += Duration::from_millis(180);
+        assert_eq!(slot.usable(now), Some((port_1, 88)));
+        let q1 = slot
+            .addr_qualities
+            .get(&port_1)
+            .copied()
+            .expect("per-addr_port ProbeQuality recorded for port_1");
+        assert_eq!(q1.loss_pct(), 25);
+    }
+
+    // Because port_1 is degraded (`180 ms` / `25%` loss), `wanting_ping` must schedule an
+    // alternate ECMP probe to `port_2` on the same VNI 88 without waiting for trust expiry.
+    let due_addrs: Vec<SocketAddr> = paths
+        .wanting_ping(now, Duration::from_millis(3500))
+        .into_iter()
+        .filter(|(p, s, _, vni, _)| *p == peer && *s == srv && *vni == 88)
+        .map(|(_, _, addr, _, _)| addr)
+        .collect();
+    assert!(
+        due_addrs.contains(&port_2),
+        "degraded active port must schedule an ECMP probe to alternate addr_port port_2: {due_addrs:?}"
+    );
+
+    // Port 2 measures 40 ms / 0% loss -> seamlessly promoted as `usable()` on the same VNI 88!
+    {
+        let slot = paths.get_slot_mut(&peer, &srv, 88).unwrap();
+        assert!(slot.note_ping_sent([40; 12], port_2, now));
+        now += Duration::from_millis(40);
+        assert_eq!(
+            slot.note_pong([40; 12], now),
+            Some((port_2, Duration::from_millis(40)))
+        );
+        assert_eq!(
+            slot.usable(now),
+            Some((port_2, 88)),
+            "healthier 40ms/0%-loss ECMP port_2 must replace degraded port_1 without dropping VNI 88"
+        );
+        let q2 = slot
+            .addr_qualities
+            .get(&port_2)
+            .copied()
+            .expect("per-addr_port ProbeQuality recorded for port_2");
+        assert_eq!(q2.loss_pct(), 0);
+        assert_eq!(q2.ewma_rtt(), Some(Duration::from_millis(40)));
+        assert_eq!(slot.usable_quality(now).unwrap().loss_pct(), 0);
+    }
+}

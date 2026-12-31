@@ -118,7 +118,7 @@ impl CarriedNodeState {
     /// Whether this node currently advertises `Hostinfo.PeerRelay`.
     pub(super) fn current_peer_relay(&self, config: &crate::Config) -> bool {
         self.peer_relay
-            .unwrap_or_else(|| config.relay_server_port.is_some_and(|p| p != 0))
+            .unwrap_or_else(|| !config.effective_relay_server_ports().is_empty())
     }
 
     /// The node's current routes: those from the last `SetRoutableIPs`, else the start-up ones.

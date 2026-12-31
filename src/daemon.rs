@@ -779,7 +779,7 @@ fn apply_common_pref_patch(
     exit_node_allow_lan_access: Option<bool>,
     preferred_derp: DerpPinUpdate,
     shields_up: Option<bool>,
-    relay_server_port: RelayPortUpdate,
+    relay_port_patch: (RelayPortUpdate, &[u16]),
     allow_private_relay_addrs: Option<bool>,
     parsed: &ParsedPrefInputs,
 ) -> Result<(), String> {
@@ -822,10 +822,40 @@ fn apply_common_pref_patch(
     if let Some(shields) = shields_up {
         next.shields_up = shields;
     }
-    match relay_server_port {
-        RelayPortUpdate::Keep => {}
-        RelayPortUpdate::Disable => next.relay_server_port = None,
-        RelayPortUpdate::Port(p) => next.relay_server_port = (p != 0).then_some(p),
+    let (relay_server_port, relay_server_ports) = relay_port_patch;
+    if relay_server_ports.contains(&0) {
+        return Err("invalid --relay-server-ports: port 0 is not allowed in a port list".into());
+    }
+    let mut clean_ports = Vec::with_capacity(relay_server_ports.len());
+    for &p in relay_server_ports {
+        if !clean_ports.contains(&p) {
+            if clean_ports.len() >= ts_magicsock::MAX_RELAY_ADDR_PORTS {
+                return Err(format!(
+                    "--relay-server-ports exceeds maximum of {} ports",
+                    ts_magicsock::MAX_RELAY_ADDR_PORTS
+                ));
+            }
+            clean_ports.push(p);
+        }
+    }
+    match (relay_server_port, clean_ports.is_empty()) {
+        (RelayPortUpdate::Keep, true) => {}
+        (RelayPortUpdate::Disable, _) => {
+            next.relay_server_port = None;
+            next.relay_server_ports.clear();
+        }
+        (RelayPortUpdate::Port(0), true) => {
+            next.relay_server_port = None;
+            next.relay_server_ports.clear();
+        }
+        (RelayPortUpdate::Port(p), true) => {
+            next.relay_server_port = Some(p);
+            next.relay_server_ports = vec![p];
+        }
+        (_, false) => {
+            next.relay_server_port = clean_ports.first().copied();
+            next.relay_server_ports = clean_ports;
+        }
     }
     if let Some(ref eps) = parsed.relay_static_endpoints {
         next.relay_server_static_endpoints = eps.clone();
@@ -1122,7 +1152,7 @@ async fn handle_up(
             params.exit_node_allow_lan_access,
             params.preferred_derp,
             None,
-            params.relay_server_port,
+            (params.relay_server_port, &params.relay_server_ports),
             params.allow_private_relay_addrs,
             &parsed,
         )?;
@@ -1199,7 +1229,7 @@ async fn handle_set(ctx: &Arc<DaemonCtx>, params: &SetParams) -> Result<StatusPa
             params.exit_node_allow_lan_access,
             params.preferred_derp,
             params.shields_up,
-            params.relay_server_port,
+            (params.relay_server_port, &params.relay_server_ports),
             params.allow_private_relay_addrs,
             &parsed,
         )?;
@@ -1308,13 +1338,15 @@ async fn apply_live_prefs_update(
     let mut changed_exit = false;
     let mut changed_routes = false;
 
-    if prev.relay_server_port != next.relay_server_port
+    let prev_relay_ports = prev.effective_relay_server_ports();
+    let next_relay_ports = next.effective_relay_server_ports();
+    if prev_relay_ports != next_relay_ports
         || prev.relay_server_static_endpoints != next.relay_server_static_endpoints
     {
         running
             .device
-            .set_relay_server(
-                next.relay_server_port,
+            .set_relay_server_ports(
+                next_relay_ports,
                 next.relay_server_static_endpoints.clone(),
             )
             .await
@@ -1345,8 +1377,8 @@ async fn apply_live_prefs_update(
                 drop(
                     running
                         .device
-                        .set_relay_server(
-                            prev.relay_server_port,
+                        .set_relay_server_ports(
+                            prev_relay_ports,
                             prev.relay_server_static_endpoints.clone(),
                         )
                         .await,
@@ -1382,8 +1414,8 @@ async fn apply_live_prefs_update(
             drop(
                 running
                     .device
-                    .set_relay_server(
-                        prev.relay_server_port,
+                    .set_relay_server_ports(
+                        prev.effective_relay_server_ports(),
                         prev.relay_server_static_endpoints.clone(),
                     )
                     .await,
@@ -2179,6 +2211,7 @@ fn build_engine_config(
             .transpose()?
     };
 
+    let relay_ports = prefs.effective_relay_server_ports();
     Ok(Config {
         key_state: keys.clone(),
         client_name: Some("keelscaled".to_string()),
@@ -2204,7 +2237,8 @@ fn build_engine_config(
         network_monitor: true,
         wireguard_listen_port: Some(args.wg_port),
         preferred_derp: prefs.preferred_derp,
-        relay_server_port: prefs.relay_server_port,
+        relay_server_port: relay_ports.first().copied(),
+        relay_server_ports: relay_ports,
         relay_server_static_endpoints: prefs.relay_server_static_endpoints.clone(),
         allow_private_relay_addrs: prefs.allow_private_relay_addrs,
         path_policy: prefs.path_policy.clone(),
