@@ -83,6 +83,48 @@ def strip_inline_comment(line: str) -> str:
     return line.rstrip()
 
 
+def unquote_double_quoted(raw: str, err_ctx: str) -> str:
+    if len(raw) < 2 or raw[0] != '"' or raw[-1] != '"':
+        raise YamlError(f"{err_ctx}: malformed double-quoted token {raw!r}")
+    out = []
+    i = 1
+    end = len(raw) - 1
+    while i < end:
+        ch = raw[i]
+        if ch == "\\":
+            i += 1
+            if i >= end:
+                raise YamlError(f"{err_ctx}: trailing escape in {raw!r}")
+            esc_ch = raw[i]
+            escapes = {'"': '"', "\\": "\\", "n": "\n", "t": "\t", "r": "\r"}
+            out.append(escapes.get(esc_ch, "\\" + esc_ch))
+        elif ch == '"':
+            raise YamlError(f"{err_ctx}: unexpected unescaped interior quote in {raw!r}")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def unquote_single_quoted(raw: str, err_ctx: str) -> str:
+    if len(raw) < 2 or raw[0] != "'" or raw[-1] != "'":
+        raise YamlError(f"{err_ctx}: malformed single-quoted token {raw!r}")
+    out = []
+    i = 1
+    end = len(raw) - 1
+    while i < end:
+        ch = raw[i]
+        if ch == "'":
+            if i + 1 < end and raw[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            raise YamlError(f"{err_ctx}: unexpected unescaped interior quote in {raw!r}")
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def parse_scalar(token: str):
     tok = token.strip()
     if not tok:
@@ -96,10 +138,13 @@ def parse_scalar(token: str):
         in_sq = False
         in_dq = False
         esc = False
-        for ch in inner:
+        idx = 0
+        while idx < len(inner):
+            ch = inner[idx]
             if esc:
                 cur.append(ch)
                 esc = False
+                idx += 1
                 continue
             if in_dq:
                 cur.append(ch)
@@ -110,6 +155,10 @@ def parse_scalar(token: str):
             elif in_sq:
                 cur.append(ch)
                 if ch == "'":
+                    if idx + 1 < len(inner) and inner[idx + 1] == "'":
+                        cur.append("'")
+                        idx += 2
+                        continue
                     in_sq = False
             else:
                 if ch == '"':
@@ -123,31 +172,17 @@ def parse_scalar(token: str):
                     cur = []
                 else:
                     cur.append(ch)
+            idx += 1
         if in_sq or in_dq:
             raise YamlError(f"unclosed quote in flow sequence: {tok!r}")
         tail = "".join(cur).strip()
         if tail:
             items.append(parse_scalar(tail))
         return items
-    if len(tok) >= 2 and tok[0] == '"' and tok[-1] == '"':
-        out = []
-        i = 1
-        end = len(tok) - 1
-        while i < end:
-            ch = tok[i]
-            if ch == "\\":
-                i += 1
-                if i >= end:
-                    raise YamlError(f"trailing escape in string: {tok!r}")
-                esc_ch = tok[i]
-                escapes = {'"': '"', "\\": "\\", "n": "\n", "t": "\t", "r": "\r"}
-                out.append(escapes.get(esc_ch, "\\" + esc_ch))
-            else:
-                out.append(ch)
-            i += 1
-        return "".join(out)
-    if len(tok) >= 2 and tok[0] == "'" and tok[-1] == "'":
-        return tok[1:-1].replace("''", "'")
+    if tok[0] == '"':
+        return unquote_double_quoted(tok, "YAML scalar")
+    if tok[0] == "'":
+        return unquote_single_quoted(tok, "YAML scalar")
     if tok in ("true", "True", "TRUE"):
         return True
     if tok in ("false", "False", "FALSE"):
@@ -165,61 +200,33 @@ def unquote_yaml_key(raw_key: str, lineno: int) -> str:
         raise YamlError(f"line {lineno}: empty mapping key")
     q = raw_key[0]
     if q == '"':
-        if len(raw_key) < 2 or raw_key[-1] != '"':
-            raise YamlError(f"line {lineno}: malformed double-quoted mapping key {raw_key!r}")
-        out = []
-        i = 1
-        end = len(raw_key) - 1
-        while i < end:
-            ch = raw_key[i]
-            if ch == "\\":
-                i += 1
-                if i >= end:
-                    raise YamlError(f"line {lineno}: trailing escape in mapping key {raw_key!r}")
-                esc_ch = raw_key[i]
-                escapes = {'"': '"', "\\": "\\", "n": "\n", "t": "\t", "r": "\r"}
-                out.append(escapes.get(esc_ch, "\\" + esc_ch))
-            elif ch == '"':
-                raise YamlError(f"line {lineno}: unexpected characters after quoted mapping key {raw_key!r}")
-            else:
-                out.append(ch)
-            i += 1
-        key = "".join(out)
+        key = unquote_double_quoted(raw_key, f"line {lineno} mapping key")
         if not key:
             raise YamlError(f"line {lineno}: empty mapping key")
         return key
     if q == "'":
-        if len(raw_key) < 2 or raw_key[-1] != "'":
-            raise YamlError(f"line {lineno}: malformed single-quoted mapping key {raw_key!r}")
-        out = []
-        i = 1
-        end = len(raw_key) - 1
-        while i < end:
-            ch = raw_key[i]
-            if ch == "'":
-                if i + 1 < end and raw_key[i + 1] == "'":
-                    out.append("'")
-                    i += 2
-                    continue
-                raise YamlError(f"line {lineno}: unexpected characters after quoted mapping key {raw_key!r}")
-            out.append(ch)
-            i += 1
-        key = "".join(out)
+        key = unquote_single_quoted(raw_key, f"line {lineno} mapping key")
         if not key:
             raise YamlError(f"line {lineno}: empty mapping key")
         return key
-    if '"' in raw_key or "'" in raw_key:
-        raise YamlError(f"line {lineno}: unexpected quote in unquoted mapping key {raw_key!r}")
+    if '"' in raw_key or "'" in raw_key or "[" in raw_key or "]" in raw_key:
+        raise YamlError(f"line {lineno}: unexpected quote or bracket in unquoted mapping key {raw_key!r}")
     return raw_key
 
 
-def split_key_val(content: str, lineno: int):
+def find_unquoted_colon(content: str, lineno: int) -> int:
+    """Return index of first unquoted `:` followed by whitespace or EOL, or `-1` if none."""
     in_sq = False
     in_dq = False
     esc = False
-    for idx, ch in enumerate(content):
+    bracket_depth = 0
+    idx = 0
+    n = len(content)
+    while idx < n:
+        ch = content[idx]
         if esc:
             esc = False
+            idx += 1
             continue
         if in_dq:
             if ch == "\\":
@@ -228,18 +235,35 @@ def split_key_val(content: str, lineno: int):
                 in_dq = False
         elif in_sq:
             if ch == "'":
+                if idx + 1 < n and content[idx + 1] == "'":
+                    idx += 2
+                    continue
                 in_sq = False
         else:
             if ch == '"':
                 in_dq = True
             elif ch == "'":
                 in_sq = True
-            elif ch == ":" and (idx + 1 == len(content) or content[idx + 1].isspace()):
-                raw_key = content[:idx].strip()
-                key = unquote_yaml_key(raw_key, lineno)
-                val = content[idx + 1 :].strip()
-                return key, val
-    raise YamlError(f"line {lineno}: expected 'key: value' mapping entry, got {content!r}")
+            elif ch == "[":
+                bracket_depth += 1
+            elif ch == "]" and bracket_depth > 0:
+                bracket_depth -= 1
+            elif bracket_depth == 0 and ch == ":" and (idx + 1 == n or content[idx + 1].isspace()):
+                return idx
+        idx += 1
+    if in_sq or in_dq:
+        raise YamlError(f"line {lineno}: unclosed quoted string in {content!r}")
+    return -1
+
+
+def split_key_val(content: str, lineno: int):
+    colon_idx = find_unquoted_colon(content, lineno)
+    if colon_idx == -1:
+        raise YamlError(f"line {lineno}: expected 'key: value' mapping entry, got {content!r}")
+    raw_key = content[:colon_idx].strip()
+    key = unquote_yaml_key(raw_key, lineno)
+    val = content[colon_idx + 1 :].strip()
+    return key, val
 
 
 def fold_block_lines(lines: list) -> str:
@@ -378,25 +402,24 @@ def parse_yaml_subset(text: str):
                 joined, idx = consume_block_scalar(raw_lines, idx + 1, indent, rest, lineno)
                 entries.append((indent, lineno, ("seq_scalar", joined)))
                 continue
-            if ":" in rest and not rest.startswith("["):
-                try:
-                    k, v = split_key_val(rest, lineno)
-                except YamlError:
-                    k, v = None, None
-                if k is not None and v in BLOCK_SCALAR_HEADERS:
+            colon_idx = find_unquoted_colon(rest, lineno)
+            if colon_idx != -1:
+                k = unquote_yaml_key(rest[:colon_idx].strip(), lineno)
+                v = rest[colon_idx + 1 :].strip()
+                if v in BLOCK_SCALAR_HEADERS:
                     item_indent = indent + 1 + spaces_after_dash
                     joined, idx = consume_block_scalar(raw_lines, idx + 1, item_indent, v, lineno)
                     entries.append((indent, lineno, ("seq_kv_scalar", item_indent, k, joined)))
                     continue
-        elif ":" in content:
-            try:
-                k, v = split_key_val(content, lineno)
-            except YamlError:
-                k, v = None, None
-            if k is not None and v in BLOCK_SCALAR_HEADERS:
-                joined, idx = consume_block_scalar(raw_lines, idx + 1, indent, v, lineno)
-                entries.append((indent, lineno, ("kv_scalar", k, joined)))
-                continue
+        else:
+            colon_idx = find_unquoted_colon(content, lineno)
+            if colon_idx != -1:
+                k = unquote_yaml_key(content[:colon_idx].strip(), lineno)
+                v = content[colon_idx + 1 :].strip()
+                if v in BLOCK_SCALAR_HEADERS:
+                    joined, idx = consume_block_scalar(raw_lines, idx + 1, indent, v, lineno)
+                    entries.append((indent, lineno, ("kv_scalar", k, joined)))
+                    continue
         entries.append((indent, lineno, content))
         idx += 1
 
@@ -470,13 +493,11 @@ def parse_yaml_subset(text: str):
                         raise YamlError(f"line {cur_line}: empty sequence item")
                     item, pos = parse_block(pos, indent + 1)
                     seq.append(item)
-                elif ":" in rest and not rest.startswith("["):
-                    try:
-                        k, v = split_key_val(rest, cur_line)
-                        is_kv = True
-                    except YamlError:
-                        is_kv = False
-                    if is_kv:
+                else:
+                    colon_idx = find_unquoted_colon(rest, cur_line)
+                    if colon_idx != -1:
+                        k = unquote_yaml_key(rest[:colon_idx].strip(), cur_line)
+                        v = rest[colon_idx + 1 :].strip()
                         item_map = {}
                         item_indent = indent + 1 + spaces_after_dash
                         if v == "":
@@ -490,8 +511,6 @@ def parse_yaml_subset(text: str):
                         seq.append(item_map)
                     else:
                         seq.append(parse_scalar(rest))
-                else:
-                    seq.append(parse_scalar(rest))
             return seq, pos
         else:
             mapping = {}
@@ -1441,17 +1460,37 @@ def parse_host_port(target: str, jname: str) -> tuple:
     return host, int(port_str)
 
 
+DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def is_allowed_rfc2606_domain(raw_host: str) -> bool:
+    if not isinstance(raw_host, str) or not raw_host or any(ch.isspace() for ch in raw_host):
+        return False
+    if raw_host.endswith(".."):
+        return False
+    h = raw_host[:-1].lower() if raw_host.endswith(".") else raw_host.lower()
+    if not h or len(h) > 253:
+        return False
+    labels = h.split(".")
+    if not all(DNS_LABEL_RE.fullmatch(lbl) for lbl in labels):
+        return False
+    return h in ("localhost", "example.com", "example.net", "example.org") or h.endswith(
+        (".example.com", ".example.net", ".example.org", ".example", ".localhost")
+    )
+
+
 def classify_target_host(host: str) -> tuple:
-    """Return (is_loopback, is_overlay)."""
-    if host.lower() == "localhost":
-        return True, False
+    """Return (is_loopback, is_overlay, is_ip_literal)."""
+    norm = host[:-1].lower() if host.endswith(".") and not host.endswith("..") else host.lower()
+    if norm == "localhost" or norm.endswith(".localhost"):
+        return True, False, False
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        return False, False
+        return False, False, False
     if isinstance(ip, ipaddress.IPv4Address):
-        return (ip in LOOPBACK_V4), (ip in OVERLAY_V4)
-    return (ip in LOOPBACK_V6), (ip in OVERLAY_V6)
+        return (ip in LOOPBACK_V4), (ip in OVERLAY_V4), True
+    return (ip in LOOPBACK_V6), (ip in OVERLAY_V6), True
 
 
 def validate_prom_cfg_doc(doc) -> set:
@@ -1515,6 +1554,12 @@ def validate_prom_cfg_doc(doc) -> set:
                 raise ValueError(f"job {jname}: tls_config must be a non-empty mapping")
             if tls_cfg.get("insecure_skip_verify") is True:
                 raise ValueError(f"job {jname}: tls_config.insecure_skip_verify: true is forbidden")
+            if "server_name" in tls_cfg:
+                sname = tls_cfg["server_name"]
+                if not isinstance(sname, str) or not is_allowed_rfc2606_domain(sname):
+                    raise ValueError(
+                        f"job {jname}: tls_config.server_name must be a non-empty RFC 2606 / localhost hostname, got {sname!r}"
+                    )
             has_valid_tls_cfg = True
             saw_tls_cfg = True
 
@@ -1529,7 +1574,20 @@ def validate_prom_cfg_doc(doc) -> set:
                     raise ValueError(f"job {jname}: non-string target {tgt!r}")
                 host, port = parse_host_port(tgt, jname)
                 seen_ports.add(port)
-                is_loopback, is_overlay = classify_target_host(host)
+                is_loopback, is_overlay, is_ip_lit = classify_target_host(host)
+                if is_ip_lit:
+                    ip_obj = ipaddress.ip_address(host)
+                    allowed_nets = (
+                        ALLOWED_V4_NETS if isinstance(ip_obj, ipaddress.IPv4Address) else ALLOWED_V6_NETS
+                    )
+                    if not any(ip_obj in net for net in allowed_nets):
+                        raise ValueError(
+                            f"job {jname}: target {tgt!r} uses non-RFC5737/3849/loopback/overlay IP {host!r}"
+                        )
+                elif not is_allowed_rfc2606_domain(host):
+                    raise ValueError(
+                        f"job {jname}: target {tgt!r} uses non-RFC2606 hostname {host!r}"
+                    )
 
                 # Per-job transport security invariant: non-loopback & non-overlay targets must use
                 # explicit `scheme: https` + `tls_config` (never plain-HTTP over public/WAN networks).
@@ -1601,21 +1659,61 @@ NON_DOMAIN_SUFFIXES = (
 # `.sh`, `.rs`, and `.md` are real two-letter ccTLDs; allow them strictly as 2-label bare filenames
 # (`foo.sh`, `bar.rs`, `README.md`) outside URL authorities and `host:port` / `host/path` targets.
 CCTLD_FILE_SUFFIXES = (".sh", ".rs", ".md")
-URL_USERINFO_PREFIX_RE = re.compile(r"(?:[a-zA-Z][a-zA-Z0-9+.-]*:)?//[^\s/'\"`]*@$")
-HOST_KEY_LINE_PREFIX_RE = re.compile(r"\b(?:server_name|host|hostname|domain)\s*:\s*['\"`]?$", re.IGNORECASE)
+URL_AUTHORITY_PREFIX_RE = re.compile(r"(?:://|(?<!:)//)[^/\s'\"`()\[\]<>]*$")
+AT_HOST_PREFIX_RE = re.compile(r"@[^/\s'\"`()\[\]<>]*$")
+HOST_KEY_LINE_PREFIX_RE = re.compile(
+    r"(?:\b(?:server_name|host|hostname|domain)['\"`]?\s*:\s*['\"`]?|\btargets?['\"`]?\s*:\s*\[[^\]\n]*['\"`]?)$",
+    re.IGNORECASE,
+)
+BLOCK_HOST_KEY_PREV_LINE_RE = re.compile(
+    r"\b(?:server_name|host|hostname|domain)['\"`]?\s*:\s*(?:[|>][-+]?\s*)?(?:#.*)?$",
+    re.IGNORECASE,
+)
+BLOCK_TARGETS_KEY_PREV_LINE_RE = re.compile(
+    r"\btargets?['\"`]?\s*:\s*(?:#.*)?$",
+    re.IGNORECASE,
+)
+
+
+def is_under_multiline_host_key(text: str, line_start: int, cur_line_prefix: str) -> bool:
+    stripped_cur = cur_line_prefix.strip()
+    is_blank_indent = stripped_cur == ""
+    is_seq_item = stripped_cur.startswith("-") and stripped_cur[1:].lstrip().strip("'\"`") == ""
+    if not (is_blank_indent or is_seq_item):
+        return False
+    cur_indent = len(cur_line_prefix) - len(cur_line_prefix.lstrip(" \t"))
+    pos = line_start - 1
+    while pos >= 0:
+        prev_start = text.rfind("\n", 0, pos) + 1
+        prev_line = text[prev_start:pos]
+        prev_stripped = prev_line.strip()
+        if prev_stripped and not prev_stripped.startswith("#"):
+            prev_indent = len(prev_line) - len(prev_line.lstrip(" \t"))
+            if is_blank_indent and prev_indent < cur_indent and BLOCK_HOST_KEY_PREV_LINE_RE.search(prev_line):
+                return True
+            if is_seq_item and BLOCK_TARGETS_KEY_PREV_LINE_RE.search(prev_line):
+                return True
+            return False
+        pos = prev_start - 1
+    return False
 
 
 def is_bare_cctld_filename(text: str, start: int, end: int, parts: list, dom: str) -> bool:
     if not dom.endswith(CCTLD_FILE_SUFFIXES) or len(parts) != 2:
         return False
     prefix = text[:start]
-    if prefix.endswith(("://", "//", "@")) or URL_USERINFO_PREFIX_RE.search(prefix):
+    if prefix.endswith("."):
+        return False
+    if URL_AUTHORITY_PREFIX_RE.search(prefix) or AT_HOST_PREFIX_RE.search(prefix):
         return False
     line_start = text.rfind("\n", 0, start) + 1
-    if HOST_KEY_LINE_PREFIX_RE.search(text[line_start:start]):
+    cur_line_prefix = text[line_start:start]
+    if HOST_KEY_LINE_PREFIX_RE.search(cur_line_prefix):
+        return False
+    if is_under_multiline_host_key(text, line_start, cur_line_prefix):
         return False
     suffix = text[end:]
-    if re.match(r":\d", suffix) or suffix.startswith("/"):
+    if re.match(r"\.?:\d", suffix) or re.match(r"\.?/", suffix) or re.match(r"\.?\?", suffix):
         return False
     return True
 
@@ -1848,11 +1946,29 @@ for neg_cctld_case in (
     "https://corp.sh",
     "http://corp.rs/metrics",
     "wss://relay.md/derp",
+    "//corp.sh/metrics",
     "derp.corp.rs:9093",
     "corp.rs:9093",
+    '"relay.sh.:9093"',
+    "corp.rs./metrics",
     "api.internal.md",
     "control.corp.sh",
     "server_name: corp.sh",
+    '"server_name": corp.sh',
+    '\'server_name\': "corp.rs"',
+    "server_name: |-\n  corp.sh",
+    "server_name:\n  corp.rs",
+    'targets: ["corp.sh"]',
+    'targets: ["127.0.0.1:9091", "corp.rs"]',
+    "targets:\n  - corp.md",
+    "https://api_1.corp.rs",
+    "https://node_1.foo.sh?x=1",
+    "ssh root@node_1.corp.sh",
+    "node_1.corp.sh",
+    ".corp.sh",
+    "bad-.corp.rs",
+    "foo.sh?token=abc",
+    "foo.sh.?token=abc",
 ):
     try:
         audit_zero_pii_text("neg-cctld", neg_cctld_case)
@@ -1863,10 +1979,73 @@ for neg_cctld_case in (
 
 for pos_filename_case in (
     "run `sh scripts/test-prometheus-packaging.sh` and `/usr/local/bin/export-keelscale-metrics.sh`",
-    "defined in `src/derper/metrics.rs` and `src/daemon/queries.rs`",
-    "documented in `packaging/prometheus/README.md`",
+    "relative `./foo.sh` and `../README.md` and `my_helper.sh`",
+    "defined in `src/derper/metrics.rs` and See queries.rs. End of sentence. README.md explains more.",
+    "documented in `packaging/prometheus/README.md#threshold-tuning-notes`",
+    "upstream docs at https://github.com/viogus/keelscale/blob/main/README.md",
+    "// Rust comment referencing queries.rs",
 ):
     audit_zero_pii_text("pos-filename", pos_filename_case)
+
+# Negative & positive self-tests for `validate_prom_cfg_doc` hostname and `tls_config.server_name` RFC 2606 checks.
+base_valid_prom_cfg = """
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+rule_files:
+  - /etc/prometheus/rules/keelscale-alerts.rules.yml
+scrape_configs:
+  - job_name: keel-control
+    scheme: http
+    static_configs:
+      - targets: ["localhost.:9091"]
+  - job_name: node-exporter
+    scheme: http
+    static_configs:
+      - targets: ["127.0.0.1:9100"]
+  - job_name: keel-derper-remote
+    scheme: https
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/tok
+    tls_config:
+      ca_file: /etc/prometheus/certs/ca.pem
+      server_name: derp1.example.com.
+    static_configs:
+      - targets: ["derp1.example.com.:9093"]
+"""
+validate_prom_cfg_doc(parse_yaml_subset(base_valid_prom_cfg))
+
+for bad_prom_host_cfg, expected_err in (
+    (
+        base_valid_prom_cfg.replace("server_name: derp1.example.com.", "server_name: |-\n        corp.sh"),
+        "tls_config.server_name",
+    ),
+    (
+        base_valid_prom_cfg.replace("server_name: derp1.example.com.", '"server_name": corp.rs'),
+        "tls_config.server_name",
+    ),
+    (
+        base_valid_prom_cfg.replace("server_name: derp1.example.com.", 'server_name: ""'),
+        "tls_config.server_name",
+    ),
+    (
+        base_valid_prom_cfg.replace('targets: ["derp1.example.com.:9093"]', 'targets: ["relay.sh.:9093"]'),
+        "non-RFC2606 hostname",
+    ),
+    (
+        base_valid_prom_cfg.replace('targets: ["derp1.example.com.:9093"]', 'targets: ["corp.rs:9093"]'),
+        "non-RFC2606 hostname",
+    ),
+):
+    try:
+        validate_prom_cfg_doc(parse_yaml_subset(bad_prom_host_cfg))
+    except ValueError as exc:
+        assert expected_err in str(exc), (expected_err, exc)
+    else:
+        raise SystemExit(
+            f"validate_prom_cfg_doc failed to reject non-RFC2606 host/server_name case ({expected_err}):\n{bad_prom_host_cfg}"
+        )
 
 # Positive & negative self-tests for YAML subset features:
 # uppercase TRUE/FALSE, `---`/`...` markers, quoted mapping keys, variable `-   key: val` indent,
@@ -1931,13 +2110,32 @@ assert yaml_subset_doc["seq_blocks"][3] == {
 for bad_yaml_doc_case in (
     "---\na: 1\n---\nb: 2\n",
     "---\na: 1\n...\nb: 2\n",
+    '"": "bar"\n',
+    "'': 1\n",
+    '"foo"bar: 1\n',
+    'items:\n  - "": "bar"\n',
+    "items:\n  - '': 1\n",
+    'items:\n  - "foo"bar: 1\n',
+    "items:\n  - 'foo'bar: 1\n",
+    'items:\n  - "": |-\n      body\n',
+    'items:\n  - "foo"bar: |-\n      body\n',
+    "items:\n  - [a]: 1\n",
+    'a: "foo" "bar"\n',
+    "a: 'foo' 'bar'\n",
+    'a: "foo"bar\n',
+    "a: 'foo'bar\n",
+    'items:\n  - "foo" "bar"\n',
+    "items:\n  - 'foo' 'bar'\n",
+    'items: ["foo" "bar"]\n',
 ):
     try:
         parse_yaml_subset(bad_yaml_doc_case)
     except YamlError:
         pass
     else:
-        raise SystemExit(f"parse_yaml_subset failed to reject multi-doc / post-... input: {bad_yaml_doc_case!r}")
+        raise SystemExit(
+            f"parse_yaml_subset failed to reject invalid YAML construct: {bad_yaml_doc_case!r}"
+        )
 
 # Self-test `find_rust_brace_block_end` with hex/unicode/escaped char literals + lifetimes.
 rust_brace_fixture = (
