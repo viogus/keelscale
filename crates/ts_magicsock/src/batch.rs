@@ -489,6 +489,7 @@ pub(crate) async fn send_prefixed_to_batch<P: AsRef<[u8]>>(
 
 /// Core retry loop for [`send_per_pkt_prefixed_batch`]: resumes cleanly from `sent += k` on
 /// partial writes or `WouldBlock` without ever re-mutating or double-XORing `prefixes`.
+#[cfg(any(unix, test))]
 async fn send_per_pkt_prefixed_with<P, F>(
     sock: &UdpSocket,
     prefixes: &[[u8; 8]],
@@ -556,6 +557,9 @@ pub(crate) async fn send_per_pkt_prefixed_batch<P: AsRef<[u8]>>(
     let wire_dst = crate::pktinfo::map_dst_for_socket(dst, bound_addr.is_ipv6());
     #[cfg(target_os = "linux")]
     {
+        if !UNCONNECTED_USABLE.load(Ordering::Relaxed) {
+            return 0;
+        }
         send_per_pkt_prefixed_with(sock, prefixes, pkts, abort, |pfxs, chunk| {
             sys_linux::send_per_pkt_prefixed_chunk(sock, pfxs, chunk, wire_dst)
         })

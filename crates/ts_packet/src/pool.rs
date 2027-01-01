@@ -250,7 +250,7 @@ fn prepare_for_pool(buf: &mut BytesMut) -> bool {
 }
 
 /// Acquire `count` [`PacketMut`] buffers with `(headroom, len, tailroom)` using at most one pool
-/// lock per [`STACK_BATCH_CHUNK`] chunk and zero temporary heap allocations, appending them to
+/// lock per `STACK_BATCH_CHUNK` chunk and zero temporary heap allocations, appending them to
 /// `out`. Zero-filling and any capacity growth happen outside the lock.
 pub fn acquire_batch_with_space(
     out: &mut Vec<PacketMut>,
@@ -506,7 +506,7 @@ pub fn acquire_raw_batch(out: &mut Vec<BytesMut>, count: usize, min_cap: usize) 
 }
 
 /// Return a batch of finished [`PacketMut`]s to the recycle pools with zero temporary heap
-/// allocations, using at most one lock acquisition per [`STACK_BATCH_CHUNK`] chunk per non-empty
+/// allocations, using at most one lock acquisition per `STACK_BATCH_CHUNK` chunk per non-empty
 /// tier.
 ///
 /// Iterator advancement, buffer preparation, and dropping of rejected/overflow buffers all occur

@@ -20,5 +20,8 @@ serde_json.workspace = true
 ts_bart = { workspace = true }
 ts_transport = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true

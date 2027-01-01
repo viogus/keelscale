@@ -701,12 +701,15 @@ impl EcsDomainCache {
             .and_then(|n| n.to_str())
             .unwrap_or("ecs-cache");
         let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0u128, |d| d.as_nanos());
 
         let mut last_err = None;
         let mut tmp_file_and_path = None;
         for _ in 0..16 {
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = parent.join(format!(".{base_name}.tmp.{pid}.{seq}"));
+            let tmp_path = parent.join(format!(".{base_name}.tmp.{pid}.{nanos:x}.{seq}"));
             let mut opts = std::fs::OpenOptions::new();
             opts.write(true).create_new(true);
             #[cfg(unix)]
@@ -760,16 +763,28 @@ impl EcsDomainCache {
 
     /// Load a bounded cache from a regular JSON file on disk with a strict
     /// [`MAX_ECS_CACHE_FILE_BYTES`] size cap, rejecting symlinks and non-regular files (such as
-    /// FIFOs) before opening.
+    /// FIFOs).
     pub fn load_from_file(path: &Path, max_entries: usize) -> Result<Self, EcsCacheIoError> {
-        let lmeta = std::fs::symlink_metadata(path).map_err(EcsCacheIoError::Io)?;
-        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
-            return Err(EcsCacheIoError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "ECS cache path must be a regular non-symlink file",
-            )));
-        }
-        let file = std::fs::File::open(path).map_err(EcsCacheIoError::Io)?;
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+                .map_err(EcsCacheIoError::Io)?
+        };
+        #[cfg(not(unix))]
+        let file = {
+            let lmeta = std::fs::symlink_metadata(path).map_err(EcsCacheIoError::Io)?;
+            if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+                return Err(EcsCacheIoError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "ECS cache path must be a regular non-symlink file",
+                )));
+            }
+            std::fs::File::open(path).map_err(EcsCacheIoError::Io)?
+        };
         let meta = file.metadata().map_err(EcsCacheIoError::Io)?;
         if !meta.is_file() {
             return Err(EcsCacheIoError::Io(std::io::Error::new(

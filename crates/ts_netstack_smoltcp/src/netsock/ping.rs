@@ -4,7 +4,7 @@
 //! on the overlay netstack, emits an ICMPv4 Echo Request to a peer's tailnet IP, and waits for
 //! the matching Echo Reply, returning the round-trip time.
 //!
-//! Anti-leak: this rides the overlay netstack only (via the [`CreateSocket`] channel); it never
+//! Anti-leak: this rides the overlay netstack only (via the `CreateSocket` channel); it never
 //! touches a host socket. ICMPv4 only — IPv6 is rejected (IPv6-off posture).
 
 // The echo-build/match helpers (and their smoltcp wire imports + `Ipv4Addr` + `alloc::vec`) are used
@@ -27,7 +27,7 @@ use crate::netcore::smoltcp::{
 #[cfg(feature = "tokio")]
 use crate::netsock::CreateSocket;
 
-/// Errors returned by [`ping`].
+/// Errors returned by `ping`.
 #[derive(Debug)]
 pub enum PingError {
     /// No matching Echo Reply arrived before the timeout elapsed.

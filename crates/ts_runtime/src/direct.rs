@@ -896,11 +896,17 @@ async fn run_direct_tx(
                                     if let Some(due) = smoltcp_trim_due {
                                         let now = std::time::Instant::now();
                                         if now >= due {
-                                            let _ =
-                                                ts_netstack_smoltcp::netcore::buf_pool::trim_idle(
+                                            if let Some(rem) =
+                                                ts_netstack_smoltcp::netcore::buf_pool::maybe_trim_idle(
                                                     SMOLTCP_IDLE_TRIM_TTL,
-                                                );
-                                            smoltcp_trim_due = None;
+                                                )
+                                            {
+                                                smoltcp_trim_due = Some(now + rem);
+                                                idle_wait =
+                                                    Some(idle_wait.map_or(rem, |w| w.min(rem)));
+                                            } else {
+                                                smoltcp_trim_due = None;
+                                            }
                                         } else {
                                             let rem = due.saturating_duration_since(now);
                                             idle_wait =

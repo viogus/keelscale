@@ -196,28 +196,46 @@ mod std_pool {
 
     /// Release all cached slabs from shards that have been idle for at least `idle_ttl` as of
     /// `now`, dropping the freed [`BytesMut`] buffers strictly outside each shard's lock.
-    pub(super) fn trim_idle_at(now: std::time::Instant, idle_ttl: core::time::Duration) -> usize {
+    ///
+    /// Returns `(reclaimed_slabs, earliest_remaining)` where `earliest_remaining` is `Some(rem)`
+    /// (clamped to `>= 1 ms`) if any non-empty shard remains with `< idle_ttl` elapsed, or `None`
+    /// when all shards are empty.
+    pub(super) fn maybe_trim_idle_at(
+        now: std::time::Instant,
+        idle_ttl: core::time::Duration,
+    ) -> (usize, Option<core::time::Duration>) {
         let Some(p) = POOL.get() else {
-            return 0;
+            return (0, None);
         };
+        let min_rem = core::time::Duration::from_millis(1);
         let mut reclaimed = 0usize;
+        let mut earliest_remaining: Option<core::time::Duration> = None;
         for shard in &p.shards {
             let drained = {
                 let mut guard = shard
                     .0
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let is_idle = guard
-                    .last_used
-                    .is_some_and(|ts| now.saturating_duration_since(ts) >= idle_ttl);
-                if !is_idle {
+                let has_slabs =
+                    !guard.small.is_empty() || !guard.mtu.is_empty() || !guard.bulk.is_empty();
+                if !has_slabs {
+                    guard.last_used = None;
                     None
                 } else {
-                    let small = core::mem::take(&mut guard.small);
-                    let mtu = core::mem::take(&mut guard.mtu);
-                    let bulk = core::mem::take(&mut guard.bulk);
-                    guard.last_used = None;
-                    Some((small, mtu, bulk))
+                    let elapsed = guard
+                        .last_used
+                        .map_or(idle_ttl, |ts| now.saturating_duration_since(ts));
+                    if elapsed >= idle_ttl {
+                        let small = core::mem::take(&mut guard.small);
+                        let mtu = core::mem::take(&mut guard.mtu);
+                        let bulk = core::mem::take(&mut guard.bulk);
+                        guard.last_used = None;
+                        Some((small, mtu, bulk))
+                    } else {
+                        let rem = idle_ttl.saturating_sub(elapsed).max(min_rem);
+                        earliest_remaining = Some(earliest_remaining.map_or(rem, |cur| cur.min(rem)));
+                        None
+                    }
                 }
             };
             if let Some((small, mtu, bulk)) = drained {
@@ -227,11 +245,19 @@ mod std_pool {
                 drop(bulk);
             }
         }
-        reclaimed
+        (reclaimed, earliest_remaining)
+    }
+
+    pub(super) fn trim_idle_at(now: std::time::Instant, idle_ttl: core::time::Duration) -> usize {
+        maybe_trim_idle_at(now, idle_ttl).0
     }
 
     pub(super) fn trim_idle(idle_ttl: core::time::Duration) -> usize {
         trim_idle_at(std::time::Instant::now(), idle_ttl)
+    }
+
+    pub(super) fn maybe_trim_idle(idle_ttl: core::time::Duration) -> Option<core::time::Duration> {
+        maybe_trim_idle_at(std::time::Instant::now(), idle_ttl).1
     }
 
     #[cfg(test)]
@@ -265,6 +291,22 @@ pub fn trim_idle(idle_ttl: core::time::Duration) -> usize {
     {
         let _ = idle_ttl;
         0
+    }
+}
+
+/// Reclaim cached slabs from pool shards idle for at least `idle_ttl`.
+///
+/// Returns `Some(earliest_remaining)` (clamped to `>= 1 ms`) if any non-empty shard remains with
+/// `< idle_ttl` elapsed, or `None` once all shards are empty.
+pub fn maybe_trim_idle(idle_ttl: core::time::Duration) -> Option<core::time::Duration> {
+    #[cfg(feature = "std")]
+    {
+        std_pool::maybe_trim_idle(idle_ttl)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let _ = idle_ttl;
+        None
     }
 }
 
@@ -450,5 +492,26 @@ mod tests {
             trim_idle(core::time::Duration::ZERO) >= 3,
             "public trim_idle must reclaim freshly returned slabs at idle_ttl = 0"
         );
+        assert_eq!(
+            maybe_trim_idle(core::time::Duration::from_secs(30)),
+            None,
+            "maybe_trim_idle must return None once all shards are empty"
+        );
+
+        // Freshly used shard returns Some(remaining) clamped to [1 ms, idle_ttl] and returns None
+        // once trimmed.
+        let pkt = copy_to_pooled_bytes(&[0xDDu8; 256]);
+        drop(pkt);
+        let ttl = core::time::Duration::from_secs(30);
+        let rem = maybe_trim_idle(ttl)
+            .expect("maybe_trim_idle must return Some(remaining) for recently-used shard");
+        assert!(
+            rem >= core::time::Duration::from_millis(1) && rem <= ttl,
+            "remaining {rem:?} must be within [1 ms, {ttl:?}]"
+        );
+        let (reclaimed_after, next_after) =
+            std_pool::maybe_trim_idle_at(std::time::Instant::now() + ttl, ttl);
+        assert!(reclaimed_after >= 1);
+        assert_eq!(next_after, None);
     }
 }
