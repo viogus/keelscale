@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.13] - 2027-01-02
+
 ### Added
 - **Capability-negotiated UDP header masking (`keelscale.io/cap/udp-header-mask`) for WireGuard, Geneve, and Disco (`crates/ts_capability`, `crates/ts_control`, `crates/ts_control_serde`, `crates/ts_magicsock`, `crates/ts_runtime`, `crates/keel-control`)**:
   - Advertised `keelscale.io/cap/udp-header-mask` via `NodeCap` / `Hostinfo` and derived symmetric 32-byte `HeaderMaskKey`s via `HKDF-SHA256` from sorted `(local_pub_key, remote_pub_key)` + `"keelscale-udp-header-mask-v1"` with zero extra RTT (`crates/ts_magicsock/src/header_mask.rs`).
