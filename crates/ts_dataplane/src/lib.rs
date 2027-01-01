@@ -971,11 +971,13 @@ impl DataPlane {
                         {
                             return last_ok;
                         }
-                        let verdict = match self.src_filter_in.lookup(src) {
-                            Some(Some(expected)) if *expected == PeerId(peer_id.0) => true,
-                            // Never override explicit notch-outs (self/loopback/link-local/reserved).
-                            Some(None) => false,
-                            _ => {
+                        let verdict = match self.src_filter_in.lookup_with_prefix_len(src) {
+                            Some((Some(expected), _)) if *expected == PeerId(peer_id.0) => true,
+                            // Only allow pinned secondary-exit return packets on default
+                            // (`prefix_len == 0`) routes — never override `None` (empty/expired
+                            // table or disabled IPv6), `Some((None, _))` (explicit notch-outs),
+                            // or `prefix_len >= 1` (specific peer/subnet routes).
+                            Some((Some(_), 0)) => {
                                 if let Some(sr) = split_route
                                     && let Some(key) =
                                         or::outbound::parse_flow_key(packet.as_ref())
@@ -996,6 +998,7 @@ impl DataPlane {
                                     false
                                 }
                             }
+                            _ => false,
                         };
                         if !verdict {
                             tracing::trace!(remote_ip = %src, "source IP rejected by src_filter_in");
@@ -1615,11 +1618,13 @@ impl DataplaneSnap {
                     {
                         return last_ok;
                     }
-                    let verdict = match self.src_filter_in.lookup(src) {
-                        Some(Some(expected)) if *expected == PeerId(peer_id.0) => true,
-                        // Never override explicit notch-outs (self/loopback/link-local/reserved).
-                        Some(None) => false,
-                        _ => {
+                    let verdict = match self.src_filter_in.lookup_with_prefix_len(src) {
+                        Some((Some(expected), _)) if *expected == PeerId(peer_id.0) => true,
+                        // Only allow pinned secondary-exit return packets on default
+                        // (`prefix_len == 0`) routes — never override `None` (empty/expired
+                        // table or disabled IPv6), `Some((None, _))` (explicit notch-outs),
+                        // or `prefix_len >= 1` (specific peer/subnet routes).
+                        Some((Some(_), 0)) => {
                             if let Some(sr) = split_route
                                 && let Some(key) = or::outbound::parse_flow_key(packet.as_ref())
                             {
@@ -1639,6 +1644,7 @@ impl DataplaneSnap {
                                 false
                             }
                         }
+                        _ => false,
                     };
                     if split_route.is_none() {
                         cached_src = Some((src, verdict));

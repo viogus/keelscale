@@ -275,12 +275,31 @@ impl SplitRouteRuntime {
     }
 
     /// Return `true` if `key` is currently pinned in the sticky flow table to
-    /// `SplitDecision::Exit(peer)` (refreshing its idle TTL on hit).
+    /// `SplitDecision::Exit(peer)` under the active `policy_gen` (refreshing its
+    /// idle TTL on hit). If a stale pin from an earlier policy generation is
+    /// found, re-evaluates the active policy so hot-reloading to `Block`
+    /// immediately blocks and evicts inbound return traffic too.
     pub fn is_flow_pinned_to_exit(&self, key: &FlowKey, peer: PeerId, now: Instant) -> bool {
         let key = Self::canonicalize_key(*key);
-        let shard = &self.flow_shards[self.shard_index(&key)];
-        let mut flows = shard.lock().unwrap_or_else(|e| e.into_inner());
-        matches!(flows.lookup(&key, now), Some(SplitDecision::Exit(p)) if p == peer)
+        let current_gen = self.policy_gen.load(Ordering::Acquire);
+        let stale_match = {
+            let shard = &self.flow_shards[self.shard_index(&key)];
+            let mut flows = shard.lock().unwrap_or_else(|e| e.into_inner());
+            match flows.lookup_entry(&key, now) {
+                Some((SplitDecision::Exit(p), slot_gen)) if p == peer => {
+                    if slot_gen == current_gen {
+                        return true;
+                    }
+                    true
+                }
+                _ => false,
+            }
+        };
+        if stale_match {
+            matches!(self.decide_flow(key, now), SplitDecision::Exit(p) if p == peer)
+        } else {
+            false
+        }
     }
 
     /// Hot-path 5-tuple routing decision.
@@ -525,7 +544,15 @@ impl SplitRouteRuntime {
             let health = self.peer_health.read().unwrap_or_else(|e| e.into_inner());
             policy.verify_asserts(&*health)?
         };
+        self.restore_policy_unchecked(policy);
+        Ok(verified)
+    }
 
+    /// Atomically install `policy` without running live `@assert` checks.
+    ///
+    /// Used exclusively for rolling back to a previously validated active
+    /// policy when a multi-flag update fails partway through.
+    pub fn restore_policy_unchecked(&self, policy: SplitPolicy) {
         let next_ecs_prefix = policy.ecs_client_prefix();
         let next_cn_table = match policy.cn_cidrs() {
             Some(cidrs) => CnCidrTable::from_cidr_list(cidrs.iter().copied()),
@@ -555,8 +582,6 @@ impl SplitRouteRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         selector.retain_groups(|group_name| new_policy.group(group_name).is_some());
-
-        Ok(verified)
     }
 
     /// Update liveness and RTT for a named exit peer.

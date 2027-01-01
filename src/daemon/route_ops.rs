@@ -251,7 +251,7 @@ pub(super) async fn restore_active_route_policy(
             }
         }
         Some((path, runtime, policy)) => {
-            drop(runtime.reload_policy((*policy).clone()));
+            runtime.restore_policy_unchecked((*policy).clone());
             {
                 let mut slot = ctx
                     .split_route
