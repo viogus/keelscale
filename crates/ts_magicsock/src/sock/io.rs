@@ -127,9 +127,9 @@ impl MagicSock {
             SelectedUdpLeg::Direct { addr, local_ip, .. } => {
                 let peer_mask_key = self.peer_header_mask_key(peer);
                 let mut stack_buf = [0u8; 2048];
-                let wire = if let Some(key) = peer_mask_key
+                let wire = if let Some(ref key) = peer_mask_key
                     && let Some(n) =
-                        crate::header_mask::mask_wireguard_into_stack(&key, data, &mut stack_buf)
+                        crate::header_mask::mask_wireguard_into_stack(key, data, &mut stack_buf)
                 {
                     &stack_buf[..n]
                 } else {
@@ -737,13 +737,13 @@ impl MagicSock {
             let mut last_peer: Option<(
                 SocketAddr,
                 DiscoPublicKey,
-                Option<crate::header_mask::HeaderMaskKey>,
+                Option<crate::header_mask::RxHeaderMaskKeys>,
             )> = None;
             let mut last_relay_peer: Option<(
                 SocketAddr,
                 u32,
                 DiscoPublicKey,
-                Option<crate::header_mask::HeaderMaskKey>,
+                Option<crate::header_mask::RxHeaderMaskKeys>,
             )> = None;
             let mut deferred_activity: Option<(DiscoPublicKey, SocketAddr, Option<IpAddr>)> = None;
             let mut udp_pkts: i64 = 0;
@@ -783,20 +783,14 @@ impl MagicSock {
                             && !self.only_tcp_443()
                         {
                             let from = dgram.from;
-                            let peer_entry = if let Some((cached_from, cached_peer, cached_key)) =
-                                last_peer
-                                && cached_from == from
-                            {
-                                Some((cached_peer, cached_key))
-                            } else {
-                                let found = lock(&self.addr_to_disco).get(&from).copied();
-                                found.map(|peer| {
-                                    let key = self.rx_header_mask_key(&peer);
-                                    last_peer = Some((from, peer, key));
-                                    (peer, key)
-                                })
-                            };
-                            if let Some((from_disco, peer_mask_key)) = peer_entry {
+                            if !matches!(last_peer, Some((f, _, _)) if f == from) {
+                                last_peer =
+                                    lock(&self.addr_to_disco).get(&from).copied().map(|peer| {
+                                        let key = self.rx_header_mask_key(&peer);
+                                        (from, peer, key)
+                                    });
+                            }
+                            if let Some((_, from_disco, ref peer_mask_key)) = last_peer {
                                 let canon_from = canonical_socket_addr(from);
                                 let canonical_rx_ip = self.sanitize_local_ip(dgram.local_ip);
                                 let consumed = self
@@ -862,20 +856,14 @@ impl MagicSock {
                             && !disco::looks_like_disco(bytes0)
                         {
                             let from = dgram.from;
-                            let cached_key = if let Some((cached_from, _, cached_key)) = last_peer
-                                && cached_from == from
-                            {
-                                Some(cached_key)
-                            } else if let Some(peer) =
-                                lock(&self.addr_to_disco).get(&from).copied()
-                            {
-                                let key = self.rx_header_mask_key(&peer);
-                                last_peer = Some((from, peer, key));
-                                Some(key)
-                            } else {
-                                None
-                            };
-                            if let Some(Some(key)) = cached_key
+                            if !matches!(last_peer, Some((f, _, _)) if f == from) {
+                                last_peer =
+                                    lock(&self.addr_to_disco).get(&from).copied().map(|peer| {
+                                        let key = self.rx_header_mask_key(&peer);
+                                        (from, peer, key)
+                                    });
+                            }
+                            if let Some((_, _, Some(ref key))) = last_peer
                                 && let Some(unpadded) =
                                     key.unmask_wireguard_in_place(dgram.data.as_mut())
                             {
@@ -922,25 +910,17 @@ impl MagicSock {
                                     continue;
                                 }
                                 let from = dgram.from;
-                                let relay_entry = if let Some((
-                                    cached_from,
-                                    cached_vni,
-                                    cached_peer,
-                                    cached_key,
-                                )) = last_relay_peer
-                                    && cached_from == from
-                                    && cached_vni == vni
+                                if !matches!(last_relay_peer, Some((f, v, _, _)) if f == from && v == vni)
                                 {
-                                    Some((cached_peer, cached_key))
-                                } else {
-                                    let found = lock(&self.relay_paths).peer_for_addr(from, vni);
-                                    found.map(|peer| {
-                                        let key = self.rx_header_mask_key(&peer);
-                                        last_relay_peer = Some((from, vni, peer, key));
-                                        (peer, key)
-                                    })
-                                };
-                                let Some((from_disco, relay_wg_key)) = relay_entry else {
+                                    last_relay_peer = lock(&self.relay_paths)
+                                        .peer_for_addr(from, vni)
+                                        .map(|peer| {
+                                            let key = self.rx_header_mask_key(&peer);
+                                            (from, vni, peer, key)
+                                        });
+                                }
+                                let Some((_, _, from_disco, ref relay_wg_key)) = last_relay_peer
+                                else {
                                     tracing::trace!(
                                         %from,
                                         vni,
@@ -1039,20 +1019,13 @@ impl MagicSock {
                     }
 
                     let from = dgram.from;
-                    let peer_entry = if let Some((cached_from, cached_peer, cached_key)) = last_peer
-                        && cached_from == from
-                    {
-                        Some((cached_peer, cached_key))
-                    } else {
-                        let found = lock(&self.addr_to_disco).get(&from).copied();
-                        found.map(|peer| {
+                    if !matches!(last_peer, Some((f, _, _)) if f == from) {
+                        last_peer = lock(&self.addr_to_disco).get(&from).copied().map(|peer| {
                             let key = self.rx_header_mask_key(&peer);
-                            last_peer = Some((from, peer, key));
-                            (peer, key)
-                        })
-                    };
-
-                    let Some((from_disco, peer_mask_key)) = peer_entry else {
+                            (from, peer, key)
+                        });
+                    }
+                    let Some((_, from_disco, ref peer_mask_key)) = last_peer else {
                         tracing::trace!(%from, "dropping data from unknown source address");
                         ts_packet::pool::recycle_packet(dgram.data);
                         continue;
@@ -1566,7 +1539,7 @@ impl MagicSock {
                                 Self::clock_now(),
                                 |inner| {
                                     let mut pkt = ts_packet::pool::acquire_from_slice(inner);
-                                    if let Some(key) = relay_wg_key
+                                    if let Some(ref key) = relay_wg_key
                                         && let Some(unpadded) =
                                             key.unmask_wireguard_in_place(pkt.as_mut())
                                     {
@@ -1673,7 +1646,7 @@ impl MagicSock {
                         Self::clock_now(),
                         |inner| {
                             let mut pkt = ts_packet::pool::acquire_from_slice(inner);
-                            if let Some(key) = peer_mask_key
+                            if let Some(ref key) = peer_mask_key
                                 && let Some(unpadded) =
                                     key.unmask_wireguard_in_place(pkt.as_mut())
                             {

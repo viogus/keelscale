@@ -23,6 +23,10 @@ pub type NodeCap<'a> = &'a str;
 /// Geneve 8-byte outer header, and Disco 6-byte `TS💬` magic prefix).
 pub const CAP_UDP_HEADER_MASK: &str = "keelscale.io/cap/udp-header-mask";
 
+/// Node capability advertised by `keelscaled` `v0.9.14+` peers supporting DH-keyed directional
+/// UDP header masking (`HeaderMaskKeyPair` with per-direction TX/RX keys).
+pub const CAP_UDP_HEADER_MASK_V2: &str = "keelscale.io/cap/udp-header-mask-v2";
+
 /// Node capability advertised by `keelscaled` `v0.9.13+` peers supporting capability-negotiated
 /// GF(256) micro-window UDP Forward Error Correction (`--udp-fec off|auto|on`).
 pub const CAP_UDP_FEC: &str = "keelscale.io/cap/udp-fec";

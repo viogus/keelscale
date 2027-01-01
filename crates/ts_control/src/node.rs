@@ -609,6 +609,12 @@ impl Node {
             .contains_key(ts_capability::node::CAP_UDP_HEADER_MASK)
     }
 
+    /// Whether this node advertises `keelscale.io/cap/udp-header-mask-v2`.
+    pub fn supports_udp_header_mask_v2(&self) -> bool {
+        self.cap_map
+            .contains_key(ts_capability::node::CAP_UDP_HEADER_MASK_V2)
+    }
+
     /// Whether this node advertises `keelscale.io/cap/udp-fec`.
     pub fn supports_udp_fec(&self) -> bool {
         self.cap_map.contains_key(ts_capability::node::CAP_UDP_FEC)
@@ -1424,6 +1430,10 @@ impl From<ts_control_serde::Node<'_>> for Node {
                 cm.entry(ts_capability::node::CAP_UDP_HEADER_MASK.to_string())
                     .or_default();
             }
+            if value.host_info.udp_header_mask_v2 {
+                cm.entry(ts_capability::node::CAP_UDP_HEADER_MASK_V2.to_string())
+                    .or_default();
+            }
             if value.host_info.udp_fec {
                 cm.entry(ts_capability::node::CAP_UDP_FEC.to_string())
                     .or_default();
@@ -1572,6 +1582,10 @@ impl From<&ts_control_serde::Node<'_>> for Node {
             let mut cm = cap_map_from_serde(&value.cap_map);
             if value.host_info.udp_header_mask {
                 cm.entry(ts_capability::node::CAP_UDP_HEADER_MASK.to_string())
+                    .or_default();
+            }
+            if value.host_info.udp_header_mask_v2 {
+                cm.entry(ts_capability::node::CAP_UDP_HEADER_MASK_V2.to_string())
                     .or_default();
             }
             if value.host_info.udp_fec {

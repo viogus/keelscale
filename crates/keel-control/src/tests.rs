@@ -4629,6 +4629,7 @@ fn udp_header_mask_capability_propagates_to_wire_node_cap_map() {
                 node_key: Some(node_v0913.node_keys.public),
                 hostinfo: Some(super::wire::WireHostInfo {
                     udp_header_mask: true,
+                    udp_header_mask_v2: true,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -4656,6 +4657,12 @@ fn udp_header_mask_capability_propagates_to_wire_node_cap_map() {
             .contains_key(ts_capability::node::CAP_UDP_HEADER_MASK),
         "v0.9.13 self node must receive keelscale.io/cap/udp-header-mask in CapMap"
     );
+    assert!(
+        self_node
+            .cap_map
+            .contains_key(ts_capability::node::CAP_UDP_HEADER_MASK_V2),
+        "v0.9.14 self node must receive keelscale.io/cap/udp-header-mask-v2 in CapMap"
+    );
     let peers = resp.peers.expect("peers");
     let old_peer = peers.iter().find(|p| p.id == 2).expect("old peer");
     assert!(
@@ -4663,6 +4670,12 @@ fn udp_header_mask_capability_propagates_to_wire_node_cap_map() {
             .cap_map
             .contains_key(ts_capability::node::CAP_UDP_HEADER_MASK),
         "v0.9.12 peer must NOT receive keelscale.io/cap/udp-header-mask in CapMap"
+    );
+    assert!(
+        !old_peer
+            .cap_map
+            .contains_key(ts_capability::node::CAP_UDP_HEADER_MASK_V2),
+        "v0.9.12 peer must NOT receive keelscale.io/cap/udp-header-mask-v2 in CapMap"
     );
 }
 

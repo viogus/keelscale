@@ -227,10 +227,16 @@ impl MagicSock {
         if let Some(srv) = &server {
             srv.set_allow_private_addrs(self.allow_private_relay_addrs());
             srv.set_only_tcp_443(self.only_tcp_443());
-            srv.set_local_header_mask(self.local_header_mask());
-            let peers: Vec<DiscoPublicKey> = lock(&self.header_mask_peers).keys().copied().collect();
-            for peer in peers {
-                srv.set_peer_header_mask(peer, true);
+            srv.set_local_header_mask_version(
+                self.local_header_mask.load(Ordering::Acquire),
+                self.local_header_mask_v2.load(Ordering::Acquire),
+            );
+            let peers: Vec<(DiscoPublicKey, bool, bool)> = lock(&self.header_mask_peers)
+                .iter()
+                .map(|(&p, k)| (p, k.v1.is_some(), k.v2.is_some()))
+                .collect();
+            for (peer, v1, v2) in peers {
+                srv.set_peer_header_mask_version(peer, v1, v2);
             }
             let iface_src = Arc::clone(&self.interface_addrs);
             let reflexive_src = Arc::clone(&self.reflexive);

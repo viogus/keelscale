@@ -902,14 +902,26 @@ impl UdpRelayServer {
         self.inner.retain_sessions(keep);
     }
 
+    pub fn set_local_header_mask_version(&self, v1: bool, v2: bool) {
+        self.inner.mask_keys.set_local_version(v1, v2);
+    }
+
     pub fn set_local_header_mask(&self, enabled: bool) {
-        self.inner.mask_keys.set_local_enabled(enabled);
+        self.set_local_header_mask_version(enabled, false);
+    }
+
+    pub fn set_peer_header_mask_version(&self, peer: DiscoPublicKey, v1: bool, v2: bool) {
+        self.inner.mask_keys.set_peer_version(
+            &self.inner.our_disco,
+            &self.inner.our_disco_pub.to_bytes(),
+            peer,
+            v1,
+            v2,
+        );
     }
 
     pub fn set_peer_header_mask(&self, peer: DiscoPublicKey, enabled: bool) {
-        self.inner
-            .mask_keys
-            .set_peer(&self.inner.our_disco_pub.to_bytes(), peer, enabled);
+        self.set_peer_header_mask_version(peer, enabled, false);
     }
 
     pub fn retain_peer_mask_keys(&self, keep: impl FnMut(&DiscoPublicKey) -> bool) {

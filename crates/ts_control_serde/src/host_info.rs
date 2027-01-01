@@ -192,6 +192,9 @@ pub struct HostInfo<'a> {
     /// Whether this node supports Keelscale's negotiated UDP header masking
     /// (`keelscale.io/cap/udp-header-mask`). Omitted when `false` for wire parity with older nodes.
     pub udp_header_mask: bool,
+    /// Whether this node supports Keelscale's DH-keyed directional UDP header masking
+    /// (`keelscale.io/cap/udp-header-mask-v2`). Omitted when `false` for wire parity with older nodes.
+    pub udp_header_mask_v2: bool,
     /// Whether this node supports Keelscale's negotiated UDP Forward Error Correction
     /// (`keelscale.io/cap/udp-fec`). Omitted when `false` for wire parity with older nodes.
     pub udp_fec: bool,

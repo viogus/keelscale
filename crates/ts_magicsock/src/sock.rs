@@ -483,11 +483,12 @@ pub struct MagicSock {
     disco_box_clock: std::sync::atomic::AtomicU64,
     /// Per-instance randomized SipHash state for striped Disco source buckets (`[H-07]`).
     disco_src_hasher: std::collections::hash_map::RandomState,
-    /// Whether this local node advertises `keelscale.io/cap/udp-header-mask`.
+    /// Whether this local node advertises `keelscale.io/cap/udp-header-mask` (v1).
     local_header_mask: AtomicBool,
-    /// Per-peer/relay symmetric [`HeaderMaskKey`](crate::header_mask::HeaderMaskKey) entries for
-    /// remote peers advertising `keelscale.io/cap/udp-header-mask`.
-    header_mask_peers: Mutex<HashMap<DiscoPublicKey, crate::header_mask::HeaderMaskKey>>,
+    /// Whether this local node advertises `keelscale.io/cap/udp-header-mask-v2` (DH directional).
+    local_header_mask_v2: AtomicBool,
+    /// Per-peer/relay negotiated header-mask keys (`v2` DH directional + `v1` rolling fallback).
+    header_mask_peers: Mutex<HashMap<DiscoPublicKey, crate::header_mask::PeerHeaderMaskKeys>>,
     /// Atomic count of remote peers with an active `HeaderMaskKey` (fast-path zero-lock check
     /// and observability gauge for `keelscaled_peers_header_mask_active`).
     header_mask_peers_active: std::sync::atomic::AtomicUsize,
@@ -772,6 +773,7 @@ impl MagicSock {
             disco_box_clock: std::sync::atomic::AtomicU64::new(1),
             disco_src_hasher: std::collections::hash_map::RandomState::new(),
             local_header_mask: AtomicBool::new(false),
+            local_header_mask_v2: AtomicBool::new(false),
             header_mask_peers: Mutex::default(),
             header_mask_peers_active: std::sync::atomic::AtomicUsize::new(0),
             fec_mode: std::sync::atomic::AtomicU8::new(crate::fec::FecMode::Off.to_u8()),

@@ -2292,7 +2292,10 @@ fn apply_self_node_knobs(
     if let Some(sock) = sock {
         sock.set_silent_disco(self_node.silent_disco());
         sock.set_only_tcp_443(self_node.only_tcp_443());
-        sock.set_local_header_mask(self_node.supports_udp_header_mask());
+        sock.set_local_header_mask_version(
+            self_node.supports_udp_header_mask(),
+            self_node.supports_udp_header_mask_v2(),
+        );
     }
 }
 

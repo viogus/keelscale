@@ -22,11 +22,17 @@ use ts_packet::geneve::{
     GENEVE_FIXED_HEADER_LEN, GENEVE_PROTOCOL_DISCO, GENEVE_PROTOCOL_WIREGUARD, GeneveHeader,
 };
 
-/// HKDF-SHA256 info domain separator for UDP header masking.
+/// HKDF-SHA256 info domain separator for legacy v1 UDP header masking.
 pub const HEADER_MASK_HKDF_INFO: &[u8] = b"keelscale-udp-header-mask-v1";
 
-/// Static HKDF-SHA256 salt for UDP header mask key derivation.
+/// Static HKDF-SHA256 salt for legacy v1 UDP header mask key derivation.
 const HEADER_MASK_HKDF_SALT: &[u8] = b"keelscale-udp-header-mask-salt-v1";
+
+/// HKDF-SHA256 info domain separator for v2 DH-keyed directional UDP header masking.
+pub const HEADER_MASK_V2_HKDF_INFO: &[u8] = b"keelscale-udp-header-mask-v2";
+
+/// Static HKDF-SHA256 salt for v2 DH-keyed directional UDP header mask key derivation.
+const HEADER_MASK_V2_HKDF_SALT: &[u8] = b"keelscale-udp-header-mask-salt-v2";
 
 /// Maximum random trailing padding bytes appended to WireGuard Type 1 (`148 B`) and Type 2
 /// (`92 B`) handshake packets.
@@ -54,8 +60,8 @@ impl KeyType for KeyLen32 {
     }
 }
 
-/// Symmetric 32-byte header-mask key derived for a `(local_pub, remote_pub)` peer pair.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// 32-byte header-mask key derived for a peer pair (zeroized on drop, `!Copy`).
+#[derive(Clone, PartialEq, Eq, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct HeaderMaskKey([u8; 32]);
 
 impl core::fmt::Debug for HeaderMaskKey {
@@ -64,8 +70,169 @@ impl core::fmt::Debug for HeaderMaskKey {
     }
 }
 
+/// Directional `(tx, rx)` DH-keyed header-mask keys for `keelscale.io/cap/udp-header-mask-v2`.
+#[derive(Clone, PartialEq, Eq, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+pub struct HeaderMaskKeyPair {
+    pub tx: HeaderMaskKey,
+    pub rx: HeaderMaskKey,
+}
+
+impl core::fmt::Debug for HeaderMaskKeyPair {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("HeaderMaskKeyPair([REDACTED])")
+    }
+}
+
+/// Per-peer RX header-mask keys supporting hitless `v2 -> v1 -> cleartext` fallback.
+#[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+pub struct RxHeaderMaskKeys {
+    pub v2_rx: Option<HeaderMaskKey>,
+    pub v1: Option<HeaderMaskKey>,
+}
+
+impl RxHeaderMaskKeys {
+    #[inline]
+    pub fn unmask_wireguard_in_place(&self, pkt: &mut [u8]) -> Option<usize> {
+        if let Some(ref k2) = self.v2_rx
+            && let Some(n) = k2.unmask_wireguard_in_place(pkt)
+        {
+            return Some(n);
+        }
+        self.v1
+            .as_ref()
+            .and_then(|k1| k1.unmask_wireguard_in_place(pkt))
+    }
+
+    #[inline]
+    pub fn unmask_geneve_datagram(&self, datagram: &mut [u8]) -> bool {
+        if let Some(ref k2) = self.v2_rx
+            && unmask_geneve_datagram(k2, datagram)
+        {
+            return true;
+        }
+        self.v1
+            .as_ref()
+            .is_some_and(|k1| unmask_geneve_datagram(k1, datagram))
+    }
+
+    #[inline]
+    pub fn unmask_disco_in_place(&self, pkt: &mut [u8]) -> bool {
+        if let Some(ref k2) = self.v2_rx
+            && k2.unmask_disco_in_place(pkt)
+        {
+            return true;
+        }
+        self.v1
+            .as_ref()
+            .is_some_and(|k1| k1.unmask_disco_in_place(pkt))
+    }
+}
+
+/// Per-peer negotiated header-mask key bundle (`v2` DH directional + optional `v1` rolling-upgrade
+/// fallback).
+#[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+pub(crate) struct PeerHeaderMaskKeys {
+    pub(crate) v2: Option<HeaderMaskKeyPair>,
+    pub(crate) v1: Option<HeaderMaskKey>,
+}
+
+impl PeerHeaderMaskKeys {
+    pub(crate) fn derive(
+        our_disco: &ts_keys::DiscoPrivateKey,
+        our_pub: &[u8; 32],
+        peer: &DiscoPublicKey,
+        v1: bool,
+        v2: bool,
+    ) -> Option<Self> {
+        let v2_pair = if v2 {
+            HeaderMaskKey::derive_directional(our_disco, peer)
+        } else {
+            None
+        };
+        let v1_key = if v1 {
+            Some(HeaderMaskKey::derive(our_pub, &peer.to_bytes()))
+        } else {
+            None
+        };
+        if v2_pair.is_none() && v1_key.is_none() {
+            return None;
+        }
+        Some(Self {
+            v2: v2_pair,
+            v1: v1_key,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn tx_key(&self, local_v1: bool, local_v2: bool) -> Option<HeaderMaskKey> {
+        if local_v2
+            && let Some(ref pair) = self.v2
+        {
+            return Some(pair.tx.clone());
+        }
+        if local_v1
+            && let Some(ref k1) = self.v1
+        {
+            return Some(k1.clone());
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn rx_keys(&self) -> RxHeaderMaskKeys {
+        RxHeaderMaskKeys {
+            v2_rx: self.v2.as_ref().map(|p| p.rx.clone()),
+            v1: self.v1.clone(),
+        }
+    }
+}
+
 impl HeaderMaskKey {
-    /// Derive a symmetric key from two 32-byte public keys (order-independent).
+    fn derive_v2_with_direction(
+        shared: &[u8; 32],
+        sender_pub: &[u8; 32],
+        receiver_pub: &[u8; 32],
+    ) -> Self {
+        let prk = Salt::new(HKDF_SHA256, HEADER_MASK_V2_HKDF_SALT).extract(shared);
+        let mut out = zeroize::Zeroizing::new([0u8; 32]);
+        let info: [&[u8]; 3] = [HEADER_MASK_V2_HKDF_INFO, sender_pub, receiver_pub];
+        if let Ok(okm) = prk.expand(&info, KeyLen32)
+            && okm.fill(out.as_mut()).is_ok()
+        {
+            return Self(*out);
+        }
+        let mut ctx = Context::new(&SHA256);
+        ctx.update(HEADER_MASK_V2_HKDF_INFO);
+        ctx.update(sender_pub);
+        ctx.update(receiver_pub);
+        ctx.update(shared);
+        let fallback = ctx.finish();
+        out.copy_from_slice(fallback.as_ref());
+        Self(*out)
+    }
+
+    /// Derive directional `(tx, rx)` DH-keyed header-mask keys from the local Disco private key
+    /// and remote Disco public key (`keelscale.io/cap/udp-header-mask-v2`).
+    ///
+    /// Returns `None` if `remote_disco` is non-contributory (low-order / all-zero).
+    pub fn derive_directional(
+        local_disco: &ts_keys::DiscoPrivateKey,
+        remote_disco: &ts_keys::DiscoPublicKey,
+    ) -> Option<HeaderMaskKeyPair> {
+        let local_bytes = zeroize::Zeroizing::new(local_disco.to_bytes());
+        let remote_pub = remote_disco.to_bytes();
+        let shared = zeroize::Zeroizing::new(ts_keys::x25519_shared_secret(
+            &local_bytes,
+            &remote_pub,
+        )?);
+        let local_pub = local_disco.public_key().to_bytes();
+        Some(HeaderMaskKeyPair {
+            tx: Self::derive_v2_with_direction(&shared, &local_pub, &remote_pub),
+            rx: Self::derive_v2_with_direction(&shared, &remote_pub, &local_pub),
+        })
+    }
+
+    /// Derive a legacy symmetric v1 key from two 32-byte public keys (order-independent).
     pub fn derive(local_pub: &[u8; 32], remote_pub: &[u8; 32]) -> Self {
         let (first, second) = if local_pub <= remote_pub {
             (local_pub, remote_pub)
@@ -77,11 +244,11 @@ impl HeaderMaskKey {
         ikm[32..].copy_from_slice(second);
 
         let prk = Salt::new(HKDF_SHA256, HEADER_MASK_HKDF_SALT).extract(&ikm);
-        let mut out = [0u8; 32];
+        let mut out = zeroize::Zeroizing::new([0u8; 32]);
         if let Ok(okm) = prk.expand(&[HEADER_MASK_HKDF_INFO], KeyLen32)
-            && okm.fill(&mut out).is_ok()
+            && okm.fill(out.as_mut()).is_ok()
         {
-            return Self(out);
+            return Self(*out);
         }
         // Unreachable for 32-byte HKDF-SHA256 output, but avoid `unwrap()` under
         // `deny(clippy::unwrap_used)`.
@@ -90,7 +257,7 @@ impl HeaderMaskKey {
         ctx.update(&ikm);
         let fallback = ctx.finish();
         out.copy_from_slice(fallback.as_ref());
-        Self(out)
+        Self(*out)
     }
 
     #[inline]
@@ -420,15 +587,17 @@ pub(crate) fn peek_masked_disco_sender(buf: &[u8], offset: usize) -> Option<Disc
 
 /// Thread-safe per-peer header-mask key table for [`UdpRelayServer`](crate::UdpRelayServer).
 pub(crate) struct RelayMaskKeyStore {
-    local_enabled: std::sync::atomic::AtomicBool,
+    local_v1: std::sync::atomic::AtomicBool,
+    local_v2: std::sync::atomic::AtomicBool,
     has_keys: std::sync::atomic::AtomicBool,
-    keys: std::sync::Mutex<std::collections::HashMap<DiscoPublicKey, HeaderMaskKey>>,
+    keys: std::sync::Mutex<std::collections::HashMap<DiscoPublicKey, PeerHeaderMaskKeys>>,
 }
 
 impl Default for RelayMaskKeyStore {
     fn default() -> Self {
         Self {
-            local_enabled: std::sync::atomic::AtomicBool::new(false),
+            local_v1: std::sync::atomic::AtomicBool::new(false),
+            local_v2: std::sync::atomic::AtomicBool::new(false),
             has_keys: std::sync::atomic::AtomicBool::new(false),
             keys: std::sync::Mutex::default(),
         }
@@ -442,22 +611,31 @@ impl RelayMaskKeyStore {
     }
 
     pub(crate) fn local_enabled(&self) -> bool {
-        self.local_enabled
-            .load(std::sync::atomic::Ordering::Acquire)
+        self.local_v1.load(std::sync::atomic::Ordering::Acquire)
+            || self.local_v2.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub(crate) fn set_local_enabled(&self, enabled: bool) {
-        self.local_enabled
-            .store(enabled, std::sync::atomic::Ordering::Release);
+    pub(crate) fn set_local_version(&self, v1: bool, v2: bool) {
+        self.local_v1
+            .store(v1, std::sync::atomic::Ordering::Release);
+        self.local_v2
+            .store(v2, std::sync::atomic::Ordering::Release);
     }
 
-    pub(crate) fn set_peer(&self, our_pub: &[u8; 32], peer: DiscoPublicKey, enabled: bool) {
+    pub(crate) fn set_peer_version(
+        &self,
+        our_disco: &ts_keys::DiscoPrivateKey,
+        our_pub: &[u8; 32],
+        peer: DiscoPublicKey,
+        v1: bool,
+        v2: bool,
+    ) {
         let mut keys = self
             .keys
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if enabled {
-            keys.insert(peer, HeaderMaskKey::derive(our_pub, &peer.to_bytes()));
+        if let Some(entry) = PeerHeaderMaskKeys::derive(our_disco, our_pub, &peer, v1, v2) {
+            keys.insert(peer, entry);
         } else {
             keys.remove(&peer);
         }
@@ -475,22 +653,30 @@ impl RelayMaskKeyStore {
             .store(!keys.is_empty(), std::sync::atomic::Ordering::Relaxed);
     }
 
-    pub(crate) fn snapshot(&self) -> (bool, std::collections::HashMap<DiscoPublicKey, HeaderMaskKey>) {
-        let enabled = self.local_enabled();
+    pub(crate) fn snapshot(
+        &self,
+    ) -> (
+        (bool, bool),
+        std::collections::HashMap<DiscoPublicKey, PeerHeaderMaskKeys>,
+    ) {
+        let flags = (
+            self.local_v1.load(std::sync::atomic::Ordering::Acquire),
+            self.local_v2.load(std::sync::atomic::Ordering::Acquire),
+        );
         let keys = self
             .keys
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        (enabled, keys)
+        (flags, keys)
     }
 
     pub(crate) fn restore(
         &self,
-        enabled: bool,
-        saved: std::collections::HashMap<DiscoPublicKey, HeaderMaskKey>,
+        (v1, v2): (bool, bool),
+        saved: std::collections::HashMap<DiscoPublicKey, PeerHeaderMaskKeys>,
     ) {
-        self.set_local_enabled(enabled);
+        self.set_local_version(v1, v2);
         let mut keys = self
             .keys
             .lock()
@@ -502,14 +688,16 @@ impl RelayMaskKeyStore {
 
     #[inline]
     pub(crate) fn tx_key_for(&self, peer: &DiscoPublicKey) -> Option<HeaderMaskKey> {
-        if !self.local_enabled() || !self.has_keys() {
+        let v1 = self.local_v1.load(std::sync::atomic::Ordering::Acquire);
+        let v2 = self.local_v2.load(std::sync::atomic::Ordering::Acquire);
+        if (!v1 && !v2) || !self.has_keys() {
             return None;
         }
         self.keys
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(peer)
-            .copied()
+            .and_then(|entry| entry.tx_key(v1, v2))
     }
 
     /// Attempt to unmask an inbound Geneve datagram for `UdpRelayServer`:
@@ -525,13 +713,13 @@ impl RelayMaskKeyStore {
             return;
         }
         if let Some(disco) = peek_masked_disco_sender(datagram, 8)
-            && let Some(key) = self
+            && let Some(rx) = self
                 .keys
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(&disco)
-                .copied()
-            && unmask_geneve_datagram(&key, datagram)
+                .map(PeerHeaderMaskKeys::rx_keys)
+            && rx.unmask_geneve_datagram(datagram)
         {
             return;
         }
@@ -544,8 +732,8 @@ impl RelayMaskKeyStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for disco in cands[..len].iter().flatten() {
-            if let Some(key) = keys.get(disco).copied()
-                && unmask_geneve_datagram(&key, datagram)
+            if let Some(entry) = keys.get(disco)
+                && entry.rx_keys().unmask_geneve_datagram(datagram)
             {
                 return;
             }
@@ -904,6 +1092,211 @@ mod tests {
             got_clear.data.as_ref(),
             wg_clear.as_slice(),
             "v0.9.13 receiver with active mask key must accept cleartext v0.9.12 WG packets"
+        );
+    }
+
+    #[test]
+    fn header_mask_v2_dh_directional_rejects_public_only_observer_and_reflection() {
+        use ts_keys::{DiscoPrivateKey, DiscoPublicKey};
+
+        let priv_a = DiscoPrivateKey::random();
+        let pub_a = priv_a.public_key();
+        let priv_b = DiscoPrivateKey::random();
+        let pub_b = priv_b.public_key();
+
+        let keys_a = HeaderMaskKey::derive_directional(&priv_a, &pub_b)
+            .expect("valid X25519 keys must derive directional v2 pair");
+        let keys_b = HeaderMaskKey::derive_directional(&priv_b, &pub_a)
+            .expect("valid X25519 keys must derive directional v2 pair");
+
+        assert_eq!(keys_a.tx, keys_b.rx, "A->B tx must match B's rx");
+        assert_eq!(keys_b.tx, keys_a.rx, "B->A tx must match A's rx");
+        assert_ne!(
+            keys_a.tx, keys_a.rx,
+            "directional keys must differ between TX and RX"
+        );
+
+        // Non-contributory all-zero remote key must be rejected.
+        assert!(
+            HeaderMaskKey::derive_directional(&priv_a, &DiscoPublicKey::from([0u8; 32])).is_none(),
+            "low-order remote public key must return None"
+        );
+
+        // Public-key-only legacy v1 key (computable by a passive DPI observer).
+        let public_only_v1 = HeaderMaskKey::derive(&pub_a.to_bytes(), &pub_b.to_bytes());
+        assert_ne!(public_only_v1, keys_a.tx);
+        assert_ne!(public_only_v1, keys_a.rx);
+
+        // Mask WG Type 4 packet with A's TX key.
+        let mut wg = vec![0u8; 96];
+        wg[0] = 4;
+        wg[4..8].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        wg[16..32].fill(0xAB);
+        let orig = wg.clone();
+
+        assert!(keys_a.tx.mask_wireguard_header_in_place(&mut wg));
+        assert_ne!(&wg[..16], &orig[..16]);
+
+        // Reflection rejection: A's RX key must NOT unmask A's own TX output.
+        let masked_snapshot = wg.clone();
+        assert_eq!(
+            keys_a.rx.unmask_wireguard_in_place(&mut wg),
+            None,
+            "reflected A->B packet must be rejected by A's rx key"
+        );
+        assert_eq!(wg, masked_snapshot, "rejected unmask must leave bytes untouched");
+
+        // Passive observer rejection: public-key-only v1 key must NOT unmask v2 output.
+        assert_eq!(
+            public_only_v1.unmask_wireguard_in_place(&mut wg),
+            None,
+            "public-key-only observer must not unmask v2 DH-keyed packet"
+        );
+        assert_eq!(wg, masked_snapshot);
+
+        // Legitimate receiver B unmasks cleanly with keys_b.rx.
+        assert_eq!(keys_b.rx.unmask_wireguard_in_place(&mut wg), Some(96));
+        assert_eq!(wg, orig);
+    }
+
+    #[tokio::test]
+    async fn header_mask_v2_falls_back_to_v1_and_cleartext_during_rolling_upgrade() {
+        use std::sync::Arc;
+        use ts_keys::{DiscoPrivateKey, NodePrivateKey};
+
+        let disco_a = DiscoPrivateKey::random();
+        let pub_a = disco_a.public_key();
+        let node_a = NodePrivateKey::random().public_key();
+        let disco_b = DiscoPrivateKey::random();
+        let pub_b = disco_b.public_key();
+        let node_b = NodePrivateKey::random().public_key();
+
+        // Direct RxHeaderMaskKeys fallback verification (v2 -> v1 -> cleartext).
+        let keys_a = HeaderMaskKey::derive_directional(&disco_a, &pub_b).unwrap();
+        let keys_b = HeaderMaskKey::derive_directional(&disco_b, &pub_a).unwrap();
+        let v1_key = HeaderMaskKey::derive(&pub_a.to_bytes(), &pub_b.to_bytes());
+        let rx_b = RxHeaderMaskKeys {
+            v2_rx: Some(keys_b.rx.clone()),
+            v1: Some(v1_key.clone()),
+        };
+
+        let mut wg_v2 = vec![0u8; 96];
+        wg_v2[0] = 4;
+        wg_v2[16..32].fill(0x21);
+        let wg_v2_orig = wg_v2.clone();
+        assert!(keys_a.tx.mask_wireguard_header_in_place(&mut wg_v2));
+        assert_eq!(rx_b.unmask_wireguard_in_place(&mut wg_v2), Some(96));
+        assert_eq!(wg_v2, wg_v2_orig);
+
+        let mut wg_v1 = vec![0u8; 96];
+        wg_v1[0] = 4;
+        wg_v1[16..32].fill(0x32);
+        let wg_v1_orig = wg_v1.clone();
+        assert!(v1_key.mask_wireguard_header_in_place(&mut wg_v1));
+        assert_eq!(rx_b.unmask_wireguard_in_place(&mut wg_v1), Some(96));
+        assert_eq!(wg_v1, wg_v1_orig);
+
+        let mut wg_clear = vec![0u8; 96];
+        wg_clear[0] = 4;
+        wg_clear[16..32].fill(0x43);
+        let wg_clear_orig = wg_clear.clone();
+        assert_eq!(rx_b.unmask_wireguard_in_place(&mut wg_clear), None);
+        assert_eq!(wg_clear, wg_clear_orig);
+
+        // End-to-end MagicSock rolling upgrade: v2 -> v1 -> cleartext.
+        let allow_bind: crate::BindingVerifier = Arc::new(|_, _| true);
+        let allow_mem: crate::MemberVerifier = Arc::new(|_| true);
+
+        let sock_a = crate::MagicSock::bind("127.0.0.1:0".parse().unwrap(), disco_a, node_a)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::clone(&allow_bind))
+            .with_member_verifier(Arc::clone(&allow_mem));
+        let sock_b = crate::MagicSock::bind("127.0.0.1:0".parse().unwrap(), disco_b, node_b)
+            .await
+            .unwrap()
+            .with_binding_verifier(allow_bind)
+            .with_member_verifier(allow_mem);
+
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+
+        // Both v0.9.14: advertise v1 + v2.
+        sock_a.set_local_header_mask_version(true, true);
+        sock_a.set_peer_header_mask_version(pub_b, true, true);
+        sock_b.set_local_header_mask_version(true, true);
+        sock_b.set_peer_header_mask_version(pub_a, true, true);
+
+        // Verify TX to v1-only peer selects v1, while TX to v2 peer selects v2.tx.
+        assert_eq!(sock_a.peer_header_mask_key(&pub_b), Some(keys_a.tx.clone()));
+        sock_a.set_peer_header_mask_version(pub_b, true, false);
+        assert_eq!(sock_a.peer_header_mask_key(&pub_b), Some(v1_key.clone()));
+        sock_a.set_peer_header_mask_version(pub_b, true, true);
+
+        sock_a.set_netmap_endpoints(pub_b, [addr_b]);
+        sock_b.set_netmap_endpoints(pub_a, [addr_a]);
+        sock_a.note_peer_activity(&pub_b, std::time::Instant::now());
+
+        assert!(sock_a.send_pings().await.unwrap() >= 1);
+        let sock_b = Arc::new(sock_b);
+        let sb_c = Arc::clone(&sock_b);
+        let b_task = tokio::spawn(async move {
+            drop(
+                tokio::time::timeout(core::time::Duration::from_millis(200), sb_c.recv_data())
+                    .await,
+            );
+        });
+        drop(
+            tokio::time::timeout(core::time::Duration::from_millis(200), sock_a.recv_data()).await,
+        );
+        assert_eq!(sock_a.best_addr(&pub_b), Some(addr_b));
+        drop(b_task.await);
+
+        // 1. v2 TX -> v2 RX.
+        let mut p_v2 = vec![0u8; 96];
+        p_v2[0] = 4;
+        p_v2[16..32].fill(0x55);
+        sock_a.send_wireguard(&pub_b, &p_v2).await.unwrap();
+        let got_v2 = tokio::time::timeout(core::time::Duration::from_secs(2), sock_b.recv_data())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_v2.data.as_ref(), p_v2.as_slice());
+
+        // 2. Rolling upgrade: A emits v1 (simulating v0.9.13) while B has v2+v1 active.
+        sock_a.set_peer_header_mask_version(pub_b, true, false);
+        let mut p_v1 = vec![0u8; 96];
+        p_v1[0] = 4;
+        p_v1[16..32].fill(0x66);
+        sock_a.send_wireguard(&pub_b, &p_v1).await.unwrap();
+        let got_v1 = tokio::time::timeout(core::time::Duration::from_secs(2), sock_b.recv_data())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            got_v1.data.as_ref(),
+            p_v1.as_slice(),
+            "v0.9.14 receiver must seamlessly unmask v0.9.13 v1 frames"
+        );
+
+        // 3. Rolling upgrade: A emits cleartext (simulating v0.9.12) while B has v2+v1 active.
+        sock_a.set_peer_header_mask_version(pub_b, false, false);
+        let mut p_clear = vec![0u8; 96];
+        p_clear[0] = 4;
+        p_clear[16..32].fill(0x77);
+        sock_a.send_wireguard(&pub_b, &p_clear).await.unwrap();
+        let got_clear =
+            tokio::time::timeout(core::time::Duration::from_secs(2), sock_b.recv_data())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            got_clear.data.as_ref(),
+            p_clear.as_slice(),
+            "v0.9.14 receiver must seamlessly accept v0.9.12 cleartext frames"
         );
     }
 }

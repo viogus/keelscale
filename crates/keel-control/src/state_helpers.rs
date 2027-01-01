@@ -1419,6 +1419,7 @@ pub(crate) fn build_wire_node(inner: &InnerState, rec: &NodeRecord, is_self: boo
         machine_authorized: !rec.expired,
         cap_map: crate::policy::node_cap_map_for_hostinfo(
             rec.hostinfo.udp_header_mask,
+            rec.hostinfo.udp_header_mask_v2,
             rec.hostinfo.udp_fec,
         ),
         expired: rec.expired,

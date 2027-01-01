@@ -1199,6 +1199,26 @@ pub fn verify_and_parse_fec_envelope<'a>(
     try_hdr(&raw_hdr)
 }
 
+/// Unmask (trying `v2_rx`, then `v1`, then cleartext), parse, and verify the DH-keyed 8-byte
+/// HMAC-SHA256 tag of an inbound 16-byte FEC envelope without mutating `packet`.
+pub(crate) fn verify_and_parse_fec_envelope_rx<'a>(
+    auth_key: &FecAuthKey,
+    mask_keys: Option<&crate::header_mask::RxHeaderMaskKeys>,
+    packet: &'a [u8],
+) -> Option<(FecHeader, &'a [u8])> {
+    if let Some(rx) = mask_keys {
+        if let Some(ref k2) = rx.v2_rx
+            && let Some(ok) = verify_and_parse_fec_envelope(auth_key, Some(k2), packet)
+        {
+            return Some(ok);
+        }
+        if let Some(ref k1) = rx.v1 {
+            return verify_and_parse_fec_envelope(auth_key, Some(k1), packet);
+        }
+    }
+    verify_and_parse_fec_envelope(auth_key, None, packet)
+}
+
 // ---------------------------------------------------------------------------
 // Per-Peer FEC TX/RX State (for MagicSock integration)
 // ---------------------------------------------------------------------------
@@ -1397,7 +1417,7 @@ impl FecPeerState {
     pub(crate) fn try_decode_and_reorder<F>(
         &mut self,
         packet: &[u8],
-        mask_key: Option<&crate::header_mask::HeaderMaskKey>,
+        mask_key: Option<&crate::header_mask::RxHeaderMaskKeys>,
         rx_meta: (SocketAddr, Option<IpAddr>, bool),
         now: Instant,
         mut emit: F,
@@ -1408,7 +1428,7 @@ impl FecPeerState {
         let Some(rx_key) = self.auth_keys.as_ref().map(|k| &k.rx) else {
             return Ok(false);
         };
-        let Some((hdr, payload)) = verify_and_parse_fec_envelope(rx_key, mask_key, packet) else {
+        let Some((hdr, payload)) = verify_and_parse_fec_envelope_rx(rx_key, mask_key, packet) else {
             return Ok(false);
         };
 

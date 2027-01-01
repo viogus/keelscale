@@ -666,6 +666,7 @@ pub(super) async fn reconcile_peer_db_to_sock(
         underlay: Vec<SocketAddr>,
         cur_inact: Option<DiscoPublicKey>,
         udp_header_mask: bool,
+        udp_header_mask_v2: bool,
         udp_fec: bool,
         unchanged: bool,
     }
@@ -679,6 +680,7 @@ pub(super) async fn reconcile_peer_db_to_sock(
         };
         let cur_inact = current.inactive_disco_key(*peer_id);
         let udp_header_mask = node.supports_udp_header_mask();
+        let udp_header_mask_v2 = node.supports_udp_header_mask_v2();
         let udp_fec = node.supports_udp_fec();
         let unchanged = !transferred.contains(&disco)
             && cur_inact.is_none_or(|k| !transferred.contains(&k))
@@ -688,6 +690,7 @@ pub(super) async fn reconcile_peer_db_to_sock(
                         old.disco_key == Some(disco)
                             && old.underlay_addresses == node.underlay_addresses
                             && old.supports_udp_header_mask() == udp_header_mask
+                            && old.supports_udp_header_mask_v2() == udp_header_mask_v2
                             && old.supports_udp_fec() == udp_fec
                     })
                     && prev.inactive_disco_key(*peer_id) == cur_inact
@@ -697,6 +700,7 @@ pub(super) async fn reconcile_peer_db_to_sock(
             underlay: node.underlay_addresses.clone(),
             cur_inact,
             udp_header_mask,
+            udp_header_mask_v2,
             udp_fec,
             unchanged,
         });
@@ -710,7 +714,7 @@ pub(super) async fn reconcile_peer_db_to_sock(
 
     for u in &updates {
         if !u.unchanged {
-            sock.set_peer_header_mask(u.disco, u.udp_header_mask);
+            sock.set_peer_header_mask_version(u.disco, u.udp_header_mask, u.udp_header_mask_v2);
             sock.set_peer_udp_fec(u.disco, u.udp_fec);
             if sock.set_netmap_endpoints(u.disco, u.underlay.iter().copied())
                 && !needs_probe.contains(&u.disco)

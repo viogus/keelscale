@@ -270,32 +270,43 @@ impl MagicSock {
         }
     }
 
-    /// Enable or disable local `keelscale.io/cap/udp-header-mask` capability.
+    /// Enable or disable local `keelscale.io/cap/udp-header-mask` (`v1`) and
+    /// `keelscale.io/cap/udp-header-mask-v2` (`v2`) capabilities.
     ///
-    /// Outbound masking is only applied when BOTH local and remote peer advertise the capability.
-    pub fn set_local_header_mask(&self, enabled: bool) {
-        self.local_header_mask.store(enabled, Ordering::Release);
+    /// Outbound masking is only applied when BOTH local and remote peer advertise a shared version.
+    pub fn set_local_header_mask_version(&self, v1: bool, v2: bool) {
+        self.local_header_mask.store(v1, Ordering::Release);
+        self.local_header_mask_v2.store(v2, Ordering::Release);
         if let Some(srv) = self.relay_server() {
-            srv.set_local_header_mask(enabled);
+            srv.set_local_header_mask_version(v1, v2);
         }
     }
 
-    /// Report whether this local node currently advertises `keelscale.io/cap/udp-header-mask`.
-    pub fn local_header_mask(&self) -> bool {
-        self.local_header_mask.load(Ordering::Acquire)
+    /// Enable or disable local `keelscale.io/cap/udp-header-mask` (v1) capability.
+    pub fn set_local_header_mask(&self, enabled: bool) {
+        self.set_local_header_mask_version(enabled, false);
     }
 
-    /// Record whether `peer` advertises `keelscale.io/cap/udp-header-mask`, deriving or clearing
-    /// its symmetric [`HeaderMaskKey`](crate::header_mask::HeaderMaskKey).
-    pub fn set_peer_header_mask(&self, peer: DiscoPublicKey, enabled: bool) {
+    /// Report whether this local node currently advertises UDP header masking (`v1` or `v2`).
+    pub fn local_header_mask(&self) -> bool {
+        self.local_header_mask.load(Ordering::Acquire)
+            || self.local_header_mask_v2.load(Ordering::Acquire)
+    }
+
+    /// Record whether `peer` advertises `cap/udp-header-mask` (`v1`) and/or
+    /// `cap/udp-header-mask-v2` (`v2`), deriving its directional `v2` key pair and/or legacy `v1`
+    /// key for hitless rolling-upgrade interoperability.
+    pub fn set_peer_header_mask_version(&self, peer: DiscoPublicKey, v1: bool, v2: bool) {
         {
             let mut hmp = lock(&self.header_mask_peers);
-            if enabled {
-                let key = crate::header_mask::HeaderMaskKey::derive(
-                    &self.our_disco_pub.to_bytes(),
-                    &peer.to_bytes(),
-                );
-                hmp.insert(peer, key);
+            if let Some(entry) = crate::header_mask::PeerHeaderMaskKeys::derive(
+                &self.our_disco,
+                &self.our_disco_pub.to_bytes(),
+                &peer,
+                v1,
+                v2,
+            ) {
+                hmp.insert(peer, entry);
             } else {
                 hmp.remove(&peer);
             }
@@ -303,14 +314,19 @@ impl MagicSock {
                 .store(hmp.len(), Ordering::Relaxed);
         }
         if let Some(srv) = self.relay_server() {
-            srv.set_peer_header_mask(peer, enabled);
+            srv.set_peer_header_mask_version(peer, v1, v2);
         }
+    }
+
+    /// Record whether `peer` advertises legacy `keelscale.io/cap/udp-header-mask` (`v1`).
+    pub fn set_peer_header_mask(&self, peer: DiscoPublicKey, enabled: bool) {
+        self.set_peer_header_mask_version(peer, enabled, false);
     }
 
     /// Number of remote peers with an active negotiated UDP header-mask key (observability gauge
     /// for `keelscaled_peers_header_mask_active`).
     pub fn header_mask_peers_active(&self) -> usize {
-        if !self.local_header_mask.load(Ordering::Acquire) {
+        if !self.local_header_mask() {
             return 0;
         }
         self.header_mask_peers_active.load(Ordering::Relaxed)
@@ -463,7 +479,7 @@ impl MagicSock {
     pub(super) fn try_decode_peer_fec<F>(
         &self,
         peer: &DiscoPublicKey,
-        mask_key: Option<&crate::header_mask::HeaderMaskKey>,
+        mask_key: Option<&crate::header_mask::RxHeaderMaskKeys>,
         packet: &[u8],
         rx_meta: (SocketAddr, Option<IpAddr>, bool),
         now: Instant,
@@ -630,27 +646,31 @@ impl MagicSock {
     }
 
     #[inline]
-    pub(super) fn peer_header_mask_key(
+    pub(crate) fn peer_header_mask_key(
         &self,
         peer: &DiscoPublicKey,
     ) -> Option<crate::header_mask::HeaderMaskKey> {
-        if !self.local_header_mask.load(Ordering::Acquire)
-            || self.header_mask_peers_active.load(Ordering::Relaxed) == 0
-        {
+        let v1 = self.local_header_mask.load(Ordering::Acquire);
+        let v2 = self.local_header_mask_v2.load(Ordering::Acquire);
+        if (!v1 && !v2) || self.header_mask_peers_active.load(Ordering::Relaxed) == 0 {
             return None;
         }
-        lock(&self.header_mask_peers).get(peer).copied()
+        lock(&self.header_mask_peers)
+            .get(peer)
+            .and_then(|entry| entry.tx_key(v1, v2))
     }
 
     #[inline]
     pub(super) fn rx_header_mask_key(
         &self,
         peer: &DiscoPublicKey,
-    ) -> Option<crate::header_mask::HeaderMaskKey> {
+    ) -> Option<crate::header_mask::RxHeaderMaskKeys> {
         if self.header_mask_peers_active.load(Ordering::Relaxed) == 0 {
             return None;
         }
-        lock(&self.header_mask_peers).get(peer).copied()
+        lock(&self.header_mask_peers)
+            .get(peer)
+            .map(crate::header_mask::PeerHeaderMaskKeys::rx_keys)
     }
 
     /// Attempt to unmask an inbound Geneve or Disco datagram in place when at least one peer has
@@ -683,7 +703,7 @@ impl MagicSock {
         if self.has_relay_addrs.load(Ordering::Relaxed)
             && let Some(srv_disco) = lock(&self.relay_paths).server_disco_for_addr(from)
             && let Some(rkey) = self.rx_header_mask_key(&srv_disco)
-            && crate::header_mask::unmask_geneve_datagram(&rkey, datagram)
+            && rkey.unmask_geneve_datagram(datagram)
         {
             if let Some((_, GeneveKind::Disco { .. }, offset)) = disco::geneve_prefix(datagram)
                 && !disco::looks_like_disco(&datagram[offset..])
