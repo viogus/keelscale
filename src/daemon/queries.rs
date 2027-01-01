@@ -473,18 +473,8 @@ pub(super) async fn handle_debug_port_hop(ctx: &Arc<DaemonCtx>) -> Result<PortHo
                 .underlay_port_hop_state()
                 .await
                 .unwrap_or((None, false, false));
-            let reason = if only_tcp_443 {
-                "only-tcp-443 mode is active".to_string()
-            } else if !allowed {
-                format!(
-                    "fixed UDP listen port {} is pinned (omit --port or pass --port 0 to enable ephemeral port hopping)",
-                    ctx.args.wg_port
-                )
-            } else if current_port.is_none() {
-                "underlay UDP socket is unbound (DERP-only mode)".to_string()
-            } else {
-                "ephemeral port hopping returned no distinct port".to_string()
-            };
+            let reason =
+                port_hop_unavailable_reason(current_port, allowed, only_tcp_443, ctx.args.wg_port);
             Ok(PortHopPayload {
                 hopped: false,
                 old_port: None,
@@ -493,6 +483,29 @@ pub(super) async fn handle_debug_port_hop(ctx: &Arc<DaemonCtx>) -> Result<PortHo
                 reason: Some(reason),
             })
         }
+    }
+}
+
+/// Explains why `keel debug port-hop` did not hop, from the `(current_port, allowed, only_tcp_443)`
+/// tuple of `underlay_port_hop_state`.
+fn port_hop_unavailable_reason(
+    current_port: Option<u16>,
+    allowed: bool,
+    only_tcp_443: bool,
+    wg_port: u16,
+) -> String {
+    // `current_port.is_none()` precedes `!allowed`: `PortHopState` reports `allowed = false` when
+    // no UDP socket exists at all (DERP-only), which must not be misreported as a pinned port.
+    if only_tcp_443 {
+        "only-tcp-443 mode is active".to_string()
+    } else if current_port.is_none() {
+        "underlay UDP socket is unbound (DERP-only mode)".to_string()
+    } else if !allowed {
+        format!(
+            "fixed UDP listen port {wg_port} is pinned (omit --port or pass --port 0 to enable ephemeral port hopping)"
+        )
+    } else {
+        "ephemeral port hopping returned no distinct port".to_string()
     }
 }
 
@@ -1499,6 +1512,32 @@ mod tests {
         assert_eq!(
             decide_probed_split_rtt_action(Some(101), Some(15), Some(55), None),
             ProbedSplitRttAction::Clear
+        );
+    }
+
+    #[test]
+    fn port_hop_unavailable_reason_reports_derp_only_before_pinned_port() {
+        // `PortHopState` replies `(None, false, false)` when `DirectManager.sock` is `None`
+        // (DERP-only): the unbound check must win over the `!allowed` pinned-port text.
+        let derp_only = port_hop_unavailable_reason(None, false, false, 41641);
+        assert_eq!(derp_only, "underlay UDP socket is unbound (DERP-only mode)");
+        assert_eq!(
+            port_hop_unavailable_reason(None, true, false, 0),
+            "underlay UDP socket is unbound (DERP-only mode)"
+        );
+        // A bound, pinned socket still explains the pin.
+        assert!(
+            port_hop_unavailable_reason(Some(41641), false, false, 41641)
+                .contains("fixed UDP listen port 41641 is pinned")
+        );
+        // `only-tcp-443` keeps top priority.
+        assert_eq!(
+            port_hop_unavailable_reason(None, false, true, 41641),
+            "only-tcp-443 mode is active"
+        );
+        assert_eq!(
+            port_hop_unavailable_reason(Some(50000), true, false, 0),
+            "ephemeral port hopping returned no distinct port"
         );
     }
 }

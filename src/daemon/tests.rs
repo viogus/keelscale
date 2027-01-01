@@ -2116,3 +2116,78 @@ fn t4_f1_build_engine_config_tracks_explicit_wg_port_pin() {
 
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[tokio::test]
+async fn daemon_ipc_raw_relay_server_ports_zero_disables_and_mixed_zero_is_rejected() {
+    let dir = std::env::temp_dir().join(format!(
+        "keelscale_daemon_relay_zero_ipc_{}",
+        std::process::id()
+    ));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let state = load_or_init_state(&dir).unwrap();
+    let (_sd_tx, sd_rx) = watch::channel(false);
+    let ctx = Arc::new(DaemonCtx {
+        args: DaemonArgs {
+            state_dir: dir.clone(),
+            socket_path: dir.join("keelscaled.sock"),
+            tun_name: None,
+            tun_mtu: DEFAULT_TUN_MTU,
+            wg_port: 0,
+            wg_port_pinned: false,
+            preferred_derp: None,
+            metrics_listen: None,
+            metrics_token_file: None,
+            allow_insecure_metrics_http: false,
+        },
+        started_at: Instant::now(),
+        state: Mutex::new(state),
+        state_write_lock: Arc::new(AsyncMutex::new(())),
+        device: RwLock::new(None),
+        metrics_state: StdRwLock::new(DaemonMetricsState::default()),
+        lifecycle_lock: AsyncMutex::new(()),
+        starting: AtomicBool::new(false),
+        auto_boot_cancelled: AtomicBool::new(false),
+        env_auto_boot_active: AtomicBool::new(false),
+        ipc_sem: Arc::new(Semaphore::new(64)),
+        exit_guard: crate::daemon_exit_guard::DaemonExitGuard::default(),
+        shutdown_rx: sd_rx,
+    });
+    let raw_set = |json: &str| -> IpcRequest {
+        IpcRequest::Set(serde_json::from_str::<SetParams>(json).unwrap())
+    };
+
+    let resp = dispatch_request(&ctx, raw_set(r#"{"relay_server_ports":[443,8443]}"#)).await;
+    assert!(matches!(resp, IpcResponse::Ok(_)), "got {resp:?}");
+    assert_eq!(
+        load_or_init_state(&dir).unwrap().prefs.relay_server_ports,
+        vec![443, 8443]
+    );
+
+    // Raw `[0]` (no `relay_server_port`) disables the relay server, matching CLI `"0"`.
+    let resp = dispatch_request(&ctx, raw_set(r#"{"relay_server_ports":[0]}"#)).await;
+    assert!(matches!(resp, IpcResponse::Ok(_)), "got {resp:?}");
+    let disk = load_or_init_state(&dir).unwrap();
+    assert_eq!(disk.prefs.relay_server_port, None);
+    assert!(
+        disk.prefs.relay_server_ports.is_empty(),
+        "{:?}",
+        disk.prefs.relay_server_ports
+    );
+
+    // Raw `[443,0]` mixes a port with `0`: rejected, persisted prefs untouched.
+    let resp = dispatch_request(&ctx, raw_set(r#"{"relay_server_ports":[443]}"#)).await;
+    assert!(matches!(resp, IpcResponse::Ok(_)), "got {resp:?}");
+    let resp = dispatch_request(&ctx, raw_set(r#"{"relay_server_ports":[443,0]}"#)).await;
+    assert!(
+        matches!(resp, IpcResponse::Error { ref message } if message.contains("port 0 is not allowed")),
+        "daemon IPC must reject relay_server_ports=[443,0], got {resp:?}"
+    );
+    let disk = load_or_init_state(&dir).unwrap();
+    assert_eq!(disk.prefs.relay_server_ports, vec![443]);
+    assert_eq!(disk.prefs.relay_server_port, Some(443));
+
+    drop(std::fs::remove_dir_all(&dir));
+}

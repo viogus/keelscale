@@ -105,12 +105,36 @@ pub(crate) fn normalize_relay_ports_pair(port: &mut Option<u16>, ports: &mut Vec
     *ports = clean;
 }
 
+/// Normalizes the raw IPC `relay_server_port` / `relay_server_ports` pair.
+///
+/// A list of only `0`s (e.g. `{"relay_server_ports":[0]}`) means "disable", matching the CLI's
+/// `--relay-server-port 0`. A list that mixes `0` with real ports (or a `0` list alongside an
+/// explicit non-zero `relay_server_port`) keeps its `0` so daemon validation rejects the request
+/// instead of silently applying the non-zero subset. An explicit `Disable` still wins.
 fn normalize_relay_port_update_fields(port: &mut RelayPortUpdate, ports: &mut Vec<u16>) {
+    let had_zero = ports.contains(&0);
     let mut clean = Vec::with_capacity(ports.len());
     for &p in ports.iter() {
         if p != 0 && !clean.contains(&p) {
             clean.push(p);
         }
+    }
+    if had_zero && *port != RelayPortUpdate::Disable {
+        if clean.is_empty() && !matches!(*port, RelayPortUpdate::Port(p) if p != 0) {
+            *port = RelayPortUpdate::Disable;
+            ports.clear();
+            return;
+        }
+        if let RelayPortUpdate::Port(p) = *port
+            && p != 0
+            && clean.is_empty()
+        {
+            clean.push(p);
+        }
+        clean.push(0);
+        *port = RelayPortUpdate::Port(clean[0]);
+        *ports = clean;
+        return;
     }
     *ports = clean;
     match (*port, ports.is_empty()) {
@@ -1138,5 +1162,43 @@ mod tests {
         let roundtrip: PathDiagPayload =
             serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
         assert_eq!(roundtrip, parsed);
+    }
+
+    #[test]
+    fn raw_relay_server_ports_zero_list_disables_and_mixed_zero_reaches_daemon_rejection() {
+        // `[0]` without `relay_server_port` means "disable" (same as CLI `--relay-server-port 0`),
+        // never a silent `Keep` no-op.
+        let set: SetParams = serde_json::from_str(r#"{"relay_server_ports":[0]}"#).unwrap();
+        assert_eq!(set.relay_server_port, RelayPortUpdate::Disable);
+        assert!(set.relay_server_ports.is_empty());
+        assert!(!set.is_empty());
+        let set_dup: SetParams = serde_json::from_str(r#"{"relay_server_ports":[0,0]}"#).unwrap();
+        assert_eq!(set_dup.relay_server_port, RelayPortUpdate::Disable);
+        let up: UpParams = serde_json::from_str(r#"{"relay_server_ports":[0]}"#).unwrap();
+        assert_eq!(up.relay_server_port, RelayPortUpdate::Disable);
+        assert!(up.relay_server_ports.is_empty());
+
+        // A list mixing `0` with real ports keeps the `0` so daemon validation rejects it instead
+        // of silently applying `[443]`.
+        let mixed: SetParams = serde_json::from_str(r#"{"relay_server_ports":[443,0]}"#).unwrap();
+        assert!(mixed.relay_server_ports.contains(&0), "{mixed:?}");
+        assert!(mixed.relay_server_ports.contains(&443), "{mixed:?}");
+        let mixed_up: UpParams = serde_json::from_str(r#"{"relay_server_ports":[0,443]}"#).unwrap();
+        assert!(mixed_up.relay_server_ports.contains(&0));
+        let zero_with_port: SetParams =
+            serde_json::from_str(r#"{"relay_server_port":{"Port":443},"relay_server_ports":[0]}"#)
+                .unwrap();
+        assert!(zero_with_port.relay_server_ports.contains(&0));
+
+        // Unchanged legacy behaviour.
+        let keep: SetParams = serde_json::from_str("{}").unwrap();
+        assert_eq!(keep.relay_server_port, RelayPortUpdate::Keep);
+        let multi: SetParams =
+            serde_json::from_str(r#"{"relay_server_ports":[443,8443,443]}"#).unwrap();
+        assert_eq!(multi.relay_server_port, RelayPortUpdate::Port(443));
+        assert_eq!(multi.relay_server_ports, vec![443, 8443]);
+        let legacy_zero: SetParams =
+            serde_json::from_str(r#"{"relay_server_port":{"Port":0}}"#).unwrap();
+        assert_eq!(legacy_zero.relay_server_port, RelayPortUpdate::Disable);
     }
 }

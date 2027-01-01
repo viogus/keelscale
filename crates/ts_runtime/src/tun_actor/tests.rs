@@ -4837,5 +4837,172 @@ fn tcp_syn_mss_clamp_preserves_valid_checksum_and_ignores_smaller_or_fragmented_
     let mut v4_tiny_mtu = v4_orig.clone();
     assert!(!super::clamp_tcp_syn_mss_in_place(&mut v4_tiny_mtu, 500));
     assert_eq!(v4_tiny_mtu, v4_orig);
-}
 
+    // Full-packet recomputation: the stored TCP checksum must equal the canonical RFC 1071 value
+    // (never the `0xFFFF` "-0" alias, which RFC 1624 Eqn. 3 cannot produce for a non-zero sum).
+    fn assert_v4_cksum_canonical(pkt: &[u8]) {
+        let ihl = usize::from(pkt[0] & 0x0F) * 4;
+        let total = usize::from(u16::from_be_bytes([pkt[2], pkt[3]]));
+        let tcp = &pkt[ihl..total];
+        let src: [u8; 4] = pkt[12..16].try_into().unwrap();
+        let dst: [u8; 4] = pkt[16..20].try_into().unwrap();
+        assert_eq!(
+            u16::from_be_bytes([tcp[16], tcp[17]]),
+            compute_v4_tcp_cksum(src, dst, tcp),
+            "clamped TCP checksum must equal the full-packet recomputation"
+        );
+        assert!(verify_v4_tcp_cksum(pkt));
+    }
+    fn assert_v6_cksum_canonical(pkt: &[u8], tcp_off: usize) {
+        let total = 40 + usize::from(u16::from_be_bytes([pkt[4], pkt[5]]));
+        let tcp = &pkt[tcp_off..total];
+        let src: [u8; 16] = pkt[8..24].try_into().unwrap();
+        let dst: [u8; 16] = pkt[24..40].try_into().unwrap();
+        assert_eq!(
+            u16::from_be_bytes([tcp[16], tcp[17]]),
+            compute_v6_tcp_cksum(src, dst, tcp),
+            "clamped TCP checksum must equal the full-packet recomputation"
+        );
+        assert!(verify_v6_tcp_cksum(pkt, tcp_off));
+    }
+    // Pick the (ignored, `URG` clear) urgent pointer so the canonical checksum of `tcp` -- with the
+    // MSS values at `clamp_at` overwritten by `clamped` when non-empty -- equals `want`.
+    fn steer_urg(
+        mut tcp: Vec<u8>,
+        clamp_at: &[usize],
+        clamped: u16,
+        want: u16,
+        cksum: impl Fn(&[u8]) -> u16,
+    ) -> Vec<u8> {
+        let mut probe = tcp.clone();
+        for &off in clamp_at {
+            probe[off..off + 2].copy_from_slice(&clamped.to_be_bytes());
+        }
+        let urg = (0..=u16::MAX)
+            .find(|&x| {
+                probe[18..20].copy_from_slice(&x.to_be_bytes());
+                cksum(&probe) == want
+            })
+            .expect("a 16-bit urgent pointer reaches every checksum residue");
+        tcp[18..20].copy_from_slice(&urg.to_be_bytes());
+        tcp
+    }
+    let v4_cksum = |tcp: &[u8]| compute_v4_tcp_cksum([100, 64, 0, 10], [198, 51, 100, 42], tcp);
+    let v6_cksum = |tcp: &[u8]| {
+        compute_v6_tcp_cksum(
+            [
+                0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+            ],
+            [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+            tcp,
+        )
+    };
+
+    // 9. Duplicate MSS options. (a) Two oversized MSS options at an even (`val_off = 22`, 1460) and
+    //    an odd (`val_off = 27`, 9000) offset: BOTH clamp to 1232 with an exact checksum.
+    let dup_opts = [2, 4, 0x05, 0xB4, 1, 2, 4, 0x23, 0x28, 1, 1, 0];
+    let mut v4_dup = wrap_ipv4(0x4000, build_tcp_hdr(0x02, &dup_opts, &[]));
+    assert!(verify_v4_tcp_cksum(&v4_dup));
+    assert!(super::clamp_tcp_syn_mss_in_place(&mut v4_dup, 1280));
+    assert_eq!(u16::from_be_bytes([v4_dup[20 + 22], v4_dup[20 + 23]]), 1232);
+    assert_eq!(u16::from_be_bytes([v4_dup[20 + 27], v4_dup[20 + 28]]), 1232);
+    assert_v4_cksum_canonical(&v4_dup);
+
+    //    (b) Smaller MSS (1100) followed by an oversized duplicate (1460): only the second clamps.
+    let mixed_opts = [2, 4, 0x04, 0x4C, 2, 4, 0x05, 0xB4];
+    let mut v4_dup_mixed = wrap_ipv4(0x4000, build_tcp_hdr(0x12, &mixed_opts, &[]));
+    assert!(super::clamp_tcp_syn_mss_in_place(&mut v4_dup_mixed, 1280));
+    assert_eq!(
+        u16::from_be_bytes([v4_dup_mixed[42], v4_dup_mixed[43]]),
+        1100
+    );
+    assert_eq!(
+        u16::from_be_bytes([v4_dup_mixed[46], v4_dup_mixed[47]]),
+        1232
+    );
+    assert_v4_cksum_canonical(&v4_dup_mixed);
+
+    //    (c) Two in-range duplicates: untouched byte-for-byte.
+    let small_dup_opts = [2, 4, 0x04, 0x4C, 2, 4, 0x04, 0xB0];
+    let v4_dup_small = wrap_ipv4(0x4000, build_tcp_hdr(0x02, &small_dup_opts, &[]));
+    let mut v4_dup_small_mut = v4_dup_small.clone();
+    assert!(!super::clamp_tcp_syn_mss_in_place(
+        &mut v4_dup_small_mut,
+        1280
+    ));
+    assert_eq!(v4_dup_small_mut, v4_dup_small);
+
+    //    (d) IPv6 SYN with even + odd duplicate oversized MSS options -> both clamp to 1212.
+    let mut v6_dup = wrap_ipv6(&[], build_tcp_hdr(0x02, &dup_opts, &[]));
+    assert!(super::clamp_tcp_syn_mss_in_place(&mut v6_dup, 1280));
+    assert_eq!(u16::from_be_bytes([v6_dup[40 + 22], v6_dup[40 + 23]]), 1212);
+    assert_eq!(u16::from_be_bytes([v6_dup[40 + 27], v6_dup[40 + 28]]), 1212);
+    assert_v6_cksum_canonical(&v6_dup, 40);
+
+    // 10. Checksum boundary vectors (`0x0000` / `0xFFFF`), for even- and odd-offset MSS.
+    let even_opts: &[u8] = &[2, 4, 0x05, 0xB4];
+    let odd_opts_b: &[u8] = &[1, 2, 4, 0x05, 0xB4, 1, 1, 0];
+    for (opts, mss_off) in [(even_opts, 22usize), (odd_opts_b, 23usize)] {
+        //  (a) Clamping lands EXACTLY on checksum `0x0000` (must not become `0xFFFF`).
+        let tcp = steer_urg(
+            build_tcp_hdr(0x02, opts, &[]),
+            &[mss_off],
+            1232,
+            0x0000,
+            v4_cksum,
+        );
+        let mut pkt = wrap_ipv4(0x4000, tcp);
+        assert!(super::clamp_tcp_syn_mss_in_place(&mut pkt, 1280));
+        assert_eq!(
+            &pkt[36..38],
+            &[0x00, 0x00],
+            "post-clamp checksum must be +0 (0x0000)"
+        );
+        assert_v4_cksum_canonical(&pkt);
+
+        //  (b) Pre-clamp checksum is `0x0000`.
+        let tcp = steer_urg(build_tcp_hdr(0x02, opts, &[]), &[], 0, 0x0000, v4_cksum);
+        let mut pkt = wrap_ipv4(0x4000, tcp.clone());
+        assert_eq!(&pkt[36..38], &[0x00, 0x00]);
+        assert!(super::clamp_tcp_syn_mss_in_place(&mut pkt, 1280));
+        assert_eq!(
+            u16::from_be_bytes([pkt[20 + mss_off], pkt[21 + mss_off]]),
+            1232
+        );
+        assert_v4_cksum_canonical(&pkt);
+
+        //  (c) Pre-clamp checksum is the equivalent `0xFFFF` ("-0") encoding.
+        let mut pkt = wrap_ipv4(0x4000, tcp);
+        pkt[36..38].copy_from_slice(&[0xFF, 0xFF]);
+        assert!(
+            verify_v4_tcp_cksum(&pkt),
+            "0xFFFF is a valid alias of a 0x0000 checksum"
+        );
+        assert!(super::clamp_tcp_syn_mss_in_place(&mut pkt, 1280));
+        assert_v4_cksum_canonical(&pkt);
+    }
+    //  (d) IPv6 odd-offset MSS clamping onto checksum `0x0000`, and from a `0xFFFF` pre-checksum.
+    let tcp = steer_urg(
+        build_tcp_hdr(0x12, odd_opts_b, &[]),
+        &[23],
+        1212,
+        0x0000,
+        v6_cksum,
+    );
+    let mut v6_zero = wrap_ipv6(&[], tcp);
+    assert!(super::clamp_tcp_syn_mss_in_place(&mut v6_zero, 1280));
+    assert_eq!(&v6_zero[56..58], &[0x00, 0x00]);
+    assert_v6_cksum_canonical(&v6_zero, 40);
+    let tcp = steer_urg(
+        build_tcp_hdr(0x12, odd_opts_b, &[]),
+        &[],
+        0,
+        0x0000,
+        v6_cksum,
+    );
+    let mut v6_ffff = wrap_ipv6(&[], tcp);
+    v6_ffff[56..58].copy_from_slice(&[0xFF, 0xFF]);
+    assert!(verify_v6_tcp_cksum(&v6_ffff, 40));
+    assert!(super::clamp_tcp_syn_mss_in_place(&mut v6_ffff, 1280));
+    assert_v6_cksum_canonical(&v6_ffff, 40);
+}

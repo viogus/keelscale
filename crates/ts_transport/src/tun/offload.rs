@@ -1870,10 +1870,10 @@ pub(crate) fn handle_gro<B: GroBuffer>(
     Ok(())
 }
 
-// `benches/offload.rs` mounts `offload.rs` via `#[path = "../src/tun/offload.rs"]`, which shifts
-// non-inline `mod tests;` search from `src/tun/offload/` to `src/tun/`; `include!` always resolves
-// relative to this file.
+// `benches/offload.rs` mounts `offload.rs` via `#[path = "../src/tun/offload.rs"]`, which shifts a
+// bare `mod tests;` search from `src/tun/offload/` to `src/tun/`. An explicit `#[path]` on a
+// non-inline module always resolves relative to this file's directory (`src/tun/`), so both mounts
+// find `src/tun/offload/tests.rs`, and `cargo fmt` traverses it as a real module file.
 #[cfg(test)]
-mod tests {
-    include!("offload/tests.rs");
-}
+#[path = "offload/tests.rs"]
+mod tests;

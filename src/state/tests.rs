@@ -506,3 +506,22 @@ fn post_644bda6_open_verified_dir_rejects_forbidden_shared_dirs_even_without_cre
     assert!(open_verified_private_dir_fd(Path::new("/tmp/keelscale-test"), false, false).is_err());
     assert!(open_verified_private_dir_fd(Path::new("/etc"), true, true).is_err());
 }
+
+#[test]
+fn persisted_prefs_normalizes_sub_minimum_port_hop_interval_to_off() {
+    // The runtime only arms periodic hopping for `>= 30 s`; a hand-edited `1..=29` would otherwise
+    // surface in `StatusPayload` as an active interval the runtime ignores.
+    for secs in [1u64, 15, 29] {
+        let prefs: PersistedPrefs =
+            serde_json::from_str(&format!(r#"{{"port_hop_interval_secs":{secs}}}"#)).unwrap();
+        assert_eq!(
+            prefs.port_hop_interval_secs, 0,
+            "port_hop_interval_secs={secs}"
+        );
+    }
+    for secs in [0u64, 30, 300] {
+        let prefs: PersistedPrefs =
+            serde_json::from_str(&format!(r#"{{"port_hop_interval_secs":{secs}}}"#)).unwrap();
+        assert_eq!(prefs.port_hop_interval_secs, secs);
+    }
+}

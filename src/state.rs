@@ -157,10 +157,20 @@ impl From<PersistedPrefsWire> for PersistedPrefs {
             allow_private_relay_addrs: w.allow_private_relay_addrs,
             path_policy: w.path_policy,
             relay_cost_permille: w.relay_cost_permille,
-            port_hop_interval_secs: w.port_hop_interval_secs,
+            // The runtime arms periodic hopping only for `>= 30 s`; normalize a hand-edited
+            // `1..=29` to `0` (off) so `StatusPayload` matches what actually runs.
+            port_hop_interval_secs: if w.port_hop_interval_secs < MIN_PORT_HOP_INTERVAL_SECS {
+                0
+            } else {
+                w.port_hop_interval_secs
+            },
         }
     }
 }
+
+/// Minimum non-zero periodic port-hop interval (mirrors `ts_runtime`'s
+/// `MIN_PORT_HOP_INTERVAL_SECS` and daemon IPC validation).
+const MIN_PORT_HOP_INTERVAL_SECS: u64 = 30;
 
 impl PersistedPrefs {
     /// Deduplicated, order-preserving non-zero UDP ports configured for the built-in Geneve Peer

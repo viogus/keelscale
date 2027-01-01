@@ -282,8 +282,12 @@ impl Peer {
         let nanos = interval.as_nanos();
         let min_ns = nanos.saturating_mul(4) / 5;
         let max_ns = nanos.saturating_mul(6) / 5;
+        // `Duration::MAX * 6 / 5` exceeds `Duration::MAX`: saturate instead of splicing a clamped
+        // seconds field onto an unrelated sub-second remainder.
         let from_ns = |ns: u128| -> Duration {
-            let secs = u64::try_from(ns / 1_000_000_000).unwrap_or(u64::MAX);
+            let Ok(secs) = u64::try_from(ns / 1_000_000_000) else {
+                return Duration::MAX;
+            };
             let sub = (ns % 1_000_000_000) as u32;
             Duration::new(secs, sub)
         };
@@ -298,14 +302,30 @@ impl Peer {
     #[inline]
     fn persistent_keepalive_range(arm_at: Instant, interval: Duration) -> TimeRange {
         let (min_delay, delay) = Self::jitter_keepalive_delay(interval);
-        let min_target = arm_at + min_delay;
-        let deadline = arm_at + delay;
+        let (Some(min_target), Some(deadline)) =
+            (arm_at.checked_add(min_delay), arm_at.checked_add(delay))
+        else {
+            return Self::far_future_range(arm_at, delay);
+        };
         let coalesce = HANDSHAKE_RETRANSMIT_COALESCE.min(interval / 20);
         let start = deadline
             .checked_sub(coalesce)
             .unwrap_or(min_target)
             .max(min_target);
         TimeRange::new(start, deadline)
+    }
+
+    /// An embedder-supplied keepalive so large that `arm_at + delay` overflows [`Instant`] is
+    /// effectively "never": schedule at the latest representable instant reachable by halving.
+    #[cold]
+    fn far_future_range(arm_at: Instant, mut delay: Duration) -> TimeRange {
+        let far = loop {
+            if let Some(t) = arm_at.checked_add(delay) {
+                break t;
+            }
+            delay /= 2;
+        };
+        TimeRange::new(far, far)
     }
 
     /// (Re)arm the persistent-keepalive timer for this peer's configured interval, deferring
@@ -906,5 +926,48 @@ impl Peer {
         if let Some(displaced_id) = self.handshake.set_initiated(handshake, timeout, mac) {
             endpoint.ids.remove_session(displaced_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod keepalive_overflow_tests {
+    use super::*;
+
+    #[test]
+    fn jitter_keepalive_delay_saturates_near_duration_max() {
+        for interval in [
+            Duration::MAX,
+            Duration::MAX - Duration::from_secs(1),
+            Duration::from_secs(u64::MAX / 2),
+        ] {
+            let (min_d, delay) = Peer::jitter_keepalive_delay(interval);
+            assert!(min_d <= delay, "{interval:?}: {min_d:?} > {delay:?}");
+            assert!(min_d <= interval, "{interval:?}: min {min_d:?}");
+            // 4/5 lower bound (to the nanosecond) is preserved even at the extreme.
+            let expected_min = interval.as_nanos() * 4 / 5;
+            assert_eq!(min_d.as_nanos(), expected_min, "{interval:?}");
+        }
+    }
+
+    #[test]
+    fn persistent_keepalive_range_never_panics_for_huge_intervals() {
+        let now = Instant::now();
+        for interval in [
+            Duration::MAX,
+            Duration::MAX - Duration::from_nanos(1),
+            Duration::from_secs(u64::MAX / 2),
+            Duration::from_secs(1 << 40),
+        ] {
+            let tr = Peer::persistent_keepalive_range(now, interval);
+            assert!(tr.start() <= tr.end());
+            assert!(
+                tr.start() > now + Duration::from_secs(86_400 * 365),
+                "{interval:?}: an effectively-infinite keepalive must not fire soon"
+            );
+        }
+        // Normal intervals keep the existing `[0.8T, 1.2T)` window.
+        let tr = Peer::persistent_keepalive_range(now, Duration::from_secs(25));
+        assert!(tr.start() >= now + Duration::from_secs(20));
+        assert!(tr.end() < now + Duration::from_secs(30));
     }
 }

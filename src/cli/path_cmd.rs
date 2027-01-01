@@ -15,7 +15,7 @@ Usage: keel path [OPTIONS] <TARGET>
 
 Options:
       --probe            Wake an idle peer and run live direct / dual-relay 2-hop probing first
-                         (padded 1200 B MTU_OK / MTU_BLACKHOLE probes run automatically on active data flows)
+                         (padded 1200..=1452 B MTU_OK / MTU_BLACKHOLE probes run automatically on active data flows)
       --json             Print machine-readable JSON
       --socket <SOCKET>
   -h, --help

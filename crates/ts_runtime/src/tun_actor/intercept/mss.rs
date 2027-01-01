@@ -56,6 +56,12 @@ pub(crate) fn clamp_tcp_syn_mss_in_place(pkt: &mut [u8], tun_mtu: u16) -> bool {
             if pkt.len() < 60 {
                 return false;
             }
+            // Only TCP (`6`) or a walkable extension header (Hop-by-Hop `0`, Routing `43`,
+            // Fragment `44`, Destination Options `60`) can lead to a TCP `SYN`; reject UDP /
+            // ICMPv6 / ESP etc. inline so steady-state IPv6 traffic never enters the cold path.
+            if !matches!(pkt[6], 6 | 0 | 43 | 44 | 60) {
+                return false;
+            }
             if pkt[6] == 6 && (pkt[53] & 0x02) == 0 {
                 return false;
             }
@@ -65,8 +71,16 @@ pub(crate) fn clamp_tcp_syn_mss_in_place(pkt: &mut [u8], tun_mtu: u16) -> bool {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only count of [`clamp_tcp_syn_mss_slow`] entries on the current thread.
+    static SLOW_PATH_ENTRIES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 #[cold]
 fn clamp_tcp_syn_mss_slow(pkt: &mut [u8], tun_mtu: u16) -> bool {
+    #[cfg(test)]
+    SLOW_PATH_ENTRIES.with(|c| c.set(c.get() + 1));
     let (tcp, max_mss) = match pkt[0] >> 4 {
         4 => {
             let max_mss = tun_mtu.saturating_sub(IPV4_MSS_OVERHEAD);
@@ -231,4 +245,55 @@ fn clamp_tcp_syn_mss_slow(pkt: &mut [u8], tun_mtu: u16) -> bool {
     }
     tcp[16..18].copy_from_slice(&cksum.to_be_bytes());
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slow_path_entries() -> usize {
+        SLOW_PATH_ENTRIES.with(core::cell::Cell::get)
+    }
+
+    /// 80-byte IPv6 packet (`payload_len = 40`) with `next_header = nh` and the byte at the
+    /// would-be TCP flags offset (`pkt[53]`) carrying `SYN`.
+    fn ipv6_pkt(nh: u8) -> [u8; 80] {
+        let mut pkt = [0u8; 80];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&40u16.to_be_bytes());
+        pkt[6] = nh;
+        pkt[7] = 64;
+        pkt[53] = 0x02;
+        pkt
+    }
+
+    #[test]
+    fn ipv6_non_tcp_next_header_skips_cold_slow_path() {
+        // UDP, ICMPv6, ESP, No-Next-Header, AH, reserved: never TCP, never walkable ext headers.
+        for nh in [17u8, 58, 50, 59, 51, 255] {
+            let orig = ipv6_pkt(nh);
+            let mut pkt = orig;
+            let before = slow_path_entries();
+            assert!(!clamp_tcp_syn_mss_in_place(&mut pkt, 1280), "nh={nh}");
+            assert_eq!(
+                slow_path_entries(),
+                before,
+                "IPv6 next_header={nh} must be rejected inline without entering the cold slow path"
+            );
+            assert_eq!(pkt, orig);
+        }
+        // TCP `SYN` and walkable extension headers (`0`, `43`, `44`, `60`) still reach it.
+        for nh in [6u8, 0, 43, 44, 60] {
+            let mut pkt = ipv6_pkt(nh);
+            let before = slow_path_entries();
+            let _ = clamp_tcp_syn_mss_in_place(&mut pkt, 1280);
+            assert_eq!(slow_path_entries(), before + 1, "nh={nh}");
+        }
+        // IPv6 TCP non-`SYN` is still filtered inline.
+        let mut ack = ipv6_pkt(6);
+        ack[53] = 0x10;
+        let before = slow_path_entries();
+        assert!(!clamp_tcp_syn_mss_in_place(&mut ack, 1280));
+        assert_eq!(slow_path_entries(), before);
+    }
 }
