@@ -32,6 +32,12 @@ In addition to cumulative datapath counters, `keelscaled` computes five zero-PII
 - `keelscaled_split_route_fail_closed_drops_total` (counter): Monotonic count of packets dropped by fail-closed `[exit, block]` split-route exit groups.
 - `keelscaled_split_route_ecs_cache_entries` (gauge): Active domain entries cached by the tunnel-ECS CN CIDR auto-direct classifier.
 
+`keelscaled` also exports three monotonic zero-PII Phase-3 FEC and TCP-TLS `:443` fast-fallback counters:
+
+- `keelscaled_fec_recovered_packets_total` (counter): Monotonic count of missing UDP data packets recovered via GF(256) micro-window FEC.
+- `keelscaled_fec_parity_tx_total` (counter): Monotonic count of GF(256) UDP FEC parity shards transmitted.
+- `keelscaled_tcp443_fast_fallbacks_total` (counter): Monotonic count of peer transitions into `1.5–2.5s` TCP-TLS `:443` (DERP) fast fallback.
+
 ## Zero-Port Node Setup (`node_exporter` Textfile Collector)
 
 Using `export-node-metrics.sh` avoids opening any TCP metrics port on edge hosts or OpenWrt routers that already run `prometheus-node-exporter-lua` / `node_exporter` (bind `node_exporter` to `127.0.0.1:9100` or the node's encrypted `100.64.0.x:9100` Keelscale overlay IP rather than an unencrypted public WAN interface). Keep the textfile collector directory owned by `root:root` with mode `0755` (never group/world-writable `0775`/`0777` or sticky `1777`; `node_exporter` only needs `0755` directory traversal and `0644` read access on `keelscale.prom`):

@@ -46,7 +46,7 @@ pub(super) fn build_daemon_prometheus_metrics(ctx: &DaemonCtx) -> String {
     };
 
     let datapath_prom = keelscale_engine::write_prometheus_metrics();
-    let mut out = String::with_capacity(3072 + datapath_prom.len());
+    let mut out = String::with_capacity(4096 + datapath_prom.len());
     let version_escaped = DAEMON_VERSION_ESCAPED.as_str();
 
     let _ = writeln!(
@@ -124,7 +124,16 @@ pub(super) fn build_daemon_prometheus_metrics(ctx: &DaemonCtx) -> String {
          keelscaled_split_route_fail_closed_drops_total {}\n\
          # HELP keelscaled_split_route_ecs_cache_entries Active domain entries cached by the tunnel-ECS CN auto-direct classifier.\n\
          # TYPE keelscaled_split_route_ecs_cache_entries gauge\n\
-         keelscaled_split_route_ecs_cache_entries {}",
+         keelscaled_split_route_ecs_cache_entries {}\n\
+         # HELP keelscaled_fec_recovered_packets_total Monotonic count of missing UDP data packets recovered via GF(256) micro-window FEC.\n\
+         # TYPE keelscaled_fec_recovered_packets_total counter\n\
+         keelscaled_fec_recovered_packets_total {}\n\
+         # HELP keelscaled_fec_parity_tx_total Monotonic count of GF(256) UDP FEC parity shards transmitted.\n\
+         # TYPE keelscaled_fec_parity_tx_total counter\n\
+         keelscaled_fec_parity_tx_total {}\n\
+         # HELP keelscaled_tcp443_fast_fallbacks_total Monotonic count of peer transitions into 1.5-2.5s TCP-TLS 443 (DERP) fast fallback.\n\
+         # TYPE keelscaled_tcp443_fast_fallbacks_total counter\n\
+         keelscaled_tcp443_fast_fallbacks_total {}",
         path_health.udp_direct_active,
         path_health.peer_relay_active,
         path_health.derp_fallback_active,
@@ -137,6 +146,9 @@ pub(super) fn build_daemon_prometheus_metrics(ctx: &DaemonCtx) -> String {
         ts_split_route::split_route_flows_active(),
         ts_split_route::split_route_fail_closed_drops_total(),
         ts_split_route::split_route_ecs_cache_entries(),
+        ts_magicsock::fec_recovered_packets_total(),
+        ts_magicsock::fec_parity_tx_total(),
+        ts_magicsock::tcp443_fast_fallbacks_total(),
     );
 
     out.push_str(&datapath_prom);
@@ -1720,6 +1732,127 @@ mod tests {
             "100.64.0.9",
             "223.5.5.5",
         ] {
+            assert!(
+                !text.contains(forbidden),
+                "PII token {forbidden:?} leaked into Prometheus output:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_daemon_prometheus_metrics_exports_phase3_fec_and_tcp443_counters_without_pii() {
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::{Mutex as AsyncMutex, RwLock, Semaphore, watch};
+
+        let parity_before = ts_magicsock::fec_parity_tx_total();
+        let recovered_before = ts_magicsock::fec_recovered_packets_total();
+
+        // Exercise GF(256) FEC encode + 1-erasure recovery to verify live monotonic counter export.
+        let mut enc = ts_magicsock::fec::FecEncoder::new(2, 1).unwrap();
+        let mut wire_frames: Vec<Vec<u8>> = Vec::new();
+        enc.encode(b"phase3-pii-payload-alpha", |pkt| {
+            wire_frames.push(pkt.to_vec());
+        })
+        .unwrap();
+        enc.encode(b"phase3-pii-payload-bravo", |pkt| {
+            wire_frames.push(pkt.to_vec());
+        })
+        .unwrap();
+        assert_eq!(wire_frames.len(), 3, "2+1 block must emit 2 data + 1 parity");
+
+        // Drop shard 0; feed shard 1 and parity shard 2 so shard 0 is recovered via GF(256).
+        let mut dec = ts_magicsock::fec::FecDecoder::new();
+        let mut recovered = 0usize;
+        dec.decode(&wire_frames[1], |meta, _| {
+            if meta.recovered {
+                recovered += 1;
+            }
+        })
+        .unwrap();
+        dec.decode(&wire_frames[2], |meta, payload| {
+            if meta.recovered {
+                recovered += 1;
+                assert_eq!(payload, b"phase3-pii-payload-alpha");
+            }
+        })
+        .unwrap();
+        assert_eq!(recovered, 1);
+
+        let (_tx, shutdown_rx) = watch::channel(false);
+        let ctx = DaemonCtx {
+            args: crate::daemon::DaemonArgs {
+                state_dir: std::path::PathBuf::from("/tmp/keelscale-prom-phase3-unit"),
+                socket_path: std::path::PathBuf::from("/tmp/keelscale-prom-phase3-unit.sock"),
+                tun_name: None,
+                tun_mtu: DEFAULT_TUN_MTU,
+                wg_port: 0,
+                wg_port_pinned: false,
+                preferred_derp: None,
+                metrics_listen: None,
+                metrics_token_file: None,
+                allow_insecure_metrics_http: false,
+            },
+            started_at: Instant::now(),
+            state: std::sync::Mutex::new(crate::state::KeelState::default()),
+            state_write_lock: Arc::new(AsyncMutex::new(())),
+            device: RwLock::new(None),
+            metrics_state: std::sync::RwLock::new(crate::daemon::DaemonMetricsState {
+                prior_acl_drops: 0,
+                live_handle: None,
+            }),
+            lifecycle_lock: AsyncMutex::new(()),
+            starting: AtomicBool::new(false),
+            auto_boot_cancelled: AtomicBool::new(false),
+            env_auto_boot_active: AtomicBool::new(false),
+            ipc_sem: Arc::new(Semaphore::new(4)),
+            exit_guard: crate::daemon_exit_guard::DaemonExitGuard::default(),
+            split_route: std::sync::RwLock::new(None),
+            shutdown_rx,
+        };
+
+        let text = build_daemon_prometheus_metrics(&ctx);
+        for metric in [
+            "keelscaled_fec_recovered_packets_total",
+            "keelscaled_fec_parity_tx_total",
+            "keelscaled_tcp443_fast_fallbacks_total",
+        ] {
+            assert!(
+                text.contains(&format!("# HELP {metric} ")),
+                "missing HELP for {metric} in:\n{text}"
+            );
+            assert!(
+                text.contains(&format!("# TYPE {metric} counter\n{metric} ")),
+                "missing TYPE/sample for {metric} in:\n{text}"
+            );
+            // Zero labels: metric must not appear with `{...}` label sets.
+            assert!(
+                !text.contains(&format!("{metric}{{")),
+                "unexpected labels on zero-PII counter {metric} in:\n{text}"
+            );
+        }
+
+        let parse_sample = |name: &str| -> u64 {
+            text.lines()
+                .find(|l| l.starts_with(&format!("{name} ")))
+                .unwrap_or_else(|| panic!("missing sample line for {name}"))
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        assert!(
+            parse_sample("keelscaled_fec_parity_tx_total") > parity_before,
+            "expected keelscaled_fec_parity_tx_total to advance"
+        );
+        assert!(
+            parse_sample("keelscaled_fec_recovered_packets_total") > recovered_before,
+            "expected keelscaled_fec_recovered_packets_total to advance"
+        );
+        let _tcp443_val = parse_sample("keelscaled_tcp443_fast_fallbacks_total");
+
+        // Strict zero-PII check: payloads and test identifiers must never appear.
+        for forbidden in ["phase3-pii-payload-alpha", "phase3-pii-payload-bravo"] {
             assert!(
                 !text.contains(forbidden),
                 "PII token {forbidden:?} leaked into Prometheus output:\n{text}"
