@@ -26,7 +26,11 @@ In addition to cumulative datapath counters, `keelscaled` computes five zero-PII
 - `keelscaled_peers_mtu_blackhole_active`: Active non-expired peers whose direct UDP leg currently has an active full-payload `(tun_mtu + 40).clamp(1200, 1452)` padded-Disco PMTU blackhole (clearing automatically to `0` on confirmed 2-pong recovery, peer roam, socket `rebind()`, or engine stop).
 - `keelscaled_peers_header_mask_active`: Active peers with negotiated `cap/udp-header-mask` UDP header masking enabled (`0` when stopped or under TCP-443-only mode).
 
-`keelscaled` also exports four monotonic zero-PII datapath counters: `keelscaled_express_lane_packets_total` (TUN outbound interactive express-lane promotions), `keelscaled_gso_adaptive_clamps_total` (adaptive `UDP_SEGMENT` burst clamps), `keelscaled_gso_blackhole_fallbacks_total` (closed-loop GSO blackhole fallbacks), and `keelscaled_exit_lan_drops_total` (exit-node host-LAN isolation drops).
+`keelscaled` also exports four monotonic zero-PII Phase-1 datapath counters (`keelscaled_express_lane_packets_total`, `keelscaled_gso_adaptive_clamps_total`, `keelscaled_gso_blackhole_fallbacks_total`, and `keelscaled_exit_lan_drops_total`) and three zero-PII Multi-Exit Split-Routing metrics (two gauges and one counter):
+
+- `keelscaled_split_route_flows_active` (gauge): Active pinned 5-tuple flows in the multi-exit split-routing slab (`0` when split-routing is disabled).
+- `keelscaled_split_route_fail_closed_drops_total` (counter): Monotonic count of packets dropped by fail-closed `[exit, block]` split-route exit groups.
+- `keelscaled_split_route_ecs_cache_entries` (gauge): Active domain entries cached by the tunnel-ECS CN CIDR auto-direct classifier.
 
 ## Zero-Port Node Setup (`node_exporter` Textfile Collector)
 

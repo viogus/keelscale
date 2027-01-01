@@ -46,7 +46,7 @@ pub(super) fn build_daemon_prometheus_metrics(ctx: &DaemonCtx) -> String {
     };
 
     let datapath_prom = keelscale_engine::write_prometheus_metrics();
-    let mut out = String::with_capacity(2560 + datapath_prom.len());
+    let mut out = String::with_capacity(3072 + datapath_prom.len());
     let version_escaped = DAEMON_VERSION_ESCAPED.as_str();
 
     let _ = writeln!(
@@ -115,7 +115,16 @@ pub(super) fn build_daemon_prometheus_metrics(ctx: &DaemonCtx) -> String {
          keelscaled_gso_blackhole_fallbacks_total {}\n\
          # HELP keelscaled_exit_lan_drops_total Monotonic count of exit-node transit packets dropped by default host-LAN isolation.\n\
          # TYPE keelscaled_exit_lan_drops_total counter\n\
-         keelscaled_exit_lan_drops_total {}",
+         keelscaled_exit_lan_drops_total {}\n\
+         # HELP keelscaled_split_route_flows_active Active pinned 5-tuple flows in the multi-exit split-routing slab.\n\
+         # TYPE keelscaled_split_route_flows_active gauge\n\
+         keelscaled_split_route_flows_active {}\n\
+         # HELP keelscaled_split_route_fail_closed_drops_total Monotonic count of packets dropped by fail-closed split-route exit groups.\n\
+         # TYPE keelscaled_split_route_fail_closed_drops_total counter\n\
+         keelscaled_split_route_fail_closed_drops_total {}\n\
+         # HELP keelscaled_split_route_ecs_cache_entries Active domain entries cached by the tunnel-ECS CN auto-direct classifier.\n\
+         # TYPE keelscaled_split_route_ecs_cache_entries gauge\n\
+         keelscaled_split_route_ecs_cache_entries {}",
         path_health.udp_direct_active,
         path_health.peer_relay_active,
         path_health.derp_fallback_active,
@@ -125,6 +134,9 @@ pub(super) fn build_daemon_prometheus_metrics(ctx: &DaemonCtx) -> String {
         keelscale_engine::gso_adaptive_clamps_total(),
         keelscale_engine::gso_blackhole_fallbacks_total(),
         keelscale_engine::exit_lan_drops_total(),
+        ts_split_route::split_route_flows_active(),
+        ts_split_route::split_route_fail_closed_drops_total(),
+        ts_split_route::split_route_ecs_cache_entries(),
     );
 
     out.push_str(&datapath_prom);
@@ -1565,5 +1577,131 @@ mod tests {
             port_hop_unavailable_reason(Some(50000), true, false, 0),
             "ephemeral port hopping returned no distinct port"
         );
+    }
+
+    #[test]
+    fn build_daemon_prometheus_metrics_exports_split_route_metrics_without_pii() {
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::{Mutex as AsyncMutex, RwLock, Semaphore, watch};
+
+        let policy = ts_split_route::SplitPolicy::from_jsonc(
+            r#"{
+                "groups": { "clean-home": ["home-isp-pii", "block"] },
+                "rules": [{ "name": "secret-rule", "when": "suffix('secret-split-pii.example.com')", "target": "group:clean-home" }],
+                "default": "direct"
+            }"#,
+        )
+        .unwrap();
+        let rt = ts_split_route::SplitRouteRuntime::new(policy);
+        let dst_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42));
+        rt.record_domain_ip(dst_ip, Some("api.secret-split-pii.example.com".into()), false);
+        let flow = ts_split_route::FlowKey {
+            src_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 9)),
+            dst_ip,
+            src_port: 49152,
+            dst_port: 443,
+            proto: 6,
+        };
+        assert_eq!(
+            rt.decide_flow(flow, Instant::now()),
+            ts_split_route::SplitDecision::Block
+        );
+
+        // Also populate an ECS domain cache entry with a synthetic domain to confirm zero PII leakage.
+        let mut q = vec![
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        for label in ["ecs-pii", "example", "cn"] {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.push(0);
+        q.extend_from_slice(&1u16.to_be_bytes());
+        q.extend_from_slice(&1u16.to_be_bytes());
+        let mut resp = q.clone();
+        resp[2] = 0x81;
+        resp[6..8].copy_from_slice(&1u16.to_be_bytes());
+        resp.extend_from_slice(&[
+            0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 223, 5, 5, 5,
+        ]);
+        assert_eq!(rt.record_dns_response(&q, &resp).len(), 1);
+
+        let (_tx, shutdown_rx) = watch::channel(false);
+        let ctx = DaemonCtx {
+            args: crate::daemon::DaemonArgs {
+                state_dir: std::path::PathBuf::from("/tmp/keelscale-prom-unit"),
+                socket_path: std::path::PathBuf::from("/tmp/keelscale-prom-unit.sock"),
+                tun_name: None,
+                tun_mtu: DEFAULT_TUN_MTU,
+                wg_port: 0,
+                wg_port_pinned: false,
+                preferred_derp: None,
+                metrics_listen: None,
+                metrics_token_file: None,
+                allow_insecure_metrics_http: false,
+            },
+            started_at: Instant::now(),
+            state: std::sync::Mutex::new(crate::state::KeelState::default()),
+            state_write_lock: Arc::new(AsyncMutex::new(())),
+            device: RwLock::new(None),
+            metrics_state: std::sync::RwLock::new(crate::daemon::DaemonMetricsState {
+                prior_acl_drops: 0,
+                live_handle: None,
+            }),
+            lifecycle_lock: AsyncMutex::new(()),
+            starting: AtomicBool::new(false),
+            auto_boot_cancelled: AtomicBool::new(false),
+            env_auto_boot_active: AtomicBool::new(false),
+            ipc_sem: Arc::new(Semaphore::new(4)),
+            exit_guard: crate::daemon_exit_guard::DaemonExitGuard::default(),
+            split_route: std::sync::RwLock::new(None),
+            shutdown_rx,
+        };
+
+        let text = build_daemon_prometheus_metrics(&ctx);
+        drop(rt);
+        for (metric, kind) in [
+            ("keelscaled_split_route_flows_active", "gauge"),
+            ("keelscaled_split_route_fail_closed_drops_total", "counter"),
+            ("keelscaled_split_route_ecs_cache_entries", "gauge"),
+        ] {
+            assert!(
+                text.contains(&format!("# HELP {metric} ")),
+                "missing HELP for {metric} in:\n{text}"
+            );
+            assert!(
+                text.contains(&format!("# TYPE {metric} {kind}\n{metric} ")),
+                "missing TYPE/sample for {metric} in:\n{text}"
+            );
+            let sample_line = text
+                .lines()
+                .find(|l| l.starts_with(&format!("{metric} ")))
+                .unwrap_or_else(|| panic!("missing sample line for {metric}"));
+            let val: u64 = sample_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(val >= 1, "expected {metric} >= 1, got {val}");
+        }
+
+        // Strict zero-PII check: no domain, peer name, group name, rule name, or IP from the policy/flow.
+        for forbidden in [
+            "secret-split-pii",
+            "ecs-pii",
+            "home-isp-pii",
+            "clean-home",
+            "secret-rule",
+            "198.51.100.42",
+            "100.64.0.9",
+            "223.5.5.5",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "PII token {forbidden:?} leaked into Prometheus output:\n{text}"
+            );
+        }
     }
 }

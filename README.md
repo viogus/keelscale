@@ -19,9 +19,10 @@ Pure-Rust Tailscale / Headscale-compatible node daemon (`keelscaled`), CLI (`kee
 - **Standalone Zero-Database Declarative (GitOps) TS2021 Control Plane (`keel-control`)**:
   - Pure-Rust TS2021 `Noise_IK` + HTTP/2 coordination server (`#[forbid(unsafe_code)]` across protocol/policy/CLI/TLS/persistence modules) driven by a single declarative HuJSON manifest (`tailnet.hujson` — zero SQLite/Postgres): static pinned `nodes`, secret-free SHA-256 `bootstrap_keys` (`sha256:<64hex>`) for new-node onboarding & `--force-reauth` key rotation (atomically persisted to `0600` `control-state.json` across `keel-control` restarts and reconciled against `tailnet.hujson`, or `--state-file none` for pure in-memory restart-ephemeral mode), `derp_map`, `dns` (DoH + split-DNS `routes` + `extra_records`), `autoApprovers`, `acls`, `grants` (including `tailscale.com/cap/relay` + `relay-target` synthesis), and embedded `BartFilter` `tests`.
   - Atomic `SIGHUP` + 30s `(mtime, len, dev, ino)` live reload streaming zstd-compressed `MapResponse` updates (`PeersChanged` / `PeersRemoved` incremental deltas on endpoint/online/disco/DERP updates, full snapshots on policy/route changes, and pre-encoded zero-alloc `KeepAlive` frames) without dropping HTTP/2 long-polls (failing closed while retaining the previous active manifest on errors), URL-only `PingRequest` HA subnet/exit router health probing & automatic `PrimaryRoutes` failover, offline `keel-control check`, and `keel-control export-headscale` for zero-reauth live Headscale migration.
-- **Linux Policy Routing, Exit Nodes, Split-DNS & Encrypted DoH**:
+- **Linux Policy Routing, Multi-Exit Split-Routing, Exit Nodes, Split-DNS & Encrypted DoH**:
   - Loop-prevention `SO_MARK = 0x90000` (`fwmark 0x90000/0xff0000`) across control HTTP, DNS, STUN, outbound forwarder dials, and PeerAPI DoH.
   - Pure-Rust `AF_NETLINK` (`NETLINK_ROUTE`) policy routing (`table 5280`, RPDB priorities `5240..=5267`), sub-second `HostTamperSocket` self-healing, `--exit-node-allow-lan-access` (`table 5280` `RTN_THROW` exemptions without `rule 5260`), fail-closed IPv6 `blackhole ::/1` & `8000::/1` (plus `5267 unreachable` fallback when loopback IPv6 is disabled), and pure-Rust `keel cleanup-net`.
+  - Clean-room Multi-Exit Split-Routing Engine (`crates/ts_split_route`): pure-Rust JSONC policy & DoS-bounded expression evaluator (`--route-policy <PATH|"">`), exit-node groups with `>= 12 ms` anti-flap hysteresis and fail-closed `[exit, block]` chains, bounded O(1) 5-tuple sticky flow pinning (`MAX_STICKY_FLOWS = 8,192`), RFC 7871 tunnel-ECS + `ts_bart` CN CIDR auto-direct classification, inline `@assert` atomic hot-reload rollback, and `keel route test` / `keel route status` CLI diagnostics.
   - Host Split-DNS for `systemd-resolved` (`resolvectl`) and OpenWrt `dnsmasq` (`--conf-dir`), TUN-bound Exit-Node PeerAPI DoH (`:53880`) with tailnet namespace isolation, control-pushed RFC 8484 encrypted DoH upstreams (`https://.../dns-query` + `SO_MARK` bootstrap lookup), and custom CA bundle support via `KEEL_EXTRA_CA_PEM`.
 
 ## Architecture & Repository Layout
@@ -40,6 +41,7 @@ keelscale/
 │   ├── ts_tunnel/              # Noise/WireGuard handshake, 3-phase lock-free AEAD & replay protection, multi-core CryptoPool
 │   ├── ts_host_net/            # Pure-Rust Linux RTNETLINK routes, table 5280 rules, IPv6 blackhole & Split-DNS
 │   ├── ts_router/              # Overlay & underlay zero-HashMap packet routers & generation-fenced slab FlowCache
+│   ├── ts_split_route/         # Clean-room Multi-Exit Split-Routing Engine (JSONC policy, groups, 5-tuple sticky slab, ECS/CN CIDR)
 │   ├── ts_forwarder/           # Flow-hashed multi-core sharded subnet-router & marked exit-node TCP/UDP forwarder
 │   ├── ts_transport/           # Async TUN (`tun` feature, Linux IFF_MULTI_QUEUE + IFF_VNET_HDR GSO/GRO, FreeBSD/Darwin)
 │   └── ts_*                    # Packet pool, control-plane client, HTTP/TLS/DoH utilities, BART packetfilter, DERP
@@ -84,7 +86,7 @@ cargo test --locked -p keelscale --bins --tests
 cargo test --locked -p keelscale --bins --tests --features portmapper
 cargo test --locked -p keel-control --bins --tests
 cargo test --locked -p keelscale_capability -p keelscale_bitset -p keelscale_packetfilter -p keelscale_bart --all-features
-cargo test --locked -p keelscale_router -p keelscale_control_serde -p keelscale_packet -p keelscale_derp -p keelscale_keys -p keelscale_disco_protocol -p keelscale_metrics
+cargo test --locked -p keelscale_router -p keelscale_split_route -p keelscale_control_serde -p keelscale_packet -p keelscale_derp -p keelscale_keys -p keelscale_disco_protocol -p keelscale_metrics
 cargo test --locked -p keelscale_netstack_smoltcp
 cargo test --locked -p keelscale_netstack_smoltcp --all-features
 cargo test --locked -p keelscale_dataplane -p keelscale_host_net -p keelscale_netmon -p keelscale_netcheck -p keelscale-engine --lib
@@ -181,7 +183,7 @@ KEEL_AUTHKEY="<auth-key>" keel up \
   --accept-routes \
   --snat-subnet-routes=false \
   --advertise-routes 192.168.10.0/24
-  # Exit-node flags: --advertise-exit-node, --exit-node <peer|auto|none>, --exit-node-allow-lan-access[=true|false], --exit-node-allow-host-lan[=true|false]
+  # Exit-node flags: --advertise-exit-node, --exit-node <peer|auto|none>, --exit-node-allow-lan-access[=true|false], --exit-node-allow-host-lan[=true|false], --route-policy <path|"">
   # Peer Relay & Smart Path: --relay-server-port <ports|none> (or --relay-server-ports <443,40000-40002|none>),
   #                          --relay-server-static-endpoints <ip:port,...|none>,
   #                          --allow-private-relay-addrs[=true|false], --path-policy <auto|direct-first|relay-preferred|relay-only>,
@@ -194,10 +196,12 @@ keel set [--hostname <name>] [--advertise-tags <tags|none>] [--advertise-routes 
   [--advertise-exit-node[=true|false]] [--exit-node <peer|auto|none>] [--exit-node-allow-lan-access[=true|false]] [--exit-node-allow-host-lan[=true|false]] \
   [--relay-server-port <ports|none>] [--relay-server-static-endpoints <ip:port,...|none>] \
   [--allow-private-relay-addrs[=true|false]] [--path-policy <auto|direct-first|relay-preferred|relay-only>] \
-  [--relay-cost <permille|auto>] [--port-hop-interval <0|30..31536000>] [--preferred-derp <id|auto|none|0>] [--shields-up[=true|false]]
+  [--relay-cost <permille|auto>] [--port-hop-interval <0|30..31536000>] [--preferred-derp <id|auto|none|0>] [--shields-up[=true|false]] [--route-policy <path|"">]
 
 keel down
 keel status [--json]
+keel route status [--json]
+keel route test [--host <domain>] [--dst <ip>] [--device <ip>] [--port <port>] [--proto <tcp|udp>] [--hour <0..23>] [--cn[=true|false]] [--policy <path>] [--json]
 keel path [--probe] [--json] <peer-or-ip>
 keel ip [-4|--ipv4] [-6|--ipv6] [-1|--one] [--json] [peer]
 keel whois [--json] <ip[:port]>

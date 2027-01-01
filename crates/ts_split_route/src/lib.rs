@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 //! Clean-room multi-exit split-routing policy schema, pure-Rust expression
