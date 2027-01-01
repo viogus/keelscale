@@ -248,6 +248,15 @@ impl DataPlane {
         scratch: &mut TxInlineScratch,
         mut packets: Vec<PacketMut>,
     ) -> (FastOutboundResult, Arc<AsyncDataplaneSnap>) {
+        if packets.len() >= 2 {
+            let promoted = super::express_lane::prioritize_outbound_batch(
+                &mut packets,
+                &mut scratch.express_lane,
+            );
+            if promoted > 0 {
+                super::express_lane::record_promoted(promoted);
+            }
+        }
         // If `dp.inner().await` is currently checked out, wait for the control update to commit
         // and evaluate `filter_and_track_outbound` + `or_out` against the newly published snapshot.
         let mut snap = if self.is_checked_out() {

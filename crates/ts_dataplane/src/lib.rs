@@ -21,7 +21,10 @@ use ts_tunnel::{
 };
 
 mod acl_drops;
+#[cfg(feature = "async_tokio")]
 pub mod async_tokio;
+#[cfg(feature = "async_tokio")]
+pub use async_tokio::express_lane_promoted_packets;
 mod flowtrack;
 
 pub use acl_drops::{ACL_DROP_RING_CAP, AclDropLog, AclDropRecord};

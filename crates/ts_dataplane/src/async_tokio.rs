@@ -17,7 +17,10 @@ use ts_packet::PacketMut;
 use ts_transport::{OverlayTransportId, PeerId, UnderlayTransportId};
 use ts_tunnel::NodeKeyPair;
 
+mod express_lane;
 mod io_batches;
+
+pub use self::express_lane::express_lane_promoted_packets;
 
 use self::io_batches::{
     coalesce_overlay_batches, coalesce_same_peer_underlay, dispatch_inbound_hooks,
@@ -258,6 +261,7 @@ pub struct TxInlineScratch {
     accepted_peers: Vec<ts_tunnel::PeerId>,
     direct_peers: Vec<(PeerId, Vec<PacketMut>)>,
     pending_flows: Vec<crate::PendingOutboundFlow>,
+    express_lane: express_lane::ExpressLaneScratch,
 }
 
 impl TxInlineScratch {
