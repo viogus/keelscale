@@ -435,6 +435,7 @@ async fn handle_up_force_reauth_without_key_preserves_state_and_cancel_latch() {
         env_auto_boot_active: AtomicBool::new(false),
         ipc_sem: Arc::new(Semaphore::new(4)),
         exit_guard: crate::daemon_exit_guard::DaemonExitGuard::default(),
+        split_route: StdRwLock::new(None),
         shutdown_rx,
     });
 
@@ -538,6 +539,7 @@ async fn validate_tags_and_failed_cross_server_up_preserve_window_b_and_cancel_l
         env_auto_boot_active: AtomicBool::new(false),
         ipc_sem: Arc::new(Semaphore::new(4)),
         exit_guard: crate::daemon_exit_guard::DaemonExitGuard::default(),
+        split_route: StdRwLock::new(None),
         shutdown_rx,
     });
 
@@ -626,6 +628,7 @@ async fn validate_tags_and_failed_cross_server_up_preserve_window_b_and_cancel_l
         env_auto_boot_active: AtomicBool::new(false),
         ipc_sem: Arc::new(Semaphore::new(4)),
         exit_guard: crate::daemon_exit_guard::DaemonExitGuard::default(),
+        split_route: StdRwLock::new(None),
         shutdown_rx: shutdown_rx2,
     });
     let mut p2 = UpParams::default();
@@ -778,6 +781,7 @@ async fn verify_peer_key_ipc_fails_closed_when_device_not_running() {
         env_auto_boot_active: AtomicBool::new(false),
         ipc_sem: Arc::new(Semaphore::new(4)),
         exit_guard: crate::daemon_exit_guard::DaemonExitGuard::default(),
+        split_route: StdRwLock::new(None),
         shutdown_rx: rx,
     });
 
@@ -874,6 +878,7 @@ async fn handle_set_offline_updates_and_clears_prefs_without_starting_device() {
         env_auto_boot_active: AtomicBool::new(false),
         ipc_sem: Arc::new(Semaphore::new(4)),
         exit_guard: crate::daemon_exit_guard::DaemonExitGuard::default(),
+        split_route: StdRwLock::new(None),
         shutdown_rx,
     });
 
@@ -1827,6 +1832,7 @@ async fn v098_daemon_ipc_metrics_zero_pii_and_metrics_http_policy() {
         env_auto_boot_active: AtomicBool::new(false),
         ipc_sem: Arc::new(Semaphore::new(8)),
         exit_guard: crate::daemon_exit_guard::DaemonExitGuard::default(),
+        split_route: StdRwLock::new(None),
         shutdown_rx: shutdown_rx.clone(),
     });
 
@@ -2000,6 +2006,7 @@ async fn daemon_ipc_validates_port_hop_interval_and_handles_debug_port_hop() {
         env_auto_boot_active: AtomicBool::new(false),
         ipc_sem: Arc::new(Semaphore::new(64)),
         exit_guard: crate::daemon_exit_guard::DaemonExitGuard::default(),
+        split_route: StdRwLock::new(None),
         shutdown_rx: sd_rx,
     });
 
@@ -2163,6 +2170,7 @@ async fn daemon_ipc_raw_relay_server_ports_zero_disables_and_mixed_zero_is_rejec
         env_auto_boot_active: AtomicBool::new(false),
         ipc_sem: Arc::new(Semaphore::new(64)),
         exit_guard: crate::daemon_exit_guard::DaemonExitGuard::default(),
+        split_route: StdRwLock::new(None),
         shutdown_rx: sd_rx,
     });
     let raw_set = |json: &str| -> IpcRequest {
@@ -2198,6 +2206,285 @@ async fn daemon_ipc_raw_relay_server_ports_zero_disables_and_mixed_zero_is_rejec
     let disk = load_or_init_state(&dir).unwrap();
     assert_eq!(disk.prefs.relay_server_ports, vec![443]);
     assert_eq!(disk.prefs.relay_server_port, Some(443));
+
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+fn test_daemon_ctx(dir: &Path) -> Arc<DaemonCtx> {
+    let state = load_or_init_state(dir).unwrap();
+    let (_sd_tx, sd_rx) = watch::channel(false);
+    Arc::new(DaemonCtx {
+        args: DaemonArgs {
+            state_dir: dir.to_path_buf(),
+            socket_path: dir.join("keelscaled.sock"),
+            tun_name: None,
+            tun_mtu: DEFAULT_TUN_MTU,
+            wg_port: 0,
+            wg_port_pinned: false,
+            preferred_derp: None,
+            metrics_listen: None,
+            metrics_token_file: None,
+            allow_insecure_metrics_http: false,
+        },
+        started_at: Instant::now(),
+        state: Mutex::new(state),
+        state_write_lock: Arc::new(AsyncMutex::new(())),
+        device: RwLock::new(None),
+        metrics_state: StdRwLock::new(DaemonMetricsState::default()),
+        lifecycle_lock: AsyncMutex::new(()),
+        starting: AtomicBool::new(false),
+        auto_boot_cancelled: AtomicBool::new(false),
+        env_auto_boot_active: AtomicBool::new(false),
+        ipc_sem: Arc::new(Semaphore::new(64)),
+        exit_guard: crate::daemon_exit_guard::DaemonExitGuard::default(),
+        split_route: StdRwLock::new(None),
+        shutdown_rx: sd_rx,
+    })
+}
+
+#[tokio::test]
+async fn daemon_rejects_route_policy_with_failing_assert_and_preserves_previous_policy() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("ks_rp_{}_{}", std::process::id(), nanos % 100_000));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let good_path = dir.join("good.jsonc");
+    std::fs::write(
+        &good_path,
+        r#"{
+            // Valid split-route policy with passing @assert
+            "groups": {
+                "clean-home": ["home-isp", "block"],
+                "fast-asia": { "strategy": "lowest-rtt", "members": ["tokyo", "osaka"] }
+            },
+            "rules": [
+                { "name": "openai", "when": "suffix('openai.com')", "target": "group:clean-home" },
+                { "name": "cn-direct", "when": "cn", "target": "direct" }
+            ],
+            "default": "group:fast-asia",
+            "@assert": [
+                { "name": "openai-uses-clean-home", "host": "api.openai.com", "expect": "group:clean-home" },
+                { "name": "cn-goes-direct", "host": "www.example.cn", "cn": true, "expect": "direct" }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let bad_assert_path = dir.join("bad_assert.jsonc");
+    std::fs::write(
+        &bad_assert_path,
+        r#"{
+            "groups": { "clean-home": ["home-isp", "block"] },
+            "rules": [],
+            "default": "direct",
+            "@assert": [
+                { "name": "must-fail", "host": "api.openai.com", "expect": "block" }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let huge_path = dir.join("huge.jsonc");
+    std::fs::write(&huge_path, vec![b' '; 1024 * 1024 + 64]).unwrap();
+
+    let ctx = test_daemon_ctx(&dir);
+
+    // 1. Load valid policy -> succeeds, persisted, status active gen 1.
+    let set_good = SetParams {
+        route_policy: crate::ipc::RoutePolicyUpdate::Set(good_path.display().to_string()),
+        ..Default::default()
+    };
+    let resp = dispatch_request(&ctx, IpcRequest::Set(set_good)).await;
+    assert!(matches!(resp, IpcResponse::Ok(_)), "got {resp:?}");
+    assert_eq!(
+        load_or_init_state(&dir).unwrap().prefs.route_policy.as_deref(),
+        Some(good_path.to_str().unwrap())
+    );
+    let st = dispatch_request(&ctx, IpcRequest::RouteStatus).await;
+    match st {
+        IpcResponse::Ok(payload) => match *payload {
+            ResponsePayload::RouteStatus(rs) => {
+                assert!(rs.active);
+                assert_eq!(rs.policy_generation, 1);
+                assert_eq!(rs.rule_count, 2);
+                assert_eq!(rs.group_count, 2);
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        },
+        other => panic!("expected Ok, got {other:?}"),
+    }
+
+    // 2. Attempt reload with failing @assert -> rejected, previous policy & gen 1 preserved.
+    let set_bad = SetParams {
+        route_policy: crate::ipc::RoutePolicyUpdate::Set(bad_assert_path.display().to_string()),
+        ..Default::default()
+    };
+    let resp = dispatch_request(&ctx, IpcRequest::Set(set_bad)).await;
+    assert!(
+        matches!(resp, IpcResponse::Error { ref message } if message.contains("assert") || message.contains("must-fail")),
+        "expected @assert error, got {resp:?}"
+    );
+    assert_eq!(
+        load_or_init_state(&dir).unwrap().prefs.route_policy.as_deref(),
+        Some(good_path.to_str().unwrap())
+    );
+    let st = dispatch_request(&ctx, IpcRequest::RouteStatus).await;
+    match st {
+        IpcResponse::Ok(payload) => match *payload {
+            ResponsePayload::RouteStatus(rs) => {
+                assert!(rs.active);
+                assert_eq!(rs.policy_generation, 1);
+                assert_eq!(rs.rule_count, 2);
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        },
+        other => panic!("expected Ok, got {other:?}"),
+    }
+
+    // 3. Oversized policy (> 1 MiB) -> rejected before read, previous policy intact.
+    let set_huge = SetParams {
+        route_policy: crate::ipc::RoutePolicyUpdate::Set(huge_path.display().to_string()),
+        ..Default::default()
+    };
+    let resp = dispatch_request(&ctx, IpcRequest::Set(set_huge)).await;
+    assert!(
+        matches!(resp, IpcResponse::Error { ref message } if message.contains("exceeds")),
+        "expected size-limit error, got {resp:?}"
+    );
+    assert_eq!(
+        load_or_init_state(&dir).unwrap().prefs.route_policy.as_deref(),
+        Some(good_path.to_str().unwrap())
+    );
+
+    // 4. Clear policy via `--route-policy ""` -> succeeds, active=false, prefs.route_policy=None.
+    let set_clear = SetParams {
+        route_policy: crate::ipc::RoutePolicyUpdate::Clear,
+        ..Default::default()
+    };
+    let resp = dispatch_request(&ctx, IpcRequest::Set(set_clear)).await;
+    assert!(matches!(resp, IpcResponse::Ok(_)), "got {resp:?}");
+    assert_eq!(load_or_init_state(&dir).unwrap().prefs.route_policy, None);
+    let st = dispatch_request(&ctx, IpcRequest::RouteStatus).await;
+    match st {
+        IpcResponse::Ok(payload) => match *payload {
+            ResponsePayload::RouteStatus(rs) => assert!(!rs.active),
+            other => panic!("unexpected payload: {other:?}"),
+        },
+        other => panic!("expected Ok, got {other:?}"),
+    }
+
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn route_test_returns_matching_rule_index_target_and_reason() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("ks_rt_{}_{}", std::process::id(), nanos % 100_000));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let policy_path = dir.join("policy.jsonc");
+    std::fs::write(
+        &policy_path,
+        r#"{
+            "groups": {
+                "clean-home": ["home-isp", "block"]
+            },
+            "rules": [
+                { "name": "openai", "when": "suffix('openai.com')", "target": "group:clean-home" },
+                { "name": "cn-direct", "when": "cn", "target": "direct" }
+            ],
+            "default": "direct"
+        }"#,
+    )
+    .unwrap();
+
+    let ctx = test_daemon_ctx(&dir);
+    let set_req = SetParams {
+        route_policy: crate::ipc::RoutePolicyUpdate::Set(policy_path.display().to_string()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        dispatch_request(&ctx, IpcRequest::Set(set_req)).await,
+        IpcResponse::Ok(_)
+    ));
+
+    // Rule 0: openai -> group:clean-home (fail-closed block since home-isp offline)
+    let resp = dispatch_request(
+        &ctx,
+        IpcRequest::RouteTest(crate::ipc::RouteTestParams {
+            host: Some("api.openai.com".to_string()),
+            port: Some(443),
+            proto: Some("tcp".to_string()),
+            ..Default::default()
+        }),
+    )
+    .await;
+    match resp {
+        IpcResponse::Ok(payload) => match *payload {
+            ResponsePayload::RouteTest(rt) => {
+                assert_eq!(rt.matched_rule_index, Some(0));
+                assert_eq!(rt.matched_rule_name.as_deref(), Some("openai"));
+                assert_eq!(rt.action, "group:clean-home");
+                assert_eq!(rt.decision, "block");
+                assert!(!rt.reason.is_empty());
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        },
+        other => panic!("expected Ok, got {other:?}"),
+    }
+
+    // Rule 1: cn -> direct
+    let resp = dispatch_request(
+        &ctx,
+        IpcRequest::RouteTest(crate::ipc::RouteTestParams {
+            host: Some("www.example.cn".to_string()),
+            cn: Some(true),
+            ..Default::default()
+        }),
+    )
+    .await;
+    match resp {
+        IpcResponse::Ok(payload) => match *payload {
+            ResponsePayload::RouteTest(rt) => {
+                assert_eq!(rt.matched_rule_index, Some(1));
+                assert_eq!(rt.matched_rule_name.as_deref(), Some("cn-direct"));
+                assert_eq!(rt.action, "direct");
+                assert_eq!(rt.decision, "direct");
+                assert!(rt.is_cn);
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        },
+        other => panic!("expected Ok, got {other:?}"),
+    }
+
+    // Default rule (no rule matched) -> direct
+    let resp = dispatch_request(
+        &ctx,
+        IpcRequest::RouteTest(crate::ipc::RouteTestParams {
+            host: Some("example.org".to_string()),
+            cn: Some(false),
+            ..Default::default()
+        }),
+    )
+    .await;
+    match resp {
+        IpcResponse::Ok(payload) => match *payload {
+            ResponsePayload::RouteTest(rt) => {
+                assert_eq!(rt.matched_rule_index, None);
+                assert_eq!(rt.action, "direct");
+                assert_eq!(rt.decision, "direct");
+                assert!(rt.reason.contains("default"));
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        },
+        other => panic!("expected Ok, got {other:?}"),
+    }
 
     drop(std::fs::remove_dir_all(&dir));
 }

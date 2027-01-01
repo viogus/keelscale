@@ -352,6 +352,7 @@ fn build_dns_view_with_self(
         exit_node_unsatisfied,
         tun_overlay_bind_v4: None,
         local_subnets_v4: local_throw_subnets_v4(&env.advertised_routes()),
+        split_route: None,
     }
 }
 

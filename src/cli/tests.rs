@@ -442,6 +442,7 @@ async fn run_cli_executes_set_ip_whois_and_debug_drops_over_socket() {
                         relay_cost_permille: None,
                         allow_private_relay_addrs: false,
                         port_hop_interval_secs: 0,
+                        route_policy: None,
                     }))
                 }
                 IpcRequest::Status => ResponsePayload::Status(Box::new(StatusPayload {
@@ -499,6 +500,7 @@ async fn run_cli_executes_set_ip_whois_and_debug_drops_over_socket() {
                     relay_cost_permille: None,
                     allow_private_relay_addrs: false,
                     port_hop_interval_secs: 0,
+                    route_policy: None,
                 })),
                 IpcRequest::WhoIs { target } => {
                     assert_eq!(target, "100.64.0.2");
@@ -1063,6 +1065,7 @@ fn print_status_formats_peer_relay_hub_name_with_raw_vni_and_legacy_fallback() {
         relay_cost_permille: None,
         allow_private_relay_addrs: false,
         port_hop_interval_secs: 0,
+        route_policy: None,
     };
 
     let rendered = super::format_status_table(&status);
@@ -1259,4 +1262,148 @@ fn cli_parses_port_hop_interval_and_debug_port_hop() {
     let req_dec: IpcRequest =
         serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
     assert!(matches!(req_dec, IpcRequest::DebugPortHop));
+}
+
+#[test]
+fn cli_parses_route_policy_and_route_test_subcommand() {
+    let set_args =
+        CliArgs::try_parse_from(["keel", "set", "--route-policy", "/etc/keelscale/route.jsonc"])
+            .unwrap();
+    match set_args.command {
+        CliCommand::Set(set) => {
+            assert_eq!(
+                set.route_policy.as_deref(),
+                Some("/etc/keelscale/route.jsonc")
+            );
+            assert_eq!(
+                super::parse_route_policy_cli(set.route_policy.as_deref()),
+                crate::ipc::RoutePolicyUpdate::Set("/etc/keelscale/route.jsonc".to_string())
+            );
+        }
+        _ => panic!("expected Set subcommand"),
+    }
+
+    let clear_args = CliArgs::try_parse_from(["keel", "set", "--route-policy", ""]).unwrap();
+    match clear_args.command {
+        CliCommand::Set(set) => {
+            assert_eq!(set.route_policy.as_deref(), Some(""));
+            assert_eq!(
+                super::parse_route_policy_cli(set.route_policy.as_deref()),
+                crate::ipc::RoutePolicyUpdate::Clear
+            );
+        }
+        _ => panic!("expected Set subcommand"),
+    }
+
+    let up_args =
+        CliArgs::try_parse_from(["keel", "up", "--route-policy=/etc/keelscale/route.jsonc"])
+            .unwrap();
+    match up_args.command {
+        CliCommand::Up(up) => {
+            assert_eq!(
+                up.route_policy.as_deref(),
+                Some("/etc/keelscale/route.jsonc")
+            );
+        }
+        _ => panic!("expected Up subcommand"),
+    }
+
+    let test_args = CliArgs::try_parse_from([
+        "keel",
+        "route",
+        "test",
+        "--host",
+        "api.openai.com",
+        "--dst",
+        "104.18.7.192",
+        "--device",
+        "10.0.0.2",
+        "--port",
+        "443",
+        "--proto",
+        "tcp",
+        "--hour",
+        "14",
+        "--cn",
+        "--policy",
+        "/tmp/policy.jsonc",
+        "--json",
+    ])
+    .unwrap();
+    match test_args.command {
+        CliCommand::Route(super::route_cmd::RouteCliCmd::Test(t)) => {
+            assert_eq!(t.host.as_deref(), Some("api.openai.com"));
+            assert_eq!(t.dst.as_deref(), Some("104.18.7.192"));
+            assert_eq!(t.device.as_deref(), Some("10.0.0.2"));
+            assert_eq!(t.port, Some(443));
+            assert_eq!(t.proto.as_deref(), Some("tcp"));
+            assert_eq!(t.hour, Some(14));
+            assert_eq!(t.cn, Some(true));
+            assert_eq!(t.policy.as_deref(), Some(Path::new("/tmp/policy.jsonc")));
+            assert!(t.json);
+        }
+        _ => panic!("expected Route Test subcommand"),
+    }
+
+    let status_args = CliArgs::try_parse_from(["keel", "route", "status", "--json"]).unwrap();
+    assert!(matches!(
+        status_args.command,
+        CliCommand::Route(super::route_cmd::RouteCliCmd::Status { json: true })
+    ));
+
+    // Invalid --hour (>23) and --proto rejected at parse time.
+    assert_eq!(
+        CliArgs::try_parse_from(["keel", "route", "test", "--hour", "24"])
+            .unwrap_err()
+            .kind(),
+        CliErrorKind::InvalidArgs
+    );
+    assert_eq!(
+        CliArgs::try_parse_from(["keel", "route", "test", "--proto", "icmp"])
+            .unwrap_err()
+            .kind(),
+        CliErrorKind::InvalidArgs
+    );
+
+    let mut set_params = SetParams::default();
+    assert!(set_params.is_empty());
+    set_params.route_policy = crate::ipc::RoutePolicyUpdate::Clear;
+    assert!(!set_params.is_empty());
+
+    // Offline `keel route test --policy <PATH>` dry-run without a running daemon.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "ks_offline_route_test_{}_{}.jsonc",
+        std::process::id(),
+        nanos % 100_000
+    ));
+    std::fs::write(
+        &path,
+        r#"{
+            "groups": { "clean": ["home-isp", "block"] },
+            "rules": [
+                { "name": "ai", "when": "suffix('openai.com')", "target": "group:clean" }
+            ],
+            "default": "direct"
+        }"#,
+    )
+    .unwrap();
+    let sim = crate::daemon::route_ops::simulate_policy_offline(
+        &path,
+        &crate::ipc::RouteTestParams {
+            host: Some("api.openai.com".to_string()),
+            port: Some(443),
+            proto: Some("tcp".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sim.matched_rule_index, Some(0));
+    assert_eq!(sim.matched_rule_name.as_deref(), Some("ai"));
+    assert_eq!(sim.action, "group:clean");
+    assert_eq!(sim.decision, "block");
+    drop(std::fs::remove_file(&path));
 }

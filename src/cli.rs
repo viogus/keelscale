@@ -2,6 +2,7 @@
 
 mod path_cmd;
 mod relay_opts;
+mod route_cmd;
 use relay_opts::*;
 
 use std::{
@@ -155,6 +156,7 @@ Commands:
   down           Disconnect from the tailnet cleanly while leaving keelscaled running
   status         Show node identity, tunnel paths, peer status, and ACL drop count
   path           Inspect direct UDP, 2-hop Geneve relay race, and smart path scoring for a peer
+  route          Inspect or dry-run multi-exit split-routing policies (`test`, `status`)
   ip             Show tailnet IP addresses for this node or a peer
   whois          Look up owning node, user, and capabilities for a tailnet IP
   debug          Inspect runtime debugging counters and ring buffers
@@ -200,6 +202,7 @@ Options:
       --path-policy <auto|direct-first|relay-preferred|relay-only>
       --relay-cost <PERMILLE|auto>
       --port-hop-interval <SECS|0>
+      --route-policy <PATH|\"\">
       --force-reauth [BOOL]
       --socket <SOCKET>
   -h, --help
@@ -230,6 +233,7 @@ Options:
       --path-policy <auto|direct-first|relay-preferred|relay-only>
       --relay-cost <PERMILLE|auto>
       --port-hop-interval <SECS|0>
+      --route-policy <PATH|\"\">
       --shields-up [BOOL]
       --socket <SOCKET>
   -h, --help
@@ -259,6 +263,9 @@ Options:
 "
         }
         "path" => path_cmd::PATH_HELP,
+        "route" => route_cmd::ROUTE_HELP,
+        "route test" => route_cmd::ROUTE_TEST_HELP,
+        "route status" => route_cmd::ROUTE_STATUS_HELP,
         "ip" => {
             "\
 Show tailnet IP addresses for this node or a peer
@@ -513,6 +520,8 @@ pub enum CliCommand {
     },
     /// Print CLI binary version and connected keelscaled version/PID.
     Version,
+    /// Inspect or dry-run multi-exit split-routing policies (`keel route test|status`).
+    Route(route_cmd::RouteCliCmd),
 }
 
 #[derive(Debug, Default)]
@@ -553,6 +562,8 @@ pub struct UpCliArgs {
     pub relay_cost: Option<String>,
     /// Periodic Make-Before-Break ephemeral UDP source-port hop interval in seconds (`0` = off, else `>= 30`).
     pub port_hop_interval: Option<String>,
+    /// Path to a JSONC multi-exit split-route policy file (or `""` to clear).
+    pub route_policy: Option<String>,
     /// Force node-key rotation and re-registration using `KEEL_AUTHKEY` / `TS_AUTHKEY`.
     pub force_reauth: Option<bool>,
 }
@@ -594,6 +605,8 @@ pub struct SetCliArgs {
     pub relay_cost: Option<String>,
     /// Periodic Make-Before-Break ephemeral UDP source-port hop interval in seconds (`0` = off, else `>= 30`).
     pub port_hop_interval: Option<String>,
+    /// Path to a JSONC multi-exit split-route policy file (or `""` to clear).
+    pub route_policy: Option<String>,
     /// Drop all non-self incoming tailnet connections (`shields-up`).
     pub shields_up: Option<bool>,
 }
@@ -637,6 +650,7 @@ impl CliArgs {
                 "down" => "down",
                 "status" => "status",
                 "path" => "path",
+                "route" => "route",
                 "ip" => "ip",
                 "whois" => "whois",
                 "debug" => "debug",
@@ -676,6 +690,7 @@ impl CliArgs {
                 json: parse_status(&args, &mut idx, &mut socket)?,
             },
             "path" => path_cmd::parse_path(&args, &mut idx, &mut socket)?,
+            "route" => route_cmd::parse_route(&args, &mut idx, &mut socket)?,
             "ip" => parse_ip(&args, &mut idx, &mut socket)?,
             "whois" => parse_whois(&args, &mut idx, &mut socket)?,
             "debug" => parse_debug(&args, &mut idx, &mut socket)?,
@@ -733,6 +748,7 @@ fn parse_help_subcommand(args: &[String], idx: &mut usize, socket: &mut PathBuf)
                     | "down"
                     | "status"
                     | "path"
+                    | "route"
                     | "ip"
                     | "whois"
                     | "debug"
@@ -751,6 +767,16 @@ fn parse_help_subcommand(args: &[String], idx: &mut usize, socket: &mut PathBuf)
             return CliParseError::invalid(format!(
                 "error: unrecognized subcommand '{tok}'\n\n{KEEL_HELP}"
             ));
+        }
+        if topic == Some("route") && tok == "test" {
+            topic = Some("route test");
+            *idx += 1;
+            continue;
+        }
+        if topic == Some("route") && tok == "status" {
+            topic = Some("route status");
+            *idx += 1;
+            continue;
         }
         if topic == Some("debug") && tok == "drops" {
             topic = Some("debug drops");
@@ -1109,6 +1135,7 @@ fn parse_up(
             path_policy: &mut up.path_policy,
             relay_cost: &mut up.relay_cost,
             port_hop_interval: &mut up.port_hop_interval,
+            route_policy: &mut up.route_policy,
         };
         if !try_parse_common_pref_flag(flag, inline, args, idx, &mut common)? {
             match flag {
@@ -1171,6 +1198,7 @@ fn parse_set(
             path_policy: &mut set.path_policy,
             relay_cost: &mut set.relay_cost,
             port_hop_interval: &mut set.port_hop_interval,
+            route_policy: &mut set.route_policy,
         };
         if try_parse_common_pref_flag(flag, inline, args, idx, &mut common)? {
             any_flag = true;
@@ -1603,6 +1631,7 @@ pub async fn run_cli(argv: Vec<String>) -> Result<(), String> {
             probe,
             json,
         } => path_cmd::run_path(&socket, &target, probe, json).await,
+        CliCommand::Route(cmd) => route_cmd::run_route(&socket, cmd).await,
         CliCommand::DebugDrops { json, clear } => run_debug_drops(&socket, json, clear).await,
         CliCommand::DebugMetrics => run_debug_metrics(&socket).await,
         CliCommand::DebugPortHop { json } => run_debug_port_hop(&socket, json).await,
@@ -1617,6 +1646,9 @@ async fn run_up(socket: &Path, up: UpCliArgs) -> Result<(), String> {
     let port_hop_interval_secs = parse_port_hop_interval_cli(up.port_hop_interval.as_deref())?;
     let advertise_tags = normalize_advertise_tags_cli(up.advertise_tags);
     let exit_node = parse_exit_node_cli(up.exit_node.as_deref());
+    let route_policy = absolutize_route_policy_update(parse_route_policy_cli(
+        up.route_policy.as_deref(),
+    ));
 
     let mut auth_key = read_env_authkey();
     let params = UpParams {
@@ -1639,6 +1671,7 @@ async fn run_up(socket: &Path, up: UpCliArgs) -> Result<(), String> {
         path_policy: up.path_policy,
         relay_cost_permille,
         port_hop_interval_secs,
+        route_policy,
         force_reauth: up.force_reauth,
         auth_key: auth_key.take(),
     };
@@ -1666,6 +1699,9 @@ async fn run_set(socket: &Path, set: SetCliArgs) -> Result<(), String> {
     let port_hop_interval_secs = parse_port_hop_interval_cli(set.port_hop_interval.as_deref())?;
     let advertise_tags = normalize_advertise_tags_cli(set.advertise_tags);
     let exit_node = parse_exit_node_cli(set.exit_node.as_deref());
+    let route_policy = absolutize_route_policy_update(parse_route_policy_cli(
+        set.route_policy.as_deref(),
+    ));
 
     let params = SetParams {
         hostname: set.hostname,
@@ -1687,6 +1723,7 @@ async fn run_set(socket: &Path, set: SetCliArgs) -> Result<(), String> {
         path_policy: set.path_policy,
         relay_cost_permille,
         port_hop_interval_secs,
+        route_policy,
     };
     if params.is_empty() {
         return Err(

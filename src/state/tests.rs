@@ -533,3 +533,23 @@ fn persisted_prefs_clamps_port_hop_interval_above_max() {
         serde_json::from_str(r#"{"port_hop_interval_secs":99999999}"#).unwrap();
     assert_eq!(prefs.port_hop_interval_secs, MAX_PORT_HOP_INTERVAL_SECS);
 }
+
+#[test]
+fn persisted_prefs_route_policy_backward_compatible_roundtrip() {
+    let legacy: PersistedPrefs = serde_json::from_str("{}").unwrap();
+    assert_eq!(legacy.route_policy, None);
+    let raw = serde_json::to_string(&legacy).unwrap();
+    assert!(
+        !raw.contains("route_policy"),
+        "None route_policy must be omitted from serialized state JSON"
+    );
+
+    let mut with_policy = legacy;
+    with_policy.route_policy = Some("/etc/keelscale/route.jsonc".to_string());
+    let encoded = serde_json::to_string(&with_policy).unwrap();
+    let decoded: PersistedPrefs = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(
+        decoded.route_policy.as_deref(),
+        Some("/etc/keelscale/route.jsonc")
+    );
+}

@@ -90,6 +90,11 @@ pub struct RouteUpdater {
     auto_exit_tx: watch::Sender<Option<ts_control::StableNodeId>>,
     /// Smoothed home DERP region from `ControlRunner`, used for DERP-fallback exit tiebreaking.
     home_region_rx: watch::Receiver<Option<ts_derp::RegionId>>,
+    /// Live multi-exit split-routing runtime cell, synced with peer liveness and UDP RTTs on every
+    /// route recompute.
+    split_route_rx: watch::Receiver<Option<Arc<ts_split_route::SplitRouteRuntime>>>,
+    /// Peer names last pushed into `split_route_rx`, used to remove stale peers cleanly.
+    synced_split_peers: HashSet<String>,
 }
 
 /// Self-message asking the route updater to recompute routes from cached state.
@@ -110,6 +115,7 @@ impl Actor for RouteUpdater {
         watch::Sender<Option<ts_control::StableNodeId>>,
         watch::Sender<Option<ts_control::StableNodeId>>,
         watch::Receiver<Option<ts_derp::RegionId>>,
+        watch::Receiver<Option<Arc<ts_split_route::SplitRouteRuntime>>>,
         bool,
     );
     type Error = Error;
@@ -124,6 +130,7 @@ impl Actor for RouteUpdater {
             active_exit_tx,
             auto_exit_tx,
             home_region_rx,
+            split_route_rx,
             is_tun_mode,
         ): Self::Args,
         actor_ref: ActorRef<Self>,
@@ -182,8 +189,38 @@ impl Actor for RouteUpdater {
             active_exit_tx,
             auto_exit_tx,
             home_region_rx,
+            split_route_rx,
+            synced_split_peers: HashSet::new(),
         })
     }
+}
+
+/// Sync live peer liveness and smoothed UDP RTTs into [`ts_split_route::SplitRouteRuntime`] so
+/// `up('name')`, `rtt('name')`, and `ExitGroupSelector` reflect live tailnet nodes.
+pub(crate) fn sync_split_route_peer_health(
+    sr: &ts_split_route::SplitRouteRuntime,
+    owned_peers: &[(&PeerId, &ts_control::Node)],
+    udp_paths: &HashMap<PeerId, ts_magicsock::PeerUdpPathSummary>,
+    synced_names: &mut HashSet<String>,
+) {
+    let mut current_names = HashSet::with_capacity(owned_peers.len());
+    for &(peer_id, node) in owned_peers {
+        let name = if !node.hostname.trim().is_empty() {
+            node.hostname.trim().to_string()
+        } else {
+            node.stable_id.0.clone()
+        };
+        let up = !node.expired && !node.unsigned_peer_api_only && node.online != Some(false);
+        let rtt_ms = udp_paths
+            .get(peer_id)
+            .map(|s| s.ewma_rtt.as_millis().min(u32::MAX as u128) as u32);
+        sr.update_peer_health(name.clone(), *peer_id, up, rtt_ms);
+        current_names.insert(name);
+    }
+    for stale in synced_names.difference(&current_names) {
+        sr.remove_peer_health(stale);
+    }
+    *synced_names = current_names;
 }
 
 /// Deterministic first-writer-wins ownership of hosted `service_vips` across live tunnel-eligible
@@ -421,6 +458,17 @@ impl RouteUpdater {
             }
         };
         let direct_ready: HashSet<PeerId> = udp_paths.keys().copied().collect();
+
+        if let Some(sr) = self.split_route_rx.borrow().clone() {
+            sync_split_route_peer_health(
+                &sr,
+                &owned_peers,
+                &udp_paths,
+                &mut self.synced_split_peers,
+            );
+        } else if !self.synced_split_peers.is_empty() {
+            self.synced_split_peers.clear();
+        }
 
         let exit_node_selector = self.env.exit_node();
         let mut auto_exit_changed = false;
@@ -1124,5 +1172,53 @@ mod tests {
         assert_eq!(routed_transport(&table, "192.168.1.5"), Some(fwd));
         assert_eq!(routed_transport(&table, "fd7a:115c:a1e0::7"), None);
         assert_eq!(routed_transport(&table, "fd00:1234::1"), None);
+    }
+
+    #[test]
+    fn sync_split_route_peer_health_updates_rtt_liveness_and_removes_stale() {
+        let policy = ts_split_route::SplitPolicy::from_jsonc(
+            r#"{
+                "groups": { "asia": { "strategy": "lowest-rtt", "members": ["tokyo", "osaka"] } },
+                "rules": [],
+                "default": "group:asia"
+            }"#,
+        )
+        .unwrap();
+        let rt = ts_split_route::SplitRouteRuntime::new(policy);
+
+        let mut tokyo = split_router_node();
+        tokyo.hostname = "tokyo".to_string();
+        tokyo.online = Some(true);
+        let mut osaka = split_router_node();
+        osaka.hostname = "osaka".to_string();
+        osaka.online = Some(false);
+
+        let p_tokyo = PeerId(11);
+        let p_osaka = PeerId(22);
+        let mut udp = HashMap::new();
+        udp.insert(
+            p_tokyo,
+            ts_magicsock::PeerUdpPathSummary {
+                leg: ts_magicsock::ActiveUdpLeg::Direct,
+                addr: "198.51.100.1:41641".parse().unwrap(),
+                vni: None,
+                relay_server_disco: None,
+                ewma_rtt: Duration::from_millis(28),
+                loss_pct: 0,
+                effective_score_ms: 28,
+            },
+        );
+
+        let mut synced = HashSet::new();
+        sync_split_route_peer_health(&rt, &[(&p_tokyo, &tokyo), (&p_osaka, &osaka)], &udp, &mut synced);
+        let snap = rt.status_snapshot();
+        assert_eq!(snap.peers.get("tokyo").map(|p| (p.up, p.rtt_ms)), Some((true, Some(28))));
+        assert_eq!(snap.peers.get("osaka").map(|p| (p.up, p.rtt_ms)), Some((false, None)));
+
+        // Remove osaka from owned_peers -> stale peer pruned from health snapshot.
+        sync_split_route_peer_health(&rt, &[(&p_tokyo, &tokyo)], &udp, &mut synced);
+        let snap2 = rt.status_snapshot();
+        assert!(snap2.peers.contains_key("tokyo"));
+        assert!(!snap2.peers.contains_key("osaka"));
     }
 }

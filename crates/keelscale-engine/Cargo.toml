@@ -13,6 +13,7 @@ name = "keelscale_engine"
 
 [dependencies]
 ts_runtime.workspace = true
+ts_split_route.workspace = true
 ts_control.workspace = true
 ts_metrics.workspace = true
 ts_packet.workspace = true

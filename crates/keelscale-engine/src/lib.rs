@@ -120,6 +120,7 @@ pub use ts_runtime::{
     WhoIs, exit_lan_drops_total, express_lane_promoted_packets, gso_adaptive_clamps_total,
     gso_blackhole_fallbacks_total,
 };
+pub use ts_split_route;
 /// The interactive-login URL type returned by [`Device::pop_browser_url`].
 #[doc(inline)]
 pub use url::Url;
@@ -160,6 +161,11 @@ impl DeviceQueryHandle {
 
     pub fn active_exit_node(&self) -> Option<ts_control::StableNodeId> {
         self.runtime.active_exit_node()
+    }
+
+    /// Return the currently attached multi-exit [`ts_split_route::SplitRouteRuntime`], if any.
+    pub fn split_route(&self) -> Option<std::sync::Arc<ts_split_route::SplitRouteRuntime>> {
+        self.runtime.split_route()
     }
 
     pub fn tun_dns_handled(&self) -> Option<bool> {
@@ -1204,6 +1210,20 @@ impl Device {
     /// Whether local-LAN access is currently permitted when an exit node is active.
     pub fn exit_node_allow_lan_access(&self) -> bool {
         self.runtime.exit_node_allow_lan_access()
+    }
+
+    /// Install (`Some`) or clear (`None`) the multi-exit [`ts_split_route::SplitRouteRuntime`]
+    /// across the dataplane router, MagicDNS ECS hook, and live peer health sync.
+    pub async fn set_split_route(
+        &self,
+        rt: Option<std::sync::Arc<ts_split_route::SplitRouteRuntime>>,
+    ) -> Result<(), Error> {
+        self.runtime.set_split_route(rt).await.map_err(Into::into)
+    }
+
+    /// Return the currently attached multi-exit [`ts_split_route::SplitRouteRuntime`], if any.
+    pub fn split_route(&self) -> Option<std::sync::Arc<ts_split_route::SplitRouteRuntime>> {
+        self.runtime.split_route()
     }
 
     /// Start, reconfigure, or stop the built-in Geneve UDP Peer Relay server at runtime and

@@ -1,7 +1,9 @@
 //! Shared `keel up` / `keel set` preference-flag parsing and multi-port Peer Relay CLI helpers.
 
 use super::{CliParseError, take_opt_bool, take_value};
-use crate::ipc::{DerpPinUpdate, ExitNodeUpdate, RelayCostUpdate, RelayPortUpdate};
+use crate::ipc::{
+    DerpPinUpdate, ExitNodeUpdate, RelayCostUpdate, RelayPortUpdate, RoutePolicyUpdate,
+};
 
 pub(super) struct CommonPrefFields<'a> {
     pub(super) hostname: &'a mut Option<String>,
@@ -21,6 +23,7 @@ pub(super) struct CommonPrefFields<'a> {
     pub(super) path_policy: &'a mut Option<String>,
     pub(super) relay_cost: &'a mut Option<String>,
     pub(super) port_hop_interval: &'a mut Option<String>,
+    pub(super) route_policy: &'a mut Option<String>,
 }
 
 pub(super) fn try_parse_common_pref_flag(
@@ -111,6 +114,9 @@ pub(super) fn try_parse_common_pref_flag(
         "--port-hop-interval" => {
             *fields.port_hop_interval =
                 Some(take_value(args, idx, "--port-hop-interval", inline)?);
+        }
+        "--route-policy" => {
+            *fields.route_policy = Some(take_value(args, idx, "--route-policy", inline)?);
         }
         _ => return Ok(false),
     }
@@ -235,5 +241,28 @@ pub(super) fn parse_port_hop_interval_cli(raw: Option<&str>) -> Result<Option<u6
             }
             Ok(Some(secs))
         }
+    }
+}
+
+pub(super) fn parse_route_policy_cli(raw: Option<&str>) -> RoutePolicyUpdate {
+    match raw.map(str::trim) {
+        None => RoutePolicyUpdate::Keep,
+        Some("") => RoutePolicyUpdate::Clear,
+        Some(v) => RoutePolicyUpdate::Set(v.to_string()),
+    }
+}
+
+pub(super) fn absolutize_route_policy_update(upd: RoutePolicyUpdate) -> RoutePolicyUpdate {
+    match upd {
+        RoutePolicyUpdate::Set(raw) => {
+            let p = std::path::Path::new(&raw);
+            if p.is_relative()
+                && let Ok(cwd) = std::env::current_dir()
+            {
+                return RoutePolicyUpdate::Set(cwd.join(p).display().to_string());
+            }
+            RoutePolicyUpdate::Set(raw)
+        }
+        other => other,
     }
 }

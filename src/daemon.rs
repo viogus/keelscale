@@ -42,6 +42,7 @@ use tokio::net::UnixListener;
 
 mod queries;
 use queries::*;
+pub(crate) mod route_ops;
 #[path = "daemon_shutdown.rs"]
 mod shutdown;
 pub(crate) use shutdown::wait_for_shutdown_signal;
@@ -107,6 +108,7 @@ struct DaemonCtx {
     env_auto_boot_active: AtomicBool,
     ipc_sem: Arc<Semaphore>,
     exit_guard: crate::daemon_exit_guard::DaemonExitGuard,
+    split_route: StdRwLock<Option<route_ops::ActiveRoutePolicy>>,
     shutdown_rx: watch::Receiver<bool>,
 }
 
@@ -164,6 +166,12 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
         let _ = shutdown_tx.send(true);
     });
 
+    let initial_split_route = initial_state
+        .prefs
+        .route_policy
+        .as_deref()
+        .and_then(route_ops::load_persisted_route_policy_on_boot);
+
     let ctx = Arc::new(DaemonCtx {
         args,
         started_at: Instant::now(),
@@ -177,6 +185,7 @@ pub async fn run_daemon(mut args: DaemonArgs) -> Result<(), String> {
         env_auto_boot_active: AtomicBool::new(false),
         ipc_sem: Arc::new(Semaphore::new(64)),
         exit_guard: crate::daemon_exit_guard::DaemonExitGuard::default(),
+        split_route: StdRwLock::new(initial_split_route),
         shutdown_rx: shutdown_rx.clone(),
     });
 
@@ -478,6 +487,13 @@ async fn dispatch_request(ctx: &Arc<DaemonCtx>, req: IpcRequest) -> IpcResponse 
             Ok(payload) => IpcResponse::Ok(Box::new(ResponsePayload::PortHop(payload))),
             Err(message) => IpcResponse::Error { message },
         },
+        IpcRequest::RouteTest(params) => match route_ops::handle_route_test(ctx, &params) {
+            Ok(payload) => IpcResponse::Ok(Box::new(ResponsePayload::RouteTest(payload))),
+            Err(message) => IpcResponse::Error { message },
+        },
+        IpcRequest::RouteStatus => IpcResponse::Ok(Box::new(ResponsePayload::RouteStatus(
+            route_ops::handle_route_status(ctx),
+        ))),
         IpcRequest::Metrics => IpcResponse::Ok(Box::new(ResponsePayload::Metrics {
             text: build_daemon_prometheus_metrics(ctx),
         })),
@@ -1050,6 +1066,8 @@ async fn handle_up(
         params.port_hop_interval_secs,
     )
     .await?;
+    let prepared_route_policy =
+        route_ops::prepare_route_policy_update(ctx, &params.route_policy)?;
 
     let (need_rebuild, switching_existing_server, prev_prefs, next_prefs) = {
         let st = ctx
@@ -1083,6 +1101,13 @@ async fn handle_up(
             params.allow_private_relay_addrs,
             &parsed,
         )?;
+        match &prepared_route_policy {
+            route_ops::PreparedRoutePolicy::Keep => {}
+            route_ops::PreparedRoutePolicy::Clear => next.route_policy = None,
+            route_ops::PreparedRoutePolicy::Load { path, .. } => {
+                next.route_policy = Some(path.clone())
+            }
+        }
         next.want_running = true;
 
         let url_changed = !same_control_url(&old.control_url, &next.control_url);
@@ -1112,6 +1137,10 @@ async fn handle_up(
     } else {
         apply_live_update_with_commit(ctx, &prev_prefs, &next_prefs, parsed.exit_selector).await?;
     }
+    if let Err(err) = route_ops::apply_prepared_route_policy(ctx, prepared_route_policy).await {
+        drop(commit_prefs_to_state(ctx, &prev_prefs).await);
+        return Err(err);
+    }
 
     ctx.auto_boot_cancelled.store(false, Ordering::Release);
     build_status(ctx).await
@@ -1138,6 +1167,8 @@ async fn handle_set(ctx: &Arc<DaemonCtx>, params: &SetParams) -> Result<StatusPa
         params.port_hop_interval_secs,
     )
     .await?;
+    let prepared_route_policy =
+        route_ops::prepare_route_policy_update(ctx, &params.route_policy)?;
 
     let (need_rebuild, prev_prefs, next_prefs) = {
         let st = ctx
@@ -1162,6 +1193,13 @@ async fn handle_set(ctx: &Arc<DaemonCtx>, params: &SetParams) -> Result<StatusPa
             params.allow_private_relay_addrs,
             &parsed,
         )?;
+        match &prepared_route_policy {
+            route_ops::PreparedRoutePolicy::Keep => {}
+            route_ops::PreparedRoutePolicy::Clear => next.route_policy = None,
+            route_ops::PreparedRoutePolicy::Load { path, .. } => {
+                next.route_policy = Some(path.clone())
+            }
+        }
         let need_rebuild = prefs_need_rebuild(&old, &next);
         (need_rebuild, old, next)
     };
@@ -1210,6 +1248,10 @@ async fn handle_set(ctx: &Arc<DaemonCtx>, params: &SetParams) -> Result<StatusPa
         rebuild_device_with_rollback(ctx, true, &prev_prefs, &next_prefs, None, false).await?;
     } else {
         apply_live_update_with_commit(ctx, &prev_prefs, &next_prefs, parsed.exit_selector).await?;
+    }
+    if let Err(err) = route_ops::apply_prepared_route_policy(ctx, prepared_route_policy).await {
+        drop(commit_prefs_to_state(ctx, &prev_prefs).await);
+        return Err(err);
     }
 
     build_status(ctx).await
@@ -1870,6 +1912,11 @@ async fn start_or_replace_device_with_prefs_inner(
     }
 
     let magic_suffix = device.status().await.ok().and_then(|s| s.magic_dns_suffix);
+    if let Some(sr) = route_ops::current_split_route_runtime(ctx)
+        && let Err(err) = device.set_split_route(Some(sr)).await
+    {
+        tracing::warn!(error = %err, "attaching active split-route policy to started device failed");
+    }
 
     if prefs.exit_node.is_some() && !prefs.accept_dns {
         tracing::warn!(

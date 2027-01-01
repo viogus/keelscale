@@ -48,6 +48,8 @@ pub enum IpcRequest {
     PathDiag { target: String, probe: bool },
     AclDrops { clear: bool },
     DebugPortHop,
+    RouteTest(RouteTestParams),
+    RouteStatus,
     Metrics,
     Down,
 }
@@ -71,6 +73,32 @@ pub enum ExitNodeUpdate {
     Keep,
     Clear,
     Set(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoutePolicyUpdate {
+    #[default]
+    Keep,
+    Clear,
+    Set(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteTestParams {
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub dst: Option<String>,
+    #[serde(default)]
+    pub device: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub proto: Option<String>,
+    #[serde(default)]
+    pub hour: Option<u8>,
+    #[serde(default)]
+    pub cn: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +215,8 @@ pub struct SetParams {
     pub relay_cost_permille: RelayCostUpdate,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port_hop_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub route_policy: RoutePolicyUpdate,
 }
 
 #[derive(Default, Deserialize)]
@@ -229,6 +259,8 @@ struct SetParamsWire {
     relay_cost_permille: RelayCostUpdate,
     #[serde(default)]
     port_hop_interval_secs: Option<u64>,
+    #[serde(default)]
+    route_policy: RoutePolicyUpdate,
 }
 
 impl From<SetParamsWire> for SetParams {
@@ -254,6 +286,7 @@ impl From<SetParamsWire> for SetParams {
             path_policy: w.path_policy,
             relay_cost_permille: w.relay_cost_permille,
             port_hop_interval_secs: w.port_hop_interval_secs,
+            route_policy: w.route_policy,
         }
     }
 }
@@ -280,6 +313,7 @@ impl SetParams {
             && self.path_policy.is_none()
             && self.relay_cost_permille == RelayCostUpdate::Keep
             && self.port_hop_interval_secs.is_none()
+            && self.route_policy == RoutePolicyUpdate::Keep
     }
 }
 
@@ -319,6 +353,8 @@ pub struct UpParams {
     pub relay_cost_permille: RelayCostUpdate,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port_hop_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub route_policy: RoutePolicyUpdate,
     /// Explicit `--force-reauth` override (`Some(true)` forces node-key rotation + re-auth;
     /// `Some(false)` suppresses ambient `KEEL_AUTHKEY` re-auth on an already-logged-in node;
     /// `None` preserves default behavior).
@@ -369,6 +405,8 @@ struct UpParamsWire {
     #[serde(default)]
     port_hop_interval_secs: Option<u64>,
     #[serde(default)]
+    route_policy: RoutePolicyUpdate,
+    #[serde(default)]
     force_reauth: Option<bool>,
     #[serde(default)]
     auth_key: Option<String>,
@@ -405,6 +443,7 @@ impl From<UpParamsWire> for UpParams {
             path_policy: w.path_policy.take(),
             relay_cost_permille: w.relay_cost_permille,
             port_hop_interval_secs: w.port_hop_interval_secs,
+            route_policy: std::mem::take(&mut w.route_policy),
             force_reauth: w.force_reauth,
             auth_key: w.auth_key.take(),
         }
@@ -447,6 +486,7 @@ impl fmt::Debug for UpParams {
             .field("path_policy", &self.path_policy)
             .field("relay_cost_permille", &self.relay_cost_permille)
             .field("port_hop_interval_secs", &self.port_hop_interval_secs)
+            .field("route_policy", &self.route_policy)
             .field("force_reauth", &self.force_reauth)
             .field("auth_key", &self.auth_key.as_ref().map(|_| "<redacted>"))
             .finish()
@@ -479,9 +519,58 @@ pub enum ResponsePayload {
     PathDiag(Box<PathDiagPayload>),
     AclDrops(AclDropsPayload),
     PortHop(PortHopPayload),
+    RouteTest(RouteTestPayload),
+    RouteStatus(RouteStatusPayload),
     Metrics {
         text: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteTestPayload {
+    pub matched_rule_index: Option<usize>,
+    pub matched_rule_name: Option<String>,
+    pub action: String,
+    pub decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_exit: Option<String>,
+    pub reason: String,
+    pub is_cn: bool,
+    pub policy_source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteStatusGroupPayload {
+    pub name: String,
+    pub winner: Option<String>,
+    pub winner_rtt_ms: Option<u32>,
+    pub members: Vec<String>,
+    pub fail_closed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteStatusPeerPayload {
+    pub name: String,
+    pub peer_id: u32,
+    pub up: bool,
+    pub rtt_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteStatusPayload {
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_path: Option<String>,
+    pub policy_generation: u64,
+    pub rule_count: usize,
+    pub group_count: usize,
+    pub active_flows: usize,
+    pub max_flows: usize,
+    pub fail_closed_drops_total: u64,
+    pub domain_cache_entries: usize,
+    pub ecs_cache_entries: usize,
+    pub groups: Vec<RouteStatusGroupPayload>,
+    pub peers: Vec<RouteStatusPeerPayload>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -584,6 +673,8 @@ pub struct StatusPayload {
     pub allow_private_relay_addrs: bool,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub port_hop_interval_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_policy: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -626,6 +717,8 @@ struct StatusPayloadWire {
     allow_private_relay_addrs: bool,
     #[serde(default)]
     port_hop_interval_secs: u64,
+    #[serde(default)]
+    route_policy: Option<String>,
 }
 
 impl From<StatusPayloadWire> for StatusPayload {
@@ -658,6 +751,7 @@ impl From<StatusPayloadWire> for StatusPayload {
             relay_cost_permille: w.relay_cost_permille,
             allow_private_relay_addrs: w.allow_private_relay_addrs,
             port_hop_interval_secs: w.port_hop_interval_secs,
+            route_policy: w.route_policy,
         }
     }
 }

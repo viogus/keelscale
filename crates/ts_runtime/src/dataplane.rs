@@ -1220,6 +1220,18 @@ impl Message<RemoveUnderlayTransport> for DataplaneActor {
     }
 }
 
+/// Install (`Some`) or clear (`None`) the multi-exit [`ts_split_route::SplitRouteRuntime`] on
+/// the dataplane's outbound overlay router.
+pub(crate) struct SetSplitRoute(pub Option<Arc<ts_split_route::SplitRouteRuntime>>);
+
+impl Message<SetSplitRoute> for DataplaneActor {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: SetSplitRoute, _ctx: &mut Context<Self, Self::Reply>) {
+        self.dataplane.set_split_route(msg.0).await;
+    }
+}
+
 impl Message<InstallCapture> for DataplaneActor {
     type Reply = ();
 

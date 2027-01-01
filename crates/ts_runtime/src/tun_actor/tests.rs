@@ -2710,6 +2710,7 @@ fn decide_for_tun_uses_host_fallbacks_when_control_has_none_and_decide_stays_str
         exit_node_unsatisfied: false,
         tun_overlay_bind_v4: None,
         local_subnets_v4: Vec::new(),
+        split_route: None,
     };
 
     let q_ext = build_query(0x1101, &["example", "com"]);
@@ -2825,6 +2826,7 @@ fn tun_forward_plan_classifies_vpc_cgnat_underlay_and_peer_or_exit_overlay() {
         exit_node_unsatisfied: false,
         tun_overlay_bind_v4: None,
         local_subnets_v4: vec!["192.168.10.0/24".parse().unwrap()],
+        split_route: None,
     };
 
     let candidates: Vec<UpstreamTarget> = vec![
@@ -3009,6 +3011,7 @@ fn h08_unrouted_non_reserved_tailscale_cgnat_ip_is_blocked_after_peers_load() {
         exit_node_unsatisfied: false,
         tun_overlay_bind_v4: None,
         local_subnets_v4: vec!["192.168.10.0/24".parse().unwrap()],
+        split_route: None,
     };
     assert_eq!(
         tun_forward_plan(

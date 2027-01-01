@@ -177,6 +177,9 @@ pub struct Runtime {
     /// route updater. Read by [`Runtime::status`] / [`Runtime::active_exit_node`] to report which
     /// exit node traffic is actually egressing through (vs. the merely-configured selector).
     active_exit_rx: watch::Receiver<Option<ts_control::StableNodeId>>,
+    /// Live multi-exit split-routing runtime cell shared with [`DataplaneActor`],
+    /// [`magic_dns::MagicDnsActor`], and [`route_updater::RouteUpdater`].
+    split_route_tx: watch::Sender<Option<Arc<ts_split_route::SplitRouteRuntime>>>,
     /// Receiver for the device connection-state cell, fed by the control runner. Read by
     /// [`Runtime::watch_state`] and [`Runtime::wait_until_running`].
     state_rx: watch::Receiver<DeviceState>,
@@ -463,6 +466,8 @@ impl Runtime {
         // fail-closed) exit node; it publishes the resolved stable id into this watch cell so
         // `Runtime::status` can report which exit is actually engaged (not just configured).
         let (active_exit_tx, active_exit_rx) = watch::channel(None);
+        let (split_route_tx, split_route_rx) =
+            watch::channel::<Option<Arc<ts_split_route::SplitRouteRuntime>>>(None);
         let route_updater = route_updater::RouteUpdater::spawn((
             multiderp.clone(),
             direct.clone(),
@@ -472,6 +477,7 @@ impl Runtime {
             active_exit_tx,
             pref_cells.auto_exit,
             home_region_rx,
+            split_route_rx,
             is_tun_mode,
         ));
         security.watch(&route_updater);
@@ -725,6 +731,7 @@ impl Runtime {
             accept_dns_tx: pref_cells.accept_dns,
             host_fallback_resolvers_tx: pref_cells.host_fallback_resolvers,
             active_exit_rx,
+            split_route_tx,
             state_rx,
             cap_grants_rx,
             invalid_filter_rx,
@@ -1033,6 +1040,7 @@ pub struct RuntimeQueryHandle {
     derp_latency: WeakActorRef<derp_latency::DerpLatencyMeasurer>,
     acl_drops: Arc<std::sync::atomic::AtomicU64>,
     active_exit_rx: watch::Receiver<Option<ts_control::StableNodeId>>,
+    split_route_rx: watch::Receiver<Option<Arc<ts_split_route::SplitRouteRuntime>>>,
     state_rx: watch::Receiver<DeviceState>,
     cap_grants_rx: watch::Receiver<packetfilter::CapGrants>,
     invalid_filter_rx: packetfilter::InvalidPacketFilterRx,
@@ -1087,6 +1095,11 @@ impl RuntimeQueryHandle {
 
     pub fn active_exit_node(&self) -> Option<ts_control::StableNodeId> {
         self.active_exit_rx.borrow().clone()
+    }
+
+    /// Return the currently attached multi-exit [`ts_split_route::SplitRouteRuntime`], if any.
+    pub fn split_route(&self) -> Option<Arc<ts_split_route::SplitRouteRuntime>> {
+        self.split_route_rx.borrow().clone()
     }
 
     pub async fn self_node(&self) -> Result<Option<ts_control::Node>, Error> {
@@ -1288,6 +1301,7 @@ impl Runtime {
             derp_latency: self.derp_latency.downgrade(),
             acl_drops: self.acl_drops.clone(),
             active_exit_rx: self.active_exit_rx.clone(),
+            split_route_rx: self.split_route_tx.subscribe(),
             state_rx: self.state_rx.clone(),
             cap_grants_rx: self.cap_grants_rx.clone(),
             invalid_filter_rx: self.invalid_filter_rx.clone(),
@@ -1744,6 +1758,29 @@ impl Runtime {
     /// Whether local-LAN access is currently permitted when an exit node is active.
     pub fn exit_node_allow_lan_access(&self) -> bool {
         self.env.exit_node_allow_lan_access()
+    }
+
+    /// Install (`Some`) or clear (`None`) the multi-exit [`ts_split_route::SplitRouteRuntime`]
+    /// across the outbound dataplane router, MagicDNS ECS classifier, and route-updater peer
+    /// health sync.
+    pub async fn set_split_route(
+        &self,
+        rt: Option<Arc<ts_split_route::SplitRouteRuntime>>,
+    ) -> Result<(), Error> {
+        self.split_route_tx.send_replace(rt.clone());
+        self.dataplane
+            .ask(dataplane::SetSplitRoute(rt.clone()))
+            .await?;
+        if let Some(ref mdns) = self.magic_dns {
+            drop(mdns.ask(magic_dns::SetSplitRouteRuntime(rt)).await);
+        }
+        self.env.direct_path_changed.notify_one();
+        Ok(())
+    }
+
+    /// Return the currently attached multi-exit [`ts_split_route::SplitRouteRuntime`], if any.
+    pub fn split_route(&self) -> Option<Arc<ts_split_route::SplitRouteRuntime>> {
+        self.split_route_tx.borrow().clone()
     }
 
     /// Toggle whether this node accepts peer-advertised subnet routes at runtime (the equivalent of
