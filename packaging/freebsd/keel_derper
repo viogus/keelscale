@@ -1,0 +1,151 @@
+#!/bin/sh
+#
+# FreeBSD / OPNsense rc.d service script for Keelscale DERP + STUN relay (`keel-derper`).
+# Install to: /usr/local/etc/rc.d/keel_derper (mode 0755)
+#
+# FreeBSD (/etc/rc.conf):
+#   sysrc keel_derper_enable="YES"
+#   sysrc keel_derper_cert_path="/etc/derper/certs/derp.example.com.crt"
+#   sysrc keel_derper_key_path="/etc/derper/certs/derp.example.com.key"
+#   service keel_derper start
+#
+# PROVIDE: keel_derper
+# REQUIRE: NETWORKING SERVERS DAEMON
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="keel_derper"
+rcvar="keel_derper_enable"
+
+load_rc_config "$name"
+
+# Capture operator-supplied `keel_derper_flags` and clear `${keel_derper_flags}` so FreeBSD
+# `/etc/rc.subr` does not prepend them before `/usr/sbin/daemon`'s own flags.
+_derp_extra_flags="${keel_derper_flags:-}"
+keel_derper_flags=""
+
+: "${keel_derper_enable:=NO}"
+: "${keel_derper_bin:=/usr/local/bin/keel-derper}"
+: "${keel_derper_cert_path:=/etc/derper/certs/derp.example.com.crt}"
+: "${keel_derper_key_path:=/etc/derper/certs/derp.example.com.key}"
+: "${keel_derper_server_key_path:=/etc/derper/derper.key}"
+: "${keel_derper_authorized_keys_file:=/etc/derper/authorized_keys}"
+: "${keel_derper_logfile:=/var/log/keel-derper.log}"
+# Prometheus /metrics listener defaults to loopback 127.0.0.1:9093 (set "off" to disable).
+: "${keel_derper_metrics_listen:=127.0.0.1:9093}"
+: "${keel_derper_metrics_token_file:=}"
+
+pidfile="/var/run/${name}.pid"
+procname="${keel_derper_bin}"
+command="/usr/sbin/daemon"
+extra_commands="reload"
+
+start_precmd="keel_derper_prestart"
+reload_cmd="keel_derper_reload"
+stop_postcmd="keel_derper_poststop"
+
+keel_derper_clean_abs_path()
+{
+    _p="$1"
+    while [ "${_p}" != "/" ] && [ "${_p%/}" != "${_p}" ]; do
+        _p="${_p%/}"
+    done
+    case "${_p}" in
+        ""|"/"|[!/]*|*/.|*/..|*/./*|*/../*|*//*|*[!A-Za-z0-9._/-]*) return 1 ;;
+    esac
+    printf '%s\n' "${_p}"
+}
+
+keel_derper_valid_listen()
+{
+    case "$1" in
+        ""|*[!A-Za-z0-9.:_\[\]%-]*) return 1 ;;
+    esac
+    return 0
+}
+
+keel_derper_valid_extra_flags()
+{
+    case "$1" in
+        *[!A-Za-z0-9\ ._/:=,+@-]*) return 1 ;;
+    esac
+    return 0
+}
+
+keel_derper_prestart()
+{
+    rc_flags=""
+    _bin_clean=$(keel_derper_clean_abs_path "${keel_derper_bin}") || err 1 "refusing unsafe keel_derper_bin '${keel_derper_bin}'"
+    _crt_clean=$(keel_derper_clean_abs_path "${keel_derper_cert_path}") || err 1 "refusing unsafe keel_derper_cert_path '${keel_derper_cert_path}'"
+    _key_clean=$(keel_derper_clean_abs_path "${keel_derper_key_path}") || err 1 "refusing unsafe keel_derper_key_path '${keel_derper_key_path}'"
+    _skey_clean=$(keel_derper_clean_abs_path "${keel_derper_server_key_path}") || err 1 "refusing unsafe keel_derper_server_key_path '${keel_derper_server_key_path}'"
+    _ak_clean=$(keel_derper_clean_abs_path "${keel_derper_authorized_keys_file}") || err 1 "refusing unsafe keel_derper_authorized_keys_file '${keel_derper_authorized_keys_file}'"
+    _log_clean=$(keel_derper_clean_abs_path "${keel_derper_logfile}") || err 1 "refusing unsafe keel_derper_logfile '${keel_derper_logfile}'"
+    keel_derper_valid_extra_flags "${_derp_extra_flags}" || err 1 "refusing unsafe shell metacharacters in keel_derper_flags"
+
+    _skey_dir=$(dirname "${_skey_clean}")
+    [ ! -L "${_skey_dir}" ] || err 1 "refusing symlinked server key directory '${_skey_dir}'"
+    [ -d "${_skey_dir}" ] || install -d -m 0700 -o root -g wheel "${_skey_dir}"
+
+    if [ -L "${_log_clean}" ] || { [ -e "${_log_clean}" ] && [ ! -f "${_log_clean}" ]; }; then
+        err 1 "refusing symlinked or non-regular keel_derper_logfile '${keel_derper_logfile}'"
+    fi
+    _log_dir=$(dirname "${_log_clean}")
+    [ ! -L "${_log_dir}" ] || err 1 "refusing symlinked logfile directory '${_log_dir}'"
+    [ -d "${_log_dir}" ] || install -d -m 0755 -o root -g wheel "${_log_dir}"
+    if [ ! -e "${_log_clean}" ]; then
+        install -m 0600 -o root -g wheel /dev/null "${_log_clean}"
+    else
+        chmod 0600 "${_log_clean}" 2>/dev/null || true
+    fi
+    if [ -f "${_log_clean}" ] && [ ! -L "${_log_clean}" ]; then
+        _log_bytes=$(wc -c < "${_log_clean}" | tr -d '[:space:]')
+        case "${_log_bytes}" in
+            ''|*[!0-9]*) _log_bytes=0 ;;
+        esac
+        if [ "${_log_bytes}" -gt 5242880 ]; then
+            (
+                umask 077
+                tmp=$(mktemp "${_log_clean}.XXXXXX") || exit 0
+                if tail -c 1048576 "${_log_clean}" > "$tmp" && chmod 0600 "$tmp" && [ ! -L "${_log_clean}" ]; then
+                    mv -f "$tmp" "${_log_clean}" || { [ -z "${tmp:-}" ] || rm -f "$tmp"; }
+                else
+                    [ -z "${tmp:-}" ] || rm -f "$tmp"
+                fi
+            )
+        fi
+    fi
+
+    _metrics_flags=""
+    if [ -n "${keel_derper_metrics_listen}" ]; then
+        keel_derper_valid_listen "${keel_derper_metrics_listen}" || err 1 "refusing unsafe keel_derper_metrics_listen '${keel_derper_metrics_listen}'"
+        _metrics_flags="--metrics-listen \"${keel_derper_metrics_listen}\""
+    fi
+    if [ -n "${keel_derper_metrics_token_file}" ]; then
+        _mtok_clean=$(keel_derper_clean_abs_path "${keel_derper_metrics_token_file}") || err 1 "refusing unsafe keel_derper_metrics_token_file '${keel_derper_metrics_token_file}'"
+        if [ -L "${_mtok_clean}" ] || [ ! -f "${_mtok_clean}" ]; then
+            err 1 "refusing missing, symlinked, or non-regular keel_derper_metrics_token_file '${keel_derper_metrics_token_file}'"
+        fi
+        _metrics_flags="${_metrics_flags} --metrics-token-file \"${_mtok_clean}\""
+    fi
+
+    command_args="-f -r -R 3 -p \"${pidfile}\" -o \"${_log_clean}\" -- \"${_bin_clean}\" --cert-path \"${_crt_clean}\" --key-path \"${_key_clean}\" --server-key-path \"${_skey_clean}\" --authorized-keys-file \"${_ak_clean}\" ${_metrics_flags} ${_derp_extra_flags}"
+}
+
+keel_derper_reload()
+{
+    if [ -z "${rc_pid}" ]; then
+        echo "${name} is not running." >&2
+        return 1
+    fi
+    echo "Reloading ${name} TLS certificate and authorized node keys (pid ${rc_pid})."
+    kill -HUP "${rc_pid}"
+}
+
+keel_derper_poststop()
+{
+    rm -f "${pidfile}"
+}
+
+run_rc_command "$1"

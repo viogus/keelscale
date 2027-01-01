@@ -490,13 +490,29 @@ fn post_93fc38e_freebsd_route_delete_error_propagates_and_custom_tun_hint() {
     assert!(err.to_string().contains("permission denied"));
     assert_eq!(host.installed_routes_v4, vec![r4]);
 
-    // "not in table" is treated as already removed and succeeds cleanly.
+    // "not in table" and FreeBSD 15's "route has not been found" are treated as already removed.
     assert!(
         host.reconcile_routes_with(
             "keelcustom0",
             &[],
             &[],
             |_, _, _| Err(HostNetError::Route("not in table".to_owned())),
+            |_, _, _| Ok(()),
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(host.installed_routes_v4.is_empty());
+
+    host.installed_routes_v4.push(r4);
+    assert!(
+        host.reconcile_routes_with(
+            "keelcustom0",
+            &[],
+            &[],
+            |_, _, _| Err(HostNetError::Route(
+                "route: route has not been found".to_owned()
+            )),
             |_, _, _| Ok(()),
         )
         .unwrap()

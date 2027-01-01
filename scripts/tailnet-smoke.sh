@@ -3692,33 +3692,54 @@ EOF
       case "$INIT_SYS" in
         systemd) systemctl is-active --quiet "$SERVICE" 2>/dev/null || fail_derp "svc_inactive" ;;
         openrc)  rc-service "$SERVICE" status >/dev/null 2>&1 || fail_derp "svc_inactive" ;;
+        freebsd) service "$SERVICE" status >/dev/null 2>&1 || fail_derp "svc_inactive" ;;
         *)       fail_derp "bad_init:$INIT_SYS" ;;
       esac
       DPID=""
       DCOUNT=0
-      for p in $(pidof keel-derper 2>/dev/null || true); do
-        if [ -n "$INIT_MNT" ] && [ -L "$R/proc/$p/ns/mnt" ]; then
-          _pmnt=$(readlink "$R/proc/$p/ns/mnt" 2>/dev/null || true)
-          [ -z "$_pmnt" ] || [ "$_pmnt" = "$INIT_MNT" ] || continue
-        fi
-        awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); exit} END{exit rc}' "$R/proc/$p/status" 2>/dev/null || continue
-        cmdline=$(tr "\0" " " 2>/dev/null < "$R/proc/$p/cmdline" || true)
-        case "$cmdline" in
-          (/usr/local/bin/keel-derper\ *|keel-derper\ *)
-            DPID="$p"
-            DCOUNT=$((DCOUNT + 1))
-            ;;
-        esac
-      done
+      if [ "$INIT_SYS" = "freebsd" ] && [ -z "$R" ]; then
+        _fb_matches=$(ps -axww -o pid,uid,args 2>/dev/null | awk '
+          NR > 1 && $2 == 0 {
+            pid = $1; $1 = ""; $2 = ""; sub(/^[ \t]+/, "")
+            if ($0 ~ /^(\/usr\/local\/bin\/keel-derper|keel-derper)[ \t]/) print pid
+          }
+        ')
+        for p in $_fb_matches; do
+          DPID="$p"
+          DCOUNT=$((DCOUNT + 1))
+        done
+      else
+        for p in $(pidof keel-derper 2>/dev/null || true); do
+          if [ -n "$INIT_MNT" ] && [ -L "$R/proc/$p/ns/mnt" ]; then
+            _pmnt=$(readlink "$R/proc/$p/ns/mnt" 2>/dev/null || true)
+            [ -z "$_pmnt" ] || [ "$_pmnt" = "$INIT_MNT" ] || continue
+          fi
+          awk 'BEGIN{rc=1} /^Uid:/{rc=($2=="0"?0:1); exit} END{exit rc}' "$R/proc/$p/status" 2>/dev/null || continue
+          cmdline=$(tr "\0" " " 2>/dev/null < "$R/proc/$p/cmdline" || true)
+          case "$cmdline" in
+            (/usr/local/bin/keel-derper\ *|keel-derper\ *)
+              DPID="$p"
+              DCOUNT=$((DCOUNT + 1))
+              ;;
+          esac
+        done
+      fi
       [ "$DCOUNT" -eq 1 ] && [ -n "$DPID" ] || fail_derp "pid_count:$DCOUNT"
       VER_OUT=$("$R/usr/local/bin/keel-derper" --version 2>/dev/null || "$R/usr/local/bin/keel-derper" derper --version 2>/dev/null || true)
       VER=$(printf '%s\n' "$VER_OUT" | head -n 1 | awk '{print $NF}')
       [ -n "$VER" ] || VER="unknown"
-      RSS=$(awk '/^VmRSS:/ {print $2}' "$R/proc/$DPID/status" 2>/dev/null || echo 0)
+      if [ "$INIT_SYS" = "freebsd" ] && [ -z "$R" ]; then
+        RSS=$(ps -o rss= -p "$DPID" 2>/dev/null | tr -d " " || echo 0)
+        FDS=$(procstat -f "$DPID" 2>/dev/null | awk 'NR>1' | wc -l | tr -d " ")
+        _dp_argv=$(ps -ww -o args= -p "$DPID" 2>/dev/null | sed 's/ (keelscaled)$//' | tr ' ' '\n')
+      else
+        RSS=$(awk '/^VmRSS:/ {print $2}' "$R/proc/$DPID/status" 2>/dev/null || echo 0)
+        FDS=$(ls -1 "$R/proc/$DPID/fd" 2>/dev/null | wc -l | tr -d " ")
+        _dp_argv=$(tr "\0" "\n" 2>/dev/null < "$R/proc/$DPID/cmdline" || true)
+      fi
       [ -n "$RSS" ] || RSS=0
-      FDS=$(ls -1 "$R/proc/$DPID/fd" 2>/dev/null | wc -l | tr -d " ")
       [ -n "$FDS" ] || FDS=0
-      AK_PATH=$(tr "\0" "\n" 2>/dev/null < "$R/proc/$DPID/cmdline" | awk '
+      AK_PATH=$(printf '%s\n' "$_dp_argv" | awk '
         want_ak { ak = $0; want_ak = 0; next }
         $0 == "--authorized-keys-file" { want_ak = 1; next }
         /^--authorized-keys-file=/ { ak = substr($0, 24); next }
@@ -4063,8 +4084,8 @@ EOF
       fi
       [ -n "$CFG_INSEC" ] || CFG_INSEC=0
 
-      # Overlay live /proc/$DPID/cmdline flags (exact NUL-delimited argv).
-      _live_parsed=$(LC_ALL=C tr '\000' '\n' < "$R/proc/$DPID/cmdline" 2>/dev/null | LC_ALL=C awk -v init_l="$CFG_LISTEN" -v init_t="$CFG_TOK" -v init_i="$CFG_INSEC" '
+      # Overlay live process argv flags.
+      _live_parsed=$(printf '%s\n' "$_dp_argv" | LC_ALL=C awk -v init_l="$CFG_LISTEN" -v init_t="$CFG_TOK" -v init_i="$CFG_INSEC" '
         function set_l(v,   lv) { lv = tolower(v); if (lv == "" || lv == "none" || lv == "off" || lv == "disabled") l = ""; else l = v }
         function set_t(v,   lv) { lv = tolower(v); if (lv == "" || lv == "none" || lv == "off") t = ""; else t = v }
         BEGIN { l = init_l; t = init_t; ins = init_i + 0 }
@@ -4577,7 +4598,7 @@ EOF
         ""|-*|*[!a-zA-Z0-9._-]*) echo "ERROR: Invalid host in FLEET_DERP_RELAYS: $_dh" >&2; exit 2 ;;
       esac
       case "$_di" in
-        systemd|openrc) ;;
+        systemd|openrc|freebsd) ;;
         *) echo "ERROR: Invalid init system '$_di' in FLEET_DERP_RELAYS" >&2; exit 2 ;;
       esac
       case "$_dsvc" in

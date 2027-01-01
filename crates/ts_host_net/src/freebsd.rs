@@ -514,6 +514,7 @@ fn run_route_get_stdout(argv: &[String]) -> Result<Option<String>, HostNetError>
     let stderr = String::from_utf8_lossy(&err_buf);
     let combined = format!("{stdout} {stderr}").to_ascii_lowercase();
     if combined.contains("not in table")
+        || combined.contains("route has not been found")
         || combined.contains("network is unreachable")
         || combined.contains("no route to host")
         || combined.contains("address family not supported")
@@ -557,10 +558,10 @@ fn run_cmd_capture_err(bin: &str, argv: &[String]) -> Result<(), String> {
 fn route_delete_succeeded_or_absent(res: Result<(), HostNetError>) -> bool {
     match res {
         Ok(()) => true,
-        Err(err) => err
-            .to_string()
-            .to_ascii_lowercase()
-            .contains("not in table"),
+        Err(err) => {
+            let msg = err.to_string().to_ascii_lowercase();
+            msg.contains("not in table") || msg.contains("route has not been found")
+        }
     }
 }
 
