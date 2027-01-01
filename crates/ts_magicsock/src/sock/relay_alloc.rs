@@ -721,23 +721,6 @@ impl MagicSock {
             if self.has_unanswered_relay_tx.load(Ordering::Acquire) {
                 self.disarm_peer_relay_fast_failover(peer);
             }
-            if mark_tx && mark_mtu_data {
-                let entered = {
-                    let mut paths = lock(&self.paths);
-                    paths.get_mut(peer).is_some_and(|pp| {
-                        let rtt = pp.best_quality(now).and_then(|q| q.ewma_rtt());
-                        pp.tcp_fallback_mut().record_udp_tx(now);
-                        matches!(
-                            pp.tcp_fallback_mut().poll_fallback(now, rtt),
-                            crate::path::tcp_fallback::Tcp443Action::EnterFallback
-                        )
-                    })
-                };
-                if entered {
-                    self.has_tcp443_fallback.store(true, Ordering::Release);
-                    self.path_confirmed_notify.notify_one();
-                }
-            }
             return None;
         };
 

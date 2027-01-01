@@ -1859,7 +1859,8 @@ impl MagicSock {
             .saturating_add(1))
             & MS40_MASK;
         let now_ms40 = now_ms40.max(1);
-        let urgent = self.has_unanswered_direct_tx.load(Ordering::Acquire);
+        let urgent = self.has_unanswered_direct_tx.load(Ordering::Acquire)
+            || self.has_tcp443_fallback.load(Ordering::Acquire);
         let set = &self.direct_rx_slots[idx];
         let w0 = set[0].load(Ordering::Relaxed);
         let w1 = set[1].load(Ordering::Relaxed);
@@ -1911,6 +1912,9 @@ impl MagicSock {
         if recovered_tcp443 {
             self.path_confirmed_notify.notify_one();
         }
+        if !stamped && self.has_tcp443_fallback.load(Ordering::Acquire) {
+            self.record_udp_rx_for_tcp443_recovery(peer, now);
+        }
         if stamped {
             let packed = (tag24 << 40) | now_ms40;
             let target_way = if (w0 >> 40) == tag24 {
@@ -1953,12 +1957,10 @@ impl MagicSock {
         }
         let confirmed_src = canonical_socket_addr(confirmed_src);
         let now = Self::clock_now();
-        // Always clear `unanswered_udp_tx_since` and any active TCP-TLS `:443` fallback on
-        // authenticated UDP RX (including PeerRelay fast-cache hits!).
-        self.record_udp_rx_for_tcp443_recovery(peer, now);
         if is_relay {
             if !self.try_fast_relay_rx_cache(peer, confirmed_src, now) {
                 let _ = self.note_authenticated_relay_rx_slow(peer, confirmed_src, now);
+                self.record_udp_rx_for_tcp443_recovery(peer, now);
             }
             return;
         }

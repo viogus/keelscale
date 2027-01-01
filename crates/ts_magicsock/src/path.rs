@@ -1299,7 +1299,7 @@ impl PeerPaths {
     /// `CallMeMaybe` ([`force_ping_sweep`](Self::force_ping_sweep)) pings an idle peer too, as Go's
     /// `handleCallMeMaybe` does.
     pub fn pings_due(&mut self, now: Instant) -> Vec<SocketAddr> {
-        if !self.is_active(now) || !self.needs_refresh(now) {
+        if self.tcp_fallback.is_active() || !self.is_active(now) || !self.needs_refresh(now) {
             return Vec::new();
         }
         self.candidates_to_ping(now)

@@ -128,7 +128,9 @@ impl MagicSock {
         confirmed_src: SocketAddr,
         now: Instant,
     ) -> bool {
-        if self.has_unanswered_relay_tx.load(Ordering::Acquire) {
+        if self.has_unanswered_relay_tx.load(Ordering::Acquire)
+            || self.has_tcp443_fallback.load(Ordering::Acquire)
+        {
             return false;
         }
         let throttle_ms = crate::relay::RELAY_RX_STAMP_THROTTLE.as_millis() as u64;
