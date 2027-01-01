@@ -576,14 +576,37 @@ impl MagicSock {
         let relay_cost_override = self.relay_cost_permille();
 
         let mut tcp443_active = false;
+        let mut tcp443_entered = false;
         let mut needs_tx_arm = false;
         let direct_snap: Option<(SocketAddr, Option<IpAddr>, bool, ProbeQuality, bool)> =
-            if policy.allows_direct() || self.has_tcp443_fallback.load(Ordering::Acquire) {
+            if policy.allows_direct()
+                || self.has_tcp443_fallback.load(Ordering::Acquire)
+                || (mark_tx && mark_mtu_data)
+            {
                 let mut paths = lock(&self.paths);
                 paths.get_mut(peer).and_then(|pp| {
                     if pp.tcp_fallback().is_active() {
                         tcp443_active = true;
                         return None;
+                    }
+                    if mark_tx && mark_mtu_data {
+                        let rtt = pp
+                            .best_quality(now)
+                            .or_else(|| pp.remembered_direct_quality(now))
+                            .and_then(|q| q.ewma_rtt());
+                        pp.tcp_fallback_mut().record_udp_tx(now);
+                        match pp.tcp_fallback_mut().poll_fallback(now, rtt) {
+                            crate::path::tcp_fallback::Tcp443Action::EnterFallback => {
+                                tcp443_active = true;
+                                tcp443_entered = true;
+                                return None;
+                            }
+                            crate::path::tcp_fallback::Tcp443Action::StayFallback => {
+                                tcp443_active = true;
+                                return None;
+                            }
+                            crate::path::tcp_fallback::Tcp443Action::UdpNormal => {}
+                        }
                     }
                     if !policy.allows_direct() {
                         return None;
@@ -605,10 +628,16 @@ impl MagicSock {
                 None
             };
         if tcp443_active {
+            if tcp443_entered {
+                self.has_tcp443_fallback.store(true, Ordering::Release);
+            }
             if self.has_unanswered_relay_tx.load(Ordering::Acquire) {
                 self.disarm_peer_relay_fast_failover(peer);
             }
             lock(&self.udp_legs).active.remove(peer);
+            if tcp443_entered {
+                self.path_confirmed_notify.notify_one();
+            }
             return None;
         }
 

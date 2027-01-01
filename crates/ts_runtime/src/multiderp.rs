@@ -360,6 +360,10 @@ pub struct SendDisco {
     pub frame: Vec<u8>,
 }
 
+/// Query all currently configured DERP region IDs (for TCP-TLS `:443` fallback region rotation).
+#[derive(Debug, Clone, Copy)]
+pub struct AvailableRegions;
+
 impl Multiderp {
     pub fn transport_id_for_region(&self, id: RegionId) -> Option<UnderlayTransportId> {
         Some(self.derps.get(&id)?.transport_id)
@@ -766,6 +770,20 @@ impl Message<SendDisco> for Multiderp {
 
     async fn handle(&mut self, msg: SendDisco, _ctx: &mut Context<Self, Self::Reply>) -> bool {
         self.send_disco(msg.peer, msg.region, msg.frame).await
+    }
+}
+
+impl Message<AvailableRegions> for Multiderp {
+    type Reply = Vec<u16>;
+
+    async fn handle(&mut self, _: AvailableRegions, _ctx: &mut Context<Self, Self::Reply>) -> Vec<u16> {
+        let mut ids: Vec<u16> = self
+            .regions
+            .keys()
+            .filter_map(|r| u16::try_from(r.0.get()).ok())
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 }
 

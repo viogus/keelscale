@@ -15,8 +15,15 @@
 
 use core::{fmt, str::FromStr, time::Duration};
 use std::{
+    net::{IpAddr, SocketAddr},
     sync::atomic::{AtomicU64, Ordering},
     time::Instant,
+};
+
+use ring::{
+    digest::{Context as Sha256Context, SHA256},
+    hkdf::{HKDF_SHA256, KeyType as HkdfKeyType, Salt as HkdfSalt},
+    hmac::{self, HMAC_SHA256},
 };
 
 /// 2-byte wire magic prefix (`"KF"`) distinguishing FEC-wrapped UDP payloads from WireGuard,
@@ -26,14 +33,27 @@ pub const FEC_MAGIC: [u8; 2] = [0x4B, 0x46];
 /// Fixed FEC wire header size in bytes.
 pub const FEC_HEADER_LEN: usize = 8;
 
+/// Truncated DH-keyed HMAC-SHA256 authentication tag size in bytes.
+pub const FEC_TAG_LEN: usize = 8;
+
+/// Authenticated FEC wire envelope prefix size (`8B FecHeader || 8B tag8`).
+pub const FEC_ENVELOPE_LEN: usize = FEC_HEADER_LEN + FEC_TAG_LEN;
+
+/// HKDF-SHA256 info domain separator for per-peer DH-keyed FEC authentication.
+pub const FEC_AUTH_HKDF_INFO: &[u8] = b"keelscale-udp-fec-auth-v1";
+const FEC_AUTH_HKDF_SALT: &[u8] = b"keelscale-udp-fec-auth-salt-v1";
+
 /// Maximum single-shard payload length in bytes.
 pub const MAX_FEC_SHARD_LEN: usize = 1500;
 
 /// Maximum length of a length-prefixed parity-protected shard (`2B orig_len + payload`).
 const MAX_PROTECTED_LEN: usize = 2 + MAX_FEC_SHARD_LEN;
 
-/// Maximum framed FEC wire packet size (`header + 2B orig_len + payload`).
+/// Maximum framed FEC codec packet size (`header + 2B orig_len + payload`).
 const MAX_WIRE_LEN: usize = FEC_HEADER_LEN + MAX_PROTECTED_LEN;
+
+/// Maximum authenticated FEC wire envelope size (`8B header + 8B tag8 + 2B orig_len + payload`).
+const MAX_ENVELOPE_WIRE_LEN: usize = FEC_ENVELOPE_LEN + MAX_PROTECTED_LEN;
 
 /// Minimum systematic data shards per micro-block.
 pub const MIN_FEC_K: u8 = 2;
@@ -267,21 +287,18 @@ const fn valid_km(k: u8, m: u8) -> bool {
 }
 
 impl FecHeader {
-    /// Parse and strictly validate an 8-byte FEC wire header and its payload slice.
-    pub fn parse(packet: &[u8]) -> Option<(Self, &[u8])> {
-        if !looks_like_fec(packet) {
+    /// Parse and strictly validate an 8-byte FEC header and its accompanying payload slice.
+    pub fn parse_parts(hdr: &[u8; FEC_HEADER_LEN], payload: &[u8]) -> Option<Self> {
+        if hdr[0] != FEC_MAGIC[0] || hdr[1] != FEC_MAGIC[1] {
             return None;
         }
-        let block_id = u16::from_be_bytes([packet[2], packet[3]]);
-        let shard_idx = packet[4];
-        let k = packet[5] >> 4;
-        let m = packet[5] & 0x0f;
-        let orig_len = u16::from_be_bytes([packet[6], packet[7]]);
+        let block_id = u16::from_be_bytes([hdr[2], hdr[3]]);
+        let shard_idx = hdr[4];
+        let k = hdr[5] >> 4;
+        let m = hdr[5] & 0x0f;
+        let orig_len = u16::from_be_bytes([hdr[6], hdr[7]]);
 
-        if !valid_km(k, m) {
-            return None;
-        }
-        if shard_idx >= k + m {
+        if !valid_km(k, m) || shard_idx >= k + m {
             return None;
         }
         let orig_len_usize = usize::from(orig_len);
@@ -289,7 +306,6 @@ impl FecHeader {
             return None;
         }
 
-        let payload = &packet[FEC_HEADER_LEN..];
         let expected_payload_len = if shard_idx < k {
             orig_len_usize
         } else {
@@ -299,16 +315,24 @@ impl FecHeader {
             return None;
         }
 
-        Some((
-            Self {
-                block_id,
-                shard_idx,
-                k,
-                m,
-                orig_len,
-            },
-            payload,
-        ))
+        Some(Self {
+            block_id,
+            shard_idx,
+            k,
+            m,
+            orig_len,
+        })
+    }
+
+    /// Parse and strictly validate an 8-byte FEC wire header and its payload slice.
+    pub fn parse(packet: &[u8]) -> Option<(Self, &[u8])> {
+        if packet.len() < FEC_HEADER_LEN {
+            return None;
+        }
+        let mut hdr = [0u8; FEC_HEADER_LEN];
+        hdr.copy_from_slice(&packet[..FEC_HEADER_LEN]);
+        let payload = &packet[FEC_HEADER_LEN..];
+        Self::parse_parts(&hdr, payload).map(|parsed| (parsed, payload))
     }
 
     #[inline]
@@ -586,11 +610,25 @@ impl FecDecoder {
     /// Invokes `emit` immediately for a newly received data shard (`recovered = false`), and
     /// invokes `emit` for any missing data shard(s) reconstructed via GF(256) parity
     /// (`recovered = true`).
-    pub fn decode<F>(&mut self, packet: &[u8], mut emit: F) -> Result<(), FecError>
+    pub fn decode<F>(&mut self, packet: &[u8], emit: F) -> Result<(), FecError>
     where
         F: FnMut(FecDecodedMeta, &[u8]),
     {
         let (hdr, payload) = FecHeader::parse(packet).ok_or(FecError::MalformedHeader)?;
+        self.decode_parsed(hdr, payload, emit)
+    }
+
+    /// Feed an already-validated `(FecHeader, payload)` pair (e.g. after constant-time HMAC
+    /// envelope verification) into the decoder.
+    pub fn decode_parsed<F>(
+        &mut self,
+        hdr: FecHeader,
+        payload: &[u8],
+        mut emit: F,
+    ) -> Result<(), FecError>
+    where
+        F: FnMut(FecDecodedMeta, &[u8]),
+    {
         self.clock = self.clock.wrapping_add(1);
         let touch = self.clock;
 
@@ -941,40 +979,242 @@ impl FecAutoController {
 }
 
 // ---------------------------------------------------------------------------
+// DH-Keyed Authenticated FEC Envelope & Outer Header Masking
+// ---------------------------------------------------------------------------
+
+struct FecAuthKeyLen32;
+
+impl HkdfKeyType for FecAuthKeyLen32 {
+    fn len(&self) -> usize {
+        32
+    }
+}
+
+/// Per-peer DH-keyed `HMAC-SHA256` authentication key for the 16-byte FEC wire envelope
+/// (`[8B FecHeader || 8B tag8 || payload]`).
+///
+/// Derived from the X25519 Diffie-Hellman shared secret (`local_disco_secret * remote_disco_pub`)
+/// via `HKDF-SHA256` with domain `"keelscale-udp-fec-auth-v1"`, so an off-path attacker who knows
+/// both public keys cannot forge a valid 8-byte tag.
+#[derive(Clone)]
+pub struct FecAuthKey(hmac::Key);
+
+impl fmt::Debug for FecAuthKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FecAuthKey([REDACTED])")
+    }
+}
+
+impl FecAuthKey {
+    /// Derive a per-peer `FecAuthKey` from the local Disco private key and remote Disco public key.
+    /// Returns `None` if the remote public key is non-contributory (low-order / all-zero).
+    pub fn derive(
+        local_disco: &ts_keys::DiscoPrivateKey,
+        remote_disco: &ts_keys::DiscoPublicKey,
+    ) -> Option<Self> {
+        let shared =
+            ts_keys::x25519_shared_secret(&local_disco.to_bytes(), &remote_disco.to_bytes())?;
+        let prk = HkdfSalt::new(HKDF_SHA256, FEC_AUTH_HKDF_SALT).extract(&shared);
+        let mut okm_bytes = [0u8; 32];
+        if let Ok(okm) = prk.expand(&[FEC_AUTH_HKDF_INFO], FecAuthKeyLen32)
+            && okm.fill(&mut okm_bytes).is_ok()
+        {
+            return Some(Self(hmac::Key::new(HMAC_SHA256, &okm_bytes)));
+        }
+        let mut ctx = Sha256Context::new(&SHA256);
+        ctx.update(FEC_AUTH_HKDF_INFO);
+        ctx.update(&shared);
+        let digest = ctx.finish();
+        okm_bytes.copy_from_slice(digest.as_ref());
+        Some(Self(hmac::Key::new(HMAC_SHA256, &okm_bytes)))
+    }
+
+    /// Compute the truncated 8-byte `HMAC-SHA256(key, unmasked_8B_hdr || payload)[..8]`.
+    #[inline]
+    pub fn compute_tag8(
+        &self,
+        unmasked_hdr: &[u8; FEC_HEADER_LEN],
+        payload: &[u8],
+    ) -> [u8; FEC_TAG_LEN] {
+        let mut ctx = hmac::Context::with_key(&self.0);
+        ctx.update(unmasked_hdr);
+        ctx.update(payload);
+        let sig = ctx.sign();
+        let mut tag8 = [0u8; FEC_TAG_LEN];
+        tag8.copy_from_slice(&sig.as_ref()[..FEC_TAG_LEN]);
+        tag8
+    }
+
+    /// Verify `tag8` over `unmasked_hdr || payload` in constant time.
+    #[inline]
+    pub fn verify_tag8(
+        &self,
+        unmasked_hdr: &[u8; FEC_HEADER_LEN],
+        payload: &[u8],
+        tag8: &[u8; FEC_TAG_LEN],
+    ) -> bool {
+        let expected = self.compute_tag8(unmasked_hdr, payload);
+        let mut diff = 0u8;
+        for i in 0..FEC_TAG_LEN {
+            diff |= expected[i] ^ tag8[i];
+        }
+        core::hint::black_box(diff) == 0
+    }
+}
+
+/// Unmask (if `mask_key` is active, with cleartext fallback), parse, and verify the DH-keyed
+/// 8-byte HMAC-SHA256 tag of an inbound 16-byte FEC envelope without mutating `packet`.
+pub fn verify_and_parse_fec_envelope<'a>(
+    auth_key: &FecAuthKey,
+    mask_key: Option<&crate::header_mask::HeaderMaskKey>,
+    packet: &'a [u8],
+) -> Option<(FecHeader, &'a [u8])> {
+    if packet.len() < FEC_ENVELOPE_LEN {
+        return None;
+    }
+    let mut raw_hdr = [0u8; FEC_HEADER_LEN];
+    raw_hdr.copy_from_slice(&packet[..FEC_HEADER_LEN]);
+    let mut tag8 = [0u8; FEC_TAG_LEN];
+    tag8.copy_from_slice(&packet[FEC_HEADER_LEN..FEC_ENVELOPE_LEN]);
+    let payload = &packet[FEC_ENVELOPE_LEN..];
+
+    let try_hdr = |cand: &[u8; FEC_HEADER_LEN]| -> Option<(FecHeader, &'a [u8])> {
+        let parsed = FecHeader::parse_parts(cand, payload)?;
+        if auth_key.verify_tag8(cand, payload, &tag8) {
+            Some((parsed, payload))
+        } else {
+            None
+        }
+    };
+
+    if let Some(mk) = mask_key {
+        let mask = mk.fec_header_mask8(&tag8);
+        let mut unmasked = [0u8; FEC_HEADER_LEN];
+        for i in 0..FEC_HEADER_LEN {
+            unmasked[i] = raw_hdr[i] ^ mask[i];
+        }
+        if let Some(ok) = try_hdr(&unmasked) {
+            return Some(ok);
+        }
+    }
+    try_hdr(&raw_hdr)
+}
+
+// ---------------------------------------------------------------------------
 // Per-Peer FEC TX/RX State (for MagicSock integration)
 // ---------------------------------------------------------------------------
 
 /// Maximum wire shards emitted by a single [`FecEncoder::encode`] call (`1` data + `MAX_FEC_M`).
 pub(crate) const MAX_SHARDS_PER_ENCODE: usize = 1 + MAX_FEC_M as usize;
 
+/// Fixed 8-entry block ring mapping `(block_id, shard_idx, k)` into a monotonic `u32` sequence
+/// space with exact continuity across `8+1 <-> 4+1` `k` transitions.
+#[derive(Debug, Clone, Default)]
+struct FecSeqRing {
+    entries: [Option<(u16, u8, u32)>; FEC_DECODER_RING_SIZE],
+    write_pos: usize,
+    initialized: bool,
+}
+
+impl FecSeqRing {
+    fn reset(&mut self) {
+        self.entries = [None; FEC_DECODER_RING_SIZE];
+        self.write_pos = 0;
+        self.initialized = false;
+    }
+
+    fn map(&mut self, block_id: u16, shard_idx: u8, k: u8) -> u32 {
+        for entry in self.entries.iter().flatten() {
+            if entry.0 == block_id {
+                return entry.2.wrapping_add(u32::from(shard_idx));
+            }
+        }
+        if !self.initialized {
+            self.initialized = true;
+            self.entries[0] = Some((block_id, k, 0));
+            self.write_pos = 1 % FEC_DECODER_RING_SIZE;
+            return u32::from(shard_idx);
+        }
+
+        // Choose the closest known block (preferring the nearest predecessor <= block_id so
+        // `block_id == prev_block + 1` advances by exact `prev_k` across `8+1 <-> 4+1` shifts).
+        let mut best_pred: Option<(i16, u8, u32)> = None;
+        let mut best_any: Option<(i16, u8, u32)> = None;
+        for &(eb, ek, eseq) in self.entries.iter().flatten() {
+            let delta = block_id.wrapping_sub(eb) as i16;
+            if delta > 0 && best_pred.is_none_or(|(d, _, _)| delta < d) {
+                best_pred = Some((delta, ek, eseq));
+            }
+            if best_any.is_none_or(|(d, _, _)| delta.unsigned_abs() < d.unsigned_abs()) {
+                best_any = Some((delta, ek, eseq));
+            }
+        }
+
+        let base_seq = if let Some((delta, pred_k, pred_seq)) = best_pred {
+            let d = delta as u32;
+            pred_seq
+                .wrapping_add(u32::from(pred_k))
+                .wrapping_add((d - 1).wrapping_mul(u32::from(k)))
+        } else if let Some((delta, _ref_k, ref_seq)) = best_any {
+            let back = u32::from(delta.unsigned_abs());
+            ref_seq.wrapping_sub(back.wrapping_mul(u32::from(k)))
+        } else {
+            0
+        };
+
+        self.entries[self.write_pos] = Some((block_id, k, base_seq));
+        self.write_pos = (self.write_pos + 1) % FEC_DECODER_RING_SIZE;
+        base_seq.wrapping_add(u32::from(shard_idx))
+    }
+}
+
 /// Per-peer FEC TX/RX state managed by [`crate::MagicSock`].
 ///
 /// Lazily allocates [`FecEncoder`], [`FecDecoder`], and [`crate::reorder::JitterReorderBuffer`]
-/// only when FEC actually activates on TX or when an FEC-framed datagram arrives on RX, so peers
-/// advertising `keelscale.io/cap/udp-fec` while local `FecMode::Off` incur zero buffer memory.
+/// only when FEC actually activates on TX or when an authenticated FEC envelope arrives on RX, so
+/// peers advertising `keelscale.io/cap/udp-fec` while local `FecMode::Off` incur zero buffer
+/// memory.
 pub(crate) struct FecPeerState {
     controller: FecAutoController,
+    auth_key: Option<FecAuthKey>,
     encoder: Option<FecEncoder>,
     decoder: Option<FecDecoder>,
     reorder: Option<crate::reorder::JitterReorderBuffer>,
-    /// Anchor `(base_block_id, base_k, base_seq)` mapping `(block_id, shard_idx, k)` into a
-    /// contiguous `u32` sequence space for [`crate::reorder::JitterReorderBuffer`].
-    rx_seq_anchor: Option<(u16, u8, u32)>,
+    rx_seq_ring: FecSeqRing,
+    last_rx_meta: Option<(SocketAddr, Option<IpAddr>, bool)>,
 }
 
 impl FecPeerState {
-    pub(crate) fn new(mode: FecMode) -> Self {
+    pub(crate) fn new(mode: FecMode, auth_key: Option<FecAuthKey>) -> Self {
         Self {
             controller: FecAutoController::new(mode),
+            auth_key,
             encoder: None,
             decoder: None,
             reorder: None,
-            rx_seq_anchor: None,
+            rx_seq_ring: FecSeqRing::default(),
+            last_rx_meta: None,
         }
+    }
+
+    pub(crate) fn set_auth_key(&mut self, auth_key: Option<FecAuthKey>) {
+        self.auth_key = auth_key;
     }
 
     pub(crate) fn set_mode(&mut self, mode: FecMode) {
         self.controller.set_mode(mode);
+        if mode == FecMode::Off {
+            self.encoder = None;
+            self.decoder = None;
+            self.reorder = None;
+            self.rx_seq_ring.reset();
+            self.last_rx_meta = None;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_encoding_active(&self) -> bool {
+        self.controller.active_params().is_some() && self.auth_key.is_some()
     }
 
     pub(crate) fn update_telemetry(
@@ -986,13 +1226,15 @@ impl FecPeerState {
         self.controller.update(now, ewma_rtt, loss_pct)
     }
 
-    /// Encode `inner` into `1..=3` pooled FEC wire shards if FEC is currently active for this
-    /// peer. Returns `None` when FEC is disengaged or `inner` exceeds `MAX_FEC_SHARD_LEN`.
+    /// Encode `inner` into `1..=3` pooled authenticated (and optionally header-masked) 16-byte
+    /// FEC wire envelopes if FEC is currently active for this peer.
     pub(crate) fn encode_into_packets(
         &mut self,
         inner: &[u8],
+        mask_key: Option<&crate::header_mask::HeaderMaskKey>,
     ) -> Option<([Option<ts_packet::PacketMut>; MAX_SHARDS_PER_ENCODE], usize)> {
         let params = self.controller.active_params()?;
+        let auth_key = self.auth_key.as_ref()?;
         if inner.is_empty() || inner.len() > MAX_FEC_SHARD_LEN {
             return None;
         }
@@ -1011,75 +1253,107 @@ impl FecPeerState {
 
         let mut out: [Option<ts_packet::PacketMut>; MAX_SHARDS_PER_ENCODE] = [None, None, None];
         let mut count = 0usize;
+        let mut env_buf = [0u8; MAX_ENVELOPE_WIRE_LEN];
         enc.encode(inner, |shard| {
-            if count < MAX_SHARDS_PER_ENCODE {
-                out[count] = Some(ts_packet::pool::acquire_from_slice(shard));
-                count += 1;
+            if count < MAX_SHARDS_PER_ENCODE && shard.len() >= FEC_HEADER_LEN {
+                let mut hdr = [0u8; FEC_HEADER_LEN];
+                hdr.copy_from_slice(&shard[..FEC_HEADER_LEN]);
+                let payload = &shard[FEC_HEADER_LEN..];
+                let wire_len = FEC_ENVELOPE_LEN + payload.len();
+                if wire_len <= MAX_ENVELOPE_WIRE_LEN {
+                    let tag8 = auth_key.compute_tag8(&hdr, payload);
+                    if let Some(mk) = mask_key {
+                        let mask = mk.fec_header_mask8(&tag8);
+                        for i in 0..FEC_HEADER_LEN {
+                            hdr[i] ^= mask[i];
+                        }
+                    }
+                    env_buf[..FEC_HEADER_LEN].copy_from_slice(&hdr);
+                    env_buf[FEC_HEADER_LEN..FEC_ENVELOPE_LEN].copy_from_slice(&tag8);
+                    env_buf[FEC_ENVELOPE_LEN..wire_len].copy_from_slice(payload);
+                    out[count] = Some(ts_packet::pool::acquire_from_slice(&env_buf[..wire_len]));
+                    count += 1;
+                }
             }
         })
         .ok()?;
         Some((out, count))
     }
 
-    /// Decode one FEC-framed UDP packet and emit 0..N inner payloads in sequence order through
-    /// the bounded `<= 12 ms` jitter reorder buffer.
-    pub(crate) fn decode_and_reorder<F>(
+    /// Authenticate, decode, and reorder one inbound FEC wire envelope.
+    ///
+    /// Verifies the DH-keyed 8-byte HMAC-SHA256 tag BEFORE allocating or mutating `decoder`,
+    /// `reorder`, or `rx_seq_ring`. Returns `Ok(false)` on non-FEC or forged packets so the caller
+    /// can fall through cleanly to standard WireGuard unmask/demux.
+    pub(crate) fn try_decode_and_reorder<F>(
         &mut self,
         packet: &[u8],
+        mask_key: Option<&crate::header_mask::HeaderMaskKey>,
+        rx_meta: (SocketAddr, Option<IpAddr>, bool),
         now: Instant,
         mut emit: F,
-    ) -> Result<(), FecError>
+    ) -> Result<bool, FecError>
     where
         F: FnMut(&[u8]),
     {
+        let Some(auth_key) = self.auth_key.as_ref() else {
+            return Ok(false);
+        };
+        let Some((hdr, payload)) = verify_and_parse_fec_envelope(auth_key, mask_key, packet) else {
+            return Ok(false);
+        };
+
         let decoder = self.decoder.get_or_insert_with(FecDecoder::new);
         let reorder = self
             .reorder
             .get_or_insert_with(crate::reorder::JitterReorderBuffer::new);
-        let anchor = &mut self.rx_seq_anchor;
+        let seq_ring = &mut self.rx_seq_ring;
+        self.last_rx_meta = Some(rx_meta);
 
-        decoder.decode(packet, |meta, payload| {
-            let seq = map_fec_seq(anchor, meta.block_id, meta.shard_idx, meta.k);
+        decoder.decode_parsed(hdr, payload, |meta, data| {
+            let seq = seq_ring.map(meta.block_id, meta.shard_idx, meta.k);
             if meta.recovered
                 && reorder
                     .next_expected()
                     .is_some_and(|ne| (seq.wrapping_sub(ne) as i32) < 0)
             {
-                emit(payload);
+                emit(data);
             } else {
-                reorder.push(seq, payload, now, |_seq, ordered| emit(ordered));
+                reorder.push(seq, data, now, |_seq, ordered| emit(ordered));
             }
         })?;
         reorder.flush_expired(now, |_seq, ordered| emit(ordered));
-        Ok(())
+        Ok(true)
     }
-}
 
-fn map_fec_seq(anchor: &mut Option<(u16, u8, u32)>, block_id: u16, shard_idx: u8, k: u8) -> u32 {
-    let (base_block, base_k, base_seq) = match anchor {
-        Some(a) => a,
-        None => {
-            *anchor = Some((block_id, k, 0));
-            return u32::from(shard_idx);
+    #[inline]
+    pub(crate) fn next_reorder_deadline(&self) -> Option<Instant> {
+        self.reorder.as_ref().and_then(|r| r.next_flush_deadline())
+    }
+
+    #[inline]
+    pub(crate) fn reorder_buffered_len(&self) -> usize {
+        self.reorder.as_ref().map_or(0, |r| r.buffered_len())
+    }
+
+    #[inline]
+    pub(crate) fn last_rx_meta(&self) -> Option<(SocketAddr, Option<IpAddr>, bool)> {
+        self.last_rx_meta
+    }
+
+    pub(crate) fn flush_expired_reorder<F>(&mut self, now: Instant, mut emit: F)
+    where
+        F: FnMut(&[u8]),
+    {
+        if let Some(reorder) = self.reorder.as_mut() {
+            reorder.flush_expired(now, |_seq, ordered| emit(ordered));
         }
-    };
-    let block_delta = block_id.wrapping_sub(*base_block) as i16;
-    if k != *base_k && block_delta > 0 {
-        *base_seq = base_seq.wrapping_add((block_delta as u32).wrapping_mul(u32::from(*base_k)));
-        *base_block = block_id;
-        *base_k = k;
-        return base_seq.wrapping_add(u32::from(shard_idx));
     }
-    let seq = base_seq.wrapping_add(
-        (i32::from(block_delta)
-            .wrapping_mul(i32::from(k))
-            .wrapping_add(i32::from(shard_idx))) as u32,
-    );
-    if block_delta > 256 {
-        *base_seq = base_seq.wrapping_add((block_delta as u32).wrapping_mul(u32::from(k)));
-        *base_block = block_id;
+
+    #[cfg(test)]
+    pub(crate) fn has_allocated_buffers(&self) -> bool {
+        self.encoder.is_some() || self.decoder.is_some() || self.reorder.is_some()
     }
-    seq
 }
 
 #[cfg(test)]
@@ -1471,8 +1745,9 @@ mod tests {
             sock_b.set_peer_header_mask(pub_a, true);
         }
 
-        // Negotiate CAP_UDP_FEC: A enables FecMode::On; B keeps FecMode::Off (asymmetric RX!).
+        // Negotiate CAP_UDP_FEC: A enables FecMode::On; B enables FecMode::Auto (RX enabled).
         sock_a.set_fec_mode(FecMode::On);
+        sock_b.set_fec_mode(FecMode::Auto);
         sock_a.set_peer_udp_fec(pub_b, true);
         sock_b.set_peer_udp_fec(pub_a, true);
 
@@ -1480,19 +1755,27 @@ mod tests {
         sock_b.set_netmap_endpoints(pub_a, [proxy_addr]);
 
         let proxy_c = Arc::clone(&proxy);
+        let data_phase = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let data_phase_c = Arc::clone(&data_phase);
         let dropped_shard = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let dropped_c = Arc::clone(&dropped_shard);
+        let saw_cleartext_kf = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_kf_c = Arc::clone(&saw_cleartext_kf);
         let proxy_task = tokio::spawn(async move {
             let mut buf = [0u8; 2048];
+            let mut data_idx = 0usize;
             while let Ok((n, src)) = proxy_c.recv_from(&mut buf).await {
                 if src == addr_a {
-                    // Drop FEC data shard_idx == 1 of block 0 exactly once!
-                    if let Some((hdr, _)) = FecHeader::parse(&buf[..n])
-                        && hdr.block_id == 0
-                        && hdr.shard_idx == 1
-                        && !dropped_c.swap(true, Ordering::SeqCst)
-                    {
-                        continue;
+                    if data_phase_c.load(Ordering::SeqCst) {
+                        if looks_like_fec(&buf[..n]) {
+                            saw_kf_c.store(true, Ordering::SeqCst);
+                        }
+                        let cur = data_idx;
+                        data_idx += 1;
+                        // Drop FEC data shard #1 of block 0 exactly once.
+                        if cur == 1 && !dropped_c.swap(true, Ordering::SeqCst) {
+                            continue;
+                        }
                     }
                     drop(proxy_c.send_to(&buf[..n], addr_b).await);
                 } else if src == addr_b {
@@ -1511,6 +1794,7 @@ mod tests {
         drop(tokio::time::timeout(Duration::from_millis(200), sock_a.recv_data()).await);
         drop(b_ping.await);
         assert_eq!(sock_a.best_addr(&pub_b), Some(proxy_addr));
+        data_phase.store(true, Ordering::SeqCst);
 
         // Send a 4-packet WG block (k=4, m=1): proxy drops shard #1, parity shard #4 recovers it!
         let mut expected = Vec::new();
@@ -1545,6 +1829,17 @@ mod tests {
             dropped_shard.load(Ordering::SeqCst),
             "proxy must have intercepted and dropped FEC shard #1"
         );
+        if with_header_mask {
+            assert!(
+                !saw_cleartext_kf.load(Ordering::SeqCst),
+                "masked FEC wire frames must NEVER start with cleartext 0x4B, 0x46 ('KF')"
+            );
+        } else {
+            assert!(
+                saw_cleartext_kf.load(Ordering::SeqCst),
+                "unmasked FEC wire frames start with 'KF'"
+            );
+        }
         assert_eq!(
             received, expected,
             "all 4 WG packets must arrive in exact order with shard #1 recovered (mask={with_header_mask})"
@@ -1599,6 +1894,7 @@ mod tests {
         sock_b.set_peer_header_mask(pub_a, true);
 
         sock_a.set_fec_mode(FecMode::Auto);
+        sock_b.set_fec_mode(FecMode::Auto);
         sock_a.set_peer_udp_fec(pub_b, true);
         sock_b.set_peer_udp_fec(pub_a, true);
 
@@ -1652,5 +1948,187 @@ mod tests {
             }
         }
         assert_eq!(received, expected);
+    }
+
+    #[tokio::test]
+    async fn fec_spoofed_kf_rejected_before_alloc_and_off_mode_drops_buffers() {
+        use std::sync::Arc;
+        use ts_keys::{DiscoPrivateKey, NodePrivateKey};
+
+        let disco_a = DiscoPrivateKey::random();
+        let pub_a = disco_a.public_key();
+        let node_a = NodePrivateKey::random().public_key();
+        let disco_b = DiscoPrivateKey::random();
+        let pub_b = disco_b.public_key();
+        let node_b = NodePrivateKey::random().public_key();
+
+        let allow_bind: crate::BindingVerifier = Arc::new(|_, _| true);
+        let allow_mem: crate::MemberVerifier = Arc::new(|_| true);
+
+        let sock_b = crate::MagicSock::bind("127.0.0.1:0".parse().unwrap(), disco_b, node_b)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::clone(&allow_bind))
+            .with_member_verifier(Arc::clone(&allow_mem));
+        let sock_a = crate::MagicSock::bind("127.0.0.1:0".parse().unwrap(), disco_a, node_a)
+            .await
+            .unwrap()
+            .with_binding_verifier(allow_bind)
+            .with_member_verifier(allow_mem);
+
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+        sock_b.set_netmap_endpoints(pub_a, [addr_a]);
+        sock_b.set_peer_udp_fec(pub_a, true);
+
+        // Build a forged "KF" envelope with an invalid 8-byte HMAC tag.
+        let mut forged = vec![0x4B, 0x46, 0, 1, 0, 0x41, 0, 32];
+        forged.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04]);
+        forged.extend_from_slice(&[0x55; 32]);
+
+        // 1) Under FecMode::Off, inbound "KF" allocates 0 decoder/reorder buffers.
+        let dgram = crate::receive_batch::Datagram::new(
+            ts_packet::PacketMut::from(forged.as_slice()),
+            addr_a,
+            None,
+        );
+        let got = sock_b.demux_datagram(dgram).await.unwrap().unwrap();
+        assert_eq!(got.data.as_ref(), forged.as_slice());
+        assert!(
+            !sock_b.peer_fec_has_allocated_buffers(&pub_a),
+            "FecMode::Off must allocate 0 decoder/reorder buffers"
+        );
+
+        // 2) Under FecMode::On, spoofed "KF" with wrong tag is rejected BEFORE allocating
+        //    FecDecoder/JitterReorderBuffer and falls through untouched.
+        sock_b.set_fec_mode(FecMode::On);
+        let dgram2 = crate::receive_batch::Datagram::new(
+            ts_packet::PacketMut::from(forged.as_slice()),
+            addr_a,
+            None,
+        );
+        let got2 = sock_b.demux_datagram(dgram2).await.unwrap().unwrap();
+        assert_eq!(got2.data.as_ref(), forged.as_slice());
+        assert!(
+            !sock_b.peer_fec_has_allocated_buffers(&pub_a),
+            "forged tag must be rejected BEFORE allocating FecDecoder/JitterReorderBuffer"
+        );
+
+        // 3) Valid authenticated FEC packet allocates decoder/reorder, and set_fec_mode(Off)
+        //    immediately drops all buffers.
+        sock_a.set_fec_mode(FecMode::On);
+        sock_a.set_peer_udp_fec(pub_b, true);
+        sock_a.set_netmap_endpoints(pub_b, [addr_b]);
+        let mut wg = vec![0u8; 64];
+        wg[0] = 4;
+        wg[16..32].fill(0x77);
+        let (mut shards, count) = sock_a.encode_peer_fec(&pub_b, &wg, None).unwrap();
+        assert_eq!(count, 1);
+        let valid_env = shards[0].take().unwrap();
+        let dgram3 = crate::receive_batch::Datagram::new(valid_env, addr_a, None);
+        let got3 = sock_b.demux_datagram(dgram3).await.unwrap().unwrap();
+        assert_eq!(got3.data.as_ref(), wg.as_slice());
+        assert!(sock_b.peer_fec_has_allocated_buffers(&pub_a));
+
+        sock_b.set_fec_mode(FecMode::Off);
+        assert!(
+            !sock_b.peer_fec_has_allocated_buffers(&pub_a),
+            "set_fec_mode(Off) must immediately drop encoder/decoder/reorder buffers"
+        );
+    }
+
+    #[test]
+    fn fec_seq_ring_exact_across_k_transitions() {
+        let mut ring = FecSeqRing::default();
+        // Block 0 has k=8 -> seq 0..=7.
+        for s in 0..8u8 {
+            assert_eq!(ring.map(0, s, 8), u32::from(s));
+        }
+        // Block 1 transitions to k=4 -> must start at exact seq 8 (NOT 4!).
+        assert_eq!(ring.map(1, 0, 4), 8);
+        assert_eq!(ring.map(1, 2, 4), 10);
+        // Late out-of-order shard from block 0 still maps to its exact original seq 7.
+        assert_eq!(ring.map(0, 7, 8), 7);
+        // Block 2 transitions back to k=8 -> must start at exact seq 12 (= 8 + 4).
+        assert_eq!(ring.map(2, 0, 8), 12);
+        assert_eq!(ring.map(2, 3, 8), 15);
+    }
+
+    #[tokio::test]
+    async fn fec_tail_out_of_order_flushes_automatically_within_12ms_without_further_rx() {
+        use std::sync::Arc;
+        use ts_keys::{DiscoPrivateKey, NodePrivateKey};
+
+        let disco_a = DiscoPrivateKey::random();
+        let pub_a = disco_a.public_key();
+        let node_a = NodePrivateKey::random().public_key();
+        let disco_b = DiscoPrivateKey::random();
+        let pub_b = disco_b.public_key();
+        let node_b = NodePrivateKey::random().public_key();
+
+        let allow_bind: crate::BindingVerifier = Arc::new(|_, _| true);
+        let allow_mem: crate::MemberVerifier = Arc::new(|_| true);
+
+        let sock_a = crate::MagicSock::bind("127.0.0.1:0".parse().unwrap(), disco_a, node_a)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::clone(&allow_bind))
+            .with_member_verifier(Arc::clone(&allow_mem));
+        let sock_b = crate::MagicSock::bind("127.0.0.1:0".parse().unwrap(), disco_b, node_b)
+            .await
+            .unwrap()
+            .with_binding_verifier(allow_bind)
+            .with_member_verifier(allow_mem);
+
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+        sock_a.set_fec_mode(FecMode::On);
+        sock_b.set_fec_mode(FecMode::Auto);
+        sock_a.set_peer_udp_fec(pub_b, true);
+        sock_b.set_peer_udp_fec(pub_a, true);
+        sock_b.set_netmap_endpoints(pub_a, [addr_a]);
+
+        // Encode 3 data shards of a 4+1 block (no parity yet). Deliver shard #0, drop shard #1,
+        // deliver shard #2 over real UDP socket, then stop sending completely.
+        let mut pkts = Vec::new();
+        let mut env_shards = Vec::new();
+        for i in 0..3u8 {
+            let mut p = vec![0u8; 64];
+            p[0] = 4;
+            p[16..32].fill(0xC0 + i);
+            let (mut shards, cnt) = sock_a.encode_peer_fec(&pub_b, &p, None).unwrap();
+            assert_eq!(cnt, 1);
+            env_shards.push(shards[0].take().unwrap());
+            pkts.push(p);
+        }
+
+        // Send shard #0 and shard #2 (skipping shard #1) directly to sock_b's UDP port.
+        let raw_tx = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sock_b.set_netmap_endpoints(pub_a, [raw_tx.local_addr().unwrap()]);
+        raw_tx.send_to(env_shards[0].as_ref(), addr_b).await.unwrap();
+        raw_tx.send_to(env_shards[2].as_ref(), addr_b).await.unwrap();
+
+        // Shard #0 arrives immediately (0 ms delay).
+        let got0 = tokio::time::timeout(Duration::from_millis(200), sock_b.recv_data())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(got0.data.as_ref(), pkts[0].as_slice());
+
+        // Shard #2 is held in JitterReorderBuffer waiting for missing shard #1, and MUST flush
+        // automatically within <= 12 ms (+ scheduling margin) with ZERO subsequent inbound packets!
+        let t_wait = Instant::now();
+        let got2 = tokio::time::timeout(Duration::from_millis(150), sock_b.recv_data())
+            .await
+            .expect("tail out-of-order shard #2 must flush automatically on 12ms timer")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got2.data.as_ref(), pkts[2].as_slice());
+        assert!(
+            t_wait.elapsed() < Duration::from_millis(120),
+            "flush must occur promptly after 12ms hold, took {:?}",
+            t_wait.elapsed()
+        );
     }
 }

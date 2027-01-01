@@ -209,6 +209,15 @@ pub fn x25519_cofactor_id(bytes: &[u8; 32]) -> Option<[u8; 32]> {
     shared.was_contributory().then(|| *shared.as_bytes())
 }
 
+/// Compute the X25519 Diffie-Hellman shared secret between `our_secret` and `peer_public`,
+/// returning `None` if `peer_public` is non-contributory (low-order / all-zero).
+#[must_use]
+pub fn x25519_shared_secret(our_secret: &[u8; 32], peer_public: &[u8; 32]) -> Option<[u8; 32]> {
+    let shared = x25519_dalek::StaticSecret::from(*our_secret)
+        .diffie_hellman(&x25519_dalek::PublicKey::from(*peer_public));
+    shared.was_contributory().then(|| *shared.as_bytes())
+}
+
 /// Return `true` iff `a` and `b` are byte-identical or share the same contributory Curve25519
 /// cofactor equivalence class (constant-time comparison).
 ///

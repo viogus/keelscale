@@ -497,6 +497,12 @@ pub struct MagicSock {
     fec_peers: Mutex<HashMap<DiscoPublicKey, crate::fec::FecPeerState>>,
     /// Atomic count of remote peers advertising `keelscale.io/cap/udp-fec` (zero-lock fast path).
     fec_peers_capable: std::sync::atomic::AtomicUsize,
+    /// Atomic count of FEC-capable peers currently actively encoding (so `send_wireguard_batch`
+    /// keeps full GSO/`sendmmsg` batching for `v0.9.12` and `Auto`-disengaged peers).
+    fec_peers_actively_encoding: std::sync::atomic::AtomicUsize,
+    /// Total out-of-order packets currently buffered across all peers' `JitterReorderBuffer`s
+    /// (zero-lock fast path for the `<= 12 ms` flush timer).
+    fec_reorder_buffered: std::sync::atomic::AtomicUsize,
     udp_uncached_dh_bucket: Mutex<(u64, Instant)>,
     udp_uncached_dh_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
     udp_pre_aead_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
@@ -771,6 +777,8 @@ impl MagicSock {
             fec_mode: std::sync::atomic::AtomicU8::new(crate::fec::FecMode::Off.to_u8()),
             fec_peers: Mutex::default(),
             fec_peers_capable: std::sync::atomic::AtomicUsize::new(0),
+            fec_peers_actively_encoding: std::sync::atomic::AtomicUsize::new(0),
+            fec_reorder_buffered: std::sync::atomic::AtomicUsize::new(0),
             udp_uncached_dh_bucket: Mutex::new((256_000, now_init)),
             udp_uncached_dh_src_buckets: Mutex::new(Box::new([(16_000, now_init); 1024])),
             udp_pre_aead_src_buckets: Mutex::new(Box::new([(256_000, now_init); 1024])),
@@ -1867,6 +1875,7 @@ impl MagicSock {
         let canon_clip = confirmed_local_ip.map(|ip| ip.to_canonical());
         let mut stamped = false;
         let mut notify_idle = false;
+        let mut recovered_tcp443 = false;
         {
             let mut paths = lock(&self.paths);
             if let Some(pp) = paths.get_mut(peer)
@@ -1879,17 +1888,28 @@ impl MagicSock {
                 };
                 if lip_ok {
                     let was_armed = pp.has_unanswered_direct_tx();
+                    let was_tcp443 = pp.tcp_fallback().is_active();
                     pp.note_direct_rx(now);
                     pp.record_gso_rx_progress(confirmed_src, now);
                     stamped = true;
                     if was_armed {
                         notify_idle = self.sync_fast_flags_locked(&paths, now);
                     }
+                    if was_tcp443 {
+                        recovered_tcp443 = true;
+                        let any_still_active =
+                            paths.values().any(|p| p.tcp_fallback().is_active());
+                        self.has_tcp443_fallback
+                            .store(any_still_active, Ordering::Release);
+                    }
                 }
             }
         }
         if notify_idle {
             self.fast_idle_notify.notify_one();
+        }
+        if recovered_tcp443 {
+            self.path_confirmed_notify.notify_one();
         }
         if stamped {
             let packed = (tag24 << 40) | now_ms40;
@@ -1933,14 +1953,12 @@ impl MagicSock {
         }
         let confirmed_src = canonical_socket_addr(confirmed_src);
         let now = Self::clock_now();
-        if self.has_tcp443_fallback.load(Ordering::Acquire) {
-            self.record_udp_rx_for_tcp443_recovery(peer, now);
-        }
+        // Always clear `unanswered_udp_tx_since` and any active TCP-TLS `:443` fallback on
+        // authenticated UDP RX (including PeerRelay fast-cache hits!).
+        self.record_udp_rx_for_tcp443_recovery(peer, now);
         if is_relay {
-            if !self.try_fast_relay_rx_cache(peer, confirmed_src, now)
-                && self.note_authenticated_relay_rx_slow(peer, confirmed_src, now)
-            {
-                self.record_udp_rx_for_tcp443_recovery(peer, now);
+            if !self.try_fast_relay_rx_cache(peer, confirmed_src, now) {
+                let _ = self.note_authenticated_relay_rx_slow(peer, confirmed_src, now);
             }
             return;
         }

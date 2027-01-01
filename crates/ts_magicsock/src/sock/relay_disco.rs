@@ -734,6 +734,9 @@ impl MagicSock {
                 if notify_fast_idle {
                     self.fast_idle_notify.notify_one();
                 }
+                if self.has_tcp443_fallback.load(Ordering::Acquire) {
+                    self.record_udp_rx_for_tcp443_recovery(&path_owner, now);
+                }
                 self.notify_relay_ping_waiter(server_disco, addr, vni, tx_id, latency);
                 m.peer_relay_bound.inc();
                 if !had_usable || port_changed {
@@ -1964,6 +1967,8 @@ impl MagicSock {
                 let allow_degraded_verify =
                     self.path_policy() == crate::quality::PathPolicy::Auto;
                 let mut notify_fast_idle = false;
+                let mut recovered_tcp443 = false;
+                let mut fec_sample: Option<(DiscoPublicKey, Duration, u8)> = None;
                 let (
                     latency,
                     newly_confirmed,
@@ -1981,23 +1986,28 @@ impl MagicSock {
                         let had_best = pp.best_addr(now).is_some();
                         let was_degraded = pp.best_quality(now).is_some_and(|q| q.is_degraded());
                         let was_armed = pp.has_unanswered_direct_tx();
+                        let was_tcp443 = pp.tcp_fallback().is_active();
                         pp.note_pong_from_with_local_ip(tx_id, from, local_ip, now, sender)
                             .map(|rtt| {
                                 let mtu_chg = pp.take_mtu_state_changed();
-                                let is_degraded =
-                                    pp.best_quality(now).is_some_and(|q| q.is_degraded());
+                                let best_q = pp.best_quality(now);
+                                let is_degraded = best_q.is_some_and(|q| q.is_degraded());
                                 let became_deg = is_degraded && (!had_best || !was_degraded);
                                 let verify =
                                     allow_degraded_verify && pp.has_degraded_verify_work(now);
+                                let q_sample =
+                                    best_q.and_then(|q| q.ewma_rtt().map(|r| (owner, r, q.loss_pct())));
                                 (
                                     owner,
                                     was_armed,
+                                    was_tcp443,
                                     rtt,
                                     !had_best,
                                     mtu_chg,
                                     became_deg,
                                     verify,
                                     target.map(|t| (owner, t)),
+                                    q_sample,
                                 )
                             })
                     };
@@ -2014,14 +2024,22 @@ impl MagicSock {
                     if let Some((
                         owner,
                         was_armed,
+                        was_tcp443,
                         rtt,
                         newly,
                         mtu_chg,
                         became_deg,
                         verify,
                         tgt,
+                        q_sample,
                     )) = hit
                     {
+                        fec_sample = q_sample;
+                        if was_tcp443 {
+                            recovered_tcp443 = true;
+                            let any_still = paths.values().any(|p| p.tcp_fallback().is_active());
+                            self.has_tcp443_fallback.store(any_still, Ordering::Release);
+                        }
                         paths.sync_peer_candidates(owner);
                         let cleared_urgent = was_armed
                             && self.has_unanswered_direct_tx.load(Ordering::Acquire)
@@ -2049,6 +2067,14 @@ impl MagicSock {
                 };
                 if notify_fast_idle {
                     self.fast_idle_notify.notify_one();
+                }
+                if recovered_tcp443 {
+                    self.path_confirmed_notify.notify_one();
+                }
+                if let Some((owner, ewma_rtt, loss_pct)) = fec_sample
+                    && self.fec_mode() == crate::fec::FecMode::Auto
+                {
+                    let _ = self.update_peer_fec_telemetry(&owner, now, ewma_rtt, loss_pct);
                 }
                 let solicited = latency.is_some();
                 tracing::trace!(%sender, %from, ?tx_id, ?latency, solicited,

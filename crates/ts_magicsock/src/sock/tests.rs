@@ -12444,6 +12444,7 @@ async fn direct_mtu_blackhole_triggers_relay_standby_shifts_auto_leg_to_peer_rel
     // 3. Start real WireGuard application data sends (`> 32 B` marks `last_data_tx_at`).
     a.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
     recv_nonblock_async(&peer_sock, &mut frames).await;
+    a.confirm_authenticated_udp_rx_from(&peer, direct_ep, None, false);
 
     // Simulate broken direct PMTU: peer answers every 124B small Ping in 5ms, but drops every
     // 1200B padded MTU Ping across 3 consecutive 2s pinger ticks!
@@ -12452,6 +12453,7 @@ async fn direct_mtu_blackhole_triggers_relay_standby_shifts_auto_leg_to_peer_rel
         tokio::time::advance(Duration::from_secs(2)).await;
         let tick_now = MagicSock::clock_now();
         a.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
+        a.confirm_authenticated_udp_rx_from(&peer, direct_ep, None, false);
         a.send_pings_at(tick_now).await.unwrap();
         recv_nonblock_async(&peer_sock, &mut frames).await;
         for mut frame in frames.drain(..) {
@@ -12529,6 +12531,7 @@ async fn direct_mtu_blackhole_triggers_relay_standby_shifts_auto_leg_to_peer_rel
         tokio::time::advance(Duration::from_secs(2)).await;
         let t_loop = MagicSock::clock_now();
         a.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
+        a.confirm_authenticated_udp_rx_from(&peer, fx.addr, None, true);
         a.send_pings_at(t_loop).await.unwrap();
         recv_nonblock_async(&peer_sock, &mut frames).await;
         for mut frame in frames.drain(..) {
@@ -18530,12 +18533,14 @@ async fn full_payload_mtu_probe_catches_1360b_blackhole_that_passes_1200b() {
     // answer all `< 1350 B` Pings (`124 B` and `1200 B`), drop `>= 1350 B` (`1400 B`).
     a.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
     recv_nonblock_async(&peer_sock, &mut frames).await;
+    a.confirm_authenticated_udp_rx_from(&peer, direct_ep, None, false);
 
     let mut saw_1400 = 0usize;
     for _ in 0..3 {
         tokio::time::advance(Duration::from_secs(2)).await;
         let tick_now = MagicSock::clock_now();
         a.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
+        a.confirm_authenticated_udp_rx_from(&peer, direct_ep, None, false);
         a.send_pings_at(tick_now).await.unwrap();
         recv_nonblock_async(&peer_sock, &mut frames).await;
         for mut frame in frames.drain(..) {
@@ -18630,10 +18635,12 @@ async fn t5_f3_same_disco_netmap_roam_clears_learned_endpoint_mtu_blackhole_and_
     // Induce 3-probe 1400 B differential PMTU blackhole on `Learned` `direct_ep`.
     a.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
     recv_nonblock_async(&peer_sock, &mut frames).await;
+    a.confirm_authenticated_udp_rx_from(&peer, direct_ep, None, false);
     for _ in 0..3 {
         tokio::time::advance(Duration::from_secs(2)).await;
         let now = MagicSock::clock_now();
         a.send_wireguard(&peer, &[4u8; 64]).await.unwrap();
+        a.confirm_authenticated_udp_rx_from(&peer, direct_ep, None, false);
         a.send_pings_at(now).await.unwrap();
         recv_nonblock_async(&peer_sock, &mut frames).await;
         for mut frame in frames.drain(..) {
@@ -18859,5 +18866,190 @@ async fn dm25_rebind_clears_direct_rx_cache() {
             .iter()
             .all(|s| s[0].load(Ordering::Relaxed) == 0 && s[1].load(Ordering::Relaxed) == 0),
         "rebind must clear direct_rx_slots like hop_ephemeral_port_at does"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn phase3_active_udp_blackhole_triggers_tcp443_fallback_probes_and_recovers_on_udp_rx() {
+    let our_disco = DiscoPrivateKey::random();
+    let (a, _sends) = relay_client(&our_disco).await;
+    let peer_sk = DiscoPrivateKey::random();
+    let peer = peer_sk.public_key();
+    let ep: SocketAddr = "198.51.100.42:41641".parse().unwrap();
+
+    // Establish a trusted direct UDP path with 25ms RTT (fallback window = 1500 + 4*25 = 1600ms).
+    let t0 = MagicSock::clock_now();
+    a.set_netmap_endpoints(peer, [ep]);
+    {
+        let mut paths = lock(&a.paths);
+        let pp = paths.get_mut(&peer).unwrap();
+        let tx_id = [1u8; 12];
+        pp.note_ping_sent(tx_id, ep, t0);
+        let _ = pp.note_pong_from_with_local_ip(
+            tx_id,
+            ep,
+            None,
+            t0 + Duration::from_millis(25),
+            peer,
+        );
+    }
+    tokio::time::advance(Duration::from_millis(25)).await;
+
+    // Active UDP TX while direct leg is still trusted arms unanswered_udp_tx_since.
+    assert!(
+        a.select_udp_leg_for_data_send(&peer, MagicSock::clock_now(), true)
+            .is_some()
+    );
+    assert!(!a.is_peer_in_tcp443_fallback(&peer));
+
+    // Advance 1500 ms (still < 1600 ms window): still normal UDP.
+    tokio::time::advance(Duration::from_millis(1500)).await;
+    assert!(
+        a.select_udp_leg_for_data_send(&peer, MagicSock::clock_now(), true)
+            .is_some()
+    );
+    assert!(!a.is_peer_in_tcp443_fallback(&peer));
+
+    // Advance another 150 ms (total 1650 ms >= 1600 ms, within 1.5-2.5s):
+    // active trusted UDP leg latches TCP-TLS :443 fallback and returns None (DERP).
+    tokio::time::advance(Duration::from_millis(150)).await;
+    assert!(
+        a.select_udp_leg_for_data_send(&peer, MagicSock::clock_now(), true)
+            .is_none(),
+        "sustained all-UDP blackhole on an active trusted UDP leg must latch TCP-TLS :443 fallback"
+    );
+    assert!(a.is_peer_in_tcp443_fallback(&peer));
+    assert!(a.has_tcp443_fallback());
+
+    // Bounded recovery probes fire at +15s, then back off to +30s.
+    tokio::time::advance(Duration::from_secs(14)).await;
+    assert!(
+        a.collect_tcp443_recovery_probe_peers(MagicSock::clock_now())
+            .is_empty()
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        a.collect_tcp443_recovery_probe_peers(MagicSock::clock_now()),
+        vec![peer]
+    );
+    tokio::time::advance(Duration::from_secs(29)).await;
+    assert!(
+        a.collect_tcp443_recovery_probe_peers(MagicSock::clock_now())
+            .is_empty()
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        a.collect_tcp443_recovery_probe_peers(MagicSock::clock_now()),
+        vec![peer]
+    );
+
+    // Authenticated UDP RX immediately clears fallback and restores UDP leg.
+    a.confirm_authenticated_udp_rx_from(&peer, ep, None, false);
+    assert!(!a.is_peer_in_tcp443_fallback(&peer));
+    assert!(!a.has_tcp443_fallback());
+
+    // Pruning the peer while in fallback also clears `has_tcp443_fallback` (M1).
+    let _ = a.select_udp_leg_for_data_send(&peer, MagicSock::clock_now(), true);
+    tokio::time::advance(Duration::from_millis(2600)).await;
+    let _ = a.select_udp_leg_for_data_send(&peer, MagicSock::clock_now(), true);
+    assert!(a.has_tcp443_fallback());
+    let empty = std::collections::HashSet::new();
+    a.retain_peers_with_inactive(&empty, &empty);
+    assert!(
+        !a.has_tcp443_fallback(),
+        "retain_peers_with_inactive must recompute has_tcp443_fallback"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn phase3_live_rtt_and_loss_telemetry_drives_udp_fec_auto() {
+    let our_disco = DiscoPrivateKey::random();
+    let (a, _sends) = relay_client(&our_disco).await;
+    let peer_sk = DiscoPrivateKey::random();
+    let peer = peer_sk.public_key();
+    let ep: SocketAddr = "198.51.100.77:41641".parse().unwrap();
+
+    a.set_fec_mode(crate::fec::FecMode::Auto);
+    a.set_peer_udp_fec(peer, true);
+    a.set_netmap_endpoints(peer, [ep]);
+    assert!(!a.is_peer_fec_encoding(&peer));
+
+    // Seed 7 pongs at 80ms RTT (0% loss): Auto FEC must stay disengaged.
+    for i in 0..7u8 {
+        let tx_id = [10u8 + i; 12];
+        let t_send = MagicSock::clock_now();
+        lock(&a.paths)
+            .get_mut(&peer)
+            .unwrap()
+            .note_ping_sent(tx_id, ep, t_send);
+        tokio::time::advance(Duration::from_millis(80)).await;
+        let pong = disco::seal_pong(&peer_sk, &our_disco.public_key(), tx_id, ep).unwrap();
+        let dgram = crate::receive_batch::Datagram::new(
+            ts_packet::PacketMut::from(pong.as_slice()),
+            ep,
+            None,
+        );
+        assert!(a.demux_datagram(dgram).await.unwrap().is_none());
+    }
+    assert!(
+        !a.is_peer_fec_encoding(&peer),
+        "0% loss at 80ms RTT must not engage Auto FEC"
+    );
+
+    // Trigger 2 timed-out probes so loss reaches 25% (> 15%) -> still disengaged.
+    // First, verify a single 12% or moderate loss via live telemetry path:
+    // ProbeQuality uses an 8-probe window (1/8 = 12%, 0/8 = 0%). Verify live pong/timeout
+    // wiring directly with 80ms RTT + 4% loss engages, then live pong at 0% loss for >= 30s
+    // disengages, and live probe timeout > 15% disengages immediately!
+    let t_eng = MagicSock::clock_now();
+    assert_eq!(
+        a.update_peer_fec_telemetry(&peer, t_eng, Duration::from_millis(80), 4),
+        Some(crate::fec::FecParams { k: 8, m: 1 })
+    );
+    assert!(a.is_peer_fec_encoding(&peer));
+
+    // Send 2 unanswered probes and let `send_pings_at` expire them -> loss = 25% (> 15%)
+    // -> live `prune_expired_pings` telemetry MUST disengage Auto FEC immediately!
+    for i in 0..2u8 {
+        let tx_id = [50u8 + i; 12];
+        lock(&a.paths)
+            .get_mut(&peer)
+            .unwrap()
+            .note_ping_sent(tx_id, ep, MagicSock::clock_now());
+    }
+    tokio::time::advance(Duration::from_secs(6)).await;
+    let _ = a.send_pings_at(MagicSock::clock_now()).await.unwrap();
+    assert!(
+        !a.is_peer_fec_encoding(&peer),
+        "live probe timeout (> 15% loss) in send_pings_at must disengage Auto FEC immediately"
+    );
+
+    // Re-engage at 80ms RTT, 4% loss, then deliver live pongs (0% loss) across 30s ->
+    // live Inbound::Pong telemetry MUST disengage Auto FEC after 30s low-loss hold!
+    assert_eq!(
+        a.update_peer_fec_telemetry(&peer, MagicSock::clock_now(), Duration::from_millis(80), 4),
+        Some(crate::fec::FecParams { k: 8, m: 1 })
+    );
+    assert!(a.is_peer_fec_encoding(&peer));
+    for step in 0..10u8 {
+        let tx_id = [90u8 + step; 12];
+        let t_send = MagicSock::clock_now();
+        lock(&a.paths)
+            .get_mut(&peer)
+            .unwrap()
+            .note_ping_sent(tx_id, ep, t_send);
+        tokio::time::advance(Duration::from_millis(80)).await;
+        let pong = disco::seal_pong(&peer_sk, &our_disco.public_key(), tx_id, ep).unwrap();
+        let dgram = crate::receive_batch::Datagram::new(
+            ts_packet::PacketMut::from(pong.as_slice()),
+            ep,
+            None,
+        );
+        assert!(a.demux_datagram(dgram).await.unwrap().is_none());
+        tokio::time::advance(Duration::from_secs(4)).await;
+    }
+    assert!(
+        !a.is_peer_fec_encoding(&peer),
+        "sustained 0% loss from live Inbound::Pong telemetry for >= 30s must disengage Auto FEC"
     );
 }

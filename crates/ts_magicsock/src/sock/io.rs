@@ -125,8 +125,9 @@ impl MagicSock {
             .ok_or(Error::NoPath)?;
         match leg {
             SelectedUdpLeg::Direct { addr, local_ip, .. } => {
+                let peer_mask_key = self.peer_header_mask_key(peer);
                 let mut stack_buf = [0u8; 2048];
-                let wire = if let Some(key) = self.peer_header_mask_key(peer)
+                let wire = if let Some(key) = peer_mask_key
                     && let Some(n) =
                         crate::header_mask::mask_wireguard_into_stack(&key, data, &mut stack_buf)
                 {
@@ -134,7 +135,9 @@ impl MagicSock {
                 } else {
                     data
                 };
-                if let Some((mut shards, count)) = self.encode_peer_fec(peer, wire) {
+                if let Some((mut shards, count)) =
+                    self.encode_peer_fec(peer, wire, peer_mask_key.as_ref())
+                {
                     for slot in &mut shards[..count] {
                         if let Some(pkt) = slot.take() {
                             let res = self
@@ -200,9 +203,7 @@ impl MagicSock {
                 } else {
                     None
                 };
-                if self.fec_mode() != crate::fec::FecMode::Off
-                    && self.fec_peers_capable.load(Ordering::Relaxed) > 0
-                {
+                if self.is_peer_fec_encoding(peer) {
                     let mut inner_buf = [0u8; 2048];
                     let inner = if let Some(ref key) = wg_key
                         && let Some(n) =
@@ -212,23 +213,35 @@ impl MagicSock {
                     } else {
                         data
                     };
-                    if let Some((mut shards, count)) = self.encode_peer_fec(peer, inner) {
+                    if let Some((mut shards, count)) =
+                        self.encode_peer_fec(peer, inner, wg_key.as_ref())
+                    {
+                        let mut wire_buf = [0u8; 2048];
                         for slot in &mut shards[..count] {
                             if let Some(pkt) = slot.take() {
-                                let mut wire = disco::geneve_encap_wireguard(vni, pkt.as_ref());
-                                if let Some(ref rkey) = relay_key
-                                    && wire.len() > ts_packet::geneve::GENEVE_FIXED_HEADER_LEN
-                                {
-                                    let (hdr_slice, payload_slice) = wire
-                                        .split_at_mut(ts_packet::geneve::GENEVE_FIXED_HEADER_LEN);
-                                    let mut hdr = [0u8; 8];
-                                    hdr.copy_from_slice(hdr_slice);
-                                    rkey.mask_geneve_in_place(&mut hdr, payload_slice);
-                                    hdr_slice.copy_from_slice(&hdr);
-                                }
-                                let res = self
-                                    .send_relay_datagram_on_queue(queue_hint, &wire, addr)
-                                    .await;
+                                let hdr_len = ts_packet::geneve::GENEVE_FIXED_HEADER_LEN;
+                                let wire_len = hdr_len + pkt.len();
+                                let res = if wire_len <= wire_buf.len() {
+                                    let mut hdr = ts_packet::geneve::GeneveHeader {
+                                        control: false,
+                                        protocol: ts_packet::geneve::GENEVE_PROTOCOL_WIREGUARD,
+                                        vni,
+                                    }
+                                    .encode();
+                                    if let Some(ref rkey) = relay_key {
+                                        rkey.mask_geneve_in_place(&mut hdr, pkt.as_ref());
+                                    }
+                                    wire_buf[..hdr_len].copy_from_slice(&hdr);
+                                    wire_buf[hdr_len..wire_len].copy_from_slice(pkt.as_ref());
+                                    self.send_relay_datagram_on_queue(
+                                        queue_hint,
+                                        &wire_buf[..wire_len],
+                                        addr,
+                                    )
+                                    .await
+                                } else {
+                                    Ok(false)
+                                };
                                 let len = pkt.len() as i64;
                                 ts_packet::pool::recycle_packet(pkt);
                                 match res {
@@ -430,8 +443,7 @@ impl MagicSock {
             .iter()
             .any(|p| is_non_keepalive_wg_transport(p.as_ref()));
         let mut rest = pkts;
-        let fec_active = self.fec_mode() != crate::fec::FecMode::Off
-            && self.fec_peers_capable.load(Ordering::Relaxed) > 0;
+        let fec_active = self.is_peer_fec_encoding(peer);
         let peer_mask_key = self.peer_header_mask_key(peer);
         let batchable = !fec_active
             && (peer_mask_key.is_none()
@@ -623,13 +635,27 @@ impl MagicSock {
             if let Some(error) = state.pending_error.take() {
                 return Err(error);
             }
-            if state.pending.is_empty()
-                && state.batch_scratch.is_empty()
-                && let Some(error) = state.pending_recv_error.take()
-            {
-                return Err(error);
+            if state.pending.is_empty() && state.batch_scratch.is_empty() {
+                if let Some(error) = state.pending_recv_error.take() {
+                    return Err(error);
+                }
+                if let Some(deadline) = self.next_fec_reorder_deadline() {
+                    let timed_out = tokio::select! {
+                        r = self.fill_receive(&mut state) => { r?; false }
+                        () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => true,
+                    };
+                    if timed_out {
+                        let mut flushed = Vec::new();
+                        self.flush_expired_fec_reorders_received(Self::clock_now(), &mut flushed);
+                        state.ready.extend(flushed);
+                        continue;
+                    }
+                } else {
+                    self.fill_receive(&mut state).await?;
+                }
+            } else {
+                self.fill_receive(&mut state).await?;
             }
-            self.fill_receive(&mut state).await?;
             let ReceiveState {
                 pending,
                 ready,
@@ -683,7 +709,18 @@ impl MagicSock {
             if let Some(error) = state.pending_recv_error.take() {
                 return Err(error);
             }
-            self.fill_receive_burst(&mut state).await?;
+            if let Some(deadline) = self.next_fec_reorder_deadline() {
+                let timed_out = tokio::select! {
+                    r = self.fill_receive_burst(&mut state) => { r?; false }
+                    () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => true,
+                };
+                if timed_out {
+                    self.flush_expired_fec_reorders_received(Self::clock_now(), out);
+                    return Ok(());
+                }
+            } else {
+                self.fill_receive_burst(&mut state).await?;
+            }
         }
         // Fast path: when all queued datagrams sit in `batch_scratch` (no leftover `pending` or
         // `ready`), demux pure WireGuard traffic synchronously without `async` future polling per
@@ -715,7 +752,8 @@ impl MagicSock {
             let mut relay_bytes: i64 = 0;
             let mut hit_control = false;
             let mask_active = self.header_mask_peers_active.load(Ordering::Relaxed) > 0;
-            let fec_active = self.fec_peers_capable.load(Ordering::Relaxed) > 0;
+            let fec_active = self.fec_mode() != crate::fec::FecMode::Off
+                && self.fec_peers_capable.load(Ordering::Relaxed) > 0;
 
             {
                 let mut drain = batch_scratch.drain(..);
@@ -828,43 +866,48 @@ impl MagicSock {
                                     continue;
                                 };
                                 dgram.data.truncate_front(offset);
-                                if fec_active
-                                    && crate::fec::FecHeader::parse(dgram.data.as_ref()).is_some()
-                                {
+                                if fec_active {
                                     let canon_from = canonical_socket_addr(from);
                                     let canonical_rx_ip = self.sanitize_local_ip(dgram.local_ip);
-                                    let _ = self.decode_peer_fec(
-                                        &from_disco,
-                                        dgram.data.as_ref(),
-                                        Self::clock_now(),
-                                        |inner| {
-                                            let mut pkt = ts_packet::pool::acquire_from_slice(inner);
-                                            if let Some(key) = relay_wg_key
-                                                && let Some(unpadded) =
-                                                    key.unmask_wireguard_in_place(pkt.as_mut())
-                                            {
-                                                pkt.truncate(unpadded);
-                                            }
-                                            if !from_retiring
-                                                && looks_like_wireguard_datagram(pkt.as_ref())
-                                            {
-                                                pkt.set_udp_rx_src(Some((
-                                                    canon_from,
-                                                    canonical_rx_ip,
-                                                    true,
-                                                )));
-                                            }
-                                            relay_pkts += 1;
-                                            relay_bytes += pkt.len() as i64;
-                                            out.push(ReceivedData {
-                                                from_disco,
-                                                from_addr: from,
-                                                data: pkt,
-                                            });
-                                        },
-                                    );
-                                    ts_packet::pool::recycle_packet(dgram.data);
-                                    continue;
+                                    let consumed = self
+                                        .try_decode_peer_fec(
+                                            &from_disco,
+                                            relay_wg_key.as_ref(),
+                                            dgram.data.as_ref(),
+                                            (from, canonical_rx_ip, true),
+                                            Self::clock_now(),
+                                            |inner| {
+                                                let mut pkt =
+                                                    ts_packet::pool::acquire_from_slice(inner);
+                                                if let Some(key) = relay_wg_key
+                                                    && let Some(unpadded) =
+                                                        key.unmask_wireguard_in_place(pkt.as_mut())
+                                                {
+                                                    pkt.truncate(unpadded);
+                                                }
+                                                if !from_retiring
+                                                    && looks_like_wireguard_datagram(pkt.as_ref())
+                                                {
+                                                    pkt.set_udp_rx_src(Some((
+                                                        canon_from,
+                                                        canonical_rx_ip,
+                                                        true,
+                                                    )));
+                                                }
+                                                relay_pkts += 1;
+                                                relay_bytes += pkt.len() as i64;
+                                                out.push(ReceivedData {
+                                                    from_disco,
+                                                    from_addr: from,
+                                                    data: pkt,
+                                                });
+                                            },
+                                        )
+                                        .unwrap_or(false);
+                                    if consumed {
+                                        ts_packet::pool::recycle_packet(dgram.data);
+                                        continue;
+                                    }
                                 }
                                 if let Some(key) = relay_wg_key
                                     && let Some(unpadded) =
@@ -931,53 +974,60 @@ impl MagicSock {
                         continue;
                     };
 
-                    if fec_active
-                        && !already_unmasked_wg
-                        && crate::fec::FecHeader::parse(dgram.data.as_ref()).is_some()
-                    {
+                    if fec_active && !already_unmasked_wg {
                         let canon_from = canonical_socket_addr(from);
                         let canonical_rx_ip = self.sanitize_local_ip(dgram.local_ip);
-                        let _ = self.decode_peer_fec(
-                            &from_disco,
-                            dgram.data.as_ref(),
-                            Self::clock_now(),
-                            |inner| {
-                                let mut pkt = ts_packet::pool::acquire_from_slice(inner);
-                                if let Some(key) = peer_mask_key
-                                    && let Some(unpadded) =
-                                        key.unmask_wireguard_in_place(pkt.as_mut())
-                                {
-                                    pkt.truncate(unpadded);
-                                }
-                                let pkt_len = pkt.len();
-                                let is_wg = !from_retiring
-                                    && looks_like_wireguard_datagram(pkt.as_ref());
-                                if is_wg {
-                                    pkt.set_udp_rx_src(Some((canon_from, canonical_rx_ip, false)));
-                                    let activity = (from_disco, canon_from, canonical_rx_ip);
-                                    if deferred_activity != Some(activity)
-                                        && let Some((prev_peer, prev_from, prev_ip)) =
-                                            deferred_activity.replace(activity)
+                        let consumed = self
+                            .try_decode_peer_fec(
+                                &from_disco,
+                                peer_mask_key.as_ref(),
+                                dgram.data.as_ref(),
+                                (from, canonical_rx_ip, false),
+                                Self::clock_now(),
+                                |inner| {
+                                    let mut pkt = ts_packet::pool::acquire_from_slice(inner);
+                                    if let Some(key) = peer_mask_key
+                                        && let Some(unpadded) =
+                                            key.unmask_wireguard_in_place(pkt.as_mut())
                                     {
-                                        self.record_pending_udp_rx_throttled(
-                                            last_activity,
-                                            &prev_peer,
-                                            prev_from,
-                                            prev_ip,
-                                        );
+                                        pkt.truncate(unpadded);
                                     }
-                                }
-                                udp_pkts += 1;
-                                udp_bytes += pkt_len as i64;
-                                out.push(ReceivedData {
-                                    from_disco,
-                                    from_addr: from,
-                                    data: pkt,
-                                });
-                            },
-                        );
-                        ts_packet::pool::recycle_packet(dgram.data);
-                        continue;
+                                    let pkt_len = pkt.len();
+                                    let is_wg = !from_retiring
+                                        && looks_like_wireguard_datagram(pkt.as_ref());
+                                    if is_wg {
+                                        pkt.set_udp_rx_src(Some((
+                                            canon_from,
+                                            canonical_rx_ip,
+                                            false,
+                                        )));
+                                        let activity = (from_disco, canon_from, canonical_rx_ip);
+                                        if deferred_activity != Some(activity)
+                                            && let Some((prev_peer, prev_from, prev_ip)) =
+                                                deferred_activity.replace(activity)
+                                        {
+                                            self.record_pending_udp_rx_throttled(
+                                                last_activity,
+                                                &prev_peer,
+                                                prev_from,
+                                                prev_ip,
+                                            );
+                                        }
+                                    }
+                                    udp_pkts += 1;
+                                    udp_bytes += pkt_len as i64;
+                                    out.push(ReceivedData {
+                                        from_disco,
+                                        from_addr: from,
+                                        data: pkt,
+                                    });
+                                },
+                            )
+                            .unwrap_or(false);
+                        if consumed {
+                            ts_packet::pool::recycle_packet(dgram.data);
+                            continue;
+                        }
                     }
 
                     if !already_unmasked_wg
@@ -1343,7 +1393,7 @@ impl MagicSock {
     }
 
     #[cfg(test)]
-    pub(super) async fn demux_datagram(
+    pub(crate) async fn demux_datagram(
         &self,
         datagram: crate::receive_batch::Datagram,
     ) -> Result<Option<ReceivedData>, Error> {
@@ -1472,44 +1522,56 @@ impl MagicSock {
                     };
                     let m = crate::metrics::metrics();
                     buf.truncate_front(offset);
-                    if self.fec_peers_capable.load(Ordering::Relaxed) > 0
-                        && crate::fec::FecHeader::parse(buf.as_ref()).is_some()
+                    if self.fec_mode() != crate::fec::FecMode::Off
+                        && self.fec_peers_capable.load(Ordering::Relaxed) > 0
                     {
                         let relay_wg_key = self.rx_header_mask_key(&from_disco);
                         let canon_from = canonical_socket_addr(from);
                         let canonical_rx_ip = self.sanitize_local_ip(local_ip);
                         let mut first: Option<ReceivedData> = None;
-                        let _ = self.decode_peer_fec(
-                            &from_disco,
-                            buf.as_ref(),
-                            Self::clock_now(),
-                            |inner| {
-                                let mut pkt = ts_packet::pool::acquire_from_slice(inner);
-                                if let Some(key) = relay_wg_key
-                                    && let Some(unpadded) =
-                                        key.unmask_wireguard_in_place(pkt.as_mut())
-                                {
-                                    pkt.truncate(unpadded);
-                                }
-                                m.recv_data_peer_relay.inc();
-                                m.recv_data_peer_relay_bytes.add(pkt.len() as i64);
-                                if !from_retiring && looks_like_wireguard_datagram(pkt.as_ref()) {
-                                    pkt.set_udp_rx_src(Some((canon_from, canonical_rx_ip, true)));
-                                }
-                                let rd = ReceivedData {
-                                    from_disco,
-                                    from_addr: from,
-                                    data: pkt,
-                                };
-                                if first.is_none() {
-                                    first = Some(rd);
-                                } else if let Some(ref mut q) = extra_ready {
-                                    q.push_back(rd);
-                                }
-                            },
-                        );
-                        ts_packet::pool::recycle_packet(buf);
-                        return Ok(first);
+                        let consumed = self
+                            .try_decode_peer_fec(
+                                &from_disco,
+                                relay_wg_key.as_ref(),
+                                buf.as_ref(),
+                                (from, canonical_rx_ip, true),
+                                Self::clock_now(),
+                                |inner| {
+                                    let mut pkt = ts_packet::pool::acquire_from_slice(inner);
+                                    if let Some(key) = relay_wg_key
+                                        && let Some(unpadded) =
+                                            key.unmask_wireguard_in_place(pkt.as_mut())
+                                    {
+                                        pkt.truncate(unpadded);
+                                    }
+                                    m.recv_data_peer_relay.inc();
+                                    m.recv_data_peer_relay_bytes.add(pkt.len() as i64);
+                                    if !from_retiring
+                                        && looks_like_wireguard_datagram(pkt.as_ref())
+                                    {
+                                        pkt.set_udp_rx_src(Some((
+                                            canon_from,
+                                            canonical_rx_ip,
+                                            true,
+                                        )));
+                                    }
+                                    let rd = ReceivedData {
+                                        from_disco,
+                                        from_addr: from,
+                                        data: pkt,
+                                    };
+                                    if first.is_none() {
+                                        first = Some(rd);
+                                    } else if let Some(ref mut q) = extra_ready {
+                                        q.push_back(rd);
+                                    }
+                                },
+                            )
+                            .unwrap_or(false);
+                        if consumed {
+                            ts_packet::pool::recycle_packet(buf);
+                            return Ok(first);
+                        }
                     }
                     m.recv_data_peer_relay.inc();
                     if let Some(key) = self.rx_header_mask_key(&from_disco)
@@ -1565,8 +1627,8 @@ impl MagicSock {
                 return Ok(None);
             };
 
-            if self.fec_peers_capable.load(Ordering::Relaxed) > 0
-                && crate::fec::FecHeader::parse(buf.as_ref()).is_some()
+            if self.fec_mode() != crate::fec::FecMode::Off
+                && self.fec_peers_capable.load(Ordering::Relaxed) > 0
             {
                 let peer_mask_key = self.rx_header_mask_key(&from_disco);
                 let canon_from = canonical_socket_addr(from);
@@ -1574,76 +1636,84 @@ impl MagicSock {
                 let m = crate::metrics::metrics();
                 let mut first: Option<ReceivedData> = None;
                 let mut any_wg = false;
-                let _ = self.decode_peer_fec(
-                    &from_disco,
-                    buf.as_ref(),
-                    Self::clock_now(),
-                    |inner| {
-                        let mut pkt = ts_packet::pool::acquire_from_slice(inner);
-                        if let Some(key) = peer_mask_key
-                            && let Some(unpadded) = key.unmask_wireguard_in_place(pkt.as_mut())
-                        {
-                            pkt.truncate(unpadded);
-                        }
-                        let pkt_len = pkt.len();
-                        let is_wg = !from_retiring && looks_like_wireguard_datagram(pkt.as_ref());
-                        if is_wg {
-                            any_wg = true;
-                            pkt.set_udp_rx_src(Some((canon_from, canonical_rx_ip, false)));
-                        }
-                        m.recv_data_udp.inc();
-                        m.recv_data_bytes_udp.add(pkt_len as i64);
-                        let rd = ReceivedData {
-                            from_disco,
-                            from_addr: from,
-                            data: pkt,
-                        };
-                        if first.is_none() {
-                            first = Some(rd);
-                        } else if let Some(ref mut q) = extra_ready {
-                            q.push_back(rd);
-                        }
-                    },
-                );
-                if any_wg {
-                    let activity = (from_disco, canon_from, canonical_rx_ip);
-                    match deferred_activity {
-                        Some(slot) => {
-                            if *slot != Some(activity)
-                                && let Some((prev_peer, prev_from, prev_ip)) =
-                                    slot.replace(activity)
+                let consumed = self
+                    .try_decode_peer_fec(
+                        &from_disco,
+                        peer_mask_key.as_ref(),
+                        buf.as_ref(),
+                        (from, canonical_rx_ip, false),
+                        Self::clock_now(),
+                        |inner| {
+                            let mut pkt = ts_packet::pool::acquire_from_slice(inner);
+                            if let Some(key) = peer_mask_key
+                                && let Some(unpadded) =
+                                    key.unmask_wireguard_in_place(pkt.as_mut())
                             {
+                                pkt.truncate(unpadded);
+                            }
+                            let pkt_len = pkt.len();
+                            let is_wg =
+                                !from_retiring && looks_like_wireguard_datagram(pkt.as_ref());
+                            if is_wg {
+                                any_wg = true;
+                                pkt.set_udp_rx_src(Some((canon_from, canonical_rx_ip, false)));
+                            }
+                            m.recv_data_udp.inc();
+                            m.recv_data_bytes_udp.add(pkt_len as i64);
+                            let rd = ReceivedData {
+                                from_disco,
+                                from_addr: from,
+                                data: pkt,
+                            };
+                            if first.is_none() {
+                                first = Some(rd);
+                            } else if let Some(ref mut q) = extra_ready {
+                                q.push_back(rd);
+                            }
+                        },
+                    )
+                    .unwrap_or(false);
+                if consumed {
+                    if any_wg {
+                        let activity = (from_disco, canon_from, canonical_rx_ip);
+                        match deferred_activity {
+                            Some(slot) => {
+                                if *slot != Some(activity)
+                                    && let Some((prev_peer, prev_from, prev_ip)) =
+                                        slot.replace(activity)
+                                {
+                                    if let Some(la) = last_activity {
+                                        self.record_pending_udp_rx_throttled(
+                                            la, &prev_peer, prev_from, prev_ip,
+                                        );
+                                    } else {
+                                        self.record_pending_udp_rx_with_local_ip(
+                                            &prev_peer, prev_from, prev_ip,
+                                        );
+                                    }
+                                }
+                            }
+                            None => {
                                 if let Some(la) = last_activity {
                                     self.record_pending_udp_rx_throttled(
-                                        la, &prev_peer, prev_from, prev_ip,
+                                        la,
+                                        &from_disco,
+                                        canon_from,
+                                        canonical_rx_ip,
                                     );
                                 } else {
                                     self.record_pending_udp_rx_with_local_ip(
-                                        &prev_peer, prev_from, prev_ip,
+                                        &from_disco,
+                                        canon_from,
+                                        canonical_rx_ip,
                                     );
                                 }
                             }
                         }
-                        None => {
-                            if let Some(la) = last_activity {
-                                self.record_pending_udp_rx_throttled(
-                                    la,
-                                    &from_disco,
-                                    canon_from,
-                                    canonical_rx_ip,
-                                );
-                            } else {
-                                self.record_pending_udp_rx_with_local_ip(
-                                    &from_disco,
-                                    canon_from,
-                                    canonical_rx_ip,
-                                );
-                            }
-                        }
                     }
+                    ts_packet::pool::recycle_packet(buf);
+                    return Ok(first);
                 }
-                ts_packet::pool::recycle_packet(buf);
-                return Ok(first);
             }
 
             if let Some(key) = self.rx_header_mask_key(&from_disco)

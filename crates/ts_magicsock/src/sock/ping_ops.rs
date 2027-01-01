@@ -101,6 +101,9 @@ impl MagicSock {
             let mut any_trust_lapsed = false;
             let mut any_mtu_changed = false;
             let mut degraded_peers: Vec<DiscoPublicKey> = Vec::new();
+            let mut fec_samples: Vec<(DiscoPublicKey, Duration, u8)> = Vec::new();
+            let collect_fec = self.fec_mode() == crate::fec::FecMode::Auto
+                && self.fec_peers_capable.load(Ordering::Relaxed) > 0;
             let mut any_probe_maint = false;
             let allow_degraded_verify =
                 self.path_policy() == crate::quality::PathPolicy::Auto;
@@ -118,6 +121,14 @@ impl MagicSock {
                         any_trust_lapsed = true;
                     }
                     pp.prune_expired_pings(now);
+                    if collect_fec
+                        && let Some(q) = pp
+                            .best_quality(now)
+                            .or_else(|| pp.remembered_direct_quality(now))
+                        && let Some(rtt) = q.ewma_rtt()
+                    {
+                        fec_samples.push((peer, rtt, q.loss_pct()));
+                    }
                     if pp.take_mtu_state_changed() {
                         any_mtu_changed = true;
                     }
@@ -169,6 +180,9 @@ impl MagicSock {
                 self.relay_standby_notify.notify_one();
             } else {
                 self.notify_standby_if_degraded(&degraded_peers, now);
+            }
+            for (peer, rtt, loss_pct) in fec_samples {
+                let _ = self.update_peer_fec_telemetry(&peer, now, rtt, loss_pct);
             }
             if self.maybe_hop_on_degradation_at(&degraded_peers, &[], now) {
                 for (peer, _, _, tx_id) in to_ping {
@@ -269,6 +283,9 @@ impl MagicSock {
         let mut any_expired = false;
         let mut any_mtu_changed = false;
         let mut degraded_peers: Vec<DiscoPublicKey> = Vec::new();
+        let mut fec_samples: Vec<(DiscoPublicKey, Duration, u8)> = Vec::new();
+        let collect_fec = self.fec_mode() == crate::fec::FecMode::Auto
+            && self.fec_peers_capable.load(Ordering::Relaxed) > 0;
         {
             let mut paths = lock(&self.paths);
             let mut any_armed = false;
@@ -281,6 +298,14 @@ impl MagicSock {
                     continue;
                 }
                 pp.prune_expired_pings(now);
+                if collect_fec
+                    && let Some(q) = pp
+                        .best_quality(now)
+                        .or_else(|| pp.remembered_direct_quality(now))
+                    && let Some(rtt) = q.ewma_rtt()
+                {
+                    fec_samples.push((peer, rtt, q.loss_pct()));
+                }
                 any_mtu_changed |= pp.take_mtu_state_changed();
                 if pp.take_quality_degraded_changed() {
                     degraded_peers.push(peer);
@@ -362,6 +387,9 @@ impl MagicSock {
             }
             self.has_probe_maintenance
                 .store(any_probe_maint, Ordering::Release);
+        }
+        for (peer, rtt, loss_pct) in fec_samples {
+            let _ = self.update_peer_fec_telemetry(&peer, now, rtt, loss_pct);
         }
 
         if any_expired || any_mtu_changed {

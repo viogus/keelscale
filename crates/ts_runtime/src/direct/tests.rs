@@ -5303,6 +5303,7 @@ async fn path_health_counts_distinguishes_idle_from_active_derp_and_clears_black
         tokio::time::advance(Duration::from_secs(2)).await;
         tokio::time::resume();
         sock_a.send_wireguard(&p2_pub, &[4u8; 64]).await.unwrap();
+        sock_a.confirm_authenticated_udp_rx_from(&p2_pub, srv_addr, None, true);
         sock_a.send_pings().await.unwrap();
         for _ in 0..10 {
             if !sock_a.has_active_mtu_blackhole(&p2_pub, super::discovery_now()) {

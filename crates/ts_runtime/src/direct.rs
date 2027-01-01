@@ -1085,6 +1085,12 @@ async fn run_pinger(sock: Arc<MagicSock>, mut shutdown: tokio::sync::watch::Rece
                     }
                 }
             }
+            if sock.has_tcp443_fallback() {
+                let probe_now = discovery_now();
+                for peer in sock.collect_tcp443_recovery_probe_peers(probe_now) {
+                    drop(sock.send_discovery_pings(&peer, probe_now).await);
+                }
+            }
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => break,
@@ -1402,6 +1408,11 @@ trait DiscoRelay: Send + Sync {
         region: ts_derp::RegionId,
         frame: Vec<u8>,
     ) -> impl Future<Output = bool> + Send;
+
+    /// Available DERP region IDs for TCP-TLS `:443` fallback rotation when a region stalls.
+    fn available_regions(&self) -> impl Future<Output = Vec<u16>> + Send {
+        async { Vec::new() }
+    }
 }
 
 impl DiscoRelay for ActorRef<Multiderp> {
@@ -1436,6 +1447,12 @@ impl DiscoRelay for ActorRef<Multiderp> {
                 false
             }
         }
+    }
+
+    async fn available_regions(&self) -> Vec<u16> {
+        self.ask(multiderp::AvailableRegions)
+            .await
+            .unwrap_or_default()
     }
 }
 
@@ -1497,7 +1514,19 @@ async fn send_call_me_maybe(
         }
     };
 
-    relay.send_disco(node_key, region, frame).await;
+    if !relay.send_disco(node_key, region, frame.clone()).await
+        && sock.is_peer_in_tcp443_fallback(&disco)
+    {
+        let available = relay.available_regions().await;
+        if let Some(next_id) = sock.rotate_peer_tcp443_derp_region(&disco, &available)
+            && let Some(next_nz) = std::num::NonZeroU32::new(u32::from(next_id))
+            && ts_derp::RegionId(next_nz) != region
+        {
+            let _ = relay
+                .send_disco(node_key, ts_derp::RegionId(next_nz), frame)
+                .await;
+        }
+    }
 }
 
 /// Periodically send a `CallMeMaybe` over DERP to each peer with recent traffic that has no

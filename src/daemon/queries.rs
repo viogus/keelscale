@@ -388,7 +388,7 @@ pub(super) fn parse_path_policy_arg(raw: &str) -> Result<keelscale_engine::PathP
 
 pub(super) fn parse_udp_fec_arg(raw: &str) -> Result<keelscale_engine::FecMode, String> {
     raw.parse::<keelscale_engine::FecMode>()
-        .map_err(|e| format!("invalid --udp-fec '{raw}': {e}"))
+        .map_err(|_| "invalid --udp-fec value; expected off, auto, or on".to_string())
 }
 
 pub(super) fn validate_relay_cost_permille(val: u32) -> Result<u32, String> {

@@ -105,6 +105,16 @@ impl HeaderMaskKey {
         out
     }
 
+    /// Derive an 8-byte per-packet XOR mask for the leading 8-byte FEC envelope header using
+    /// `SHA256(mask_key || b'F' || tag8)[..8]` so zero cleartext `"KF"` bytes appear on the wire.
+    #[inline]
+    pub(crate) fn fec_header_mask8(&self, tag8: &[u8; 8]) -> [u8; 8] {
+        let m16 = self.stream_mask_16(b'F', tag8);
+        let mut out = [0u8; 8];
+        out.copy_from_slice(&m16[..8]);
+        out
+    }
+
     /// Mask the leading 16 bytes of a WireGuard packet in place and append `pad_len.min(64)`
     /// random bytes to Type 1 (`148 B`) or Type 2 (`92 B`) handshakes.
     pub fn mask_wireguard_in_place(&self, pkt: &mut Vec<u8>, pad_len: usize) {

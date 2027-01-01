@@ -126,7 +126,7 @@ impl Tcp443FallbackState {
         let Some(since) = self.unanswered_udp_tx_since else {
             return Tcp443Action::UdpNormal;
         };
-        if self.last_udp_rx_at.is_some_and(|rx| rx >= since) {
+        if self.last_udp_rx_at.is_some_and(|rx| rx > since) {
             self.unanswered_udp_tx_since = None;
             return Tcp443Action::UdpNormal;
         }

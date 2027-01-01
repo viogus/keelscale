@@ -105,6 +105,8 @@ impl MagicSock {
         if !paths.has_any_pending_udp_rx() {
             self.has_pending_udp_rx.store(false, Ordering::Release);
         }
+        let any_tcp443 = paths.values().any(|pp| pp.tcp_fallback().is_active());
+        self.has_tcp443_fallback.store(any_tcp443, Ordering::Release);
         let notify_idle = self.sync_fast_flags_locked(&paths, Self::clock_now());
         drop(paths);
         if notify_idle {
@@ -259,7 +261,7 @@ impl MagicSock {
         {
             let mut fp = lock(&self.fec_peers);
             fp.retain(|k, _| keep_aux(k));
-            self.fec_peers_capable.store(fp.len(), Ordering::Relaxed);
+            self.sync_fec_counters_locked(&fp);
         }
 
         if let Some(srv) = self.relay_server() {
@@ -314,13 +316,26 @@ impl MagicSock {
         self.header_mask_peers_active.load(Ordering::Relaxed)
     }
 
+    fn sync_fec_counters_locked(&self, fp: &HashMap<DiscoPublicKey, crate::fec::FecPeerState>) {
+        self.fec_peers_capable.store(fp.len(), Ordering::Relaxed);
+        let encoding = fp.values().filter(|st| st.is_encoding_active()).count();
+        self.fec_peers_actively_encoding
+            .store(encoding, Ordering::Release);
+        let buffered: usize = fp.values().map(|st| st.reorder_buffered_len()).sum();
+        self.fec_reorder_buffered.store(buffered, Ordering::Release);
+    }
+
     /// Set the local `--udp-fec` policy (`Off`, `Auto`, or `On`).
+    ///
+    /// Transitioning to [`FecMode::Off`](crate::fec::FecMode::Off) immediately drops all
+    /// per-peer encoder/decoder/reorder buffers (`0 B` retained).
     pub fn set_fec_mode(&self, mode: crate::fec::FecMode) {
         self.fec_mode.store(mode.to_u8(), Ordering::Release);
         let mut fp = lock(&self.fec_peers);
         for state in fp.values_mut() {
             state.set_mode(mode);
         }
+        self.sync_fec_counters_locked(&fp);
     }
 
     /// Return the current local `--udp-fec` policy.
@@ -335,19 +350,60 @@ impl MagicSock {
     /// FEC-framed packets regardless of local [`FecMode`].
     pub fn set_peer_udp_fec(&self, peer: DiscoPublicKey, capable: bool) {
         let mode = self.fec_mode();
+        let auth_key = capable
+            .then(|| crate::fec::FecAuthKey::derive(&self.our_disco, &peer))
+            .flatten();
         let mut fp = lock(&self.fec_peers);
         if capable {
             fp.entry(peer)
-                .or_insert_with(|| crate::fec::FecPeerState::new(mode));
+                .and_modify(|st| st.set_auth_key(auth_key.clone()))
+                .or_insert_with(|| crate::fec::FecPeerState::new(mode, auth_key));
         } else {
             fp.remove(&peer);
         }
-        self.fec_peers_capable.store(fp.len(), Ordering::Relaxed);
+        self.sync_fec_counters_locked(&fp);
     }
 
     /// Number of remote peers currently advertising `keelscale.io/cap/udp-fec`.
     pub fn fec_peers_capable(&self) -> usize {
         self.fec_peers_capable.load(Ordering::Relaxed)
+    }
+
+    /// Whether any peer is currently latched in TCP-TLS `:443` fast fallback.
+    #[inline]
+    pub fn has_tcp443_fallback(&self) -> bool {
+        self.has_tcp443_fallback.load(Ordering::Acquire)
+    }
+
+    /// Collect all peers currently latched in TCP-TLS `:443` fast fallback whose bounded
+    /// `15s -> 30s -> 60s` UDP recovery probe is due at `now`.
+    pub fn collect_tcp443_recovery_probe_peers(&self, now: Instant) -> Vec<DiscoPublicKey> {
+        if !self.has_tcp443_fallback.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut paths = lock(&self.paths);
+        paths
+            .iter_mut()
+            .filter_map(|(&peer, pp)| {
+                pp.tcp_fallback_mut()
+                    .next_recovery_probe_due(now)
+                    .then_some(peer)
+            })
+            .collect()
+    }
+
+    /// Whether `peer` currently has active FEC encoding (used by `send_wireguard_batch_on_queue`
+    /// so `v0.9.12` and `Auto`-disengaged peers retain full GSO/`sendmmsg` batching).
+    #[inline]
+    pub(super) fn is_peer_fec_encoding(&self, peer: &DiscoPublicKey) -> bool {
+        if self.fec_mode() == crate::fec::FecMode::Off
+            || self.fec_peers_actively_encoding.load(Ordering::Acquire) == 0
+        {
+            return false;
+        }
+        lock(&self.fec_peers)
+            .get(peer)
+            .is_some_and(|st| st.is_encoding_active())
     }
 
     /// Feed latest RTT and packet-loss telemetry into `peer`'s [`FecAutoController`].
@@ -363,45 +419,206 @@ impl MagicSock {
         {
             return None;
         }
-        lock(&self.fec_peers)
-            .get_mut(peer)
-            .and_then(|st| st.update_telemetry(now, ewma_rtt, loss_pct))
+        let mut fp = lock(&self.fec_peers);
+        let st = fp.get_mut(peer)?;
+        let was_active = st.is_encoding_active();
+        let params = st.update_telemetry(now, ewma_rtt, loss_pct);
+        if st.is_encoding_active() != was_active {
+            let encoding = fp.values().filter(|s| s.is_encoding_active()).count();
+            self.fec_peers_actively_encoding
+                .store(encoding, Ordering::Release);
+        }
+        params
     }
 
     #[inline]
-    pub(super) fn encode_peer_fec(
+    pub(crate) fn encode_peer_fec(
         &self,
         peer: &DiscoPublicKey,
         inner: &[u8],
+        mask_key: Option<&crate::header_mask::HeaderMaskKey>,
     ) -> Option<([Option<ts_packet::PacketMut>; crate::fec::MAX_SHARDS_PER_ENCODE], usize)> {
         if self.fec_mode() == crate::fec::FecMode::Off
-            || self.fec_peers_capable.load(Ordering::Relaxed) == 0
+            || self.fec_peers_actively_encoding.load(Ordering::Acquire) == 0
         {
             return None;
         }
         lock(&self.fec_peers)
             .get_mut(peer)
-            .and_then(|st| st.encode_into_packets(inner))
+            .and_then(|st| st.encode_into_packets(inner, mask_key))
     }
 
-    pub(super) fn decode_peer_fec<F>(
+    /// Authenticate, decode, and reorder an inbound FEC envelope for `peer`.
+    ///
+    /// Returns `Ok(false)` (without allocating or mutating decoder/reorder state) when local
+    /// `FecMode::Off`, `peer` is not FEC-capable, or the DH-keyed 8-byte HMAC-SHA256 tag fails.
+    pub(super) fn try_decode_peer_fec<F>(
         &self,
         peer: &DiscoPublicKey,
+        mask_key: Option<&crate::header_mask::HeaderMaskKey>,
         packet: &[u8],
+        rx_meta: (SocketAddr, Option<IpAddr>, bool),
         now: Instant,
         emit: F,
-    ) -> Result<(), crate::fec::FecError>
+    ) -> Result<bool, crate::fec::FecError>
     where
         F: FnMut(&[u8]),
     {
-        if self.fec_peers_capable.load(Ordering::Relaxed) == 0 {
-            return Err(crate::fec::FecError::MalformedHeader);
+        if self.fec_mode() == crate::fec::FecMode::Off
+            || self.fec_peers_capable.load(Ordering::Relaxed) == 0
+        {
+            return Ok(false);
         }
         let mut fp = lock(&self.fec_peers);
         let Some(st) = fp.get_mut(peer) else {
-            return Err(crate::fec::FecError::MalformedHeader);
+            return Ok(false);
         };
-        st.decode_and_reorder(packet, now, emit)
+        let before = st.reorder_buffered_len();
+        let res = st.try_decode_and_reorder(packet, mask_key, rx_meta, now, emit);
+        let after = st.reorder_buffered_len();
+        if after != before {
+            let total: usize = fp.values().map(|s| s.reorder_buffered_len()).sum();
+            self.fec_reorder_buffered.store(total, Ordering::Release);
+        }
+        res
+    }
+
+    /// Earliest `<= 12 ms` jitter-reorder flush deadline across all FEC-capable peers, or `None`
+    /// when `FecMode::Off` or no out-of-order packets are buffered.
+    pub fn next_fec_reorder_deadline(&self) -> Option<Instant> {
+        if self.fec_mode() == crate::fec::FecMode::Off
+            || self.fec_reorder_buffered.load(Ordering::Acquire) == 0
+        {
+            return None;
+        }
+        let fp = lock(&self.fec_peers);
+        let mut earliest: Option<Instant> = None;
+        for st in fp.values() {
+            if let Some(d) = st.next_reorder_deadline() {
+                earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
+            }
+        }
+        earliest
+    }
+
+    /// Flush all expired (`>= 12 ms`) out-of-order packets from every peer's
+    /// [`JitterReorderBuffer`](crate::reorder::JitterReorderBuffer) into `out`.
+    pub fn flush_expired_fec_reorders(
+        &self,
+        now: Instant,
+        out: &mut Vec<(DiscoPublicKey, ts_packet::PacketMut)>,
+    ) {
+        if self.fec_mode() == crate::fec::FecMode::Off
+            || self.fec_reorder_buffered.load(Ordering::Acquire) == 0
+        {
+            return;
+        }
+        let mut raw: Vec<(DiscoPublicKey, ts_packet::PacketMut)> = Vec::new();
+        {
+            let mut fp = lock(&self.fec_peers);
+            let mut total_buf = 0usize;
+            for (&peer, st) in fp.iter_mut() {
+                if st.reorder_buffered_len() > 0 {
+                    st.flush_expired_reorder(now, |inner| {
+                        raw.push((peer, ts_packet::pool::acquire_from_slice(inner)));
+                    });
+                }
+                total_buf += st.reorder_buffered_len();
+            }
+            self.fec_reorder_buffered
+                .store(total_buf, Ordering::Release);
+        }
+        for (peer, mut pkt) in raw {
+            if let Some(key) = self.rx_header_mask_key(&peer)
+                && let Some(unpadded) = key.unmask_wireguard_in_place(pkt.as_mut())
+            {
+                pkt.truncate(unpadded);
+            }
+            out.push((peer, pkt));
+        }
+    }
+
+    /// Flush expired (`>= 12 ms`) out-of-order FEC packets as [`ReceivedData`] items for
+    /// `recv_data_on_queue` and `recv_data_batch_queue_into`.
+    pub(super) fn flush_expired_fec_reorders_received(
+        &self,
+        now: Instant,
+        out: &mut Vec<ReceivedData>,
+    ) {
+        if self.fec_mode() == crate::fec::FecMode::Off
+            || self.fec_reorder_buffered.load(Ordering::Acquire) == 0
+        {
+            return;
+        }
+        struct FlushedFecItem {
+            peer: DiscoPublicKey,
+            from_addr: SocketAddr,
+            local_ip: Option<IpAddr>,
+            is_relay: bool,
+            pkt: ts_packet::PacketMut,
+        }
+        let mut raw: Vec<FlushedFecItem> = Vec::new();
+        {
+            let mut fp = lock(&self.fec_peers);
+            let mut total_buf = 0usize;
+            for (&peer, st) in fp.iter_mut() {
+                if st.reorder_buffered_len() > 0 {
+                    let (from_addr, local_ip, is_relay) = st
+                        .last_rx_meta()
+                        .unwrap_or_else(|| (SocketAddr::from(([0, 0, 0, 0], 0)), None, false));
+                    st.flush_expired_reorder(now, |inner| {
+                        raw.push(FlushedFecItem {
+                            peer,
+                            from_addr,
+                            local_ip,
+                            is_relay,
+                            pkt: ts_packet::pool::acquire_from_slice(inner),
+                        });
+                    });
+                }
+                total_buf += st.reorder_buffered_len();
+            }
+            self.fec_reorder_buffered
+                .store(total_buf, Ordering::Release);
+        }
+        let m = crate::metrics::metrics();
+        for FlushedFecItem {
+            peer,
+            from_addr,
+            local_ip,
+            is_relay,
+            mut pkt,
+        } in raw
+        {
+            if let Some(key) = self.rx_header_mask_key(&peer)
+                && let Some(unpadded) = key.unmask_wireguard_in_place(pkt.as_mut())
+            {
+                pkt.truncate(unpadded);
+            }
+            if io::looks_like_wireguard_datagram(pkt.as_ref()) {
+                let canon_from = canonical_socket_addr(from_addr);
+                pkt.set_udp_rx_src(Some((canon_from, local_ip, is_relay)));
+            }
+            if is_relay {
+                m.recv_data_peer_relay.inc();
+                m.recv_data_peer_relay_bytes.add(pkt.len() as i64);
+            } else {
+                m.recv_data_udp.inc();
+                m.recv_data_bytes_udp.add(pkt.len() as i64);
+            }
+            out.push(ReceivedData {
+                from_disco: peer,
+                from_addr,
+                data: pkt,
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peer_fec_has_allocated_buffers(&self, peer: &DiscoPublicKey) -> bool {
+        lock(&self.fec_peers)
+            .get(peer)
+            .is_some_and(|st| st.has_allocated_buffers())
     }
 
     #[inline]
@@ -621,6 +838,15 @@ impl MagicSock {
         }
         self.record_path_cofactor(*current);
         self.migrate_disco_relay_state(previous, current);
+        {
+            let mut fp = lock(&self.fec_peers);
+            if let Some(mut st) = fp.remove(previous) {
+                let fresh_auth = crate::fec::FecAuthKey::derive(&self.our_disco, current);
+                st.set_auth_key(fresh_auth);
+                fp.entry(*current).or_insert(st);
+                self.sync_fec_counters_locked(&fp);
+            }
+        }
         let evicted_set: std::collections::HashSet<SocketAddr> =
             evicted_from_target.iter().copied().collect();
         if !moved {
