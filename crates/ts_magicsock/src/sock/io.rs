@@ -141,7 +141,7 @@ impl MagicSock {
                     local_ip,
                     allow_gso,
                 },
-                _,
+                max_gso_payload,
             )) if pkts.len() > 1 => {
                 let connected = {
                     let mut c = lock(&self.connected);
@@ -186,17 +186,20 @@ impl MagicSock {
                         return Ok(());
                     }
                     let bound_addr = *lock(&self.bound_addr);
-                    let (sent, invalidated, gso_disabled) = crate::batch::send_to_from_batch(
-                        &sock,
-                        pkts,
-                        addr,
-                        local_ip,
-                        bound_addr,
-                        allow_gso,
-                        &self.only_tcp_443,
-                    )
-                    .await;
-                    if invalidated || gso_disabled {
+                    let (sent, invalidated, gso_disabled, gso_bytes_sent) =
+                        crate::batch::send_to_from_batch(
+                            &sock,
+                            pkts,
+                            addr,
+                            local_ip,
+                            bound_addr,
+                            allow_gso,
+                            max_gso_payload,
+                            &self.only_tcp_443,
+                        )
+                        .await;
+                    if invalidated || gso_disabled || gso_bytes_sent > 0 {
+                        let now = Self::clock_now();
                         let mut paths = lock(&self.paths);
                         if invalidated {
                             if let Some(pp) = paths.get_mut(peer) {
@@ -212,6 +215,14 @@ impl MagicSock {
                             }
                             if let Some((_, pp)) = paths.inactive_owner_mut_with_key(peer) {
                                 pp.set_candidate_gso_disabled(addr, true);
+                            }
+                        }
+                        if gso_bytes_sent > 0 {
+                            if let Some(pp) = paths.get_mut(peer) {
+                                pp.record_gso_tx(addr, gso_bytes_sent, now);
+                            }
+                            if let Some((_, pp)) = paths.inactive_owner_mut_with_key(peer) {
+                                pp.record_gso_tx(addr, gso_bytes_sent, now);
                             }
                         }
                     }
@@ -230,7 +241,7 @@ impl MagicSock {
                     rest = &pkts[sent..];
                 }
             }
-            Some((SelectedUdpLeg::PeerRelay { addr, vni }, allow_gso))
+            Some((SelectedUdpLeg::PeerRelay { addr, vni }, max_gso_payload))
                 if crate::batch::unconnected_usable() =>
             {
                 #[cfg(test)]
@@ -257,7 +268,8 @@ impl MagicSock {
                         pkts,
                         addr,
                         bound_addr,
-                        allow_gso,
+                        max_gso_payload > 0,
+                        max_gso_payload,
                         &self.only_tcp_443,
                     )
                     .await;

@@ -1365,13 +1365,14 @@ impl UdpRelayServerInner {
             None
         };
         if pkts.len() > 1 && crate::batch::unconnected_usable() {
-            let (n, invalidated, gso_disabled) = crate::batch::send_to_from_batch(
+            let (n, invalidated, gso_disabled, _) = crate::batch::send_to_from_batch(
                 &egress.sock,
                 pkts,
                 dst,
                 cur_local_ip,
                 egress.bound_addr,
                 allow_gso,
+                crate::path::gso::GSO_HEALTHY_PAYLOAD_CAP,
                 &self.only_tcp_443,
             )
             .await;

@@ -1837,6 +1837,7 @@ impl MagicSock {
                 if lip_ok {
                     let was_armed = pp.has_unanswered_direct_tx();
                     pp.note_direct_rx(now);
+                    pp.record_gso_rx_progress(confirmed_src, now);
                     stamped = true;
                     if was_armed {
                         notify_idle = self.sync_fast_flags_locked(&paths, now);

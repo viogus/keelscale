@@ -517,7 +517,7 @@ impl MagicSock {
     /// Select which confirmed UDP leg (`Direct` vs `PeerRelay`) should carry WireGuard packets for
     /// `peer` as of `now`, updating anti-flap hysteresis state.
     pub fn select_udp_leg(&self, peer: &DiscoPublicKey, now: Instant) -> Option<SelectedUdpLeg> {
-        self.select_udp_leg_inner(peer, now, false, false)
+        self.select_udp_leg_inner(peer, now, false, false, false)
             .map(|(leg, _)| leg)
     }
 
@@ -539,19 +539,20 @@ impl MagicSock {
         now: Instant,
         mark_mtu_data: bool,
     ) -> Option<SelectedUdpLeg> {
-        self.select_udp_leg_inner(peer, now, true, mark_mtu_data)
+        self.select_udp_leg_inner(peer, now, true, mark_mtu_data, false)
             .map(|(leg, _)| leg)
     }
 
     /// Variant of [`select_udp_leg_for_data_send`](Self::select_udp_leg_for_data_send) also
-    /// returning `relay_allow_gso` from the same `relay_paths` lock acquisition (`0` extra locks).
+    /// returning the effective `UDP_SEGMENT` payload cap (`0` if GSO is disabled/paced) from the
+    /// same lock acquisition (`0` extra locks).
     pub(super) fn select_udp_leg_for_send_with_gso(
         &self,
         peer: &DiscoPublicKey,
         now: Instant,
         mark_mtu_data: bool,
-    ) -> Option<(SelectedUdpLeg, bool)> {
-        self.select_udp_leg_inner(peer, now, true, mark_mtu_data)
+    ) -> Option<(SelectedUdpLeg, usize)> {
+        self.select_udp_leg_inner(peer, now, true, mark_mtu_data, true)
     }
 
     fn select_udp_leg_inner(
@@ -560,7 +561,8 @@ impl MagicSock {
         now: Instant,
         mark_tx: bool,
         mark_mtu_data: bool,
-    ) -> Option<(SelectedUdpLeg, bool)> {
+        for_batch_gso: bool,
+    ) -> Option<(SelectedUdpLeg, usize)> {
         let epoch_before = self.leg_memory_epoch.load(Ordering::Acquire);
         let policy = self.path_policy();
         if self.only_tcp_443() {
@@ -569,14 +571,19 @@ impl MagicSock {
         let relay_cost_override = self.relay_cost_permille();
 
         let mut needs_tx_arm = false;
-        let direct_snap: Option<(SocketAddr, Option<IpAddr>, bool, ProbeQuality, bool)> =
+        let direct_snap: Option<(SocketAddr, Option<IpAddr>, bool, ProbeQuality, bool, usize)> =
             if policy.allows_direct() {
                 let mut paths = lock(&self.paths);
                 paths.get_mut(peer).and_then(|pp| {
                     if mark_mtu_data {
                         pp.note_data_tx(now);
                     }
-                    let snap = pp.best_tx_snapshot(now)?;
+                    let (addr, local_ip, allow_gso, quality, mtu_bh) = pp.best_tx_snapshot(now)?;
+                    let gso_cap = if for_batch_gso && allow_gso {
+                        pp.effective_gso_payload_cap(addr, now)
+                    } else {
+                        0
+                    };
                     if mark_tx
                         && !pp.is_heartbeat_disabled()
                         && !pp.has_unanswered_direct_tx()
@@ -584,7 +591,7 @@ impl MagicSock {
                     {
                         needs_tx_arm = true;
                     }
-                    Some(snap)
+                    Some((addr, local_ip, allow_gso, quality, mtu_bh, gso_cap))
                 })
             } else {
                 None
@@ -623,8 +630,8 @@ impl MagicSock {
             let chosen = choose_udp_leg_with_mtu(
                 policy,
                 relay_cost_override,
-                direct_snap.map(|(_, _, _, q, _)| q),
-                direct_snap.is_some_and(|(_, _, _, _, bh)| bh),
+                direct_snap.map(|(_, _, _, q, _, _)| q),
+                direct_snap.is_some_and(|(_, _, _, _, bh, _)| bh),
                 relay_snap.map(|(_, _, _, _, q)| q),
                 prev,
             );
@@ -681,7 +688,7 @@ impl MagicSock {
                 if self.only_tcp_443() || !self.path_policy().allows_direct() {
                     return None;
                 }
-                let (addr, local_ip, allow_gso, _, _) = direct_snap?;
+                let (addr, local_ip, allow_gso, _, _, gso_cap) = direct_snap?;
                 if needs_tx_arm {
                     let armed = {
                         let mut paths = lock(&self.paths);
@@ -702,13 +709,17 @@ impl MagicSock {
                     SelectedUdpLeg::Direct {
                         addr,
                         local_ip,
-                        allow_gso,
+                        allow_gso: if for_batch_gso {
+                            allow_gso && gso_cap > 0
+                        } else {
+                            allow_gso
+                        },
                     },
-                    true,
+                    gso_cap,
                 ))
             }
             ActiveUdpLeg::PeerRelay => {
-                let (srv_disco, addr, vni, allow_gso, _) = relay_snap?;
+                let (srv_disco, addr, vni, allow_gso, quality) = relay_snap?;
                 if needs_relay_tx_arm {
                     let armed = {
                         let mut relay = lock(&self.relay_paths);
@@ -728,7 +739,16 @@ impl MagicSock {
                         self.fast_failover_notify.notify_one();
                     }
                 }
-                Some((SelectedUdpLeg::PeerRelay { addr, vni }, allow_gso))
+                let relay_gso_cap = if allow_gso {
+                    if quality.sample_count() > 0 && quality.is_relay_degraded() {
+                        crate::path::gso::GSO_DEGRADED_PAYLOAD_CAP
+                    } else {
+                        crate::path::gso::GSO_HEALTHY_PAYLOAD_CAP
+                    }
+                } else {
+                    0
+                };
+                Some((SelectedUdpLeg::PeerRelay { addr, vni }, relay_gso_cap))
             }
         }
     }

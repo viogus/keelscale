@@ -32,8 +32,10 @@ use ts_keys::DiscoPublicKey;
 use crate::{disco::TxId, quality::ProbeQuality};
 
 mod failover;
+pub(crate) mod gso;
 mod mtu;
 pub use failover::FastFailoverAction;
+use gso::GsoAdaptiveState;
 use mtu::CandidateMtuState;
 
 /// How long a confirmed best path is trusted before it must be re-validated by a new pong.
@@ -301,6 +303,8 @@ struct Candidate {
     source_verified: bool,
     /// Padded `1200 B` path-MTU probe and blackhole recovery state.
     mtu: CandidateMtuState,
+    /// Per-candidate adaptive GSO payload cap, burst pacing, and blackhole fallback state.
+    gso: GsoAdaptiveState,
 }
 
 /// Read-only diagnostic snapshot of a single direct UDP candidate endpoint for `keel path`.
@@ -828,7 +832,7 @@ impl PeerPaths {
         Some((
             best,
             cand.local_ip,
-            !cand.gso_disabled,
+            !cand.gso_disabled && !cand.gso.is_disabled(now),
             quality,
             cand.mtu.blackhole,
         ))
@@ -1323,6 +1327,7 @@ impl PeerPaths {
             cand.last_pong_at = None;
             cand.consecutive_small_probe_losses = 0;
             cand.mtu.reset();
+            cand.gso.reset();
         }
         had_active
     }
@@ -1570,7 +1575,7 @@ impl PeerPaths {
                     sample_count: c.quality.sample_count(),
                     effective_score_ms: score,
                     is_degraded: fresh && c.quality.sample_count() > 0 && c.quality.is_degraded(),
-                    gso_disabled: c.gso_disabled,
+                    gso_disabled: c.gso_disabled || c.gso.is_disabled(now),
                     mtu_verified: c.mtu.verified && !c.mtu.blackhole,
                     mtu_blackhole: c.mtu.blackhole,
                 }
@@ -1925,6 +1930,7 @@ impl PeerPaths {
                 }
                 cand.quality_at = Some(now);
                 cand.quality.record_pong(latency);
+                cand.gso.record_non_gso_probe_ok(now);
                 true
             };
             if count_direct_rx {
@@ -2045,6 +2051,37 @@ impl PeerPaths {
     /// Whether `UDP_SEGMENT` has been disabled for candidate `addr`.
     pub fn candidate_gso_disabled(&self, addr: SocketAddr) -> bool {
         self.candidates.get(&addr).is_some_and(|c| c.gso_disabled)
+    }
+
+    /// Compute the effective `UDP_SEGMENT` payload cap for candidate `addr` at `now`.
+    pub(crate) fn effective_gso_payload_cap(&mut self, addr: SocketAddr, now: Instant) -> usize {
+        let Some(cand) = self.candidates.get_mut(&addr) else {
+            return 0;
+        };
+        if cand.gso_disabled {
+            return 0;
+        }
+        let degraded = cand
+            .quality_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= REMEMBERED_QUALITY_MAX_AGE)
+            && cand.quality.sample_count() > 0
+            && cand.quality.is_degraded();
+        cand.gso.effective_payload_cap(degraded, now)
+    }
+
+    /// Record `bytes` sent via `UDP_SEGMENT` on candidate `addr` and evaluate blackhole fallback.
+    pub(crate) fn record_gso_tx(&mut self, addr: SocketAddr, bytes: usize, now: Instant) {
+        if let Some(cand) = self.candidates.get_mut(&addr) {
+            cand.gso.record_gso_tx(bytes, now);
+            let _ = cand.gso.check_blackhole(now);
+        }
+    }
+
+    /// Record confirmed inbound peer data RX progress on candidate `addr` for GSO blackhole reset.
+    pub(crate) fn record_gso_rx_progress(&mut self, addr: SocketAddr, now: Instant) {
+        if let Some(cand) = self.candidates.get_mut(&addr) {
+            cand.gso.record_rx_progress(now);
+        }
     }
 
     /// The current best confirmed direct address together with its sticky `local_ip`, if any.

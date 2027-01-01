@@ -34,7 +34,17 @@ static UDP_GSO_USABLE: AtomicBool = AtomicBool::new(true);
 /// `0 < last_len <= gso_size`, keeping total payload within `MAX_UDP_GSO_PAYLOAD`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn next_gso_run<P: AsRef<[u8]>>(pkts: &[P]) -> Option<(usize, u16)> {
-    next_prefixed_gso_run(0, pkts)
+    next_gso_run_capped(pkts, MAX_UDP_GSO_PAYLOAD)
+}
+
+/// Variant of [`next_gso_run`] capped at `max_payload` aggregate bytes (e.g. `12_288 B` on
+/// degraded paths).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn next_gso_run_capped<P: AsRef<[u8]>>(
+    pkts: &[P],
+    max_payload: usize,
+) -> Option<(usize, u16)> {
+    next_prefixed_gso_run_capped(0, pkts, max_payload)
 }
 
 /// Variant of [`next_gso_run`] accounting for a fixed `prefix_len` byte header (e.g. 8-byte Geneve
@@ -44,7 +54,18 @@ pub(crate) fn next_prefixed_gso_run<P: AsRef<[u8]>>(
     prefix_len: usize,
     pkts: &[P],
 ) -> Option<(usize, u16)> {
-    if pkts.len() < 2 {
+    next_prefixed_gso_run_capped(prefix_len, pkts, MAX_UDP_GSO_PAYLOAD)
+}
+
+/// Variant of [`next_prefixed_gso_run`] capped at `max_payload` aggregate bytes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn next_prefixed_gso_run_capped<P: AsRef<[u8]>>(
+    prefix_len: usize,
+    pkts: &[P],
+    max_payload: usize,
+) -> Option<(usize, u16)> {
+    let cap = max_payload.min(MAX_UDP_GSO_PAYLOAD);
+    if cap == 0 || pkts.len() < 2 {
         return None;
     }
     let s0 = pkts[0].as_ref().len();
@@ -59,7 +80,7 @@ pub(crate) fn next_prefixed_gso_run<P: AsRef<[u8]>>(
     }
     let mut count = 2usize;
     let mut total = w0.checked_add(w1)?;
-    if total > MAX_UDP_GSO_PAYLOAD {
+    if total > cap {
         return None;
     }
     if s1 == s0 {
@@ -74,7 +95,7 @@ pub(crate) fn next_prefixed_gso_run<P: AsRef<[u8]>>(
             let Some(next_wire) = prefix_len.checked_add(next_len) else {
                 break;
             };
-            if total.saturating_add(next_wire) > MAX_UDP_GSO_PAYLOAD {
+            if total.saturating_add(next_wire) > cap {
                 break;
             }
             if next_len == s0 {
@@ -92,18 +113,23 @@ pub(crate) fn next_prefixed_gso_run<P: AsRef<[u8]>>(
 }
 
 #[cfg(target_os = "linux")]
-fn plain_prefix_len<P: AsRef<[u8]>>(pkts: &[P], try_gso: bool) -> usize {
-    plain_prefixed_len(0, pkts, try_gso)
+fn plain_prefix_len<P: AsRef<[u8]>>(pkts: &[P], try_gso: bool, max_gso_payload: usize) -> usize {
+    plain_prefixed_len(0, pkts, try_gso, max_gso_payload)
 }
 
 #[cfg(target_os = "linux")]
-fn plain_prefixed_len<P: AsRef<[u8]>>(prefix_len: usize, pkts: &[P], try_gso: bool) -> usize {
+fn plain_prefixed_len<P: AsRef<[u8]>>(
+    prefix_len: usize,
+    pkts: &[P],
+    try_gso: bool,
+    max_gso_payload: usize,
+) -> usize {
     let limit = pkts.len().min(MAX_BATCH);
-    if !try_gso {
+    if !try_gso || max_gso_payload == 0 {
         return limit;
     }
     for i in 1..limit {
-        if next_prefixed_gso_run(prefix_len, &pkts[i..]).is_some() {
+        if next_prefixed_gso_run_capped(prefix_len, &pkts[i..], max_gso_payload).is_some() {
             return i;
         }
     }
@@ -128,9 +154,11 @@ pub(crate) fn unconnected_usable() -> bool {
 }
 
 /// Send `pkts` to `dst` on the shared unconnected Linux socket using `UDP_SEGMENT` scatter-gather
-/// when `allow_gso` is true and equal-length bursts appear, falling back transparently to `sendmmsg`
-/// and returning `(sent, pktinfo_invalidated, path_gso_disabled)`.
+/// when `allow_gso` is true and equal-length bursts appear (capped at `max_gso_payload` bytes),
+/// falling back transparently to `sendmmsg` and returning
+/// `(sent, pktinfo_invalidated, path_gso_disabled, gso_bytes_sent)`.
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_to_from_batch<P: AsRef<[u8]>>(
     sock: &UdpSocket,
     pkts: &[P],
@@ -138,27 +166,29 @@ pub(crate) async fn send_to_from_batch<P: AsRef<[u8]>>(
     local_ip: Option<IpAddr>,
     bound_addr: SocketAddr,
     allow_gso: bool,
+    max_gso_payload: usize,
     abort: &std::sync::atomic::AtomicBool,
-) -> (usize, bool, bool) {
+) -> (usize, bool, bool, usize) {
     let dst = crate::sock::canonical_socket_addr(dst);
     let src_ip = crate::pktinfo::can_use_pktinfo(dst, local_ip, bound_addr);
     let wire_dst = crate::pktinfo::map_dst_for_socket(dst, bound_addr.is_ipv6());
-    let gso_allowed = allow_gso && crate::pktinfo::udp_gso_allowed();
+    let gso_allowed = allow_gso && max_gso_payload > 0 && crate::pktinfo::udp_gso_allowed();
 
     let mut sent = 0usize;
+    let mut gso_bytes_sent = 0usize;
     let mut probe_einval_via_mmsg = false;
     let mut batch_use_gso = true;
     let mut path_gso_disabled = false;
     while sent < pkts.len() {
         if abort.load(Ordering::Acquire) {
-            return (sent, false, path_gso_disabled);
+            return (sent, false, path_gso_disabled, gso_bytes_sent);
         }
         let rest = &pkts[sent..];
         let use_gso = gso_allowed
             && batch_use_gso
             && !probe_einval_via_mmsg
             && UDP_GSO_USABLE.load(Ordering::Relaxed);
-        if use_gso && let Some((run_len, gso_size)) = next_gso_run(rest) {
+        if use_gso && let Some((run_len, gso_size)) = next_gso_run_capped(rest, max_gso_payload) {
             let chunk = &rest[..run_len];
             match sock
                 .async_io(Interest::WRITABLE, || {
@@ -173,11 +203,14 @@ pub(crate) async fn send_to_from_batch<P: AsRef<[u8]>>(
                 .await
             {
                 Ok(()) => {
+                    for p in chunk {
+                        gso_bytes_sent = gso_bytes_sent.saturating_add(p.as_ref().len());
+                    }
                     sent += run_len;
                     continue;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
-                    return (sent, false, path_gso_disabled);
+                    return (sent, false, path_gso_disabled, gso_bytes_sent);
                 }
                 Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
                     // Disambiguate stale PKTINFO / path-specific EINVAL vs global kernel lack of
@@ -219,16 +252,16 @@ pub(crate) async fn send_to_from_batch<P: AsRef<[u8]>>(
                         error = %e,
                         "magicsock: UDP_SEGMENT with PKTINFO failed; deferring to per-packet send fallback"
                     );
-                    return (sent, false, path_gso_disabled);
+                    return (sent, false, path_gso_disabled, gso_bytes_sent);
                 }
                 Err(e) => {
                     tracing::trace!(%dst, error = %e, "magicsock: UDP_SEGMENT send failed");
-                    return (sent, false, path_gso_disabled);
+                    return (sent, false, path_gso_disabled, gso_bytes_sent);
                 }
             }
         }
 
-        let plain_len = plain_prefix_len(rest, use_gso);
+        let plain_len = plain_prefix_len(rest, use_gso, max_gso_payload);
         let chunk = &rest[..plain_len];
         match sock
             .async_io(Interest::WRITABLE, || {
@@ -254,9 +287,9 @@ pub(crate) async fn send_to_from_batch<P: AsRef<[u8]>>(
                 }
                 sent += n;
             }
-            Ok(_) => return (sent, false, path_gso_disabled),
+            Ok(_) => return (sent, false, path_gso_disabled, gso_bytes_sent),
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
-                return (sent, false, path_gso_disabled);
+                return (sent, false, path_gso_disabled, gso_bytes_sent);
             }
             Err(e)
                 if src_ip.is_some() && crate::pktinfo::should_fallback_from_pktinfo_error(&e) =>
@@ -270,7 +303,7 @@ pub(crate) async fn send_to_from_batch<P: AsRef<[u8]>>(
                 // Do not clear `local_ip` preemptively here: the caller falls back to per-packet
                 // `send_wireguard` for `&pkts[sent..]`, which only invalidates `local_ip` if plain
                 // `send_to` succeeds (proving `src_ip`, not the destination/network, caused the error).
-                return (sent, false, path_gso_disabled);
+                return (sent, false, path_gso_disabled, gso_bytes_sent);
             }
             Err(e) => {
                 if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) {
@@ -279,15 +312,15 @@ pub(crate) async fn send_to_from_batch<P: AsRef<[u8]>>(
                 } else {
                     tracing::trace!(%dst, error = %e, "magicsock: sendmmsg batch failed");
                 }
-                return (sent, false, path_gso_disabled);
+                return (sent, false, path_gso_disabled, gso_bytes_sent);
             }
         }
     }
-    (sent, false, path_gso_disabled)
+    (sent, false, path_gso_disabled, gso_bytes_sent)
 }
 
 #[cfg(not(target_os = "linux"))]
-#[allow(dead_code)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) async fn send_to_from_batch<P: AsRef<[u8]>>(
     _sock: &UdpSocket,
     _pkts: &[P],
@@ -295,18 +328,20 @@ pub(crate) async fn send_to_from_batch<P: AsRef<[u8]>>(
     _local_ip: Option<IpAddr>,
     _bound_addr: SocketAddr,
     _allow_gso: bool,
+    _max_gso_payload: usize,
     _abort: &std::sync::atomic::AtomicBool,
-) -> (usize, bool, bool) {
-    (0, false, false)
+) -> (usize, bool, bool, usize) {
+    (0, false, false, 0)
 }
 
 /// Send `pkts` to `dst` on the shared unconnected Linux socket with a fixed wire `prefix` (e.g.
 /// the 8-byte Geneve WireGuard header) prepended via zero-copy scatter-gather `iovec`:
-/// - Uses `2N-iovec` `sendmsg` + `UDP_SEGMENT` (`gso_size = prefix.len() + pkt_len`) when
-///   `allow_gso` is true and equal-length runs appear,
+/// - Uses `2N-iovec` `sendmsg` + `UDP_SEGMENT` (`gso_size = prefix.len() + pkt_len`, capped at
+///   `max_gso_payload` bytes) when `allow_gso` is true and equal-length runs appear,
 /// - Transparently retries and falls back to `2-iovec` `sendmmsg` on path/kernel GSO errors,
 ///   returning `(sent, path_gso_disabled)`.
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_prefixed_to_batch<P: AsRef<[u8]>>(
     sock: &UdpSocket,
     prefix: &[u8],
@@ -314,11 +349,12 @@ pub(crate) async fn send_prefixed_to_batch<P: AsRef<[u8]>>(
     dst: SocketAddr,
     bound_addr: SocketAddr,
     allow_gso: bool,
+    max_gso_payload: usize,
     abort: &std::sync::atomic::AtomicBool,
 ) -> (usize, bool) {
     let dst = crate::sock::canonical_socket_addr(dst);
     let wire_dst = crate::pktinfo::map_dst_for_socket(dst, bound_addr.is_ipv6());
-    let gso_allowed = allow_gso && crate::pktinfo::udp_gso_allowed();
+    let gso_allowed = allow_gso && max_gso_payload > 0 && crate::pktinfo::udp_gso_allowed();
     let mut sent = 0usize;
     let mut probe_einval_via_mmsg = false;
     let mut batch_use_gso = true;
@@ -333,7 +369,10 @@ pub(crate) async fn send_prefixed_to_batch<P: AsRef<[u8]>>(
             && batch_use_gso
             && !probe_einval_via_mmsg
             && UDP_GSO_USABLE.load(Ordering::Relaxed);
-        if use_gso && let Some((run_len, gso_size)) = next_prefixed_gso_run(prefix.len(), rest) {
+        if use_gso
+            && let Some((run_len, gso_size)) =
+                next_prefixed_gso_run_capped(prefix.len(), rest, max_gso_payload)
+        {
             let chunk = &rest[..run_len];
             match sock
                 .async_io(Interest::WRITABLE, || {
@@ -389,7 +428,7 @@ pub(crate) async fn send_prefixed_to_batch<P: AsRef<[u8]>>(
             }
         }
 
-        let plain_len = plain_prefixed_len(prefix.len(), rest, use_gso);
+        let plain_len = plain_prefixed_len(prefix.len(), rest, use_gso, max_gso_payload);
         let chunk = &rest[..plain_len];
         match sock
             .async_io(Interest::WRITABLE, || {
@@ -434,7 +473,7 @@ pub(crate) async fn send_prefixed_to_batch<P: AsRef<[u8]>>(
 }
 
 #[cfg(not(target_os = "linux"))]
-#[allow(dead_code)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) async fn send_prefixed_to_batch<P: AsRef<[u8]>>(
     _sock: &UdpSocket,
     _prefix: &[u8],
@@ -442,6 +481,7 @@ pub(crate) async fn send_prefixed_to_batch<P: AsRef<[u8]>>(
     _dst: SocketAddr,
     _bound_addr: SocketAddr,
     _allow_gso: bool,
+    _max_gso_payload: usize,
     _abort: &std::sync::atomic::AtomicBool,
 ) -> (usize, bool) {
     (0, false)
@@ -900,6 +940,21 @@ mod gso_run_tests {
         let empty_payload = [Vec::<u8>::new(), Vec::<u8>::new()];
         assert_eq!(next_prefixed_gso_run(8, &empty_payload), None);
     }
+
+    #[test]
+    fn next_gso_run_capped_respects_12k_ceiling() {
+        // 20 x 1280 B packets = 25_600 B total; under 12_288 B cap, 9 * 1280 = 11_520 <= 12_288
+        // while 10 * 1280 = 12_800 > 12_288.
+        let pkts: Vec<Vec<u8>> = (0..20).map(|_| vec![0x42u8; 1280]).collect();
+        assert_eq!(
+            next_gso_run_capped(&pkts, crate::path::gso::GSO_DEGRADED_PAYLOAD_CAP),
+            Some((9, 1280))
+        );
+        // Zero cap disables GSO coalescing completely.
+        assert_eq!(next_gso_run_capped(&pkts, 0), None);
+        // Cap smaller than 2 segments disables GSO coalescing.
+        assert_eq!(next_gso_run_capped(&pkts, 2000), None);
+    }
 }
 
 #[cfg(all(test, target_vendor = "apple"))]
@@ -987,13 +1042,14 @@ mod linux_tests {
         let dst = rx.local_addr().unwrap();
 
         let pkts: Vec<Vec<u8>> = (0..130u32).map(|i| i.to_le_bytes().repeat(100)).collect();
-        let (sent, invalidated, gso_disabled) = send_to_from_batch(
+        let (sent, invalidated, gso_disabled, _) = send_to_from_batch(
             &tx,
             &pkts,
             dst,
             Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             bound_addr,
             true,
+            MAX_UDP_GSO_PAYLOAD,
             &std::sync::atomic::AtomicBool::new(false),
         )
         .await;
@@ -1009,13 +1065,14 @@ mod linux_tests {
 
         // Unowned source IP defers invalidation to per-packet fallback without killing GSO globally.
         let unowned: IpAddr = "198.51.100.99".parse().unwrap();
-        let (sent2, invalidated2, gso_disabled2) = send_to_from_batch(
+        let (sent2, invalidated2, gso_disabled2, _) = send_to_from_batch(
             &tx,
             &pkts[..4],
             dst,
             Some(unowned),
             bound_addr,
             true,
+            MAX_UDP_GSO_PAYLOAD,
             &std::sync::atomic::AtomicBool::new(false),
         )
         .await;
@@ -1061,13 +1118,14 @@ mod linux_tests {
         tail[..4].copy_from_slice(&40u32.to_le_bytes());
         pkts.push(tail);
 
-        let (sent, invalidated, gso_disabled) = send_to_from_batch(
+        let (sent, invalidated, gso_disabled, _) = send_to_from_batch(
             &tx,
             &pkts,
             dst,
             Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             bound_addr,
             true,
+            MAX_UDP_GSO_PAYLOAD,
             &std::sync::atomic::AtomicBool::new(false),
         )
         .await;
@@ -1138,6 +1196,7 @@ mod linux_tests {
             dst,
             bound_addr,
             true,
+            MAX_UDP_GSO_PAYLOAD,
             &std::sync::atomic::AtomicBool::new(false),
         )
         .await;
@@ -1223,6 +1282,7 @@ mod linux_tests {
             dst,
             bound_addr,
             true,
+            MAX_UDP_GSO_PAYLOAD,
             &std::sync::atomic::AtomicBool::new(false),
         )
         .await;
