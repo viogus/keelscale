@@ -1614,6 +1614,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "keelscale_split_route"
+version = "0.9.12"
+dependencies = [
+ "ipnet",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "keelscale_transport"
 version = "0.9.12"
 dependencies = [

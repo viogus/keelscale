@@ -26,6 +26,7 @@ members = [
     "crates/ts_portmapper",
     "crates/ts_router",
     "crates/ts_runtime",
+    "crates/ts_split_route",
     "crates/ts_transport",
     "crates/ts_tunnel",
 ]
@@ -113,6 +114,7 @@ ts_packetfilter = { path = "crates/ts_packetfilter", package = "keelscale_packet
 ts_portmapper = { path = "crates/ts_portmapper", package = "keelscale_portmapper" }
 ts_router = { path = "crates/ts_router", package = "keelscale_router" }
 ts_runtime = { path = "crates/ts_runtime", package = "keelscale_runtime", default-features = false }
+ts_split_route = { path = "crates/ts_split_route", package = "keelscale_split_route" }
 ts_transport = { path = "crates/ts_transport", package = "keelscale_transport" }
 ts_tunnel = { path = "crates/ts_tunnel", package = "keelscale_tunnel" }
 

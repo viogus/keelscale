@@ -1,0 +1,22 @@
+[package]
+name = "keelscale_split_route"
+version.workspace = true
+description = "pure-Rust multi-exit split-routing policy, expression evaluator, and @assert verifier"
+categories = ["network-programming", "config"]
+keywords = ["keelscale", "routing", "policy", "split-route"]
+publish.workspace = true
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "ts_split_route"
+
+[dependencies]
+ipnet = { workspace = true, features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
