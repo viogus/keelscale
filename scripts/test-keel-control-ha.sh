@@ -243,6 +243,52 @@ expect_active primary
 case "$(run_node primary status)" in *"role=leader"*"term=1"*) ;; *) fail "forged heartbeat changed leader state: $(run_node primary status)" ;; esac
 ok "active leader rejects higher-term heartbeat without quorum proof"
 
+# Regression: a rebooted standby whose local lease/heartbeat expired must not
+# bump HA_TERM or disrupt a healthy leader (pre-vote defers to active leader).
+run_node standby-intl fence-local
+sed 's/^HA_LAST_HEARTBEAT=.*/HA_LAST_HEARTBEAT=1/' "$TMP/nodes/standby-intl/state/agent.state" > "$TMP/intl.st"
+mv -f "$TMP/intl.st" "$TMP/nodes/standby-intl/state/agent.state"
+chmod 0600 "$TMP/nodes/standby-intl/state/agent.state"
+run_node standby-intl tick
+case "$(run_node standby-intl status)" in *"role=follower"*"term=1"*) ;; *) fail "rebooted standby bumped term during active leader lease: $(run_node standby-intl status)" ;; esac
+run_node primary tick
+expect_active primary
+expect_inactive standby-intl
+case "$(run_node primary status)" in *"role=leader"*"term=1"*) ;; *) fail "rebooted standby disrupted healthy leader: $(run_node primary status)" ;; esac
+ok "rebooted standby defers election via pre-vote without bumping term"
+
+# Regression: an isolated minority follower cannot bump HA_TERM while partitioned.
+cat > "$TMP/fail_pairs" <<'PAIR'
+standby-intl>primary
+standby-intl>standby-cn
+primary>standby-intl
+standby-cn>standby-intl
+PAIR
+run_node standby-intl fence-local
+sed 's/^HA_LAST_HEARTBEAT=.*/HA_LAST_HEARTBEAT=1/' "$TMP/nodes/standby-intl/state/agent.state" > "$TMP/intl.st"
+mv -f "$TMP/intl.st" "$TMP/nodes/standby-intl/state/agent.state"
+chmod 0600 "$TMP/nodes/standby-intl/state/agent.state"
+run_node standby-intl tick
+case "$(run_node standby-intl status)" in *"role=follower"*"term=1"*) ;; *) fail "partitioned minority bumped term without quorum reachability: $(run_node standby-intl status)" ;; esac
+: > "$TMP/fail_pairs"
+ok "partitioned minority follower does not bump term without quorum reachability"
+
+# Regression: a healthy leader holding majority quorum must ignore a single
+# minority peer's unconfirmed higher-term REJECT instead of stepping down.
+sed 's/^HA_TERM=.*/HA_TERM=2/' "$TMP/nodes/standby-intl/state/agent.state" > "$TMP/intl.st"
+mv -f "$TMP/intl.st" "$TMP/nodes/standby-intl/state/agent.state"
+chmod 0600 "$TMP/nodes/standby-intl/state/agent.state"
+run_node primary tick
+expect_active primary
+expect_inactive standby-cn
+expect_inactive standby-intl
+case "$(run_node primary status)" in *"role=leader"*"term=1"*) ;; *) fail "leader stepped down on minority peer unconfirmed higher term: $(run_node primary status)" ;; esac
+sed 's/^HA_TERM=.*/HA_TERM=1/' "$TMP/nodes/standby-intl/state/agent.state" > "$TMP/intl.st"
+mv -f "$TMP/intl.st" "$TMP/nodes/standby-intl/state/agent.state"
+chmod 0600 "$TMP/nodes/standby-intl/state/agent.state"
+run_node primary tick
+ok "healthy leader holding quorum ignores minority peer unconfirmed higher term"
+
 # Partition primary from both peers. It keeps serving during grace, then self-fences.
 # Force the normal stop path to fail so the force-stop fallback is exercised.
 cat > "$TMP/fail_pairs" <<'PAIR'

@@ -2778,7 +2778,89 @@ attempt_election() {
     unlock_state
     return 0
   fi
-  _ae_term=$((HA_TERM + 1))
+  _ae_prev_term="$HA_TERM"
+  _ae_prev_vterm="$HA_VOTED_TERM"
+  _ae_prev_vfor="$HA_VOTED_FOR"
+  _ae_epoch="$HA_STATE_EPOCH"
+  unlock_state
+
+  # Pre-vote / active-leader check: never increment HA_TERM (which could
+  # disrupt a healthy leader) if a peer reports an unexpired leader lease or
+  # if this node cannot reach a quorum of cluster peers.
+  _ae_deadline=$((_ae_now + ELECTION_BUDGET_SECS))
+  _ae_pv_reachable=1
+  _ae_pv_active_leader=""
+  _ae_pv_higher=""
+  HA_CALL_DEADLINE_EPOCH="$_ae_deadline"
+  for _ae_peer in $CLUSTER_HOSTS; do
+    [ "$_ae_peer" = "$NODE" ] && continue
+    if [ "$(now_epoch)" -ge "$_ae_deadline" ]; then
+      break
+    fi
+    _ae_pout=""
+    _ae_pout=$(peer_call "$_ae_peer" probe 2>/dev/null) || continue
+    _ae_pt=$(probe_field "$_ae_pout" term)
+    _ae_pl=$(probe_field "$_ae_pout" leader)
+    _ae_pr=$(probe_field "$_ae_pout" role)
+    _ae_plu=$(probe_field "$_ae_pout" lease_until)
+    _ae_pnow=$(probe_field "$_ae_pout" now)
+    case "$_ae_pt" in ""|*[!0-9]*) continue ;; esac
+    case "$_ae_plu" in ""|*[!0-9]*) _ae_plu=0 ;; esac
+    case "$_ae_pnow" in ""|*[!0-9]*) _ae_pnow=0 ;; esac
+    _ae_pv_reachable=$((_ae_pv_reachable + 1))
+    if [ "$_ae_pt" -gt "$_ae_prev_term" ]; then
+      if [ -z "$_ae_pv_higher" ] || [ "$_ae_pt" -gt "$_ae_pv_higher" ]; then
+        _ae_pv_higher="$_ae_pt"
+      fi
+    fi
+    if [ "$_ae_plu" -gt "$_ae_pnow" ]; then
+      if [ "$_ae_pr" = "leader" ]; then
+        _ae_pv_active_leader="$_ae_peer"
+      elif [ -n "$_ae_pl" ] && [ "$_ae_pl" != "-" ]; then
+        _ae_pv_active_leader="$_ae_pl"
+      fi
+    fi
+  done
+  HA_CALL_DEADLINE_EPOCH=0
+  if [ -n "$_ae_pv_active_leader" ]; then
+    log "election pre-vote deferred: active leader $_ae_pv_active_leader reported by peer"
+    if lock_state; then
+      load_state
+      HA_LAST_HEARTBEAT=$(now_epoch)
+      save_state || true
+      unlock_state
+    fi
+    return 1
+  fi
+  if [ "$_ae_pv_reachable" -lt "$MAJORITY" ]; then
+    log "election pre-vote deferred: reachable cluster peers (${_ae_pv_reachable}/${MAJORITY}) below majority"
+    if lock_state; then
+      load_state
+      HA_LAST_HEARTBEAT=$(now_epoch)
+      save_state || true
+      unlock_state
+    fi
+    return 1
+  fi
+
+  if ! lock_state; then
+    warn "cannot lock state for election"
+    return 1
+  fi
+  load_state
+  _ae_now=$(now_epoch)
+  if [ -n "$HA_LEADER" ] && [ "$_ae_now" -lt "$HA_LEASE_UNTIL" ]; then
+    unlock_state
+    return 0
+  fi
+  _ae_prev_term="$HA_TERM"
+  _ae_prev_vterm="$HA_VOTED_TERM"
+  _ae_prev_vfor="$HA_VOTED_FOR"
+  _ae_base_term="$HA_TERM"
+  if [ -n "$_ae_pv_higher" ] && [ "$_ae_pv_higher" -gt "$_ae_base_term" ]; then
+    _ae_base_term="$_ae_pv_higher"
+  fi
+  _ae_term=$((_ae_base_term + 1))
   _ae_epoch="$HA_STATE_EPOCH"
   HA_TERM="$_ae_term"
   HA_VOTED_TERM="$_ae_term"
@@ -2795,6 +2877,7 @@ attempt_election() {
   _ae_timed_out=0
   _ae_votes=1
   _ae_higher=""
+  _ae_denied_leader=0
   HA_CALL_DEADLINE_EPOCH="$_ae_deadline"
   for _ae_peer in $CLUSTER_HOSTS; do
     [ "$_ae_peer" = "$NODE" ] && continue
@@ -2813,6 +2896,9 @@ attempt_election() {
     else
       warn "vote request to $_ae_peer failed: ${_ae_out:-no response}"
     fi
+    case "$_ae_out" in
+      *"DENY leader="*) _ae_denied_leader=1 ;;
+    esac
     if _ae_rt=$(parse_reply_term "$_ae_out" 2>/dev/null); then
       [ "$_ae_rt" -gt "$_ae_term" ] && _ae_higher="$_ae_rt"
     fi
@@ -2846,7 +2932,19 @@ attempt_election() {
     log "election term $_ae_term failed (votes=$_ae_votes)"
     if lock_state; then
       load_state
-      [ "$HA_ROLE" = "candidate" ] && [ "$HA_TERM" = "$_ae_term" ] && { HA_ROLE="follower"; save_state; }
+      if [ "$HA_ROLE" = "candidate" ] && [ "$HA_TERM" = "$_ae_term" ]; then
+        HA_ROLE="follower"
+        if [ "$_ae_votes" -eq 1 ] && [ "$_ae_denied_leader" = "1" ]; then
+          # No peer granted this term and an active leader exists: roll back
+          # the unaccepted term bump so heartbeats from the healthy leader are
+          # not rejected with a spurious higher term.
+          HA_TERM="$_ae_prev_term"
+          HA_VOTED_TERM="$_ae_prev_vterm"
+          HA_VOTED_FOR="$_ae_prev_vfor"
+          HA_LAST_HEARTBEAT=$(now_epoch)
+        fi
+        save_state
+      fi
       unlock_state
     fi
     return 1
@@ -3040,20 +3138,27 @@ tick_leader() {
   _tl_lease=$((_tl_now + LEASE_SECS))
 
   if [ -n "$_tl_higher" ]; then
-    warn "higher term $_tl_higher observed; stepping down"
-    fence_on_lease_expiry "higher term $_tl_higher" || die "FATAL: unable to fence after higher term $_tl_higher"
-    if lock_state; then
-      load_state
-      [ "$HA_TERM" -lt "$_tl_higher" ] && HA_TERM="$_tl_higher"
-      if ! save_state; then
-        unlock_state
-        die "FATAL: unable to persist higher term $_tl_higher"
-      fi
-      unlock_state
+    if [ "$_tl_accepted" -ge "$MAJORITY" ]; then
+      # By quorum intersection, no other leader can hold a majority in a higher
+      # term while a majority still accepted our term; ignore a single minority
+      # peer's unconfirmed term bump instead of stepping down unnecessarily.
+      warn "ignoring unconfirmed higher term $_tl_higher from minority peer while holding quorum (${_tl_accepted}/${MAJORITY})"
     else
-      die "FATAL: unable to lock state for higher term $_tl_higher"
+      warn "higher term $_tl_higher observed; stepping down"
+      fence_on_lease_expiry "higher term $_tl_higher" || die "FATAL: unable to fence after higher term $_tl_higher"
+      if lock_state; then
+        load_state
+        [ "$HA_TERM" -lt "$_tl_higher" ] && HA_TERM="$_tl_higher"
+        if ! save_state; then
+          unlock_state
+          die "FATAL: unable to persist higher term $_tl_higher"
+        fi
+        unlock_state
+      else
+        die "FATAL: unable to lock state for higher term $_tl_higher"
+      fi
+      return 0
     fi
-    return 0
   fi
 
   if [ "$_tl_accepted" -ge "$MAJORITY" ]; then
@@ -3593,6 +3698,14 @@ cmd_daemon() {
   # On agent startup always clear any stale leadership claim and stop the
   # local control service; only a fresh quorum election may start it again.
   fence_self "daemon startup" || die "cannot fence local service at startup"
+  # Give an existing healthy leader a full election timeout window to deliver a
+  # heartbeat before this freshly started/rebooted node considers campaigning.
+  if lock_state; then
+    load_state
+    HA_LAST_HEARTBEAT=$(now_epoch)
+    save_state || warn "could not persist startup heartbeat grace timestamp"
+    unlock_state
+  fi
   if [ "${KEEL_HA_SYNC_STATE:-0}" != "1" ]; then
     HA_ASYNC_SYNC=1
   fi
