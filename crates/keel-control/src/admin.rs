@@ -344,11 +344,12 @@ pub fn execute_preauthkeys_create(
         Some(_) => return Err("expiration must be a positive number of seconds".to_string()),
         None => None,
     };
-    let mut secret_bytes = [0u8; 32];
+    let mut secret_bytes = zeroize::Zeroizing::new([0u8; 32]);
     SystemRandom::new()
-        .fill(&mut secret_bytes)
+        .fill(secret_bytes.as_mut())
         .map_err(|_| "failed to generate preauth key entropy".to_string())?;
-    let secret = format!("keel_{}", hex_encode(&secret_bytes));
+    let secret_hex = zeroize::Zeroizing::new(hex_encode(secret_bytes.as_ref()));
+    let secret = zeroize::Zeroizing::new(format!("keel_{}", secret_hex.as_str()));
     let digest = sha256_auth_secret(&secret);
     let id = manifest.bootstrap_keys.len() as i64 + 1;
     let bk = ManifestBootstrapKey {
@@ -367,8 +368,8 @@ pub fn execute_preauthkeys_create(
     save_manifest_checked(manifest_path, &manifest, stamp)?;
     let value = json!({
         "id": id,
-        "key": secret,
-        "secret": secret,
+        "key": secret.as_str(),
+        "secret": secret.as_str(),
         "user": user_id,
         "reusable": reusable,
         "ephemeral": ephemeral,
@@ -383,7 +384,7 @@ pub fn execute_preauthkeys_create(
         as_json,
         format!(
             "{} {}\n",
-            secret,
+            secret.as_str(),
             if reusable {
                 "(reusable)"
             } else {

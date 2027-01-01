@@ -33,6 +33,7 @@ fn canonicalize_ip(ip: IpAddr) -> IpAddr {
 /// - `0.0.0.0/8` (RFC 1122 "this host"), `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` (RFC 1918)
 /// - `100.64.0.0/10` (CGNAT / overlay space; self addresses are exempted via `self_addrs`)
 /// - `169.254.0.0/16` (link-local & cloud metadata `169.254.169.254`)
+/// - `168.63.129.16/32` (Azure WireServer metadata/DNS/DHCP endpoint)
 /// - `127.0.0.0/8` (IPv4 loopback)
 /// - `224.0.0.0/4` (multicast), `240.0.0.0/4` (reserved & limited broadcast `255.255.255.255`)
 /// - `::/128` (IPv6 unspecified), `::1/128` (IPv6 loopback), `ff00::/8` (IPv6 multicast),
@@ -84,12 +85,14 @@ pub fn is_host_lan_or_special(ip: IpAddr) -> bool {
 
 #[inline]
 fn is_ipv4_host_lan_or_special(v4: core::net::Ipv4Addr) -> bool {
-    let [a, b, _, _] = v4.octets();
+    let octets = v4.octets();
+    let [a, b, _, _] = octets;
     a == 0
         || a == 10
         || a == 127
         || (a == 100 && (b & 0xC0) == 64)
         || (a == 169 && b == 254)
+        || octets == [168, 63, 129, 16]
         || (a == 172 && (16..=31).contains(&b))
         || (a == 192 && b == 168)
         || a >= 224
@@ -337,5 +340,23 @@ mod tests {
                 "{addr} must be allowed by ExitNodeLanFilter"
             );
         }
+    }
+
+    #[test]
+    fn exit_lan_blocks_azure_wireserver_across_v4_and_v6_encodings() {
+        for addr in [
+            "168.63.129.16",
+            "::ffff:168.63.129.16",
+            "64:ff9b::168.63.129.16",
+            "2002:a83f:8110::1",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(
+                is_host_lan_or_special(ip),
+                "{addr} (Azure WireServer) must be blocked by ExitNodeLanFilter"
+            );
+        }
+        // Adjacent non-WireServer public IPv4 remains allowed.
+        assert!(!is_host_lan_or_special("168.63.129.17".parse().unwrap()));
     }
 }

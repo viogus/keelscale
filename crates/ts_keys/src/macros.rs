@@ -4,14 +4,15 @@
 macro_rules! _create_x25519_base_key_type {
     ($(#[$attr:meta])* $key_name:ident, $key_prefix:literal) => {
         // NOTE: this base macro derives ONLY the traits common to both public and private keys
-        // (`Clone`, `Eq`, `PartialEq`). Everything that DIFFERS between them is supplied by the
-        // caller via `$attr`: public keys add `Copy` + the `zerocopy` wire traits (they are not
-        // secret), while private keys add `Zeroize` + `ZeroizeOnDrop` and deliberately drop `Copy`.
+        // (`Clone`, `Eq`). Everything that DIFFERS between them is supplied by the caller via
+        // `$attr` or explicit impls: public keys add `Copy`, `PartialEq`, and the `zerocopy` wire
+        // traits (they are not secret), while private keys add `Zeroize` + `ZeroizeOnDrop`,
+        // constant-time `PartialEq` via `subtle::ConstantTimeEq`, and deliberately drop `Copy`.
         // `Copy` and `Drop` are mutually exclusive in Rust (E0184) and `ZeroizeOnDrop` *is* a `Drop`
         // impl, so a private key cannot be both freely bit-copied and wiped on drop — we choose
         // wipe-on-drop. `Clone` is fine alongside `ZeroizeOnDrop` (it is not `Drop`).
         $(#[$attr])*
-        #[derive(Clone, Eq, PartialEq)]
+        #[derive(Clone, Eq)]
         pub struct $key_name(
             [u8; $key_name::KEY_LEN_BYTES]
         );
@@ -97,27 +98,28 @@ macro_rules! _create_x25519_base_key_type {
                 deserializer.deserialize_str(KeyVisitor)
             }
         }
-
-        #[cfg(feature = "serde")]
-        impl ::serde::Serialize for $key_name {
-            fn serialize<S>(&self, serializer: S) -> ::core::result::Result<S::Ok, S::Error> where S: ::serde::Serializer {
-                serializer.serialize_str(&::alloc::format!("{self}"))
-            }
-        }
     }
 }
 
 /// Generates a struct that implements all the fields/methods needed by X25519 public keys.
 macro_rules! create_x25519_public_key_type {
     ($(#[$attr:meta])* $public_name:ident, $key_prefix:literal) => {
-        // Public keys are not secret, so they keep `Copy` and the full `zerocopy` wire surface
-        // (`FromBytes`/`IntoBytes`/`Immutable`/`KnownLayout`) for cheap, allocation-free wire
-        // (de)serialization — unchanged from before the private/public derive split.
+        // Public keys are not secret, so they keep `Copy`, derived `PartialEq`, and the full
+        // `zerocopy` wire surface (`FromBytes`/`IntoBytes`/`Immutable`/`KnownLayout`) for cheap,
+        // allocation-free wire (de)serialization — unchanged from before the private/public derive
+        // split.
         _create_x25519_base_key_type!(
             $(#[$attr])*
-            #[derive(Copy, Default, Hash, PartialOrd, Ord, ::zerocopy::FromBytes, ::zerocopy::Immutable, ::zerocopy::IntoBytes, ::zerocopy::KnownLayout)]
+            #[derive(Copy, Default, Hash, PartialEq, PartialOrd, Ord, ::zerocopy::FromBytes, ::zerocopy::Immutable, ::zerocopy::IntoBytes, ::zerocopy::KnownLayout)]
             $public_name, $key_prefix
         );
+
+        #[cfg(feature = "serde")]
+        impl ::serde::Serialize for $public_name {
+            fn serialize<S>(&self, serializer: S) -> ::core::result::Result<S::Ok, S::Error> where S: ::serde::Serializer {
+                serializer.serialize_str(&::alloc::format!("{self}"))
+            }
+        }
 
         // Public keys are not secret: `Debug` prints the full `prefix:hex` form (== `Display`).
         impl ::core::fmt::Debug for $public_name {
@@ -165,6 +167,26 @@ macro_rules! create_x25519_private_key_type {
             #[derive(::zeroize::Zeroize, ::zeroize::ZeroizeOnDrop)]
             $private_name, $key_prefix
         );
+
+        // SECURITY: compare private key bytes in constant time to avoid timing side channels.
+        impl ::core::cmp::PartialEq for $private_name {
+            #[inline]
+            fn eq(&self, other: &Self) -> bool {
+                ::core::convert::Into::<bool>::into(::subtle::ConstantTimeEq::ct_eq(
+                    &self.0[..],
+                    &other.0[..],
+                ))
+            }
+        }
+
+        // SECURITY: wipe the temporary formatted hex string after serializing a private key.
+        #[cfg(feature = "serde")]
+        impl ::serde::Serialize for $private_name {
+            fn serialize<S>(&self, serializer: S) -> ::core::result::Result<S::Ok, S::Error> where S: ::serde::Serializer {
+                let formatted = ::zeroize::Zeroizing::new(::alloc::format!("{self}"));
+                serializer.serialize_str(formatted.as_str())
+            }
+        }
 
         // SECURITY: private keys must NEVER print their bytes. `Debug` is redacted so a stray
         // `{:?}`/`tracing` of a key (or any struct containing one) cannot leak the secret to logs.

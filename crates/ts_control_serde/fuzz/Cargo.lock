@@ -944,6 +944,7 @@ version = "0.9.13"
 dependencies = [
  "crypto_box",
  "serde",
+ "subtle",
  "thiserror",
  "x25519-dalek",
  "zerocopy",

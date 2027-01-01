@@ -744,4 +744,22 @@ mod debug_redaction_tests {
             Err(crate::ParseError::InvalidFormat)
         );
     }
+
+    #[test]
+    fn private_key_partial_eq_uses_constant_time_equality() {
+        let a = crate::NodePrivateKey::from([0x11u8; 32]);
+        let a_copy = crate::NodePrivateKey::from([0x11u8; 32]);
+        let mut diff_last = [0x11u8; 32];
+        diff_last[31] ^= 0x01;
+        let b = crate::NodePrivateKey::from(diff_last);
+
+        assert_eq!(a, a_copy);
+        assert_ne!(a, b);
+
+        let d1 = crate::DiscoPrivateKey::from([0x22u8; 32]);
+        let d2 = crate::DiscoPrivateKey::from([0x22u8; 32]);
+        let d3 = crate::DiscoPrivateKey::from([0x23u8; 32]);
+        assert_eq!(d1, d2);
+        assert_ne!(d1, d3);
+    }
 }

@@ -1069,13 +1069,13 @@ impl FecAuthKey {
         receiver_pub: &[u8; 32],
     ) -> Self {
         let prk = HkdfSalt::new(HKDF_SHA256, FEC_AUTH_HKDF_SALT).extract(shared);
-        let mut okm_bytes = [0u8; 32];
+        let mut okm_bytes = zeroize::Zeroizing::new([0u8; 32]);
         if let Ok(okm) = prk.expand(
             &[FEC_AUTH_HKDF_INFO, sender_pub, receiver_pub],
             FecAuthKeyLen32,
-        ) && okm.fill(&mut okm_bytes).is_ok()
+        ) && okm.fill(okm_bytes.as_mut()).is_ok()
         {
-            return Self(hmac::Key::new(HMAC_SHA256, &okm_bytes));
+            return Self(hmac::Key::new(HMAC_SHA256, okm_bytes.as_ref()));
         }
         let mut ctx = Sha256Context::new(&SHA256);
         ctx.update(FEC_AUTH_HKDF_INFO);
@@ -1084,7 +1084,7 @@ impl FecAuthKey {
         ctx.update(shared);
         let digest = ctx.finish();
         okm_bytes.copy_from_slice(digest.as_ref());
-        Self(hmac::Key::new(HMAC_SHA256, &okm_bytes))
+        Self(hmac::Key::new(HMAC_SHA256, okm_bytes.as_ref()))
     }
 
     /// Derive directional `(tx, rx)` per-peer `FecAuthKey`s from the local Disco private key and
@@ -1094,8 +1094,11 @@ impl FecAuthKey {
         local_disco: &ts_keys::DiscoPrivateKey,
         remote_disco: &ts_keys::DiscoPublicKey,
     ) -> Option<FecAuthKeyPair> {
-        let shared =
-            ts_keys::x25519_shared_secret(&local_disco.to_bytes(), &remote_disco.to_bytes())?;
+        let local_bytes = zeroize::Zeroizing::new(local_disco.to_bytes());
+        let shared = zeroize::Zeroizing::new(ts_keys::x25519_shared_secret(
+            &local_bytes,
+            &remote_disco.to_bytes(),
+        )?);
         let local_pub = local_disco.public_key().to_bytes();
         let remote_pub = remote_disco.to_bytes();
         Some(FecAuthKeyPair {
@@ -1111,21 +1114,24 @@ impl FecAuthKey {
         local_disco: &ts_keys::DiscoPrivateKey,
         remote_disco: &ts_keys::DiscoPublicKey,
     ) -> Option<Self> {
-        let shared =
-            ts_keys::x25519_shared_secret(&local_disco.to_bytes(), &remote_disco.to_bytes())?;
-        let prk = HkdfSalt::new(HKDF_SHA256, FEC_AUTH_HKDF_SALT).extract(&shared);
-        let mut okm_bytes = [0u8; 32];
+        let local_bytes = zeroize::Zeroizing::new(local_disco.to_bytes());
+        let shared = zeroize::Zeroizing::new(ts_keys::x25519_shared_secret(
+            &local_bytes,
+            &remote_disco.to_bytes(),
+        )?);
+        let prk = HkdfSalt::new(HKDF_SHA256, FEC_AUTH_HKDF_SALT).extract(shared.as_ref());
+        let mut okm_bytes = zeroize::Zeroizing::new([0u8; 32]);
         if let Ok(okm) = prk.expand(&[FEC_AUTH_HKDF_INFO], FecAuthKeyLen32)
-            && okm.fill(&mut okm_bytes).is_ok()
+            && okm.fill(okm_bytes.as_mut()).is_ok()
         {
-            return Some(Self(hmac::Key::new(HMAC_SHA256, &okm_bytes)));
+            return Some(Self(hmac::Key::new(HMAC_SHA256, okm_bytes.as_ref())));
         }
         let mut ctx = Sha256Context::new(&SHA256);
         ctx.update(FEC_AUTH_HKDF_INFO);
-        ctx.update(&shared);
+        ctx.update(shared.as_ref());
         let digest = ctx.finish();
         okm_bytes.copy_from_slice(digest.as_ref());
-        Some(Self(hmac::Key::new(HMAC_SHA256, &okm_bytes)))
+        Some(Self(hmac::Key::new(HMAC_SHA256, okm_bytes.as_ref())))
     }
 
     /// Compute the truncated 8-byte `HMAC-SHA256(key, unmasked_8B_hdr || payload)[..8]`.

@@ -1438,6 +1438,7 @@ dependencies = [
  "crypto_box",
  "serde",
  "serde_json",
+ "subtle",
  "thiserror",
  "wycheproof",
  "x25519-dalek",

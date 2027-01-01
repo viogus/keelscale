@@ -19,8 +19,10 @@ name = "ts_keys"
 thiserror.workspace = true
 zerocopy.workspace = true
 serde = { workspace = true, optional = true }
-# `#[derive(Zeroize, ZeroizeOnDrop)]` proc-macros wipe private keys in memory on drop.
-zeroize = { version = "1.8", default-features = false, features = ["derive"] }
+# `#[derive(Zeroize, ZeroizeOnDrop)]` proc-macros wipe private keys in memory on drop,
+# and `alloc` enables `Zeroizing<alloc::string::String>` when serializing private keys.
+zeroize = { version = "1.8", default-features = false, features = ["derive", "alloc"] }
+subtle = { version = "2", default-features = false }
 x25519-dalek.workspace = true
 crypto_box.workspace = true
 
