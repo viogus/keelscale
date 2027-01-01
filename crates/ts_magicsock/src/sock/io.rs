@@ -149,6 +149,122 @@ impl MagicSock {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn send_direct_batch_slice<Q: AsRef<[u8]>>(
+        &self,
+        queue_hint: usize,
+        peer: &DiscoPublicKey,
+        wire_pkts: &[Q],
+        addr: SocketAddr,
+        local_ip: Option<IpAddr>,
+        allow_gso: bool,
+        max_gso_payload: usize,
+    ) -> Result<usize, Error> {
+        let connected = {
+            let mut c = lock(&self.connected);
+            if c.batched_io() {
+                c.socket_for_batch(addr, local_ip)
+            } else {
+                None
+            }
+        };
+        if let Some((c, needs_prime)) = connected {
+            let max_payload = crate::pktinfo::max_udp_payload_for(addr);
+            let mut sent = 0;
+            if needs_prime && let Some(first) = wire_pkts.first() {
+                if self.only_tcp_443() {
+                    return Ok(wire_pkts.len());
+                }
+                let first_bytes = first.as_ref();
+                if first_bytes.len() <= max_payload && c.send(first_bytes).await.is_ok() {
+                    sent = 1;
+                }
+            }
+            if (!needs_prime || sent == 1) && sent < wire_pkts.len() {
+                if self.only_tcp_443() {
+                    return Ok(wire_pkts.len());
+                }
+                sent += crate::batch::send(
+                    &c,
+                    &wire_pkts[sent..],
+                    max_payload,
+                    &self.only_tcp_443,
+                )
+                .await;
+            }
+            if sent > 0 {
+                lock(&self.connected).note_send_result(addr, &c, true);
+            }
+            let m = crate::metrics::metrics();
+            for p in &wire_pkts[..sent] {
+                m.send_udp.inc();
+                m.send_udp_bytes.add(p.as_ref().len() as i64);
+            }
+            Ok(sent)
+        } else if crate::batch::unconnected_usable() {
+            let sock = self.try_sock_for_queue(queue_hint).await?;
+            if self.only_tcp_443() {
+                return Ok(wire_pkts.len());
+            }
+            let bound_addr = *lock(&self.bound_addr);
+            let (sent, invalidated, gso_disabled, gso_bytes_sent) =
+                crate::batch::send_to_from_batch(
+                    &sock,
+                    wire_pkts,
+                    addr,
+                    local_ip,
+                    bound_addr,
+                    allow_gso,
+                    max_gso_payload,
+                    &self.only_tcp_443,
+                )
+                .await;
+            if invalidated || gso_disabled || gso_bytes_sent > 0 {
+                let now = Self::clock_now();
+                let mut paths = lock(&self.paths);
+                if invalidated {
+                    if let Some(pp) = paths.get_mut(peer) {
+                        pp.set_candidate_local_ip(addr, None);
+                    }
+                    if let Some((_, pp)) = paths.inactive_owner_mut_with_key(peer) {
+                        pp.set_candidate_local_ip(addr, None);
+                    }
+                }
+                if gso_disabled {
+                    if let Some(pp) = paths.get_mut(peer) {
+                        pp.set_candidate_gso_disabled(addr, true);
+                    }
+                    if let Some((_, pp)) = paths.inactive_owner_mut_with_key(peer) {
+                        pp.set_candidate_gso_disabled(addr, true);
+                    }
+                }
+                if gso_bytes_sent > 0 {
+                    if let Some(pp) = paths.get_mut(peer) {
+                        pp.record_gso_tx(addr, gso_bytes_sent, now);
+                    }
+                    if let Some((_, pp)) = paths.inactive_owner_mut_with_key(peer) {
+                        pp.record_gso_tx(addr, gso_bytes_sent, now);
+                    }
+                }
+            }
+            if sent > 0 {
+                let m = crate::metrics::metrics();
+                m.send_udp.add(sent as i64);
+                let mut total_bytes = 0usize;
+                for p in &wire_pkts[..sent] {
+                    total_bytes += p.as_ref().len();
+                }
+                m.send_udp_bytes.add(total_bytes as i64);
+                if self.connected_sockets {
+                    self.note_shared_sent(addr, total_bytes, &sock, local_ip);
+                }
+            }
+            Ok(sent)
+        } else {
+            Ok(0)
+        }
+    }
+
     /// Send a batch of WireGuard datagrams to `peer` using queue socket `queue_hint % udp_queue_count()`
     /// (all sockets in the `SO_REUSEPORT` group share the exact same bound local `(IP, port)` and
     /// `SO_MARK`, avoiding kernel `sk_lock` contention across concurrent multi-queue TX lanes).
@@ -165,176 +281,153 @@ impl MagicSock {
             .iter()
             .any(|p| is_non_keepalive_wg_transport(p.as_ref()));
         let mut rest = pkts;
-        let peer_masked = self.peer_header_mask_key(peer).is_some();
-        if !peer_masked {
+        let peer_mask_key = self.peer_header_mask_key(peer);
+        let batchable = peer_mask_key.is_none()
+            || pkts
+                .iter()
+                .all(|p| crate::header_mask::is_batch_maskable_wg(p.as_ref()));
+        if batchable {
             match self.select_udp_leg_for_send_with_gso(peer, Self::clock_now(), has_data_payload) {
-            Some((
-                SelectedUdpLeg::Direct {
-                    addr,
-                    local_ip,
-                    allow_gso,
-                },
-                max_gso_payload,
-            )) if pkts.len() > 1 => {
-                let connected = {
-                    let mut c = lock(&self.connected);
-                    if c.batched_io() {
-                        c.socket_for_batch(addr, local_ip)
+                Some((
+                    SelectedUdpLeg::Direct {
+                        addr,
+                        local_ip,
+                        allow_gso,
+                    },
+                    max_gso_payload,
+                )) if pkts.len() > 1 => {
+                    let sent = if let Some(key) = peer_mask_key {
+                        let mut masked = ts_packet::pool::acquire_packet_vec(pkts.len());
+                        for p in pkts {
+                            let mut pm = ts_packet::pool::acquire_from_slice(p.as_ref());
+                            let _ = key.mask_wireguard_header_in_place(pm.as_mut());
+                            masked.push(pm);
+                        }
+                        let res = self
+                            .send_direct_batch_slice(
+                                queue_hint,
+                                peer,
+                                &masked,
+                                addr,
+                                local_ip,
+                                allow_gso,
+                                max_gso_payload,
+                            )
+                            .await;
+                        ts_packet::pool::recycle_packet_vec(masked);
+                        res?
                     } else {
-                        None
-                    }
-                };
-                if let Some((c, needs_prime)) = connected {
-                    let max_payload = crate::pktinfo::max_udp_payload_for(addr);
-                    let mut sent = 0;
-                    if needs_prime && let Some(first) = pkts.first() {
-                        if self.only_tcp_443() {
-                            return Ok(());
-                        }
-                        let first_bytes = first.as_ref();
-                        if first_bytes.len() <= max_payload && c.send(first_bytes).await.is_ok() {
-                            sent = 1;
-                        }
-                    }
-                    if (!needs_prime || sent == 1) && sent < pkts.len() {
-                        if self.only_tcp_443() {
-                            return Ok(());
-                        }
-                        sent +=
-                            crate::batch::send(&c, &pkts[sent..], max_payload, &self.only_tcp_443)
-                                .await;
-                    }
-                    if sent > 0 {
-                        lock(&self.connected).note_send_result(addr, &c, true);
-                    }
-                    let m = crate::metrics::metrics();
-                    for p in &pkts[..sent] {
-                        m.send_udp.inc();
-                        m.send_udp_bytes.add(p.as_ref().len() as i64);
-                    }
-                    rest = &pkts[sent..];
-                } else if crate::batch::unconnected_usable() {
-                    let sock = self.try_sock_for_queue(queue_hint).await?;
-                    if self.only_tcp_443() {
-                        return Ok(());
-                    }
-                    let bound_addr = *lock(&self.bound_addr);
-                    let (sent, invalidated, gso_disabled, gso_bytes_sent) =
-                        crate::batch::send_to_from_batch(
-                            &sock,
+                        self.send_direct_batch_slice(
+                            queue_hint,
+                            peer,
                             pkts,
                             addr,
                             local_ip,
-                            bound_addr,
                             allow_gso,
                             max_gso_payload,
-                            &self.only_tcp_443,
                         )
-                        .await;
-                    if invalidated || gso_disabled || gso_bytes_sent > 0 {
-                        let now = Self::clock_now();
-                        let mut paths = lock(&self.paths);
-                        if invalidated {
-                            if let Some(pp) = paths.get_mut(peer) {
-                                pp.set_candidate_local_ip(addr, None);
-                            }
-                            if let Some((_, pp)) = paths.inactive_owner_mut_with_key(peer) {
-                                pp.set_candidate_local_ip(addr, None);
-                            }
-                        }
-                        if gso_disabled {
-                            if let Some(pp) = paths.get_mut(peer) {
-                                pp.set_candidate_gso_disabled(addr, true);
-                            }
-                            if let Some((_, pp)) = paths.inactive_owner_mut_with_key(peer) {
-                                pp.set_candidate_gso_disabled(addr, true);
-                            }
-                        }
-                        if gso_bytes_sent > 0 {
-                            if let Some(pp) = paths.get_mut(peer) {
-                                pp.record_gso_tx(addr, gso_bytes_sent, now);
-                            }
-                            if let Some((_, pp)) = paths.inactive_owner_mut_with_key(peer) {
-                                pp.record_gso_tx(addr, gso_bytes_sent, now);
-                            }
-                        }
-                    }
-                    if sent > 0 {
-                        let m = crate::metrics::metrics();
-                        m.send_udp.add(sent as i64);
-                        let mut total_bytes = 0usize;
-                        for p in &pkts[..sent] {
-                            total_bytes += p.as_ref().len();
-                        }
-                        m.send_udp_bytes.add(total_bytes as i64);
-                        if self.connected_sockets {
-                            self.note_shared_sent(addr, total_bytes, &sock, local_ip);
-                        }
-                    }
-                    rest = &pkts[sent..];
-                }
-            }
-            Some((SelectedUdpLeg::PeerRelay { addr, vni }, max_gso_payload))
-                if crate::batch::unconnected_usable() =>
-            {
-                #[cfg(test)]
-                let test_bypass =
-                    lock(&self.relay_send_tap).is_some() || lock(&self.unreachable).contains(&addr);
-                #[cfg(not(test))]
-                let test_bypass = false;
-
-                if !test_bypass {
-                    let sock = self.try_sock_for_queue(queue_hint).await?;
+                        .await?
+                    };
                     if self.only_tcp_443() {
                         return Ok(());
                     }
-                    let bound_addr = *lock(&self.bound_addr);
-                    let geneve_hdr = ts_packet::geneve::GeneveHeader {
-                        control: false,
-                        protocol: ts_packet::geneve::GENEVE_PROTOCOL_WIREGUARD,
-                        vni,
-                    }
-                    .encode();
-                    let (sent, gso_disabled) = crate::batch::send_prefixed_to_batch(
-                        &sock,
-                        &geneve_hdr,
-                        pkts,
-                        addr,
-                        bound_addr,
-                        max_gso_payload > 0,
-                        max_gso_payload,
-                        &self.only_tcp_443,
-                    )
-                    .await;
-                    if gso_disabled {
-                        lock(&self.relay_paths).set_relay_gso_disabled(peer, vni, addr, true);
-                    }
-                    if sent > 0 {
-                        let m = crate::metrics::metrics();
-                        m.send_peer_relay.add(sent as i64);
-                        let mut total_bytes = 0usize;
-                        for p in &pkts[..sent] {
-                            total_bytes += p.as_ref().len();
-                        }
-                        m.send_peer_relay_bytes.add(total_bytes as i64);
-                        if self.connected_sockets {
-                            self.note_shared_sent(
-                                addr,
-                                total_bytes + sent * ts_packet::geneve::GENEVE_FIXED_HEADER_LEN,
-                                &sock,
-                                None,
-                            );
-                        }
-                    }
                     rest = &pkts[sent..];
                 }
+                Some((SelectedUdpLeg::PeerRelay { addr, vni }, max_gso_payload))
+                    if crate::batch::unconnected_usable() =>
+                {
+                    #[cfg(test)]
+                    let test_bypass = lock(&self.relay_send_tap).is_some()
+                        || lock(&self.unreachable).contains(&addr);
+                    #[cfg(not(test))]
+                    let test_bypass = false;
+
+                    let relay_key = if self.local_header_mask()
+                        && self.header_mask_peers_active.load(Ordering::Relaxed) > 0
+                        && self.has_relay_addrs.load(Ordering::Relaxed)
+                    {
+                        lock(&self.relay_paths)
+                            .server_disco_for_addr_vni(addr, vni)
+                            .and_then(|srv| self.peer_header_mask_key(&srv))
+                    } else {
+                        None
+                    };
+
+                    if !test_bypass && relay_key.is_none() {
+                        let sock = self.try_sock_for_queue(queue_hint).await?;
+                        if self.only_tcp_443() {
+                            return Ok(());
+                        }
+                        let bound_addr = *lock(&self.bound_addr);
+                        let geneve_hdr = ts_packet::geneve::GeneveHeader {
+                            control: false,
+                            protocol: ts_packet::geneve::GENEVE_PROTOCOL_WIREGUARD,
+                            vni,
+                        }
+                        .encode();
+                        let (sent, gso_disabled) = if let Some(key) = peer_mask_key {
+                            let mut masked = ts_packet::pool::acquire_packet_vec(pkts.len());
+                            for p in pkts {
+                                let mut pm = ts_packet::pool::acquire_from_slice(p.as_ref());
+                                let _ = key.mask_wireguard_header_in_place(pm.as_mut());
+                                masked.push(pm);
+                            }
+                            let r = crate::batch::send_prefixed_to_batch(
+                                &sock,
+                                &geneve_hdr,
+                                &masked,
+                                addr,
+                                bound_addr,
+                                max_gso_payload > 0,
+                                max_gso_payload,
+                                &self.only_tcp_443,
+                            )
+                            .await;
+                            ts_packet::pool::recycle_packet_vec(masked);
+                            r
+                        } else {
+                            crate::batch::send_prefixed_to_batch(
+                                &sock,
+                                &geneve_hdr,
+                                pkts,
+                                addr,
+                                bound_addr,
+                                max_gso_payload > 0,
+                                max_gso_payload,
+                                &self.only_tcp_443,
+                            )
+                            .await
+                        };
+                        if gso_disabled {
+                            lock(&self.relay_paths).set_relay_gso_disabled(peer, vni, addr, true);
+                        }
+                        if sent > 0 {
+                            let m = crate::metrics::metrics();
+                            m.send_peer_relay.add(sent as i64);
+                            let mut total_bytes = 0usize;
+                            for p in &pkts[..sent] {
+                                total_bytes += p.as_ref().len();
+                            }
+                            m.send_peer_relay_bytes.add(total_bytes as i64);
+                            if self.connected_sockets {
+                                self.note_shared_sent(
+                                    addr,
+                                    total_bytes
+                                        + sent * ts_packet::geneve::GENEVE_FIXED_HEADER_LEN,
+                                    &sock,
+                                    None,
+                                );
+                            }
+                        }
+                        rest = &pkts[sent..];
+                    }
+                }
+                None => {
+                    tracing::trace!(%peer, "no direct path, dropping (peer stays on DERP)");
+                    return Ok(());
+                }
+                _ => {}
             }
-            None => {
-                tracing::trace!(%peer, "no direct path, dropping (peer stays on DERP)");
-                return Ok(());
-            }
-            _ => {}
-        }
         }
         for p in rest {
             match self
@@ -446,14 +539,24 @@ impl MagicSock {
             } = &mut *state;
             let take = batch_scratch.len().min(MAX_DEMUX_BATCH);
             out.reserve(take);
-            let mut last_peer: Option<(SocketAddr, DiscoPublicKey)> = None;
-            let mut last_relay_peer: Option<(SocketAddr, u32, DiscoPublicKey)> = None;
+            let mut last_peer: Option<(
+                SocketAddr,
+                DiscoPublicKey,
+                Option<crate::header_mask::HeaderMaskKey>,
+            )> = None;
+            let mut last_relay_peer: Option<(
+                SocketAddr,
+                u32,
+                DiscoPublicKey,
+                Option<crate::header_mask::HeaderMaskKey>,
+            )> = None;
             let mut deferred_activity: Option<(DiscoPublicKey, SocketAddr, Option<IpAddr>)> = None;
             let mut udp_pkts: i64 = 0;
             let mut udp_bytes: i64 = 0;
             let mut relay_pkts: i64 = 0;
             let mut relay_bytes: i64 = 0;
             let mut hit_control = false;
+            let mask_active = self.header_mask_peers_active.load(Ordering::Relaxed) > 0;
 
             {
                 let mut drain = batch_scratch.drain(..);
@@ -469,7 +572,45 @@ impl MagicSock {
                     }
                     dgram.data.truncate(RECV_BUF);
                     let from_retiring = dgram.from_retiring;
-                    self.try_unmask_inbound_frame(dgram.from, dgram.data.as_mut());
+                    let mut already_unmasked_wg = false;
+                    if mask_active {
+                        let bytes0 = dgram.data.as_ref();
+                        if !crate::stun::looks_like_stun_success(bytes0)
+                            && disco::geneve_prefix(bytes0).is_none()
+                            && !disco::looks_like_disco(bytes0)
+                        {
+                            let from = dgram.from;
+                            let cached_key = if let Some((cached_from, _, cached_key)) = last_peer
+                                && cached_from == from
+                            {
+                                Some(cached_key)
+                            } else if let Some(peer) =
+                                lock(&self.addr_to_disco).get(&from).copied()
+                            {
+                                let key = self.rx_header_mask_key(&peer);
+                                last_peer = Some((from, peer, key));
+                                Some(key)
+                            } else {
+                                None
+                            };
+                            if let Some(Some(key)) = cached_key
+                                && let Some(unpadded) =
+                                    key.unmask_wireguard_in_place(dgram.data.as_mut())
+                            {
+                                dgram.data.truncate(unpadded);
+                                already_unmasked_wg = true;
+                            }
+                            if !already_unmasked_wg {
+                                self.try_unmask_inbound_frame(from, dgram.data.as_mut());
+                            }
+                        } else if matches!(
+                            disco::geneve_prefix(bytes0),
+                            Some((_, GeneveKind::Disco { .. }, offset))
+                                if !disco::looks_like_disco(&bytes0[offset..])
+                        ) {
+                            self.try_unmask_inbound_frame(dgram.from, dgram.data.as_mut());
+                        }
+                    }
                     let bytes = dgram.data.as_ref();
                     if crate::stun::looks_like_stun_success(bytes) {
                         if from_retiring {
@@ -499,20 +640,25 @@ impl MagicSock {
                                     continue;
                                 }
                                 let from = dgram.from;
-                                let from_disco = if let Some((cached_from, cached_vni, cached_peer)) =
-                                    last_relay_peer
+                                let relay_entry = if let Some((
+                                    cached_from,
+                                    cached_vni,
+                                    cached_peer,
+                                    cached_key,
+                                )) = last_relay_peer
                                     && cached_from == from
                                     && cached_vni == vni
                                 {
-                                    Some(cached_peer)
+                                    Some((cached_peer, cached_key))
                                 } else {
                                     let found = lock(&self.relay_paths).peer_for_addr(from, vni);
-                                    if let Some(peer) = found {
-                                        last_relay_peer = Some((from, vni, peer));
-                                    }
-                                    found
+                                    found.map(|peer| {
+                                        let key = self.rx_header_mask_key(&peer);
+                                        last_relay_peer = Some((from, vni, peer, key));
+                                        (peer, key)
+                                    })
                                 };
-                                let Some(from_disco) = from_disco else {
+                                let Some((from_disco, relay_wg_key)) = relay_entry else {
                                     tracing::trace!(
                                         %from,
                                         vni,
@@ -522,7 +668,7 @@ impl MagicSock {
                                     continue;
                                 };
                                 dgram.data.truncate_front(offset);
-                                if let Some(key) = self.rx_header_mask_key(&from_disco)
+                                if let Some(key) = relay_wg_key
                                     && let Some(unpadded) =
                                         key.unmask_wireguard_in_place(dgram.data.as_mut())
                                 {
@@ -568,25 +714,27 @@ impl MagicSock {
                     }
 
                     let from = dgram.from;
-                    let from_disco = if let Some((cached_from, cached_peer)) = last_peer
+                    let peer_entry = if let Some((cached_from, cached_peer, cached_key)) = last_peer
                         && cached_from == from
                     {
-                        Some(cached_peer)
+                        Some((cached_peer, cached_key))
                     } else {
                         let found = lock(&self.addr_to_disco).get(&from).copied();
-                        if let Some(peer) = found {
-                            last_peer = Some((from, peer));
-                        }
-                        found
+                        found.map(|peer| {
+                            let key = self.rx_header_mask_key(&peer);
+                            last_peer = Some((from, peer, key));
+                            (peer, key)
+                        })
                     };
 
-                    let Some(from_disco) = from_disco else {
+                    let Some((from_disco, peer_mask_key)) = peer_entry else {
                         tracing::trace!(%from, "dropping data from unknown source address");
                         ts_packet::pool::recycle_packet(dgram.data);
                         continue;
                     };
 
-                    if let Some(key) = self.rx_header_mask_key(&from_disco)
+                    if !already_unmasked_wg
+                        && let Some(key) = peer_mask_key
                         && let Some(unpadded) = key.unmask_wireguard_in_place(dgram.data.as_mut())
                     {
                         dgram.data.truncate(unpadded);

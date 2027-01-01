@@ -47,6 +47,13 @@ pub trait Filter {
     fn is_lockdown(&self) -> bool {
         false
     }
+
+    /// Whether this filter unconditionally blocks inbound transit packets destined to `dst`
+    /// ahead of stateful pre-rule carve-outs (e.g. [`ExitNodeLanFilter`](crate::ExitNodeLanFilter)
+    /// blocking unadvertised host-local private/special subnets on exit nodes).
+    fn blocks_transit_dst(&self, _dst: core::net::IpAddr) -> bool {
+        false
+    }
 }
 
 /// A type that can store packet filters organized by named key.
@@ -101,6 +108,10 @@ where
     fn is_lockdown(&self) -> bool {
         (*self).is_lockdown()
     }
+
+    fn blocks_transit_dst(&self, dst: core::net::IpAddr) -> bool {
+        (*self).blocks_transit_dst(dst)
+    }
 }
 
 impl<T> Filter for &mut T
@@ -117,6 +128,60 @@ where
 
     fn is_lockdown(&self) -> bool {
         (**self).is_lockdown()
+    }
+
+    fn blocks_transit_dst(&self, dst: core::net::IpAddr) -> bool {
+        (**self).blocks_transit_dst(dst)
+    }
+}
+
+impl<T> Filter for alloc::boxed::Box<T>
+where
+    T: Filter + ?Sized,
+{
+    fn match_for(&self, info: &PacketInfo, caps: CapIter) -> Option<&str> {
+        (**self).match_for(info, caps)
+    }
+
+    fn matches(&self, info: &PacketInfo, caps: CapIter) -> bool {
+        (**self).matches(info, caps)
+    }
+
+    fn shields_up(&self) -> bool {
+        (**self).shields_up()
+    }
+
+    fn is_lockdown(&self) -> bool {
+        (**self).is_lockdown()
+    }
+
+    fn blocks_transit_dst(&self, dst: core::net::IpAddr) -> bool {
+        (**self).blocks_transit_dst(dst)
+    }
+}
+
+impl<T> Filter for alloc::sync::Arc<T>
+where
+    T: Filter + ?Sized,
+{
+    fn match_for(&self, info: &PacketInfo, caps: CapIter) -> Option<&str> {
+        (**self).match_for(info, caps)
+    }
+
+    fn matches(&self, info: &PacketInfo, caps: CapIter) -> bool {
+        (**self).matches(info, caps)
+    }
+
+    fn shields_up(&self) -> bool {
+        (**self).shields_up()
+    }
+
+    fn is_lockdown(&self) -> bool {
+        (**self).is_lockdown()
+    }
+
+    fn blocks_transit_dst(&self, dst: core::net::IpAddr) -> bool {
+        (**self).blocks_transit_dst(dst)
     }
 }
 

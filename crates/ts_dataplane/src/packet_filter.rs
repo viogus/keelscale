@@ -567,6 +567,13 @@ pub(super) fn inbound_filter_verdict_with_flow_guard(
         tracing::trace!(?dst, "dropping packet under Tailnet-Lock lockdown filter");
         return false;
     }
+    if filter.blocks_transit_dst(dst.ip()) {
+        tracing::trace!(
+            ?dst,
+            "dropping inbound transit packet blocked by exit-node host-LAN filter"
+        );
+        return false;
+    }
 
     match frag {
         Some(Fragment::V4(frag)) => {
@@ -918,14 +925,14 @@ pub(super) fn filter_inbound_from_peer(
     );
 }
 
-/// Fast-path acceptance predicate for unfragmented IPv4/IPv6 TCP non-SYN packets.
+/// Fast-path destination extraction for unfragmented IPv4/IPv6 TCP non-SYN packets.
 ///
-/// Provably equivalent to `etherparse::SlicedPacket::from_ip` + `inbound_filter_verdict` for the
-/// overwhelmingly common established TCP data/ACK case, avoiding full `etherparse` header parsing
-/// on every inbound TCP segment while falling back to the full parser for SYN, fragments,
+/// Returns `Some(dst)` when the packet qualifies for the pre-rule TCP non-SYN carve-out (modulo
+/// `filter.blocks_transit_dst(dst)`), avoiding full `etherparse` header parsing on every inbound
+/// established TCP segment while falling back to the full parser for SYN, fragments,
 /// multicast/link-local destinations, non-TCP, or malformed frames.
 #[inline]
-pub(super) fn fast_accept_inbound_tcp_non_syn(bytes: &[u8]) -> bool {
+pub(super) fn fast_inbound_tcp_non_syn_dst(bytes: &[u8]) -> Option<std::net::IpAddr> {
     const TCP_MIN_HDR_LEN: usize = 20;
     const TCP_SYN_MASK: u8 = 0x02;
     const TCP_SYN_ACK_MASK: u8 = 0x12;
@@ -933,56 +940,61 @@ pub(super) fn fast_accept_inbound_tcp_non_syn(bytes: &[u8]) -> bool {
     match bytes.first().map(|b| b >> 4) {
         Some(4) => {
             if bytes.len() < IP4_HEADER_LEN + TCP_MIN_HDR_LEN || bytes[9] != IPPROTO_TCP_BYTE {
-                return false;
+                return None;
             }
             // Must be unfragmented (MF == 0 and fragment offset == 0).
             if (bytes[6] & 0x3f) != 0 || bytes[7] != 0 {
-                return false;
+                return None;
             }
             let ihl = usize::from(bytes[0] & 0x0f) * 4;
             let total_len = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
             if ihl < IP4_HEADER_LEN || total_len < ihl + TCP_MIN_HDR_LEN || total_len > bytes.len()
             {
-                return false;
+                return None;
             }
             let tcp = &bytes[ihl..total_len];
             let tcp_hdr_len = usize::from(tcp[12] >> 4) * 4;
             if tcp_hdr_len < TCP_MIN_HDR_LEN || tcp_hdr_len > tcp.len() {
-                return false;
+                return None;
             }
             // Reject SYN (SYN=1, ACK=0) to force full ACL evaluation.
             if (tcp[13] & TCP_SYN_ACK_MASK) == TCP_SYN_MASK {
-                return false;
+                return None;
             }
             let dst = std::net::IpAddr::V4(std::net::Ipv4Addr::new(
                 bytes[16], bytes[17], bytes[18], bytes[19],
             ));
-            !drop_before_rules(dst)
+            (!drop_before_rules(dst)).then_some(dst)
         }
         Some(6) => {
             if bytes.len() < IP6_HEADER_LEN + TCP_MIN_HDR_LEN || bytes[6] != IPPROTO_TCP_BYTE {
-                return false;
+                return None;
             }
             let payload_len = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
             if payload_len < TCP_MIN_HDR_LEN || IP6_HEADER_LEN + payload_len > bytes.len() {
-                return false;
+                return None;
             }
             let tcp = &bytes[IP6_HEADER_LEN..IP6_HEADER_LEN + payload_len];
             let tcp_hdr_len = usize::from(tcp[12] >> 4) * 4;
             if tcp_hdr_len < TCP_MIN_HDR_LEN || tcp_hdr_len > tcp.len() {
-                return false;
+                return None;
             }
             if (tcp[13] & TCP_SYN_ACK_MASK) == TCP_SYN_MASK {
-                return false;
+                return None;
             }
-            let Some(dst_bytes) = bytes.get(24..40).and_then(|s| s.first_chunk::<16>()) else {
-                return false;
-            };
+            let dst_bytes = bytes.get(24..40).and_then(|s| s.first_chunk::<16>())?;
             let dst = std::net::IpAddr::V6(std::net::Ipv6Addr::from(*dst_bytes));
-            !drop_before_rules(dst)
+            (!drop_before_rules(dst)).then_some(dst)
         }
-        _ => false,
+        _ => None,
     }
+}
+
+/// Fast-path acceptance predicate for unfragmented IPv4/IPv6 TCP non-SYN packets.
+#[cfg(test)]
+#[inline]
+pub(super) fn fast_accept_inbound_tcp_non_syn(bytes: &[u8]) -> bool {
+    fast_inbound_tcp_non_syn_dst(bytes).is_some()
 }
 
 #[cfg(test)]
@@ -1078,7 +1090,15 @@ pub(super) fn filter_inbound_from_peer_with_caps_at_gen(
     let mut flow_gen_stale = false;
     zeroize_retain_packets(packets, |packet| {
         let bytes = packet.as_ref();
-        if !filter.is_lockdown() && fast_accept_inbound_tcp_non_syn(bytes) {
+        if !filter.is_lockdown()
+            && let Some(dst) = fast_inbound_tcp_non_syn_dst(bytes)
+        {
+            if filter.blocks_transit_dst(dst) {
+                if let Some(c) = acl_drops {
+                    c.fetch_add(1, Ordering::Relaxed);
+                }
+                return false;
+            }
             return true;
         }
         let Ok(pkt) = etherparse::SlicedPacket::from_ip(bytes) else {

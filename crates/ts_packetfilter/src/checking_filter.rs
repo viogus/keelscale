@@ -58,6 +58,10 @@ where
     fn is_lockdown(&self) -> bool {
         self.0.is_lockdown()
     }
+
+    fn blocks_transit_dst(&self, dst: core::net::IpAddr) -> bool {
+        self.0.blocks_transit_dst(dst)
+    }
 }
 
 impl<Primary, Checked> FilterStorage for CheckingFilter<Primary, Checked>

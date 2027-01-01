@@ -230,7 +230,11 @@ pub struct ShieldsUpFilter<F> {
 
 impl<F: Filter> Filter for ShieldsUpFilter<F> {
     fn match_for(&self, info: &PacketInfo, caps: CapIter) -> Option<&str> {
-        if self.self_addrs.contains(&info.dst) {
+        let canonical = match info.dst {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(info.dst, IpAddr::V4),
+            IpAddr::V4(_) => info.dst,
+        };
+        if self.self_addrs.contains(&info.dst) || self.self_addrs.contains(&canonical) {
             tracing::trace!(
                 ?info,
                 "shields-up: dropping inbound packet to a self address"
@@ -249,6 +253,10 @@ impl<F: Filter> Filter for ShieldsUpFilter<F> {
 
     fn is_lockdown(&self) -> bool {
         self.inner.is_lockdown()
+    }
+
+    fn blocks_transit_dst(&self, dst: IpAddr) -> bool {
+        self.inner.blocks_transit_dst(dst)
     }
 }
 

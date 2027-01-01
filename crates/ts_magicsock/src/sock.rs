@@ -423,6 +423,8 @@ pub struct MagicSock {
     /// `paths`/`addr_to_disco`/`reflexive`/`stun_in_flight`/`ping_waiters` — never nested with
     /// them.
     relay_paths: Arc<Mutex<RelayPaths>>,
+    /// Lock-free mirror of `!relay_paths.addr_to_server_disco.is_empty()` for the RX hot path.
+    has_relay_addrs: Arc<AtomicBool>,
     /// Bounded recent `(sender, tx_id)` ring for inbound DISCO Pings to drop spoofed/captured
     /// Ping replays before emitting a Pong.
     /// Two-generation time-windowed per-peer ping txid deduplication (`[H-06]`).
@@ -654,6 +656,8 @@ impl MagicSock {
         let now_init = Self::clock_now();
         let our_disco_pub = our_disco.public_key();
         let our_disco_cofactor_id = ts_keys::x25519_cofactor_id(&our_disco_pub.to_bytes());
+        let relay_paths_init = RelayPaths::default();
+        let has_relay_addrs = relay_paths_init.has_relay_addrs_flag();
         let ms = Self {
             sock: sock_tx,
             extra_socks,
@@ -729,7 +733,8 @@ impl MagicSock {
             fast_failover_notify: Arc::new(Notify::new()),
             fast_idle_notify: Arc::new(Notify::new()),
             relay_standby_notify: Arc::new(Notify::new()),
-            relay_paths: Default::default(),
+            relay_paths: Arc::new(Mutex::new(relay_paths_init)),
+            has_relay_addrs,
             recent_ping_txids: Default::default(),
             recent_disco_nonces: Default::default(),
             recent_derp_disco_nonces: Default::default(),
@@ -961,6 +966,10 @@ impl MagicSock {
 
     /// Send to `addr` for `peer` with optional sticky `local_ip`, clearing `addr`'s cached
     /// `local_ip` if `sendmsg` reported it unusable and fell back to plain `send_to`.
+    ///
+    /// Sends `buf` verbatim without sniffing `looks_like_disco` (WireGuard payloads are already
+    /// masked by `send_wireguard_on_queue`); Disco callers use [`send_udp_for_peer`](Self::send_udp_for_peer)
+    /// which explicitly applies Disco header masking.
     pub(super) async fn send_udp_for_peer_on_queue(
         &self,
         queue_hint: usize,
@@ -969,19 +978,8 @@ impl MagicSock {
         addr: SocketAddr,
         local_ip: Option<IpAddr>,
     ) -> Result<bool, Error> {
-        let mut stack_buf = [0u8; 2048];
-        let wire = if disco::looks_like_disco(buf)
-            && buf.len() <= stack_buf.len()
-            && let Some(key) = self.peer_header_mask_key(peer)
-        {
-            stack_buf[..buf.len()].copy_from_slice(buf);
-            key.mask_disco_in_place(&mut stack_buf[..buf.len()]);
-            &stack_buf[..buf.len()]
-        } else {
-            buf
-        };
         let (sent, invalidated) = self
-            .send_udp_from_on_queue(queue_hint, wire, addr, local_ip)
+            .send_udp_from_on_queue(queue_hint, buf, addr, local_ip)
             .await?;
         if invalidated {
             let mut paths = lock(&self.paths);
@@ -1003,7 +1001,17 @@ impl MagicSock {
         addr: SocketAddr,
         local_ip: Option<IpAddr>,
     ) -> Result<bool, Error> {
-        self.send_udp_for_peer_on_queue(0, peer, buf, addr, local_ip)
+        let mut stack_buf = [0u8; 2048];
+        let wire = if buf.len() <= stack_buf.len()
+            && let Some(key) = self.peer_header_mask_key(peer)
+        {
+            stack_buf[..buf.len()].copy_from_slice(buf);
+            key.mask_disco_in_place(&mut stack_buf[..buf.len()]);
+            &stack_buf[..buf.len()]
+        } else {
+            buf
+        };
+        self.send_udp_for_peer_on_queue(0, peer, wire, addr, local_ip)
             .await
     }
 

@@ -207,14 +207,13 @@ fn classify_tcp(src_ip: &[u8], dst_ip: &[u8], tcp: &[u8]) -> (ExpressClass, Opti
     let flags = tcp[13];
     let tcp_payload_len = tcp.len() - data_offset;
     let flow_hash = hash_tcp_5tuple(src_ip, dst_ip, sport, dport);
-    let payload_flow = (tcp_payload_len > 0).then_some(flow_hash);
 
     if sport == DNS_PORT || dport == DNS_PORT {
-        return (ExpressClass::ExpressControl, payload_flow);
+        return (ExpressClass::ExpressControl, Some(flow_hash));
     }
 
     if (flags & TCP_FLAG_SYN) != 0 && (flags & (TCP_FLAG_RST | TCP_FLAG_FIN)) == 0 {
-        return (ExpressClass::ExpressControl, payload_flow);
+        return (ExpressClass::ExpressControl, Some(flow_hash));
     }
 
     if tcp_payload_len == 0
@@ -280,7 +279,8 @@ pub(crate) fn prioritize_outbound_batch(
         let (class, tcp_flow_hash) = classify_express(pkt.as_ref());
         let promote = if promoted_count < quota {
             match class {
-                ExpressClass::ExpressControl => true,
+                ExpressClass::ExpressControl => tcp_flow_hash
+                    .is_none_or(|fh| !scratch.blocked_tcp_flows.contains(&fh)),
                 ExpressClass::ExpressPureAck { flow_hash } => {
                     !scratch.blocked_tcp_flows.contains(&flow_hash)
                 }
@@ -297,12 +297,11 @@ pub(crate) fn prioritize_outbound_batch(
             }
         } else {
             seen_normal = true;
-        }
-
-        if let Some(fh) = tcp_flow_hash
-            && !scratch.blocked_tcp_flows.contains(&fh)
-        {
-            scratch.blocked_tcp_flows.push(fh);
+            if let Some(fh) = tcp_flow_hash
+                && !scratch.blocked_tcp_flows.contains(&fh)
+            {
+                scratch.blocked_tcp_flows.push(fh);
+            }
         }
         scratch.promoted_flags.push(promote);
     }
@@ -502,23 +501,24 @@ mod tests {
             (ExpressClass::ExpressControl, None)
         );
 
-        // TCP SYN and SYN+ACK (IPv4 & IPv6)
-        assert_eq!(
+        // TCP SYN and SYN+ACK (IPv4 & IPv6) carry their TCP 5-tuple flow hash so they never
+        // leapfrog an earlier FIN/RST on the same 5-tuple.
+        assert!(matches!(
             classify_express(&build_ipv4_tcp(v4_a, v4_b, 40000, 443, SYN, b"")),
-            (ExpressClass::ExpressControl, None)
-        );
-        assert_eq!(
+            (ExpressClass::ExpressControl, Some(_))
+        ));
+        assert!(matches!(
             classify_express(&build_ipv4_tcp(v4_b, v4_a, 443, 40000, SYN | ACK, b"")),
-            (ExpressClass::ExpressControl, None)
-        );
-        assert_eq!(
+            (ExpressClass::ExpressControl, Some(_))
+        ));
+        assert!(matches!(
             classify_express(&build_ipv6_tcp(v6_a, v6_b, 40000, 443, SYN, b"")),
-            (ExpressClass::ExpressControl, None)
-        );
-        assert_eq!(
+            (ExpressClass::ExpressControl, Some(_))
+        ));
+        assert!(matches!(
             classify_express(&build_ipv6_tcp(v6_b, v6_a, 443, 40000, SYN | ACK, b"")),
-            (ExpressClass::ExpressControl, None)
-        );
+            (ExpressClass::ExpressControl, Some(_))
+        ));
 
         // Zero-payload TCP ACK (IPv4 & IPv6)
         let (ack4_cls, ack4_payload_hash) =
@@ -687,5 +687,44 @@ mod tests {
             actual_bulk, expected_bulk,
             "relative FIFO order of payload-bearing TCP segments must be 100% preserved"
         );
+    }
+
+    #[test]
+    fn fin_or_rst_blocks_same_flow_syn_and_tcp_dns_promotion() {
+        let a_src = [100, 64, 0, 1];
+        let a_dst = [100, 64, 0, 2];
+        const FIN: u8 = 0x01;
+        const SYN: u8 = 0x02;
+        const RST: u8 = 0x04;
+        const ACK: u8 = 0x10;
+
+        let mut scratch = ExpressLaneScratch::default();
+
+        // [FIN flow A, SYN flow A] must NOT reorder SYN ahead of FIN.
+        let fin_a = build_ipv4_tcp(a_src, a_dst, 51000, 443, FIN | ACK, b"");
+        let syn_a = build_ipv4_tcp(a_src, a_dst, 51000, 443, SYN, b"");
+        let mut batch_fin = vec![
+            PacketMut::from(fin_a.as_slice()),
+            PacketMut::from(syn_a.as_slice()),
+        ];
+        let promoted = prioritize_outbound_batch(&mut batch_fin, &mut scratch);
+        assert_eq!(promoted, 0, "SYN on same 5-tuple must not leapfrog FIN");
+        assert_eq!(batch_fin[0].as_ref(), fin_a.as_slice());
+        assert_eq!(batch_fin[1].as_ref(), syn_a.as_slice());
+
+        // [RST flow A, SYN flow A, SYN flow B] -> SYN flow B may promote, SYN flow A stays after RST flow A.
+        let rst_a = build_ipv4_tcp(a_src, a_dst, 51001, 443, RST, b"");
+        let syn_a2 = build_ipv4_tcp(a_src, a_dst, 51001, 443, SYN, b"");
+        let syn_b = build_ipv4_tcp(a_src, a_dst, 51002, 443, SYN, b"");
+        let mut batch_rst = vec![
+            PacketMut::from(rst_a.as_slice()),
+            PacketMut::from(syn_a2.as_slice()),
+            PacketMut::from(syn_b.as_slice()),
+        ];
+        let promoted_rst = prioritize_outbound_batch(&mut batch_rst, &mut scratch);
+        assert_eq!(promoted_rst, 1, "only SYN on unblocked flow B may promote");
+        assert_eq!(batch_rst[0].as_ref(), syn_b.as_slice());
+        assert_eq!(batch_rst[1].as_ref(), rst_a.as_slice());
+        assert_eq!(batch_rst[2].as_ref(), syn_a2.as_slice());
     }
 }

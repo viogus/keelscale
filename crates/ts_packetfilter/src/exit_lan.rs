@@ -30,25 +30,33 @@ fn canonicalize_ip(ip: IpAddr) -> IpAddr {
 
 /// Returns `true` if `ip` (after canonicalizing IPv4-mapped IPv6 `::ffff:0:0/96`) falls in a
 /// host-local private or special address range:
-/// - `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` (RFC 1918)
+/// - `0.0.0.0/8` (RFC 1122 "this host"), `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` (RFC 1918)
+/// - `100.64.0.0/10` (CGNAT / overlay space; self addresses are exempted via `self_addrs`)
 /// - `169.254.0.0/16` (link-local & cloud metadata `169.254.169.254`)
 /// - `127.0.0.0/8` (IPv4 loopback)
-/// - `fc00::/7` (IPv6 ULA), `fe80::/10` (IPv6 link-local), `::1/128` (IPv6 loopback)
+/// - `224.0.0.0/4` (multicast), `240.0.0.0/4` (reserved & limited broadcast `255.255.255.255`)
+/// - `::/128` (IPv6 unspecified), `::1/128` (IPv6 loopback), `ff00::/8` (IPv6 multicast),
+///   `fc00::/7` (IPv6 ULA), `fe80::/10` (IPv6 link-local)
 pub fn is_host_lan_or_special(ip: IpAddr) -> bool {
     match canonicalize_ip(ip) {
         IpAddr::V4(v4) => {
             let [a, b, _, _] = v4.octets();
-            a == 10
+            a == 0
+                || a == 10
+                || a == 127
+                || (a == 100 && (b & 0xC0) == 64)
+                || (a == 169 && b == 254)
                 || (a == 172 && (16..=31).contains(&b))
                 || (a == 192 && b == 168)
-                || (a == 169 && b == 254)
-                || a == 127
+                || a >= 224
         }
         IpAddr::V6(v6) => {
-            let seg0 = v6.segments()[0];
-            v6.is_loopback()
-                || (seg0 & 0xfe00) == 0xfc00
-                || (seg0 & 0xffc0) == 0xfe80
+            let segs = v6.segments();
+            v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
         }
     }
 }
@@ -70,24 +78,26 @@ pub struct ExitNodeLanFilter<F> {
     pub exempt_prefixes: Vec<ipnet::IpNet>,
 }
 
-impl<F: Filter> Filter for ExitNodeLanFilter<F> {
-    fn match_for(&self, info: &PacketInfo, caps: CapIter) -> Option<&str> {
-        let canonical = canonicalize_ip(info.dst);
-        if self.self_addrs.contains(&info.dst) || self.self_addrs.contains(&canonical) {
-            return self.inner.match_for(info, caps);
+impl<F: Filter> ExitNodeLanFilter<F> {
+    fn is_blocked_dst(&self, dst: IpAddr) -> bool {
+        let canonical = canonicalize_ip(dst);
+        if self.self_addrs.contains(&dst) || self.self_addrs.contains(&canonical) {
+            return false;
         }
         if is_host_lan_or_special(canonical) {
             let exempted = self.exempt_prefixes.iter().any(|pfx| {
-                pfx.prefix_len() > 0 && (pfx.contains(&info.dst) || pfx.contains(&canonical))
+                pfx.prefix_len() > 0 && (pfx.contains(&dst) || pfx.contains(&canonical))
             });
-            if !exempted {
-                EXIT_LAN_DROPS_TOTAL.fetch_add(1, Ordering::Relaxed);
-                tracing::trace!(
-                    ?info,
-                    "exit-node host-LAN filter: dropping inbound transit packet to unadvertised host-local destination"
-                );
-                return None;
-            }
+            return !exempted;
+        }
+        false
+    }
+}
+
+impl<F: Filter> Filter for ExitNodeLanFilter<F> {
+    fn match_for(&self, info: &PacketInfo, caps: CapIter) -> Option<&str> {
+        if self.blocks_transit_dst(info.dst) {
+            return None;
         }
         self.inner.match_for(info, caps)
     }
@@ -99,6 +109,18 @@ impl<F: Filter> Filter for ExitNodeLanFilter<F> {
     fn is_lockdown(&self) -> bool {
         self.inner.is_lockdown()
     }
+
+    fn blocks_transit_dst(&self, dst: IpAddr) -> bool {
+        if self.is_blocked_dst(dst) {
+            EXIT_LAN_DROPS_TOTAL.fetch_add(1, Ordering::Relaxed);
+            tracing::trace!(
+                ?dst,
+                "exit-node host-LAN filter: dropping inbound transit packet to unadvertised host-local destination"
+            );
+            return true;
+        }
+        self.inner.blocks_transit_dst(dst)
+    }
 }
 
 #[cfg(test)]
@@ -106,6 +128,7 @@ mod tests {
     use super::*;
     use crate::{IpProto, L4Header, LockdownFilter, ShieldsUpFilter};
 
+    #[derive(Clone)]
     struct AllowAll;
     impl Filter for AllowAll {
         fn match_for(&self, _info: &PacketInfo, _caps: CapIter) -> Option<&str> {
@@ -137,16 +160,25 @@ mod tests {
         };
 
         let blocked = [
+            "0.0.0.0",
+            "0.1.2.3",
             "10.0.0.5",
+            "100.100.100.200",
             "172.16.1.1",
             "192.168.1.1",
             "169.254.169.254",
             "127.0.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
             "fd00::1",
             "fe80::1",
+            "ff02::1",
             "::1",
+            "::ffff:0.0.0.0",
             "::ffff:192.168.1.10",
             "::ffff:169.254.169.254",
+            "::ffff:224.0.0.1",
         ];
 
         let before = exit_lan_drops_total();
@@ -209,6 +241,20 @@ mod tests {
         };
         assert!(shielded.shields_up());
         assert!(!shielded.is_lockdown());
+        // ShieldsUpFilter canonicalizes IPv4-mapped IPv6 self addresses (C7).
+        assert!(
+            shielded
+                .match_for(&pkt("::ffff:100.64.0.1"), &mut core::iter::empty())
+                .is_none()
+        );
+        // ShieldsUpFilter forwards blocks_transit_dst to inner ExitNodeLanFilter.
+        assert!(shielded.blocks_transit_dst("192.168.1.5".parse().unwrap()));
+        assert!(!shielded.blocks_transit_dst("1.1.1.1".parse().unwrap()));
+        // Box<F> and Arc<F> forward blocks_transit_dst.
+        let boxed: alloc::boxed::Box<dyn Filter> = alloc::boxed::Box::new(shielded.clone());
+        assert!(boxed.blocks_transit_dst("169.254.169.254".parse().unwrap()));
+        let arced: alloc::sync::Arc<dyn Filter> = alloc::sync::Arc::new(shielded);
+        assert!(arced.blocks_transit_dst("0.0.0.0".parse().unwrap()));
 
         let inner_shielded = ExitNodeLanFilter {
             inner: ShieldsUpFilter {

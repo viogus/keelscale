@@ -18,7 +18,7 @@ Every exported metric across all three binaries is strictly bounded and low-card
 
 ## Live Zero-PII Node Path-Health Gauges (`keelscaled`)
 
-In addition to cumulative datapath counters, `keelscaled` computes four zero-PII peer path-health gauges on demand at scrape time via `Weak` runtime handles (`0` steady-state packet hot-path overhead and `0` per-peer labels):
+In addition to cumulative datapath counters, `keelscaled` computes five zero-PII peer path-health gauges on demand at scrape time via `Weak` runtime handles (`0` steady-state packet hot-path overhead and `0` per-peer labels):
 
 - `keelscaled_peers_udp_direct_active`: Active non-expired peers currently routed over a confirmed direct UDP leg.
 - `keelscaled_peers_peer_relay_active`: Active non-expired peers currently routed over a confirmed 2-hop Geneve `PeerRelay` leg.

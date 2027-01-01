@@ -3364,3 +3364,165 @@ async fn dm26_reconfigure_shrink_remaps_recent_alt_disco_to_new_slot_index() {
     }
     srv2.shutdown().await;
 }
+
+#[tokio::test]
+async fn masked_geneve_and_masked_wireguard_type1_and_type4_forward_end_to_end() {
+    let _guard = crate::sock::tests::counter_test_guard().await;
+    let srv_disco = DiscoPrivateKey::random();
+    let srv_pub = srv_disco.public_key();
+    let srv = UdpRelayServer::bind_on(
+        "127.0.0.1:0".parse().unwrap(),
+        srv_disco,
+        Vec::new(),
+        Arc::new(|| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+    )
+    .await
+    .unwrap();
+
+    let a_disco = DiscoPrivateKey::random();
+    let a_pub = a_disco.public_key();
+    let a_node = NodePrivateKey::random().public_key();
+    let b_disco = DiscoPrivateKey::random();
+    let b_pub = b_disco.public_key();
+    let b_node = NodePrivateKey::random().public_key();
+
+    // Enable UDP header masking on relay server and both peers.
+    srv.set_local_header_mask(true);
+    srv.set_peer_header_mask(a_pub, true);
+    srv.set_peer_header_mask(b_pub, true);
+
+    let sock_a = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), a_disco.clone(), a_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_peer_cap_version(Arc::new(|_| Some(CapabilityVersion::CURRENT))),
+    );
+    let sock_b = Arc::new(
+        MagicSock::bind("127.0.0.1:0".parse().unwrap(), b_disco.clone(), b_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::new(|_, _| true))
+            .with_peer_cap_version(Arc::new(|_| Some(CapabilityVersion::CURRENT))),
+    );
+    sock_a.allow_loopback_relay();
+    sock_b.allow_loopback_relay();
+    sock_a.set_local_header_mask(true);
+    sock_a.set_peer_header_mask(b_pub, true);
+    sock_a.set_peer_header_mask(srv_pub, true);
+    sock_b.set_local_header_mask(true);
+    sock_b.set_peer_header_mask(a_pub, true);
+    sock_b.set_peer_header_mask(srv_pub, true);
+
+    let ep = srv
+        .allocate_endpoint([a_pub, b_pub])
+        .expect("relay endpoint allocated");
+
+    let (a_rx_tx, mut a_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (b_rx_tx, mut b_rx) = tokio::sync::mpsc::unbounded_channel();
+    let pump_a = {
+        let s = Arc::clone(&sock_a);
+        tokio::spawn(async move {
+            while let Ok(Some(pkt)) = s.recv_data().await {
+                if a_rx_tx.send(pkt).is_err() {
+                    break;
+                }
+            }
+        })
+    };
+    let pump_b = {
+        let s = Arc::clone(&sock_b);
+        tokio::spawn(async move {
+            while let Ok(Some(pkt)) = s.recv_data().await {
+                if b_rx_tx.send(pkt).is_err() {
+                    break;
+                }
+            }
+        })
+    };
+
+    let mut via_for_a =
+        disco::seal_call_me_maybe_via(&b_disco, &a_pub, &ep).expect("seal via for A");
+    let mut via_for_b =
+        disco::seal_call_me_maybe_via(&a_disco, &b_pub, &ep).expect("seal via for B");
+    assert_eq!(
+        sock_a
+            .handle_relayed_disco(
+                &mut via_for_a,
+                DerpSource {
+                    node_key: b_node,
+                    region_id: 1,
+                }
+            )
+            .await,
+        RelayedDisco::Consumed
+    );
+    assert_eq!(
+        sock_b
+            .handle_relayed_disco(
+                &mut via_for_b,
+                DerpSource {
+                    node_key: a_node,
+                    region_id: 1,
+                }
+            )
+            .await,
+        RelayedDisco::Consumed
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if sock_a.relay_path(&b_pub) == Some((srv.local_addr(), ep.vni))
+            && sock_b.relay_path(&a_pub) == Some((srv.local_addr(), ep.vni))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for masked peer-relay path confirmation"
+        );
+        drop(sock_a.send_pings().await);
+        drop(sock_b.send_pings().await);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 1. Masked Geneve + masked WireGuard Type 1 (148 B handshake initiation, padded on wire).
+    let mut wg_type1 = vec![0u8; 148];
+    wg_type1[0] = 1;
+    for (i, b) in wg_type1[4..].iter_mut().enumerate() {
+        *b = ((i * 19 + 7) & 0xFF) as u8;
+    }
+    sock_a.send_wireguard(&b_pub, &wg_type1).await.unwrap();
+    let got_t1 = tokio::time::timeout(Duration::from_secs(2), b_rx.recv())
+        .await
+        .expect("WG Type 1 must arrive via masked PeerRelay")
+        .expect("channel open");
+    assert_eq!(got_t1.from_disco, a_pub);
+    assert_eq!(
+        got_t1.data.as_ref(),
+        wg_type1.as_slice(),
+        "masked WG Type 1 (148 B) must unmask and unpad cleanly through UdpRelayServer"
+    );
+
+    // 2. Masked Geneve + masked WireGuard Type 4 (1280 B data packet >= 70 B).
+    let mut wg_type4 = vec![0u8; 1280];
+    wg_type4[0] = 4;
+    for (i, b) in wg_type4[4..].iter_mut().enumerate() {
+        *b = ((i * 37 + 13) & 0xFF) as u8;
+    }
+    sock_b.send_wireguard(&a_pub, &wg_type4).await.unwrap();
+    let got_t4 = tokio::time::timeout(Duration::from_secs(2), a_rx.recv())
+        .await
+        .expect("WG Type 4 (1280 B) must arrive via masked PeerRelay")
+        .expect("channel open");
+    assert_eq!(got_t4.from_disco, b_pub);
+    assert_eq!(
+        got_t4.data.as_ref(),
+        wg_type4.as_slice(),
+        "masked WG Type 4 (1280 B) must unmask cleanly through UdpRelayServer"
+    );
+
+    pump_a.abort();
+    pump_b.abort();
+    srv.shutdown().await;
+}

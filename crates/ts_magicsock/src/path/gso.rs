@@ -10,6 +10,8 @@ use std::{
 pub(crate) const GSO_HEALTHY_PAYLOAD_CAP: usize = 64_000;
 /// Degraded-path `UDP_SEGMENT` aggregate payload cap (`12_288 B`).
 pub(crate) const GSO_DEGRADED_PAYLOAD_CAP: usize = 12_288;
+/// Minimum accumulated token balance required before emitting a degraded-mode GSO burst (`2_560 B`).
+pub(crate) const GSO_DEGRADED_MIN_BURST: usize = 2_560;
 /// Shallow micro-burst token bucket ceiling on degraded paths (`24_576 B`, 2 × degraded cap).
 const GSO_DEGRADED_MAX_BURST: usize = 24_576;
 /// Token refill rate on degraded paths (`1_228_800 B/s` = `12_288 B` per `10 ms`).
@@ -103,7 +105,6 @@ impl GsoAdaptiveState {
             return GSO_HEALTHY_PAYLOAD_CAP;
         }
 
-        GSO_ADAPTIVE_CLAMPS_TOTAL.fetch_add(1, Ordering::Relaxed);
         match self.last_refill_at {
             Some(prev) => {
                 let elapsed_us = now.saturating_duration_since(prev).as_micros();
@@ -123,9 +124,10 @@ impl GsoAdaptiveState {
             }
         }
 
-        if self.tokens == 0 {
+        if self.tokens < GSO_DEGRADED_MIN_BURST {
             return 0;
         }
+        GSO_ADAPTIVE_CLAMPS_TOTAL.fetch_add(1, Ordering::Relaxed);
         let cap = self.tokens.min(GSO_DEGRADED_PAYLOAD_CAP);
         self.tokens -= cap;
         cap
@@ -235,7 +237,7 @@ mod tests {
         // Third immediate burst at the exact same instant exhausts the 24_576 B bucket -> paced to 0.
         let c3 = st.effective_payload_cap(true, t0);
         assert_eq!(c3, 0, "exhausted degraded token bucket must pace burst to 0");
-        assert!(gso_adaptive_clamps_total() >= before_clamps + 3);
+        assert!(gso_adaptive_clamps_total() >= before_clamps + 2);
 
         // After refill time elapses, tokens replenish and allow 12_288 B again.
         let t1 = t0 + Duration::from_millis(20);
@@ -244,6 +246,37 @@ mod tests {
 
         // Returning to healthy restores 64_000 B immediately.
         assert_eq!(st.effective_payload_cap(false, t1), GSO_HEALTHY_PAYLOAD_CAP);
+    }
+
+    #[test]
+    fn degraded_token_bucket_accumulates_under_high_rate_without_starving() {
+        let mut st = GsoAdaptiveState::default();
+        let t0 = Instant::now();
+
+        // Drain the initial 24_576 B burst (2 × 12_288 B).
+        assert_eq!(st.effective_payload_cap(true, t0), GSO_DEGRADED_PAYLOAD_CAP);
+        assert_eq!(st.effective_payload_cap(true, t0), GSO_DEGRADED_PAYLOAD_CAP);
+        assert_eq!(st.effective_payload_cap(true, t0), 0);
+
+        // Call every 200 µs (~245 B refill per step, well below GSO_DEGRADED_MIN_BURST = 2_560 B).
+        // Tokens must accumulate without deducting on zero-budget waits and emit usable bursts.
+        let mut now = t0;
+        let mut emitted_bursts = 0usize;
+        for _ in 0..50 {
+            now += Duration::from_micros(200);
+            let cap = st.effective_payload_cap(true, now);
+            if cap > 0 {
+                assert!(
+                    cap >= GSO_DEGRADED_MIN_BURST,
+                    "emitted degraded burst {cap} must be >= GSO_DEGRADED_MIN_BURST"
+                );
+                emitted_bursts += 1;
+            }
+        }
+        assert!(
+            emitted_bursts >= 3,
+            "10 ms of 200 µs-spaced degraded traffic must emit >= 3 usable GSO bursts, got {emitted_bursts}"
+        );
     }
 
     #[test]

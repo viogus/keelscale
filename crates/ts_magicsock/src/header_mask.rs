@@ -275,6 +275,20 @@ impl HeaderMaskKey {
     }
 }
 
+/// Returns `true` if `pkt` is a WireGuard Type 3 or Type 4 packet that can be masked strictly
+/// in place without adding random handshake padding (preserving zero-alloc batch/GSO TX).
+#[inline]
+pub(crate) fn is_batch_maskable_wg(pkt: &[u8]) -> bool {
+    pkt.len() >= WG_MIN_DATA_LEN
+        && pkt[1] == 0
+        && pkt[2] == 0
+        && pkt[3] == 0
+        && matches!(
+            (pkt[0], pkt.len()),
+            (WG_TYPE_DATA, WG_MIN_DATA_LEN..) | (WG_TYPE_COOKIE, WG_COOKIE_LEN)
+        )
+}
+
 /// Zero-allocation stack-buffer WireGuard masking for direct UDP TX.
 ///
 /// Copies `data` into `out`, appends bounded `0..=64 B` random padding for Type 1 (`148 B`) /
@@ -392,6 +406,141 @@ pub(crate) fn peek_masked_disco_sender(buf: &[u8], offset: usize) -> Option<Disc
     let mut raw = [0u8; 32];
     raw.copy_from_slice(&buf[start..end]);
     Some(DiscoPublicKey::from(raw))
+}
+
+/// Thread-safe per-peer header-mask key table for [`UdpRelayServer`](crate::UdpRelayServer).
+pub(crate) struct RelayMaskKeyStore {
+    local_enabled: std::sync::atomic::AtomicBool,
+    has_keys: std::sync::atomic::AtomicBool,
+    keys: std::sync::Mutex<std::collections::HashMap<DiscoPublicKey, HeaderMaskKey>>,
+}
+
+impl Default for RelayMaskKeyStore {
+    fn default() -> Self {
+        Self {
+            local_enabled: std::sync::atomic::AtomicBool::new(false),
+            has_keys: std::sync::atomic::AtomicBool::new(false),
+            keys: std::sync::Mutex::default(),
+        }
+    }
+}
+
+impl RelayMaskKeyStore {
+    #[inline]
+    pub(crate) fn has_keys(&self) -> bool {
+        self.has_keys.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn local_enabled(&self) -> bool {
+        self.local_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn set_local_enabled(&self, enabled: bool) {
+        self.local_enabled
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn set_peer(&self, our_pub: &[u8; 32], peer: DiscoPublicKey, enabled: bool) {
+        let mut keys = self
+            .keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if enabled {
+            keys.insert(peer, HeaderMaskKey::derive(our_pub, &peer.to_bytes()));
+        } else {
+            keys.remove(&peer);
+        }
+        self.has_keys
+            .store(!keys.is_empty(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn retain(&self, mut keep: impl FnMut(&DiscoPublicKey) -> bool) {
+        let mut keys = self
+            .keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        keys.retain(|k, _| keep(k));
+        self.has_keys
+            .store(!keys.is_empty(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self) -> (bool, std::collections::HashMap<DiscoPublicKey, HeaderMaskKey>) {
+        let enabled = self.local_enabled();
+        let keys = self
+            .keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        (enabled, keys)
+    }
+
+    pub(crate) fn restore(
+        &self,
+        enabled: bool,
+        saved: std::collections::HashMap<DiscoPublicKey, HeaderMaskKey>,
+    ) {
+        self.set_local_enabled(enabled);
+        let mut keys = self
+            .keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *keys = saved;
+        self.has_keys
+            .store(!keys.is_empty(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn tx_key_for(&self, peer: &DiscoPublicKey) -> Option<HeaderMaskKey> {
+        if !self.local_enabled() || !self.has_keys() {
+            return None;
+        }
+        self.keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(peer)
+            .copied()
+    }
+
+    /// Attempt to unmask an inbound Geneve datagram for `UdpRelayServer`:
+    /// 1. First tries `peek_masked_disco_sender(datagram, 8)` (covers pre-bind `Bind` frames);
+    ///    if that key fails to unmask (e.g. random WireGuard payload bytes >= 70 B), falls through!
+    /// 2. Then tries each candidate `DiscoPublicKey` bound to `from` in O(1) via `bound_cands`.
+    pub(crate) fn try_unmask_geneve(
+        &self,
+        datagram: &mut [u8],
+        bound_cands: impl FnOnce() -> ([Option<DiscoPublicKey>; 4], usize),
+    ) {
+        if !self.has_keys() {
+            return;
+        }
+        if let Some(disco) = peek_masked_disco_sender(datagram, 8)
+            && let Some(key) = self
+                .keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&disco)
+                .copied()
+            && unmask_geneve_datagram(&key, datagram)
+        {
+            return;
+        }
+        let (cands, len) = bound_cands();
+        if len == 0 {
+            return;
+        }
+        let keys = self
+            .keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for disco in cands[..len].iter().flatten() {
+            if let Some(key) = keys.get(disco).copied()
+                && unmask_geneve_datagram(&key, datagram)
+            {
+                return;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -227,6 +227,11 @@ impl MagicSock {
         if let Some(srv) = &server {
             srv.set_allow_private_addrs(self.allow_private_relay_addrs());
             srv.set_only_tcp_443(self.only_tcp_443());
+            srv.set_local_header_mask(self.local_header_mask());
+            let peers: Vec<DiscoPublicKey> = lock(&self.header_mask_peers).keys().copied().collect();
+            for peer in peers {
+                srv.set_peer_header_mask(peer, true);
+            }
             let iface_src = Arc::clone(&self.interface_addrs);
             let reflexive_src = Arc::clone(&self.reflexive);
             let portmapped_src = Arc::clone(&self.portmapped);
@@ -571,7 +576,7 @@ impl MagicSock {
         let relay_cost_override = self.relay_cost_permille();
 
         let mut needs_tx_arm = false;
-        let direct_snap: Option<(SocketAddr, Option<IpAddr>, bool, ProbeQuality, bool, usize)> =
+        let direct_snap: Option<(SocketAddr, Option<IpAddr>, bool, ProbeQuality, bool)> =
             if policy.allows_direct() {
                 let mut paths = lock(&self.paths);
                 paths.get_mut(peer).and_then(|pp| {
@@ -579,11 +584,6 @@ impl MagicSock {
                         pp.note_data_tx(now);
                     }
                     let (addr, local_ip, allow_gso, quality, mtu_bh) = pp.best_tx_snapshot(now)?;
-                    let gso_cap = if for_batch_gso && allow_gso {
-                        pp.effective_gso_payload_cap(addr, now)
-                    } else {
-                        0
-                    };
                     if mark_tx
                         && !pp.is_heartbeat_disabled()
                         && !pp.has_unanswered_direct_tx()
@@ -591,7 +591,7 @@ impl MagicSock {
                     {
                         needs_tx_arm = true;
                     }
-                    Some((addr, local_ip, allow_gso, quality, mtu_bh, gso_cap))
+                    Some((addr, local_ip, allow_gso, quality, mtu_bh))
                 })
             } else {
                 None
@@ -630,8 +630,8 @@ impl MagicSock {
             let chosen = choose_udp_leg_with_mtu(
                 policy,
                 relay_cost_override,
-                direct_snap.map(|(_, _, _, q, _, _)| q),
-                direct_snap.is_some_and(|(_, _, _, _, bh, _)| bh),
+                direct_snap.map(|(_, _, _, q, _)| q),
+                direct_snap.is_some_and(|(_, _, _, _, bh)| bh),
                 relay_snap.map(|(_, _, _, _, q)| q),
                 prev,
             );
@@ -688,18 +688,28 @@ impl MagicSock {
                 if self.only_tcp_443() || !self.path_policy().allows_direct() {
                     return None;
                 }
-                let (addr, local_ip, allow_gso, _, _, gso_cap) = direct_snap?;
-                if needs_tx_arm {
+                let (addr, local_ip, allow_gso, _, _) = direct_snap?;
+                let need_gso_cap = for_batch_gso && allow_gso;
+                let mut gso_cap = 0usize;
+                if needs_tx_arm || need_gso_cap {
                     let armed = {
                         let mut paths = lock(&self.paths);
                         if self.only_tcp_443() || !self.path_policy().allows_direct() {
                             return None;
                         }
-                        let armed = paths.get_mut(peer).is_some_and(|pp| pp.note_direct_tx(now));
-                        if armed {
-                            self.has_unanswered_direct_tx.store(true, Ordering::Release);
+                        if let Some(pp) = paths.get_mut(peer) {
+                            if need_gso_cap {
+                                gso_cap = pp.effective_gso_payload_cap(addr, now);
+                            }
+                            if needs_tx_arm && pp.note_direct_tx(now) {
+                                self.has_unanswered_direct_tx.store(true, Ordering::Release);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
                         }
-                        armed
                     };
                     if armed {
                         self.fast_failover_notify.notify_one();

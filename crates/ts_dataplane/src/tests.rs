@@ -3798,6 +3798,88 @@ fn fast_accept_inbound_tcp_non_syn_matches_security_boundaries() {
 }
 
 #[test]
+fn exit_node_lan_filter_drops_pre_rule_carveouts_to_unadvertised_host_lan() {
+    use ts_packetfilter::{ExitNodeLanFilter, Filter, PacketInfo, filter::CapIter};
+
+    struct AllowAll;
+    impl Filter for AllowAll {
+        fn match_for(&self, _info: &PacketInfo, _caps: CapIter) -> Option<&str> {
+            Some("allow-all")
+        }
+    }
+
+    let filter = ExitNodeLanFilter {
+        inner: AllowAll,
+        self_addrs: vec!["100.64.0.1".parse().unwrap()],
+        exempt_prefixes: vec![],
+    };
+    let mut flows = flowtrack::FlowCache::default();
+    let mut harvest = InboundHarvest::default();
+    let acl_drops = AtomicU64::new(0);
+
+    let set_v4_dst = |pkt: &mut [u8], dst: [u8; 4]| {
+        pkt[16..20].copy_from_slice(&dst);
+    };
+
+    // 1. TCP ACK and TCP RST (non-SYN carve-out + fast path) to unadvertised 192.168.1.5,
+    //    169.254.169.254, and 0.0.0.0 must all be DROPPED.
+    let mut tcp_ack_lan = v4_packet(6, 0, false, &tcp_header(443, 51234, TCP_ACK));
+    set_v4_dst(&mut tcp_ack_lan, [192, 168, 1, 5]);
+    let mut tcp_rst_meta = v4_packet(6, 0, false, &tcp_header(80, 51234, 0x04));
+    set_v4_dst(&mut tcp_rst_meta, [169, 254, 169, 254]);
+    let mut tcp_ack_zero = v4_packet(6, 0, false, &tcp_header(443, 51234, TCP_ACK));
+    set_v4_dst(&mut tcp_ack_zero, [0, 0, 0, 0]);
+
+    // 2. ICMPv4 Echo Reply (type 0, code 0) and ICMPv4 Dest Unreachable error (type 3, code 3)
+    //    to unadvertised 192.168.1.5 must be DROPPED.
+    let mut icmp_echo_reply = v4_packet(1, 0, false, &[0, 0, 0, 0, 0, 1, 0, 1]);
+    set_v4_dst(&mut icmp_echo_reply, [192, 168, 1, 5]);
+    let mut icmp_error = v4_packet(1, 0, false, &[3, 3, 0, 0, 0, 0, 0, 0]);
+    set_v4_dst(&mut icmp_error, [192, 168, 1, 5]);
+
+    // 3. Later IPv4 fragment (offset 8 blocks) to unadvertised 192.168.1.5 must be DROPPED.
+    let mut later_frag = v4_packet(6, 8, false, &[0u8; 20]);
+    set_v4_dst(&mut later_frag, [192, 168, 1, 5]);
+
+    // 4. Control: TCP ACK to public internet 1.1.1.1 and self_addr 100.64.0.1 MUST pass.
+    let mut tcp_ack_public = v4_packet(6, 0, false, &tcp_header(443, 51234, TCP_ACK));
+    set_v4_dst(&mut tcp_ack_public, [1, 1, 1, 1]);
+    let mut tcp_ack_self = v4_packet(6, 0, false, &tcp_header(443, 51234, TCP_ACK));
+    set_v4_dst(&mut tcp_ack_self, [100, 64, 0, 1]);
+
+    let mut batch = vec![
+        PacketMut::from(tcp_ack_lan.as_slice()),
+        PacketMut::from(tcp_rst_meta.as_slice()),
+        PacketMut::from(tcp_ack_zero.as_slice()),
+        PacketMut::from(icmp_echo_reply.as_slice()),
+        PacketMut::from(icmp_error.as_slice()),
+        PacketMut::from(later_frag.as_slice()),
+        PacketMut::from(tcp_ack_public.as_slice()),
+        PacketMut::from(tcp_ack_self.as_slice()),
+    ];
+
+    filter_inbound_from_peer_with_counters(
+        &filter,
+        &mut flows,
+        PeerId(1),
+        &mut batch,
+        RejectConfig::default(),
+        &mut harvest,
+        Some(&acl_drops),
+        None,
+        None,
+    );
+
+    assert_eq!(
+        batch.len(),
+        2,
+        "only public 1.1.1.1 and self_addr 100.64.0.1 may survive ExitNodeLanFilter"
+    );
+    assert_eq!(&batch[0].as_ref()[16..20], &[1, 1, 1, 1]);
+    assert_eq!(&batch[1].as_ref()[16..20], &[100, 64, 0, 1]);
+}
+
+#[test]
 fn process_inbound_reports_handshake_response_even_with_empty_ur_out() {
     let a_static = ts_tunnel::NodeKeyPair::new();
     let b_static = ts_tunnel::NodeKeyPair::new();

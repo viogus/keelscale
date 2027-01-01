@@ -259,6 +259,7 @@ impl MagicSock {
 
         if let Some(srv) = self.relay_server() {
             srv.retain_sessions(|[a, b]| live.contains(&a) && live.contains(&b));
+            srv.retain_peer_mask_keys(keep_aux);
         }
     }
 
@@ -267,6 +268,9 @@ impl MagicSock {
     /// Outbound masking is only applied when BOTH local and remote peer advertise the capability.
     pub fn set_local_header_mask(&self, enabled: bool) {
         self.local_header_mask.store(enabled, Ordering::Release);
+        if let Some(srv) = self.relay_server() {
+            srv.set_local_header_mask(enabled);
+        }
     }
 
     /// Report whether this local node currently advertises `keelscale.io/cap/udp-header-mask`.
@@ -336,17 +340,28 @@ impl MagicSock {
         if self.header_mask_peers_active.load(Ordering::Relaxed) == 0 {
             return;
         }
-        if crate::stun::looks_like_stun_success(datagram)
-            || disco::geneve_prefix(datagram).is_some()
-            || disco::looks_like_disco(datagram)
-        {
+        if crate::stun::looks_like_stun_success(datagram) || disco::looks_like_disco(datagram) {
             return;
         }
-        if let Some(srv_disco) = lock(&self.relay_paths).server_disco_for_addr(from)
+        // Cleartext Geneve (e.g. from a `v0.9.12` relay hub): still attempt inner masked Disco
+        // unmasking when the payload does not start with cleartext `TS💬` (Minor C6).
+        if let Some((_, kind, offset)) = disco::geneve_prefix(datagram) {
+            if matches!(kind, GeneveKind::Disco { .. })
+                && !disco::looks_like_disco(&datagram[offset..])
+                && let Some(sender) = crate::header_mask::peek_masked_disco_sender(datagram, offset)
+                && let Some(dkey) = self.rx_header_mask_key(&sender)
+            {
+                let _ = dkey.unmask_disco_in_place(&mut datagram[offset..]);
+            }
+            return;
+        }
+        if self.has_relay_addrs.load(Ordering::Relaxed)
+            && let Some(srv_disco) = lock(&self.relay_paths).server_disco_for_addr(from)
             && let Some(rkey) = self.rx_header_mask_key(&srv_disco)
             && crate::header_mask::unmask_geneve_datagram(&rkey, datagram)
         {
             if datagram.len() >= 8 + 62
+                && !disco::looks_like_disco(&datagram[8..])
                 && let Some(sender) = crate::header_mask::peek_masked_disco_sender(datagram, 8)
                 && let Some(dkey) = self.rx_header_mask_key(&sender)
             {
@@ -354,10 +369,14 @@ impl MagicSock {
             }
             return;
         }
-        if let Some(sender) = crate::header_mask::peek_masked_disco_sender(datagram, 0)
-            && let Some(dkey) = self.rx_header_mask_key(&sender)
-        {
-            let _ = dkey.unmask_disco_in_place(datagram);
+        if let Some(sender) = crate::header_mask::peek_masked_disco_sender(datagram, 0) {
+            let known_direct = lock(&self.addr_to_disco).contains_key(&from);
+            if !known_direct && !self.try_take_udp_pre_aead_src_unmask_token(from.ip()) {
+                return;
+            }
+            if let Some(dkey) = self.rx_header_mask_key(&sender) {
+                let _ = dkey.unmask_disco_in_place(datagram);
+            }
         }
     }
 

@@ -467,6 +467,21 @@ impl MagicSock {
 
     /// Charge the UDP/Geneve disco buckets for an **authenticated** sender/source (called strictly
     /// after AEAD + nonce-replay verification). The legacy `pre_aead` name is retained for the
+    /// Per-source pre-AEAD rate-limit check used before attempting speculative Disco header
+    /// unmasking (and SHA-256 derivation) for datagrams arriving from unknown source addresses.
+    pub(super) fn try_take_udp_pre_aead_src_unmask_token(&self, from_ip: IpAddr) -> bool {
+        const SRC_BURST_MT: u64 = 256_000;
+        const SRC_REFILL_PER_SEC: u64 = 128;
+        let slot = self.disco_src_slot(from_ip);
+        let mut src_buckets = lock(&self.udp_pre_aead_src_buckets);
+        Self::refill_and_take_mt(
+            &mut src_buckets[slot],
+            Instant::now(),
+            SRC_BURST_MT,
+            SRC_REFILL_PER_SEC,
+        )
+    }
+
     /// bucket families' existing tests.
     pub(super) fn try_take_udp_pre_aead_disco_token(
         &self,

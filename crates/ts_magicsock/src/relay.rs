@@ -1043,6 +1043,12 @@ pub(crate) struct RelayPaths {
     /// datagram can be attributed without opening anything while scoping address cleanup to the
     /// exact `(peer, server_disco, vni)` slot even if two distinct relay servers pick the same VNI.
     pub(super) by_addr_vni: HashMap<(SocketAddr, u32), (DiscoPublicKey, DiscoPublicKey)>,
+    /// O(1) reverse map from canonical relay `SocketAddr` to `server_disco`, kept in sync with
+    /// `by_addr_vni` so inbound Geneve header-unmasking never linearly scans `by_addr_vni`.
+    pub(super) addr_to_server_disco: HashMap<SocketAddr, DiscoPublicKey>,
+    /// Shared lock-free flag reflecting `!addr_to_server_disco.is_empty()` so non-relay RX traffic
+    /// skips locking `RelayPaths` completely.
+    pub(super) has_relay_addrs: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// `(server_disco, vni)` of the currently elected winning `RelayPath` for `peer`, applying
     /// [`RELAY_SWITCH_HYSTERESIS_MS`] anti-flap hysteresis across close 2-hop races.
     pub(super) incumbent_slot: HashMap<DiscoPublicKey, RelaySlotKey>,
@@ -1179,6 +1185,7 @@ impl RelayPaths {
             if let Some(slots) = self.by_peer.get_mut(&peer) {
                 slots[existing_idx] = RelayPath::new_at_for(endpoint, generation, now, peer_disco);
             }
+            self.rebuild_addr_to_server_disco();
             return true;
         }
 
@@ -1188,6 +1195,7 @@ impl RelayPaths {
                 .entry(peer)
                 .or_default()
                 .push(RelayPath::new_at_for(endpoint, generation, now, peer_disco));
+            self.rebuild_addr_to_server_disco();
             return true;
         }
 
@@ -1221,6 +1229,7 @@ impl RelayPaths {
         if let Some(slots) = self.by_peer.get_mut(&peer) {
             slots[victim_idx] = RelayPath::new_at_for(endpoint, generation, now, peer_disco);
         }
+        self.rebuild_addr_to_server_disco();
         true
     }
 
@@ -1329,11 +1338,44 @@ impl RelayPaths {
         self.by_addr_vni.get(&(addr, vni)).map(|(peer, _)| *peer)
     }
 
+    pub(crate) fn has_relay_addrs_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.has_relay_addrs)
+    }
+
+    fn rebuild_addr_to_server_disco(&mut self) {
+        self.addr_to_server_disco.clear();
+        for slots in self.by_peer.values() {
+            for slot in slots {
+                let srv = slot.endpoint.server_disco;
+                for &raw in &slot.endpoint.addr_ports {
+                    self.addr_to_server_disco
+                        .entry(crate::sock::canonical_socket_addr(raw))
+                        .or_insert(srv);
+                }
+                if let Some(a) = slot.answered_addr {
+                    self.addr_to_server_disco
+                        .entry(crate::sock::canonical_socket_addr(a))
+                        .or_insert(srv);
+                }
+                if let Some(c) = slot.confirmed {
+                    self.addr_to_server_disco
+                        .entry(crate::sock::canonical_socket_addr(c.addr))
+                        .or_insert(srv);
+                }
+            }
+        }
+        for (&(addr, _), &(_, srv)) in &self.by_addr_vni {
+            self.addr_to_server_disco.entry(addr).or_insert(srv);
+        }
+        self.has_relay_addrs.store(
+            !self.addr_to_server_disco.is_empty(),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
     pub(crate) fn server_disco_for_addr(&self, addr: SocketAddr) -> Option<DiscoPublicKey> {
         let addr = crate::sock::canonical_socket_addr(addr);
-        self.by_addr_vni
-            .iter()
-            .find_map(|(&(a, _), &(_, srv))| (a == addr).then_some(srv))
+        self.addr_to_server_disco.get(&addr).copied()
     }
 
     pub(crate) fn server_disco_for_addr_vni(
@@ -1739,6 +1781,7 @@ impl RelayPaths {
                 false
             }
         });
+        self.rebuild_addr_to_server_disco();
     }
 
     /// Mutable access to `peer`'s primary/first relay slot (retained for single-slot unit tests).
@@ -1870,7 +1913,12 @@ impl RelayPaths {
                 continue;
             }
             self.by_addr_vni.insert((addr, vni), (peer, server_disco));
+            self.addr_to_server_disco.entry(addr).or_insert(server_disco);
         }
+        self.has_relay_addrs.store(
+            !self.addr_to_server_disco.is_empty(),
+            std::sync::atomic::Ordering::Release,
+        );
     }
 
     /// Clear all relay slots and `(addr, VNI)` attributions after the underlay socket rebinds to a
@@ -1880,6 +1928,9 @@ impl RelayPaths {
         let had_any = !self.had_usable_peers.is_empty() || !self.by_peer.is_empty();
         self.by_peer.clear();
         self.by_addr_vni.clear();
+        self.addr_to_server_disco.clear();
+        self.has_relay_addrs
+            .store(false, std::sync::atomic::Ordering::Release);
         self.incumbent_slot.clear();
         self.had_usable_peers.clear();
         had_any
@@ -1929,10 +1980,11 @@ impl RelayPaths {
 
     /// Drop a peer's relay paths entirely (it left the netmap, or the caller is tearing it down).
     pub(crate) fn remove(&mut self, peer: &DiscoPublicKey) {
-        self.forget_addrs(peer);
         self.incumbent_slot.remove(peer);
         self.had_usable_peers.remove(peer);
         self.by_peer.remove(peer);
+        self.forget_addrs(peer);
+        self.rebuild_addr_to_server_disco();
     }
 
     /// Drop every slot whose handshake belongs to one of `dead` peer disco keys, cleaning the
@@ -2013,12 +2065,16 @@ impl RelayPaths {
             slots.retain(|s| !dead.contains(&s.slot_key()));
             !slots.is_empty()
         });
+        self.rebuild_addr_to_server_disco();
     }
 
     /// Drop every peer-relay path and reverse address mapping (`[H-05]`).
     pub(crate) fn clear(&mut self) {
         self.by_peer.clear();
         self.by_addr_vni.clear();
+        self.addr_to_server_disco.clear();
+        self.has_relay_addrs
+            .store(false, std::sync::atomic::Ordering::Release);
         self.incumbent_slot.clear();
         self.had_usable_peers.clear();
     }
@@ -2239,16 +2295,24 @@ impl RelayPaths {
         server_disco: &DiscoPublicKey,
         slot_vni: u32,
     ) {
+        let before = self.by_addr_vni.len();
         self.by_addr_vni
             .retain(|&(_, vni), (owner_peer, owner_srv)| {
                 !(owner_peer == peer && owner_srv == server_disco && vni == slot_vni)
             });
+        if self.by_addr_vni.len() != before {
+            self.rebuild_addr_to_server_disco();
+        }
     }
 
     /// Remove every `(addr, vni)` attribution belonging to `peer`.
     fn forget_addrs(&mut self, peer: &DiscoPublicKey) {
+        let before = self.by_addr_vni.len();
         self.by_addr_vni
             .retain(|_, (owner_peer, _)| owner_peer != peer);
+        if self.by_addr_vni.len() != before {
+            self.rebuild_addr_to_server_disco();
+        }
     }
 }
 
