@@ -76,6 +76,8 @@ pub struct HostInfoData {
     pub env: ts_control_serde::EnvType,
     /// Whether this node advertises support for `keelscale.io/cap/udp-header-mask`.
     pub udp_header_mask: bool,
+    /// Whether this node advertises support for `keelscale.io/cap/udp-fec`.
+    pub udp_fec: bool,
 }
 
 impl HostInfoData {
@@ -96,6 +98,7 @@ impl HostInfoData {
             container: in_container(),
             env: env_type(),
             udp_header_mask: true,
+            udp_fec: true,
         }
     }
 }

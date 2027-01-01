@@ -940,6 +940,148 @@ impl FecAutoController {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Per-Peer FEC TX/RX State (for MagicSock integration)
+// ---------------------------------------------------------------------------
+
+/// Maximum wire shards emitted by a single [`FecEncoder::encode`] call (`1` data + `MAX_FEC_M`).
+pub(crate) const MAX_SHARDS_PER_ENCODE: usize = 1 + MAX_FEC_M as usize;
+
+/// Per-peer FEC TX/RX state managed by [`crate::MagicSock`].
+///
+/// Lazily allocates [`FecEncoder`], [`FecDecoder`], and [`crate::reorder::JitterReorderBuffer`]
+/// only when FEC actually activates on TX or when an FEC-framed datagram arrives on RX, so peers
+/// advertising `keelscale.io/cap/udp-fec` while local `FecMode::Off` incur zero buffer memory.
+pub(crate) struct FecPeerState {
+    controller: FecAutoController,
+    encoder: Option<FecEncoder>,
+    decoder: Option<FecDecoder>,
+    reorder: Option<crate::reorder::JitterReorderBuffer>,
+    /// Anchor `(base_block_id, base_k, base_seq)` mapping `(block_id, shard_idx, k)` into a
+    /// contiguous `u32` sequence space for [`crate::reorder::JitterReorderBuffer`].
+    rx_seq_anchor: Option<(u16, u8, u32)>,
+}
+
+impl FecPeerState {
+    pub(crate) fn new(mode: FecMode) -> Self {
+        Self {
+            controller: FecAutoController::new(mode),
+            encoder: None,
+            decoder: None,
+            reorder: None,
+            rx_seq_anchor: None,
+        }
+    }
+
+    pub(crate) fn set_mode(&mut self, mode: FecMode) {
+        self.controller.set_mode(mode);
+    }
+
+    pub(crate) fn update_telemetry(
+        &mut self,
+        now: Instant,
+        ewma_rtt: Duration,
+        loss_pct: u8,
+    ) -> Option<FecParams> {
+        self.controller.update(now, ewma_rtt, loss_pct)
+    }
+
+    /// Encode `inner` into `1..=3` pooled FEC wire shards if FEC is currently active for this
+    /// peer. Returns `None` when FEC is disengaged or `inner` exceeds `MAX_FEC_SHARD_LEN`.
+    pub(crate) fn encode_into_packets(
+        &mut self,
+        inner: &[u8],
+    ) -> Option<([Option<ts_packet::PacketMut>; MAX_SHARDS_PER_ENCODE], usize)> {
+        let params = self.controller.active_params()?;
+        if inner.is_empty() || inner.len() > MAX_FEC_SHARD_LEN {
+            return None;
+        }
+        let enc = match self.encoder.as_mut() {
+            Some(enc) => {
+                if enc.params() != params {
+                    let _ = enc.reconfigure(params.k, params.m);
+                }
+                enc
+            }
+            None => {
+                let fresh = FecEncoder::new(params.k, params.m).ok()?;
+                self.encoder.insert(fresh)
+            }
+        };
+
+        let mut out: [Option<ts_packet::PacketMut>; MAX_SHARDS_PER_ENCODE] = [None, None, None];
+        let mut count = 0usize;
+        enc.encode(inner, |shard| {
+            if count < MAX_SHARDS_PER_ENCODE {
+                out[count] = Some(ts_packet::pool::acquire_from_slice(shard));
+                count += 1;
+            }
+        })
+        .ok()?;
+        Some((out, count))
+    }
+
+    /// Decode one FEC-framed UDP packet and emit 0..N inner payloads in sequence order through
+    /// the bounded `<= 12 ms` jitter reorder buffer.
+    pub(crate) fn decode_and_reorder<F>(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+        mut emit: F,
+    ) -> Result<(), FecError>
+    where
+        F: FnMut(&[u8]),
+    {
+        let decoder = self.decoder.get_or_insert_with(FecDecoder::new);
+        let reorder = self
+            .reorder
+            .get_or_insert_with(crate::reorder::JitterReorderBuffer::new);
+        let anchor = &mut self.rx_seq_anchor;
+
+        decoder.decode(packet, |meta, payload| {
+            let seq = map_fec_seq(anchor, meta.block_id, meta.shard_idx, meta.k);
+            if meta.recovered
+                && reorder
+                    .next_expected()
+                    .is_some_and(|ne| (seq.wrapping_sub(ne) as i32) < 0)
+            {
+                emit(payload);
+            } else {
+                reorder.push(seq, payload, now, |_seq, ordered| emit(ordered));
+            }
+        })?;
+        reorder.flush_expired(now, |_seq, ordered| emit(ordered));
+        Ok(())
+    }
+}
+
+fn map_fec_seq(anchor: &mut Option<(u16, u8, u32)>, block_id: u16, shard_idx: u8, k: u8) -> u32 {
+    let (base_block, base_k, base_seq) = match anchor {
+        Some(a) => a,
+        None => {
+            *anchor = Some((block_id, k, 0));
+            return u32::from(shard_idx);
+        }
+    };
+    let block_delta = block_id.wrapping_sub(*base_block) as i16;
+    if k != *base_k && block_delta > 0 {
+        *base_seq = base_seq.wrapping_add((block_delta as u32).wrapping_mul(u32::from(*base_k)));
+        *base_block = block_id;
+        *base_k = k;
+        return base_seq.wrapping_add(u32::from(shard_idx));
+    }
+    let seq = base_seq.wrapping_add(
+        (i32::from(block_delta)
+            .wrapping_mul(i32::from(k))
+            .wrapping_add(i32::from(shard_idx))) as u32,
+    );
+    if block_delta > 256 {
+        *base_seq = base_seq.wrapping_add((block_delta as u32).wrapping_mul(u32::from(k)));
+        *base_block = block_id;
+    }
+    seq
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1211,5 +1353,304 @@ mod tests {
         enc.encode(b"e", |f| frames.push(f.to_vec())).expect("ok");
         enc.encode(b"ff", |f| frames.push(f.to_vec())).expect("ok");
         assert_eq!(frames.len(), 3, "second block emitted as 2+1");
+    }
+
+    #[tokio::test]
+    async fn magicsock_fec_v0912_peer_never_receives_fec_frames() {
+        use std::sync::Arc;
+        use ts_keys::{DiscoPrivateKey, NodePrivateKey};
+
+        let disco_a = DiscoPrivateKey::random();
+        let pub_a = disco_a.public_key();
+        let node_a = NodePrivateKey::random().public_key();
+        let disco_b = DiscoPrivateKey::random();
+        let pub_b = disco_b.public_key();
+
+        let allow_bind: crate::BindingVerifier = Arc::new(|_, _| true);
+        let allow_mem: crate::MemberVerifier = Arc::new(|_| true);
+
+        let sock_a = crate::MagicSock::bind("127.0.0.1:0".parse().unwrap(), disco_a, node_a)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::clone(&allow_bind))
+            .with_member_verifier(Arc::clone(&allow_mem));
+
+        // Raw UDP receiver acting as a v0.9.12 peer (no CAP_UDP_FEC).
+        let raw_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let raw_b_addr = raw_b.local_addr().unwrap();
+
+        // Enable FecMode::On locally, but do NOT mark pub_b as CAP_UDP_FEC capable!
+        sock_a.set_fec_mode(FecMode::On);
+        assert_eq!(sock_a.fec_mode(), FecMode::On);
+        assert_eq!(sock_a.fec_peers_capable(), 0);
+
+        sock_a.set_netmap_endpoints(pub_b, [raw_b_addr]);
+        // Confirm direct path to raw_b by answering Disco Ping with a valid Disco Pong.
+        sock_a.note_peer_activity(&pub_b, Instant::now());
+        assert!(sock_a.send_pings().await.unwrap() >= 1);
+        let mut ping_buf = [0u8; 2048];
+        let (n, from_a) =
+            tokio::time::timeout(Duration::from_secs(2), raw_b.recv_from(&mut ping_buf))
+                .await
+                .unwrap()
+                .unwrap();
+        let crate::Inbound::Ping { tx_id, .. } =
+            crate::open(&disco_b, &mut ping_buf[..n]).expect("valid disco ping")
+        else {
+            panic!("expected disco ping");
+        };
+        let pong = crate::seal_pong(&disco_b, &pub_a, tx_id, from_a).unwrap();
+        raw_b.send_to(&pong, from_a).await.unwrap();
+        drop(tokio::time::timeout(Duration::from_millis(150), sock_a.recv_data()).await);
+        assert_eq!(sock_a.best_addr(&pub_b), Some(raw_b_addr));
+
+        // Send a WireGuard Type 4 packet; raw_b MUST see plain WG (no FEC_MAGIC prefix).
+        let mut wg_pkt = vec![0u8; 96];
+        wg_pkt[0] = 4;
+        wg_pkt[16..32].fill(0x5A);
+        sock_a.send_wireguard(&pub_b, &wg_pkt).await.unwrap();
+
+        let mut rx_buf = [0u8; 2048];
+        let (rn, _) = tokio::time::timeout(Duration::from_secs(2), raw_b.recv_from(&mut rx_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !looks_like_fec(&rx_buf[..rn]),
+            "v0.9.12 peer without CAP_UDP_FEC must NEVER receive FEC-framed packets"
+        );
+        assert_eq!(&rx_buf[..rn], wg_pkt.as_slice());
+
+        // Lifecycle hygiene: set_peer_udp_fec + retain_peers_with_inactive prunes stale peers.
+        sock_a.set_peer_udp_fec(pub_b, true);
+        assert_eq!(sock_a.fec_peers_capable(), 1);
+        let empty = std::collections::HashSet::new();
+        sock_a.retain_peers_with_inactive(&empty, &empty);
+        assert_eq!(sock_a.fec_peers_capable(), 0);
+    }
+
+    async fn run_magicsock_fec_recovery_scenario(with_header_mask: bool) {
+        use std::sync::Arc;
+        use ts_keys::{DiscoPrivateKey, NodePrivateKey};
+
+        let disco_a = DiscoPrivateKey::random();
+        let pub_a = disco_a.public_key();
+        let node_a = NodePrivateKey::random().public_key();
+        let disco_b = DiscoPrivateKey::random();
+        let pub_b = disco_b.public_key();
+        let node_b = NodePrivateKey::random().public_key();
+
+        let allow_bind: crate::BindingVerifier = Arc::new(|_, _| true);
+        let allow_mem: crate::MemberVerifier = Arc::new(|_| true);
+
+        let sock_a = crate::MagicSock::bind("127.0.0.1:0".parse().unwrap(), disco_a, node_a)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::clone(&allow_bind))
+            .with_member_verifier(Arc::clone(&allow_mem));
+
+        let sock_b = Arc::new(
+            crate::MagicSock::bind("127.0.0.1:0".parse().unwrap(), disco_b, node_b)
+                .await
+                .unwrap()
+                .with_binding_verifier(allow_bind)
+                .with_member_verifier(allow_mem),
+        );
+
+        // Loss-injecting UDP proxy between sock_a and sock_b so we can deterministically drop
+        // FEC data shard #1 while passing Disco pings/pongs and all other shards transparently.
+        let proxy = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let proxy_addr = proxy.local_addr().unwrap();
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+
+        if with_header_mask {
+            sock_a.set_local_header_mask(true);
+            sock_a.set_peer_header_mask(pub_b, true);
+            sock_b.set_local_header_mask(true);
+            sock_b.set_peer_header_mask(pub_a, true);
+        }
+
+        // Negotiate CAP_UDP_FEC: A enables FecMode::On; B keeps FecMode::Off (asymmetric RX!).
+        sock_a.set_fec_mode(FecMode::On);
+        sock_a.set_peer_udp_fec(pub_b, true);
+        sock_b.set_peer_udp_fec(pub_a, true);
+
+        sock_a.set_netmap_endpoints(pub_b, [proxy_addr]);
+        sock_b.set_netmap_endpoints(pub_a, [proxy_addr]);
+
+        let proxy_c = Arc::clone(&proxy);
+        let dropped_shard = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dropped_c = Arc::clone(&dropped_shard);
+        let proxy_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, src)) = proxy_c.recv_from(&mut buf).await {
+                if src == addr_a {
+                    // Drop FEC data shard_idx == 1 of block 0 exactly once!
+                    if let Some((hdr, _)) = FecHeader::parse(&buf[..n])
+                        && hdr.block_id == 0
+                        && hdr.shard_idx == 1
+                        && !dropped_c.swap(true, Ordering::SeqCst)
+                    {
+                        continue;
+                    }
+                    drop(proxy_c.send_to(&buf[..n], addr_b).await);
+                } else if src == addr_b {
+                    drop(proxy_c.send_to(&buf[..n], addr_a).await);
+                }
+            }
+        });
+
+        // Confirm direct path through proxy via Disco Ping/Pong.
+        sock_a.note_peer_activity(&pub_b, Instant::now());
+        assert!(sock_a.send_pings().await.unwrap() >= 1);
+        let sb_c = Arc::clone(&sock_b);
+        let b_ping = tokio::spawn(async move {
+            drop(tokio::time::timeout(Duration::from_millis(200), sb_c.recv_data()).await);
+        });
+        drop(tokio::time::timeout(Duration::from_millis(200), sock_a.recv_data()).await);
+        drop(b_ping.await);
+        assert_eq!(sock_a.best_addr(&pub_b), Some(proxy_addr));
+
+        // Send a 4-packet WG block (k=4, m=1): proxy drops shard #1, parity shard #4 recovers it!
+        let mut expected = Vec::new();
+        for idx in 0..4u8 {
+            let mut pkt = vec![0u8; 64 + usize::from(idx) * 16];
+            pkt[0] = 4; // WG Type 4 Data
+            pkt[16..32].fill(0xA0 + idx);
+            for (j, b) in pkt[32..].iter_mut().enumerate() {
+                *b = idx.wrapping_mul(29).wrapping_add((j & 0xFF) as u8);
+            }
+            expected.push(pkt);
+        }
+
+        let before_recovered = fec_recovered_packets_total();
+        for pkt in &expected {
+            sock_a.send_wireguard(&pub_b, pkt).await.unwrap();
+        }
+
+        let mut received = Vec::new();
+        for _ in 0..4 {
+            let got = tokio::time::timeout(Duration::from_secs(2), sock_b.recv_data())
+                .await
+                .expect("timed out waiting for FEC-decoded WG packet")
+                .unwrap()
+                .unwrap();
+            assert_eq!(got.from_disco, pub_a);
+            received.push(got.data.as_ref().to_vec());
+        }
+
+        proxy_task.abort();
+        assert!(
+            dropped_shard.load(Ordering::SeqCst),
+            "proxy must have intercepted and dropped FEC shard #1"
+        );
+        assert_eq!(
+            received, expected,
+            "all 4 WG packets must arrive in exact order with shard #1 recovered (mask={with_header_mask})"
+        );
+        assert!(
+            fec_recovered_packets_total() > before_recovered,
+            "fec_recovered_packets_total must increment on recovery"
+        );
+    }
+
+    #[tokio::test]
+    async fn magicsock_fec_negotiated_recovers_dropped_wg_packet_plain_and_masked() {
+        run_magicsock_fec_recovery_scenario(false).await;
+        run_magicsock_fec_recovery_scenario(true).await;
+    }
+
+    #[tokio::test]
+    async fn magicsock_fec_batch_recv_and_auto_mode_telemetry() {
+        use std::sync::Arc;
+        use ts_keys::{DiscoPrivateKey, NodePrivateKey};
+
+        let disco_a = DiscoPrivateKey::random();
+        let pub_a = disco_a.public_key();
+        let node_a = NodePrivateKey::random().public_key();
+        let disco_b = DiscoPrivateKey::random();
+        let pub_b = disco_b.public_key();
+        let node_b = NodePrivateKey::random().public_key();
+
+        let allow_bind: crate::BindingVerifier = Arc::new(|_, _| true);
+        let allow_mem: crate::MemberVerifier = Arc::new(|_| true);
+
+        let sock_a = crate::MagicSock::bind("127.0.0.1:0".parse().unwrap(), disco_a, node_a)
+            .await
+            .unwrap()
+            .with_binding_verifier(Arc::clone(&allow_bind))
+            .with_member_verifier(Arc::clone(&allow_mem));
+
+        let sock_b = Arc::new(
+            crate::MagicSock::bind("127.0.0.1:0".parse().unwrap(), disco_b, node_b)
+                .await
+                .unwrap()
+                .with_binding_verifier(allow_bind)
+                .with_member_verifier(allow_mem),
+        );
+
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+
+        sock_a.set_local_header_mask(true);
+        sock_a.set_peer_header_mask(pub_b, true);
+        sock_b.set_local_header_mask(true);
+        sock_b.set_peer_header_mask(pub_a, true);
+
+        sock_a.set_fec_mode(FecMode::Auto);
+        sock_a.set_peer_udp_fec(pub_b, true);
+        sock_b.set_peer_udp_fec(pub_a, true);
+
+        // Auto mode stays disengaged at low RTT, then engages 4+1 at 80ms RTT & 6% loss.
+        let now = Instant::now();
+        assert_eq!(
+            sock_a.update_peer_fec_telemetry(&pub_b, now, Duration::from_millis(20), 6),
+            None
+        );
+        assert_eq!(
+            sock_a.update_peer_fec_telemetry(&pub_b, now, Duration::from_millis(80), 6),
+            Some(FecParams { k: 4, m: 1 })
+        );
+
+        sock_a.set_netmap_endpoints(pub_b, [addr_b]);
+        sock_b.set_netmap_endpoints(pub_a, [addr_a]);
+        sock_a.note_peer_activity(&pub_b, Instant::now());
+        assert!(sock_a.send_pings().await.unwrap() >= 1);
+        let sb_c = Arc::clone(&sock_b);
+        let b_ping = tokio::spawn(async move {
+            drop(tokio::time::timeout(Duration::from_millis(200), sb_c.recv_data()).await);
+        });
+        drop(tokio::time::timeout(Duration::from_millis(200), sock_a.recv_data()).await);
+        drop(b_ping.await);
+        assert_eq!(sock_a.best_addr(&pub_b), Some(addr_b));
+
+        // Send a batch of 4 WG packets via send_wireguard_batch and receive via recv_data_batch_into.
+        let mut expected = Vec::new();
+        for idx in 0..4u8 {
+            let mut pkt = vec![0u8; 80];
+            pkt[0] = 4;
+            pkt[16..32].fill(0xB0 + idx);
+            expected.push(pkt);
+        }
+        sock_a.send_wireguard_batch(&pub_b, &expected).await.unwrap();
+
+        let mut received = Vec::new();
+        let mut batch = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while received.len() < 4 && Instant::now() < deadline {
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                sock_b.recv_data_batch_into(&mut batch),
+            )
+            .await
+            .expect("batch recv timeout")
+            .unwrap();
+            for item in batch.drain(..) {
+                assert_eq!(item.from_disco, pub_a);
+                received.push(item.data.as_ref().to_vec());
+            }
+        }
+        assert_eq!(received, expected);
     }
 }

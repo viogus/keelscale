@@ -92,17 +92,36 @@ pub(super) const SILENT_DISCO_ACTIVITY_THROTTLE: Duration = Duration::from_milli
 )]
 pub(super) const MAX_CONNECTED_STREAK: u8 = 4;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(super) struct BatchDemuxCache {
     pub(super) last_peer: Option<(SocketAddr, DiscoPublicKey)>,
     pub(super) deferred_activity: Option<(DiscoPublicKey, SocketAddr, Option<IpAddr>)>,
     pub(super) last_activity: LastActivityRing,
+    pub(super) extra_ready: std::collections::VecDeque<ReceivedData>,
+}
+
+pub(super) trait ExtraReadyQueue {
+    fn drain_extra_into(&mut self, dst: &mut std::collections::VecDeque<ReceivedData>);
+}
+
+impl ExtraReadyQueue for () {
+    #[inline]
+    fn drain_extra_into(&mut self, _dst: &mut std::collections::VecDeque<ReceivedData>) {}
+}
+
+impl ExtraReadyQueue for BatchDemuxCache {
+    #[inline]
+    fn drain_extra_into(&mut self, dst: &mut std::collections::VecDeque<ReceivedData>) {
+        if !self.extra_ready.is_empty() {
+            dst.append(&mut self.extra_ready);
+        }
+    }
 }
 
 pub(super) const MAX_DEMUX_BATCH: usize = 128;
 
 pub(super) async fn demux_receive_batch_into_with<
-    C: Send,
+    C: ExtraReadyQueue + Send,
     F: core::future::Future<Output = (Result<Option<ReceivedData>, Error>, C)> + Send,
 >(
     state: &mut ReceiveState,
@@ -117,8 +136,13 @@ pub(super) async fn demux_receive_batch_into_with<
         let (res, next_ctx) = demux(datagram, ctx).await;
         ctx = next_ctx;
         match res {
-            Ok(Some(data)) => state.ready.push_back(data),
-            Ok(None) => {}
+            Ok(Some(data)) => {
+                state.ready.push_back(data);
+                ctx.drain_extra_into(&mut state.ready);
+            }
+            Ok(None) => {
+                ctx.drain_extra_into(&mut state.ready);
+            }
             Err(error) if !state.ready.is_empty() => {
                 // Deliver data preceding a failing control frame before reporting its error.
                 state.pending_error = Some(error);

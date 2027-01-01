@@ -4665,3 +4665,83 @@ fn udp_header_mask_capability_propagates_to_wire_node_cap_map() {
         "v0.9.12 peer must NOT receive keelscale.io/cap/udp-header-mask in CapMap"
     );
 }
+
+#[test]
+fn udp_fec_capability_propagates_to_wire_node_cap_map() {
+    // Wire compatibility: v0.9.12 JSON without UdpFec deserializes cleanly, and default omits UdpFec.
+    let v0912_hi: super::wire::WireHostInfo =
+        serde_json::from_str(r#"{"Hostname":"legacy-node"}"#).expect("v0.9.12 HostInfo JSON");
+    assert!(!v0912_hi.udp_fec);
+    let default_json =
+        serde_json::to_string(&super::wire::WireHostInfo::default()).expect("serialize default");
+    assert!(
+        !default_json.contains("UdpFec"),
+        "default WireHostInfo must omit UdpFec for v0.9.12 wire parity: {default_json}"
+    );
+
+    let node_v0913 = NodeState::generate();
+    let node_v0912 = NodeState::generate();
+    let hujson = format!(
+        r#"{{
+            "domain": "feccap.example.net",
+            "ipv4_pool": "100.64.0.0/24",
+            "users": [{{ "id": 1, "login_name": "ops@example.net" }}],
+            "nodes": [
+                {{ "id": 1, "name": "new-node", "node_key": "{}", "machine_key": "{}", "ipv4": "100.64.0.1" }},
+                {{ "id": 2, "name": "old-node", "node_key": "{}", "machine_key": "{}", "ipv4": "100.64.0.2" }}
+            ],
+            "acls": [{{ "action": "accept", "src": ["*"], "dst": ["*:*"] }}]
+        }}"#,
+        node_v0913.node_keys.public,
+        node_v0913.machine_keys.public,
+        node_v0912.node_keys.public,
+        node_v0912.machine_keys.public,
+    );
+    let manifest = TailnetManifest::parse_and_validate(&hujson).expect("valid manifest");
+    let state = super::state::ControlState::new(manifest, None).expect("state");
+
+    // Node 1 advertises `UdpFec: true` (v0.9.13); Node 2 omits it (v0.9.12).
+    state
+        .apply_map_update(
+            node_v0913.machine_keys.public,
+            &super::wire::WireMapRequest {
+                version: 125,
+                node_key: Some(node_v0913.node_keys.public),
+                hostinfo: Some(super::wire::WireHostInfo {
+                    udp_fec: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("v0.9.13 map update");
+    state
+        .apply_map_update(
+            node_v0912.machine_keys.public,
+            &super::wire::WireMapRequest {
+                version: 125,
+                node_key: Some(node_v0912.node_keys.public),
+                hostinfo: Some(super::wire::WireHostInfo::default()),
+                ..Default::default()
+            },
+        )
+        .expect("v0.9.12 map update");
+
+    let mut seen = std::collections::BTreeSet::new();
+    let resp = state.build_map_response_for(1, &mut seen).expect("map resp");
+    let self_node = resp.node.expect("self node");
+    assert!(
+        self_node
+            .cap_map
+            .contains_key(ts_capability::node::CAP_UDP_FEC),
+        "v0.9.13 self node must receive keelscale.io/cap/udp-fec in CapMap"
+    );
+    let peers = resp.peers.expect("peers");
+    let old_peer = peers.iter().find(|p| p.id == 2).expect("old peer");
+    assert!(
+        !old_peer
+            .cap_map
+            .contains_key(ts_capability::node::CAP_UDP_FEC),
+        "v0.9.12 peer must NOT receive keelscale.io/cap/udp-fec in CapMap"
+    );
+}

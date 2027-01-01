@@ -609,6 +609,11 @@ impl Node {
             .contains_key(ts_capability::node::CAP_UDP_HEADER_MASK)
     }
 
+    /// Whether this node advertises `keelscale.io/cap/udp-fec`.
+    pub fn supports_udp_fec(&self) -> bool {
+        self.cap_map.contains_key(ts_capability::node::CAP_UDP_FEC)
+    }
+
     /// The key-expiry instant as **Unix seconds**, or `None` if the key never expires. Provided for
     /// callers (e.g. the root crate) that don't depend on `chrono`.
     pub fn key_expiry_unix(&self) -> Option<i64> {
@@ -1419,6 +1424,10 @@ impl From<ts_control_serde::Node<'_>> for Node {
                 cm.entry(ts_capability::node::CAP_UDP_HEADER_MASK.to_string())
                     .or_default();
             }
+            if value.host_info.udp_fec {
+                cm.entry(ts_capability::node::CAP_UDP_FEC.to_string())
+                    .or_default();
+            }
             let sv = service_vips_from_cap_map(&cm);
             (cm, sv, Vec::new())
         };
@@ -1563,6 +1572,10 @@ impl From<&ts_control_serde::Node<'_>> for Node {
             let mut cm = cap_map_from_serde(&value.cap_map);
             if value.host_info.udp_header_mask {
                 cm.entry(ts_capability::node::CAP_UDP_HEADER_MASK.to_string())
+                    .or_default();
+            }
+            if value.host_info.udp_fec {
+                cm.entry(ts_capability::node::CAP_UDP_FEC.to_string())
                     .or_default();
             }
             let sv = service_vips_from_cap_map(&cm);

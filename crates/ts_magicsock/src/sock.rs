@@ -491,6 +491,12 @@ pub struct MagicSock {
     /// Atomic count of remote peers with an active `HeaderMaskKey` (fast-path zero-lock check
     /// and observability gauge for `keelscaled_peers_header_mask_active`).
     header_mask_peers_active: std::sync::atomic::AtomicUsize,
+    /// Operator-configured `--udp-fec` policy (`FecMode::to_u8` / `from_u8`; default `Off`).
+    fec_mode: std::sync::atomic::AtomicU8,
+    /// Per-peer FEC state for remote peers advertising `keelscale.io/cap/udp-fec`.
+    fec_peers: Mutex<HashMap<DiscoPublicKey, crate::fec::FecPeerState>>,
+    /// Atomic count of remote peers advertising `keelscale.io/cap/udp-fec` (zero-lock fast path).
+    fec_peers_capable: std::sync::atomic::AtomicUsize,
     udp_uncached_dh_bucket: Mutex<(u64, Instant)>,
     udp_uncached_dh_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
     udp_pre_aead_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
@@ -762,6 +768,9 @@ impl MagicSock {
             local_header_mask: AtomicBool::new(false),
             header_mask_peers: Mutex::default(),
             header_mask_peers_active: std::sync::atomic::AtomicUsize::new(0),
+            fec_mode: std::sync::atomic::AtomicU8::new(crate::fec::FecMode::Off.to_u8()),
+            fec_peers: Mutex::default(),
+            fec_peers_capable: std::sync::atomic::AtomicUsize::new(0),
             udp_uncached_dh_bucket: Mutex::new((256_000, now_init)),
             udp_uncached_dh_src_buckets: Mutex::new(Box::new([(16_000, now_init); 1024])),
             udp_pre_aead_src_buckets: Mutex::new(Box::new([(256_000, now_init); 1024])),

@@ -256,6 +256,11 @@ impl MagicSock {
             self.header_mask_peers_active
                 .store(hmp.len(), Ordering::Relaxed);
         }
+        {
+            let mut fp = lock(&self.fec_peers);
+            fp.retain(|k, _| keep_aux(k));
+            self.fec_peers_capable.store(fp.len(), Ordering::Relaxed);
+        }
 
         if let Some(srv) = self.relay_server() {
             srv.retain_sessions(|[a, b]| live.contains(&a) && live.contains(&b));
@@ -307,6 +312,96 @@ impl MagicSock {
             return 0;
         }
         self.header_mask_peers_active.load(Ordering::Relaxed)
+    }
+
+    /// Set the local `--udp-fec` policy (`Off`, `Auto`, or `On`).
+    pub fn set_fec_mode(&self, mode: crate::fec::FecMode) {
+        self.fec_mode.store(mode.to_u8(), Ordering::Release);
+        let mut fp = lock(&self.fec_peers);
+        for state in fp.values_mut() {
+            state.set_mode(mode);
+        }
+    }
+
+    /// Return the current local `--udp-fec` policy.
+    #[inline]
+    pub fn fec_mode(&self) -> crate::fec::FecMode {
+        crate::fec::FecMode::from_u8(self.fec_mode.load(Ordering::Acquire))
+    }
+
+    /// Record whether `peer` advertises `keelscale.io/cap/udp-fec`.
+    ///
+    /// Peers without `keelscale.io/cap/udp-fec` (such as `v0.9.12` nodes) NEVER receive
+    /// FEC-framed packets regardless of local [`FecMode`].
+    pub fn set_peer_udp_fec(&self, peer: DiscoPublicKey, capable: bool) {
+        let mode = self.fec_mode();
+        let mut fp = lock(&self.fec_peers);
+        if capable {
+            fp.entry(peer)
+                .or_insert_with(|| crate::fec::FecPeerState::new(mode));
+        } else {
+            fp.remove(&peer);
+        }
+        self.fec_peers_capable.store(fp.len(), Ordering::Relaxed);
+    }
+
+    /// Number of remote peers currently advertising `keelscale.io/cap/udp-fec`.
+    pub fn fec_peers_capable(&self) -> usize {
+        self.fec_peers_capable.load(Ordering::Relaxed)
+    }
+
+    /// Feed latest RTT and packet-loss telemetry into `peer`'s [`FecAutoController`].
+    pub fn update_peer_fec_telemetry(
+        &self,
+        peer: &DiscoPublicKey,
+        now: Instant,
+        ewma_rtt: Duration,
+        loss_pct: u8,
+    ) -> Option<crate::fec::FecParams> {
+        if self.fec_mode() == crate::fec::FecMode::Off
+            || self.fec_peers_capable.load(Ordering::Relaxed) == 0
+        {
+            return None;
+        }
+        lock(&self.fec_peers)
+            .get_mut(peer)
+            .and_then(|st| st.update_telemetry(now, ewma_rtt, loss_pct))
+    }
+
+    #[inline]
+    pub(super) fn encode_peer_fec(
+        &self,
+        peer: &DiscoPublicKey,
+        inner: &[u8],
+    ) -> Option<([Option<ts_packet::PacketMut>; crate::fec::MAX_SHARDS_PER_ENCODE], usize)> {
+        if self.fec_mode() == crate::fec::FecMode::Off
+            || self.fec_peers_capable.load(Ordering::Relaxed) == 0
+        {
+            return None;
+        }
+        lock(&self.fec_peers)
+            .get_mut(peer)
+            .and_then(|st| st.encode_into_packets(inner))
+    }
+
+    pub(super) fn decode_peer_fec<F>(
+        &self,
+        peer: &DiscoPublicKey,
+        packet: &[u8],
+        now: Instant,
+        emit: F,
+    ) -> Result<(), crate::fec::FecError>
+    where
+        F: FnMut(&[u8]),
+    {
+        if self.fec_peers_capable.load(Ordering::Relaxed) == 0 {
+            return Err(crate::fec::FecError::MalformedHeader);
+        }
+        let mut fp = lock(&self.fec_peers);
+        let Some(st) = fp.get_mut(peer) else {
+            return Err(crate::fec::FecError::MalformedHeader);
+        };
+        st.decode_and_reorder(packet, now, emit)
     }
 
     #[inline]

@@ -192,6 +192,9 @@ pub struct HostInfo<'a> {
     /// Whether this node supports Keelscale's negotiated UDP header masking
     /// (`keelscale.io/cap/udp-header-mask`). Omitted when `false` for wire parity with older nodes.
     pub udp_header_mask: bool,
+    /// Whether this node supports Keelscale's negotiated UDP Forward Error Correction
+    /// (`keelscale.io/cap/udp-fec`). Omitted when `false` for wire parity with older nodes.
+    pub udp_fec: bool,
     /// Opaque hash of the most recent list of Tailnet services. A change in the hash value
     /// indicates the control server should fetch the new list of services from the Tailscale node
     /// via c2n (control-to-node).

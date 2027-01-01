@@ -30,12 +30,19 @@ const PROTO_SCTP: i32 = 132;
 const CAP_RELAY: &str = "tailscale.com/cap/relay";
 const CAP_RELAY_TARGET: &str = "tailscale.com/cap/relay-target";
 pub const CAP_UDP_HEADER_MASK: &str = ts_capability::node::CAP_UDP_HEADER_MASK;
+pub const CAP_UDP_FEC: &str = ts_capability::node::CAP_UDP_FEC;
 
 /// Synthesize a node's wire `CapMap` from its advertised `HostInfo` capabilities.
-pub fn node_cap_map_for_hostinfo(udp_header_mask: bool) -> BTreeMap<String, Vec<serde_json::Value>> {
+pub fn node_cap_map_for_hostinfo(
+    udp_header_mask: bool,
+    udp_fec: bool,
+) -> BTreeMap<String, Vec<serde_json::Value>> {
     let mut cap_map = BTreeMap::new();
     if udp_header_mask {
         cap_map.insert(CAP_UDP_HEADER_MASK.to_string(), Vec::new());
+    }
+    if udp_fec {
+        cap_map.insert(CAP_UDP_FEC.to_string(), Vec::new());
     }
     cap_map
 }

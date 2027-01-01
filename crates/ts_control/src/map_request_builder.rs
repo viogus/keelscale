@@ -188,6 +188,7 @@ impl<'a> MapRequestBuilder<'a> {
         host_info.container = host.container;
         host_info.env = host.env;
         host_info.udp_header_mask = host.udp_header_mask;
+        host_info.udp_fec = host.udp_fec;
         host_info.package = crate::hostinfo::PACKAGE_TSNET;
         host_info.userspace = Some(true);
         self

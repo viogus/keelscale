@@ -134,6 +134,40 @@ impl MagicSock {
                 } else {
                     data
                 };
+                if let Some((mut shards, count)) = self.encode_peer_fec(peer, wire) {
+                    for slot in &mut shards[..count] {
+                        if let Some(pkt) = slot.take() {
+                            let res = self
+                                .send_udp_for_peer_on_queue(
+                                    queue_hint,
+                                    peer,
+                                    pkt.as_ref(),
+                                    addr,
+                                    local_ip,
+                                )
+                                .await;
+                            let len = pkt.len() as i64;
+                            ts_packet::pool::recycle_packet(pkt);
+                            match res {
+                                Ok(true) => {
+                                    m.send_udp.inc();
+                                    m.send_udp_bytes.add(len);
+                                }
+                                Ok(false) => {}
+                                Err(e) => {
+                                    for rem in &mut shards[..count] {
+                                        if let Some(p) = rem.take() {
+                                            ts_packet::pool::recycle_packet(p);
+                                        }
+                                    }
+                                    m.send_udp_error.inc();
+                                    return Err(e);
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
                 match self
                     .send_udp_for_peer_on_queue(queue_hint, peer, wire, addr, local_ip)
                     .await
@@ -166,6 +200,58 @@ impl MagicSock {
                 } else {
                     None
                 };
+                if self.fec_mode() != crate::fec::FecMode::Off
+                    && self.fec_peers_capable.load(Ordering::Relaxed) > 0
+                {
+                    let mut inner_buf = [0u8; 2048];
+                    let inner = if let Some(ref key) = wg_key
+                        && let Some(n) =
+                            crate::header_mask::mask_wireguard_into_stack(key, data, &mut inner_buf)
+                    {
+                        &inner_buf[..n]
+                    } else {
+                        data
+                    };
+                    if let Some((mut shards, count)) = self.encode_peer_fec(peer, inner) {
+                        for slot in &mut shards[..count] {
+                            if let Some(pkt) = slot.take() {
+                                let mut wire = disco::geneve_encap_wireguard(vni, pkt.as_ref());
+                                if let Some(ref rkey) = relay_key
+                                    && wire.len() > ts_packet::geneve::GENEVE_FIXED_HEADER_LEN
+                                {
+                                    let (hdr_slice, payload_slice) = wire
+                                        .split_at_mut(ts_packet::geneve::GENEVE_FIXED_HEADER_LEN);
+                                    let mut hdr = [0u8; 8];
+                                    hdr.copy_from_slice(hdr_slice);
+                                    rkey.mask_geneve_in_place(&mut hdr, payload_slice);
+                                    hdr_slice.copy_from_slice(&hdr);
+                                }
+                                let res = self
+                                    .send_relay_datagram_on_queue(queue_hint, &wire, addr)
+                                    .await;
+                                let len = pkt.len() as i64;
+                                ts_packet::pool::recycle_packet(pkt);
+                                match res {
+                                    Ok(true) => {
+                                        m.send_peer_relay.inc();
+                                        m.send_peer_relay_bytes.add(len);
+                                    }
+                                    Ok(false) => {}
+                                    Err(e) => {
+                                        for rem in &mut shards[..count] {
+                                            if let Some(p) = rem.take() {
+                                                ts_packet::pool::recycle_packet(p);
+                                            }
+                                        }
+                                        m.send_udp_error.inc();
+                                        return Err(e);
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
                 let mut stack_buf = [0u8; 2048];
                 let send_res = if (wg_key.is_some() || relay_key.is_some())
                     && let Some(n) = crate::header_mask::mask_geneve_wireguard_into_stack(
@@ -344,11 +430,14 @@ impl MagicSock {
             .iter()
             .any(|p| is_non_keepalive_wg_transport(p.as_ref()));
         let mut rest = pkts;
+        let fec_active = self.fec_mode() != crate::fec::FecMode::Off
+            && self.fec_peers_capable.load(Ordering::Relaxed) > 0;
         let peer_mask_key = self.peer_header_mask_key(peer);
-        let batchable = peer_mask_key.is_none()
-            || pkts
-                .iter()
-                .all(|p| crate::header_mask::is_batch_maskable_wg(p.as_ref()));
+        let batchable = !fec_active
+            && (peer_mask_key.is_none()
+                || pkts
+                    .iter()
+                    .all(|p| crate::header_mask::is_batch_maskable_wg(p.as_ref())));
         if batchable {
             match self.select_udp_leg_for_send_with_gso(peer, Self::clock_now(), has_data_payload) {
                 Some((
@@ -541,9 +630,15 @@ impl MagicSock {
                 return Err(error);
             }
             self.fill_receive(&mut state).await?;
-            if let Some(datagram) = state.pending.pop_front()
+            let ReceiveState {
+                pending,
+                ready,
+                last_activity,
+                ..
+            } = &mut *state;
+            if let Some(datagram) = pending.pop_front()
                 && let Some(data) = self
-                    .demux_datagram_with_activity(datagram, Some(&mut state.last_activity))
+                    .demux_datagram_with_activity(datagram, Some(last_activity), Some(ready))
                     .await?
             {
                 return Ok(Some(data));
@@ -620,6 +715,7 @@ impl MagicSock {
             let mut relay_bytes: i64 = 0;
             let mut hit_control = false;
             let mask_active = self.header_mask_peers_active.load(Ordering::Relaxed) > 0;
+            let fec_active = self.fec_peers_capable.load(Ordering::Relaxed) > 0;
 
             {
                 let mut drain = batch_scratch.drain(..);
@@ -641,6 +737,7 @@ impl MagicSock {
                         if !crate::stun::looks_like_stun_success(bytes0)
                             && disco::geneve_prefix(bytes0).is_none()
                             && !disco::looks_like_disco(bytes0)
+                            && (!fec_active || crate::fec::FecHeader::parse(bytes0).is_none())
                         {
                             let from = dgram.from;
                             let cached_key = if let Some((cached_from, _, cached_key)) = last_peer
@@ -731,6 +828,44 @@ impl MagicSock {
                                     continue;
                                 };
                                 dgram.data.truncate_front(offset);
+                                if fec_active
+                                    && crate::fec::FecHeader::parse(dgram.data.as_ref()).is_some()
+                                {
+                                    let canon_from = canonical_socket_addr(from);
+                                    let canonical_rx_ip = self.sanitize_local_ip(dgram.local_ip);
+                                    let _ = self.decode_peer_fec(
+                                        &from_disco,
+                                        dgram.data.as_ref(),
+                                        Self::clock_now(),
+                                        |inner| {
+                                            let mut pkt = ts_packet::pool::acquire_from_slice(inner);
+                                            if let Some(key) = relay_wg_key
+                                                && let Some(unpadded) =
+                                                    key.unmask_wireguard_in_place(pkt.as_mut())
+                                            {
+                                                pkt.truncate(unpadded);
+                                            }
+                                            if !from_retiring
+                                                && looks_like_wireguard_datagram(pkt.as_ref())
+                                            {
+                                                pkt.set_udp_rx_src(Some((
+                                                    canon_from,
+                                                    canonical_rx_ip,
+                                                    true,
+                                                )));
+                                            }
+                                            relay_pkts += 1;
+                                            relay_bytes += pkt.len() as i64;
+                                            out.push(ReceivedData {
+                                                from_disco,
+                                                from_addr: from,
+                                                data: pkt,
+                                            });
+                                        },
+                                    );
+                                    ts_packet::pool::recycle_packet(dgram.data);
+                                    continue;
+                                }
                                 if let Some(key) = relay_wg_key
                                     && let Some(unpadded) =
                                         key.unmask_wireguard_in_place(dgram.data.as_mut())
@@ -795,6 +930,55 @@ impl MagicSock {
                         ts_packet::pool::recycle_packet(dgram.data);
                         continue;
                     };
+
+                    if fec_active
+                        && !already_unmasked_wg
+                        && crate::fec::FecHeader::parse(dgram.data.as_ref()).is_some()
+                    {
+                        let canon_from = canonical_socket_addr(from);
+                        let canonical_rx_ip = self.sanitize_local_ip(dgram.local_ip);
+                        let _ = self.decode_peer_fec(
+                            &from_disco,
+                            dgram.data.as_ref(),
+                            Self::clock_now(),
+                            |inner| {
+                                let mut pkt = ts_packet::pool::acquire_from_slice(inner);
+                                if let Some(key) = peer_mask_key
+                                    && let Some(unpadded) =
+                                        key.unmask_wireguard_in_place(pkt.as_mut())
+                                {
+                                    pkt.truncate(unpadded);
+                                }
+                                let pkt_len = pkt.len();
+                                let is_wg = !from_retiring
+                                    && looks_like_wireguard_datagram(pkt.as_ref());
+                                if is_wg {
+                                    pkt.set_udp_rx_src(Some((canon_from, canonical_rx_ip, false)));
+                                    let activity = (from_disco, canon_from, canonical_rx_ip);
+                                    if deferred_activity != Some(activity)
+                                        && let Some((prev_peer, prev_from, prev_ip)) =
+                                            deferred_activity.replace(activity)
+                                    {
+                                        self.record_pending_udp_rx_throttled(
+                                            last_activity,
+                                            &prev_peer,
+                                            prev_from,
+                                            prev_ip,
+                                        );
+                                    }
+                                }
+                                udp_pkts += 1;
+                                udp_bytes += pkt_len as i64;
+                                out.push(ReceivedData {
+                                    from_disco,
+                                    from_addr: from,
+                                    data: pkt,
+                                });
+                            },
+                        );
+                        ts_packet::pool::recycle_packet(dgram.data);
+                        continue;
+                    }
 
                     if !already_unmasked_wg
                         && let Some(key) = peer_mask_key
@@ -875,6 +1059,7 @@ impl MagicSock {
             last_peer: None,
             deferred_activity: None,
             last_activity: state.last_activity,
+            extra_ready: std::collections::VecDeque::new(),
         };
         let (result, mut cached) =
             demux_receive_batch_into_with(&mut state, out, cache, |datagram, cache| {
@@ -1163,7 +1348,7 @@ impl MagicSock {
         datagram: crate::receive_batch::Datagram,
     ) -> Result<Option<ReceivedData>, Error> {
         let mut last_peer = None;
-        self.demux_datagram_inner(datagram, &mut last_peer, None, None)
+        self.demux_datagram_inner(datagram, &mut last_peer, None, None, None)
             .await
     }
 
@@ -1171,9 +1356,10 @@ impl MagicSock {
         &self,
         datagram: crate::receive_batch::Datagram,
         last_activity: Option<&mut LastActivityRing>,
+        extra_ready: Option<&mut std::collections::VecDeque<ReceivedData>>,
     ) -> Result<Option<ReceivedData>, Error> {
         let mut last_peer = None;
-        self.demux_datagram_inner(datagram, &mut last_peer, None, last_activity)
+        self.demux_datagram_inner(datagram, &mut last_peer, None, last_activity, extra_ready)
             .await
     }
 
@@ -1188,6 +1374,7 @@ impl MagicSock {
                 &mut cache.last_peer,
                 Some(&mut cache.deferred_activity),
                 Some(&mut cache.last_activity),
+                Some(&mut cache.extra_ready),
             )
             .await;
         (res, cache)
@@ -1205,6 +1392,7 @@ impl MagicSock {
         last_peer: &mut Option<(SocketAddr, DiscoPublicKey)>,
         deferred_activity: Option<&mut Option<(DiscoPublicKey, SocketAddr, Option<IpAddr>)>>,
         last_activity: Option<&mut LastActivityRing>,
+        mut extra_ready: Option<&mut std::collections::VecDeque<ReceivedData>>,
     ) -> Result<Option<ReceivedData>, Error> {
         if cmsg_truncated {
             ts_packet::pool::recycle_packet(buf);
@@ -1283,8 +1471,47 @@ impl MagicSock {
                         return Ok(None);
                     };
                     let m = crate::metrics::metrics();
-                    m.recv_data_peer_relay.inc();
                     buf.truncate_front(offset);
+                    if self.fec_peers_capable.load(Ordering::Relaxed) > 0
+                        && crate::fec::FecHeader::parse(buf.as_ref()).is_some()
+                    {
+                        let relay_wg_key = self.rx_header_mask_key(&from_disco);
+                        let canon_from = canonical_socket_addr(from);
+                        let canonical_rx_ip = self.sanitize_local_ip(local_ip);
+                        let mut first: Option<ReceivedData> = None;
+                        let _ = self.decode_peer_fec(
+                            &from_disco,
+                            buf.as_ref(),
+                            Self::clock_now(),
+                            |inner| {
+                                let mut pkt = ts_packet::pool::acquire_from_slice(inner);
+                                if let Some(key) = relay_wg_key
+                                    && let Some(unpadded) =
+                                        key.unmask_wireguard_in_place(pkt.as_mut())
+                                {
+                                    pkt.truncate(unpadded);
+                                }
+                                m.recv_data_peer_relay.inc();
+                                m.recv_data_peer_relay_bytes.add(pkt.len() as i64);
+                                if !from_retiring && looks_like_wireguard_datagram(pkt.as_ref()) {
+                                    pkt.set_udp_rx_src(Some((canon_from, canonical_rx_ip, true)));
+                                }
+                                let rd = ReceivedData {
+                                    from_disco,
+                                    from_addr: from,
+                                    data: pkt,
+                                };
+                                if first.is_none() {
+                                    first = Some(rd);
+                                } else if let Some(ref mut q) = extra_ready {
+                                    q.push_back(rd);
+                                }
+                            },
+                        );
+                        ts_packet::pool::recycle_packet(buf);
+                        return Ok(first);
+                    }
+                    m.recv_data_peer_relay.inc();
                     if let Some(key) = self.rx_header_mask_key(&from_disco)
                         && let Some(unpadded) = key.unmask_wireguard_in_place(buf.as_mut())
                     {
@@ -1337,6 +1564,87 @@ impl MagicSock {
                 ts_packet::pool::recycle_packet(buf);
                 return Ok(None);
             };
+
+            if self.fec_peers_capable.load(Ordering::Relaxed) > 0
+                && crate::fec::FecHeader::parse(buf.as_ref()).is_some()
+            {
+                let peer_mask_key = self.rx_header_mask_key(&from_disco);
+                let canon_from = canonical_socket_addr(from);
+                let canonical_rx_ip = self.sanitize_local_ip(local_ip);
+                let m = crate::metrics::metrics();
+                let mut first: Option<ReceivedData> = None;
+                let mut any_wg = false;
+                let _ = self.decode_peer_fec(
+                    &from_disco,
+                    buf.as_ref(),
+                    Self::clock_now(),
+                    |inner| {
+                        let mut pkt = ts_packet::pool::acquire_from_slice(inner);
+                        if let Some(key) = peer_mask_key
+                            && let Some(unpadded) = key.unmask_wireguard_in_place(pkt.as_mut())
+                        {
+                            pkt.truncate(unpadded);
+                        }
+                        let pkt_len = pkt.len();
+                        let is_wg = !from_retiring && looks_like_wireguard_datagram(pkt.as_ref());
+                        if is_wg {
+                            any_wg = true;
+                            pkt.set_udp_rx_src(Some((canon_from, canonical_rx_ip, false)));
+                        }
+                        m.recv_data_udp.inc();
+                        m.recv_data_bytes_udp.add(pkt_len as i64);
+                        let rd = ReceivedData {
+                            from_disco,
+                            from_addr: from,
+                            data: pkt,
+                        };
+                        if first.is_none() {
+                            first = Some(rd);
+                        } else if let Some(ref mut q) = extra_ready {
+                            q.push_back(rd);
+                        }
+                    },
+                );
+                if any_wg {
+                    let activity = (from_disco, canon_from, canonical_rx_ip);
+                    match deferred_activity {
+                        Some(slot) => {
+                            if *slot != Some(activity)
+                                && let Some((prev_peer, prev_from, prev_ip)) =
+                                    slot.replace(activity)
+                            {
+                                if let Some(la) = last_activity {
+                                    self.record_pending_udp_rx_throttled(
+                                        la, &prev_peer, prev_from, prev_ip,
+                                    );
+                                } else {
+                                    self.record_pending_udp_rx_with_local_ip(
+                                        &prev_peer, prev_from, prev_ip,
+                                    );
+                                }
+                            }
+                        }
+                        None => {
+                            if let Some(la) = last_activity {
+                                self.record_pending_udp_rx_throttled(
+                                    la,
+                                    &from_disco,
+                                    canon_from,
+                                    canonical_rx_ip,
+                                );
+                            } else {
+                                self.record_pending_udp_rx_with_local_ip(
+                                    &from_disco,
+                                    canon_from,
+                                    canonical_rx_ip,
+                                );
+                            }
+                        }
+                    }
+                }
+                ts_packet::pool::recycle_packet(buf);
+                return Ok(first);
+            }
 
             if let Some(key) = self.rx_header_mask_key(&from_disco)
                 && let Some(unpadded) = key.unmask_wireguard_in_place(buf.as_mut())
