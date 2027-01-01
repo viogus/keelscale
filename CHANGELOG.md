@@ -4,6 +4,17 @@ All notable changes to Keelscale are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Multi-port `PeerRelay` ECMP pool & MagicSock socket/path-state symmetry (`crates/ts_magicsock`)**:
+  - Interleaved dual-stack IPv4/IPv6 relay candidates per port in `compute_advertised_addrs_multi` so 8-port dual-stack relays retain IPv6 advertisements; remapped `recent_alt_disco` slot indices across `reconfigure_ports` port removals; prevented unsent `MAX_RELAY_PINGS_IN_FLIGHT`-suppressed probes from incrementing `fast_probes_sent`; retried alternate ECMP `addr_port`s within `warm_wake_grace`; ignored stale pre-`Pong` timeouts in `addr_consecutive_losses`; required a post-`0x05` `Pong` or inbound data before settling rebind; and allocated `reset_unconfirmed_for_port_hop` generations from `MagicSock::next_handshake_generation`.
+  - Cleared `relay_rx_slots` inside `detach_transferred_inactive_disco` and `direct_rx_slots` inside `invalidate_on_rebind`; checked `is_peer_active` before consuming `take_periodic_rebind_retries` budget; cleared fast-failover and degraded-verify state inside `drop_blackholed_best_trust`; fell back to `relay_paths` in `MagicSock::has_recent_data_tx` so `PathPolicy::RelayOnly` path-health counts stay accurate; and clarified aged-retiring port-hop test comments.
+- **Runtime MSS fast path, daemon/IPC/state validation & crate hygiene (`crates/ts_runtime`, `crates/ts_tunnel`, `crates/ts_transport`, `src/daemon`, `src/ipc.rs`, `src/state.rs`, `src/cli/path_cmd.rs`)**:
+  - Filtered non-TCP/non-extension IPv6 next headers inline on the `clamp_tcp_syn_mss_in_place` fast path and added duplicate-MSS and `0x0000`/`0xFFFF` checksum-boundary regression vectors; replaced `include!` with `#[path = "offload/tests.rs"]` in `ts_transport::tun::offload`; handled raw IPC `{"relay_server_ports":[0]}` explicitly and rejected mixed zero/non-zero port lists; prioritized DERP-only diagnostics before `!allowed` in `handle_debug_port_hop`; normalized `1..=29` `port_hop_interval_secs` to `0` in `From<PersistedPrefsWire>`; used checked/saturating arithmetic in `Peer::jitter_keepalive_delay`; and updated `keel path` help text to `1200..=1452 B`.
+- **Offline POSIX/Python validators & Prometheus textfile exporter (`scripts/check-rs-line-limit.sh`, `scripts/test-check-rs-line-limit.sh`, `packaging/prometheus/export-node-metrics.sh`, `scripts/test-prometheus-packaging.sh`)**:
+  - Rejected newline-containing `--root` arguments before path canonicalization (`exit 2`); added `|| true` guards on `ls -ldn ... | awk ...` UID fallbacks for external `pipefail` safety; merged duplicate `fold_block_lines` branches and removed unreachable `consume_block_scalar` document-marker checks; restricted bracketed `parse_host_port` targets to bare IPv6 literals without zone IDs; fixed compact `- key: |-` / `- ? key` / `--- ` column accounting and next-line block-scalar headers, strict YAML 1.2 scalar-start quote boundaries with closed Markdown inline code skipping, quote/bracket-aware `label_join`/`label_replace` argument-1 scanning with CLI `-d'...'` and block-scalar multiline quote accumulation, and `[Unreleased]`-aware `CHANGELOG.md` rule-count parity scoping.
+
 ## [0.9.12] - 2026-12-31
 
 ### Added
