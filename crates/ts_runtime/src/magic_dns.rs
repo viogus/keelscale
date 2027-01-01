@@ -82,9 +82,7 @@ mod plans;
 
 #[cfg(test)]
 use actor::servfail_response;
-pub use actor::{DnsQueryResult, MagicDnsActor, Query};
-#[allow(unused_imports)]
-pub use actor::SetSplitRouteRuntime;
+pub use actor::{DnsQueryResult, MagicDnsActor, Query, SetSplitRouteRuntime};
 #[cfg(feature = "tun")]
 pub(crate) use forward::forward_query_tun;
 #[cfg(test)]

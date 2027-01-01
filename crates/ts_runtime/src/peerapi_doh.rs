@@ -145,14 +145,17 @@ const MAX_CLIENT_RESPONSE: usize = u16::MAX as usize;
 fn finish_doh_round_trip(
     res: Result<std::io::Result<Vec<u8>>, tokio::time::error::Elapsed>,
     doh_addr: SocketAddr,
-    query: &[u8],
+    client_query: &[u8],
+    wire_query: &[u8],
     fallback: Vec<u8>,
     client: ClientTransport,
     label: &str,
 ) -> Vec<u8> {
     match res {
-        Ok(Ok(resp)) if response_matches_query(query, &resp) => {
-            cap_response(query, resp, client, UpstreamTransport::Tcp)
+        Ok(Ok(resp)) if response_matches_query(wire_query, &resp) => {
+            // Compute client UDP limit from the original `client_query`, NOT `wire_query`
+            // (which may carry an injected RFC 7871 Option 8 OPT record with RDLEN > 0).
+            cap_response(client_query, resp, client, UpstreamTransport::Tcp)
         }
         Ok(Ok(_)) => {
             // A broken or mismatched exit-node recursive response must fail closed to SERVFAIL,
@@ -171,6 +174,7 @@ fn finish_doh_round_trip(
     }
 }
 
+#[allow(dead_code)]
 pub(crate) async fn forward_doh(
     channel: &Channel,
     doh_addr: SocketAddr,
@@ -178,18 +182,50 @@ pub(crate) async fn forward_doh(
     fallback: Vec<u8>,
     client: ClientTransport,
 ) -> Vec<u8> {
-    let res = timeout(CLIENT_TIMEOUT, doh_round_trip(channel, doh_addr, query)).await;
-    finish_doh_round_trip(res, doh_addr, query, fallback, client, "peerapi doh client")
+    forward_doh_with_wire_query(channel, doh_addr, query, query, fallback, client).await
+}
+
+pub(crate) async fn forward_doh_with_wire_query(
+    channel: &Channel,
+    doh_addr: SocketAddr,
+    client_query: &[u8],
+    wire_query: &[u8],
+    fallback: Vec<u8>,
+    client: ClientTransport,
+) -> Vec<u8> {
+    let res = timeout(CLIENT_TIMEOUT, doh_round_trip(channel, doh_addr, wire_query)).await;
+    finish_doh_round_trip(
+        res,
+        doh_addr,
+        client_query,
+        wire_query,
+        fallback,
+        client,
+        "peerapi doh client",
+    )
 }
 
 /// Delegate a recursive DNS `query` in kernel TUN mode over an **unmarked** host TCP socket bound
 /// explicitly to `bind_v4:0`, so Linux policy routing (`table 5280`) carries DoH through `keel0`
 /// without hitting `ForwarderActor`'s unaddressed userspace netstack.
 #[cfg(feature = "tun")]
+#[allow(dead_code)]
 pub(crate) async fn forward_doh_tun_host(
     bind_v4: Option<Ipv4Addr>,
     doh_addr: SocketAddr,
     query: &[u8],
+    fallback: Vec<u8>,
+    client: ClientTransport,
+) -> Vec<u8> {
+    forward_doh_tun_host_with_wire_query(bind_v4, doh_addr, query, query, fallback, client).await
+}
+
+#[cfg(feature = "tun")]
+pub(crate) async fn forward_doh_tun_host_with_wire_query(
+    bind_v4: Option<Ipv4Addr>,
+    doh_addr: SocketAddr,
+    client_query: &[u8],
+    wire_query: &[u8],
     fallback: Vec<u8>,
     client: ClientTransport,
 ) -> Vec<u8> {
@@ -202,14 +238,15 @@ pub(crate) async fn forward_doh_tun_host(
         // NO `try_set_so_mark`: exit-node DoH must route via `table 5280` -> `keel0`.
         sock.bind(SocketAddr::from((bind_v4, 0)))?;
         let mut stream = sock.connect(doh_addr).await?;
-        write_doh_request(&mut stream, doh_addr, query).await?;
+        write_doh_request(&mut stream, doh_addr, wire_query).await?;
         read_doh_response(&mut stream).await
     };
     let res = timeout(CLIENT_TIMEOUT, io).await;
     finish_doh_round_trip(
         res,
         doh_addr,
-        query,
+        client_query,
+        wire_query,
         fallback,
         client,
         "peerapi doh tun client",

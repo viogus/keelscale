@@ -74,8 +74,9 @@ async fn answer_query(
             recursive,
         } => {
             let plan = tun_forward_plan(view, upstreams, recursive);
-            Some(match plan {
+            let resp = match plan {
                 TunForwardPlan::Upstreams(hops) => {
+                    // Never inject ECS on split-DNS or plain-UDP local/underlay paths.
                     forward_query_tun(
                         view.tun_overlay_bind_v4,
                         &hops,
@@ -87,16 +88,31 @@ async fn answer_query(
                     .await
                 }
                 TunForwardPlan::Doh(doh_addr) => {
-                    crate::peerapi_doh::forward_doh_tun_host(
+                    let wire_query = if recursive {
+                        crate::magic_dns::maybe_inject_ecs_query(
+                            view.split_route.as_deref(),
+                            &query,
+                        )
+                    } else {
+                        std::borrow::Cow::Borrowed(query.as_slice())
+                    };
+                    crate::peerapi_doh::forward_doh_tun_host_with_wire_query(
                         view.tun_overlay_bind_v4,
                         doh_addr,
                         &query,
+                        &wire_query,
                         servfail,
                         ClientTransport::Tcp,
                     )
                     .await
                 }
-            })
+            };
+            crate::magic_dns::record_forwarded_dns_response(
+                view.split_route.as_deref(),
+                &query,
+                &resp,
+            );
+            Some(resp)
         }
     }
 }

@@ -3,6 +3,8 @@ use std::net::IpAddr;
 
 use ipnet::IpNet;
 
+use crate::cn_cidr::{canonicalize_ip, canonicalize_net};
+
 /// Maximum allowed expression nesting depth (parentheses / unary `not`).
 pub const MAX_EXPR_DEPTH: usize = 16;
 
@@ -329,10 +331,10 @@ fn eval_node<'a>(node: &'a Node, ctx: &'a EvalContext<'a>) -> Value<'a> {
         Node::BoolLit(b) => Value::Bool(*b),
         Node::IntLit(v) => Value::Int(*v),
         Node::StrLit(s) => Value::Str(s.as_str()),
-        Node::IpLit(ip) => Value::Ip(*ip),
+        Node::IpLit(ip) => Value::Ip(canonicalize_ip(*ip)),
         Node::Host => Value::OptStr(ctx.host.map(strip_trailing_dot)),
-        Node::Device => Value::Ip(ctx.device),
-        Node::DstIp => Value::Ip(ctx.dst_ip),
+        Node::Device => Value::Ip(canonicalize_ip(ctx.device)),
+        Node::DstIp => Value::Ip(canonicalize_ip(ctx.dst_ip)),
         Node::Port => Value::Int(i64::from(ctx.port)),
         Node::Proto => Value::Int(i64::from(ctx.proto)),
         Node::Hour => Value::Int(i64::from(ctx.hour)),
@@ -357,8 +359,8 @@ fn eval_node<'a>(node: &'a Node, ctx: &'a EvalContext<'a>) -> Value<'a> {
                 .map(|h| glob_match(pat, strip_trailing_dot(h)))
                 .unwrap_or(false),
         ),
-        Node::DstCidr(net) => Value::Bool(net.contains(&ctx.dst_ip)),
-        Node::DeviceCidr(net) => Value::Bool(net.contains(&ctx.device)),
+        Node::DstCidr(net) => Value::Bool(net.contains(&canonicalize_ip(ctx.dst_ip))),
+        Node::DeviceCidr(net) => Value::Bool(net.contains(&canonicalize_ip(ctx.device))),
         Node::Up(name) => Value::Bool(ctx.exit_health.is_up(name)),
         Node::Rtt(name) => Value::OptInt(ctx.exit_health.rtt_ms(name).map(i64::from)),
         Node::Not(inner) => match eval_node(inner, ctx) {
@@ -996,7 +998,7 @@ impl Parser {
                     func: name,
                     details: format!("invalid CIDR '{arg}': {e}"),
                 })?;
-                Ok(Node::DstCidr(net))
+                Ok(Node::DstCidr(canonicalize_net(net)))
             }
             "device_cidr" => {
                 let arg = take_single_arg(&name, args)?;
@@ -1004,7 +1006,7 @@ impl Parser {
                     func: name,
                     details: format!("invalid CIDR '{arg}': {e}"),
                 })?;
-                Ok(Node::DeviceCidr(net))
+                Ok(Node::DeviceCidr(canonicalize_net(net)))
             }
             "up" => {
                 let arg = take_single_arg("up", args)?;

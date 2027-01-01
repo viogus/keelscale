@@ -1300,6 +1300,8 @@ pub(in super::super) async fn up_pump_queue(
                     query,
                     servfail,
                     retry,
+                    recursive,
+                    split_route,
                     src,
                 } => {
                     ts_packet::pool::zeroize_and_recycle_packet(p);
@@ -1335,6 +1337,8 @@ pub(in super::super) async fn up_pump_queue(
                         query,
                         servfail,
                         retry,
+                        recursive,
+                        split_route,
                         src,
                     ));
                 }
@@ -1664,6 +1668,7 @@ pub(in super::super) async fn down_dispatcher(
     tracing::warn!("tun multiqueue downlink dispatcher shut down!");
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in super::super) async fn run_forward(
     device: Arc<AsyncTunTransport>,
     overlay_bind_v4: Option<Ipv4Addr>,
@@ -1671,10 +1676,13 @@ pub(in super::super) async fn run_forward(
     query: Vec<u8>,
     servfail: Vec<u8>,
     retry: TcpRetry,
+    recursive: bool,
+    split_route: Option<Arc<ts_split_route::SplitRouteRuntime>>,
     src: SocketAddrV4,
 ) {
     let response = match plan {
         TunForwardPlan::Upstreams(hops) => {
+            // Never inject ECS on split-DNS or plain-UDP local/underlay paths.
             forward_query_tun(
                 overlay_bind_v4,
                 &hops,
@@ -1686,16 +1694,23 @@ pub(in super::super) async fn run_forward(
             .await
         }
         TunForwardPlan::Doh(addr) => {
-            crate::peerapi_doh::forward_doh_tun_host(
+            let wire_query = if recursive {
+                crate::magic_dns::maybe_inject_ecs_query(split_route.as_deref(), &query)
+            } else {
+                std::borrow::Cow::Borrowed(query.as_slice())
+            };
+            crate::peerapi_doh::forward_doh_tun_host_with_wire_query(
                 overlay_bind_v4,
                 addr,
                 &query,
+                &wire_query,
                 servfail,
                 ClientTransport::Udp,
             )
             .await
         }
     };
+    crate::magic_dns::record_forwarded_dns_response(split_route.as_deref(), &query, &response);
     if let Some(pkt) = build_dns_response(src, &response) {
         send_local_reply(&device, pkt, "magic dns tun forwarded reply").await;
     }

@@ -1292,6 +1292,7 @@ fn finish_doh_round_trip_rejects_short_qr0_wrong_txid_and_wrong_question() {
             Ok(Ok(bad.clone())),
             doh_addr,
             &query,
+            &query,
             fallback.clone(),
             ClientTransport::Udp,
             "test",
@@ -1304,6 +1305,7 @@ fn finish_doh_round_trip_rejects_short_qr0_wrong_txid_and_wrong_question() {
     let got = finish_doh_round_trip(
         Ok(Ok(ok_resp.clone())),
         doh_addr,
+        &query,
         &query,
         fallback,
         ClientTransport::Tcp,

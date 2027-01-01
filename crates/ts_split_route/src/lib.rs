@@ -12,7 +12,9 @@ pub mod flow_table;
 pub mod group;
 pub mod policy;
 
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::hash::BuildHasher as _;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -20,6 +22,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ipnet::IpNet;
 use ts_transport::PeerId;
+
+use crate::cn_cidr::canonicalize_ip;
 
 pub use cn_cidr::{CnCidrLoadError, CnCidrTable};
 pub use ecs::{
@@ -43,6 +47,17 @@ pub use policy::{
 
 /// Maximum number of IP-to-domain/CN classification entries retained in memory.
 pub const MAX_DOMAIN_CACHE_ENTRIES: usize = 16_384;
+
+/// Maximum number of active domain names retained per IP address in [`DomainIpCache`].
+pub const MAX_DOMAINS_PER_IP: usize = 4;
+
+/// Idle TTL for IP-to-domain cache entries.
+pub const DOMAIN_CACHE_TTL: Duration = Duration::from_secs(600);
+
+/// Number of independent [`StickyFlowTable`] shards inside [`SplitRouteRuntime`]
+/// (`16 * 512 = 8,192` total slots by default) to eliminate single-lock contention
+/// under `IFF_MULTI_QUEUE`.
+pub const FLOW_TABLE_SHARDS: usize = 16;
 
 /// Live health snapshot for a single named exit peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,8 +107,9 @@ impl ExitHealthView for PeerHealthState {
 
 #[derive(Debug, Clone)]
 struct DomainCacheEntry {
-    host: Option<String>,
+    hosts: Vec<String>,
     is_cn: bool,
+    updated_at: Instant,
 }
 
 #[derive(Debug, Default)]
@@ -103,23 +119,86 @@ struct DomainIpCache {
 }
 
 impl DomainIpCache {
-    fn get(&self, ip: &IpAddr) -> Option<&DomainCacheEntry> {
-        self.entries.get(ip)
+    fn get_mut(&mut self, ip: IpAddr, now: Instant) -> Option<&DomainCacheEntry> {
+        let canonical = canonicalize_ip(ip);
+        if let Some(entry) = self.entries.get(&canonical)
+            && now.saturating_duration_since(entry.updated_at) >= DOMAIN_CACHE_TTL
+        {
+            self.entries.remove(&canonical);
+            if let Some(pos) = self.order.iter().position(|k| *k == canonical) {
+                self.order.remove(pos);
+            }
+            return None;
+        }
+        if self.entries.contains_key(&canonical) {
+            self.touch_lru(canonical);
+            self.entries.get(&canonical)
+        } else {
+            None
+        }
     }
 
-    fn insert(&mut self, ip: IpAddr, entry: DomainCacheEntry) {
-        if let Some(existing) = self.entries.get_mut(&ip) {
-            *existing = entry;
+    fn peek(&self, ip: IpAddr, now: Instant) -> Option<&DomainCacheEntry> {
+        let canonical = canonicalize_ip(ip);
+        let entry = self.entries.get(&canonical)?;
+        if now.saturating_duration_since(entry.updated_at) >= DOMAIN_CACHE_TTL {
+            return None;
+        }
+        Some(entry)
+    }
+
+    fn insert(&mut self, ip: IpAddr, host: Option<String>, is_cn: bool, now: Instant) {
+        let canonical = canonicalize_ip(ip);
+        let norm_host = host
+            .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|h| !h.is_empty());
+
+        if let Some(existing) = self.entries.get_mut(&canonical) {
+            if now.saturating_duration_since(existing.updated_at) >= DOMAIN_CACHE_TTL {
+                existing.hosts.clear();
+            }
+            if let Some(h) = norm_host {
+                if let Some(pos) = existing.hosts.iter().position(|x| *x == h) {
+                    existing.hosts.remove(pos);
+                } else if existing.hosts.len() >= MAX_DOMAINS_PER_IP {
+                    existing.hosts.remove(0);
+                }
+                existing.hosts.push(h);
+            }
+            existing.is_cn = is_cn;
+            existing.updated_at = now;
+            self.touch_lru(canonical);
             return;
         }
+
         while self.entries.len() >= MAX_DOMAIN_CACHE_ENTRIES {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
             self.entries.remove(&oldest);
         }
-        self.entries.insert(ip, entry);
-        self.order.push_back(ip);
+
+        let mut hosts = Vec::with_capacity(1);
+        if let Some(h) = norm_host {
+            hosts.push(h);
+        }
+        self.entries.insert(
+            canonical,
+            DomainCacheEntry {
+                hosts,
+                is_cn,
+                updated_at: now,
+            },
+        );
+        self.order.push_back(canonical);
+    }
+
+    fn touch_lru(&mut self, ip: IpAddr) {
+        if let Some(pos) = self.order.iter().position(|k| *k == ip)
+            && let Some(item) = self.order.remove(pos)
+        {
+            self.order.push_back(item);
+        }
     }
 
     fn len(&self) -> usize {
@@ -128,15 +207,16 @@ impl DomainIpCache {
 }
 
 /// Thread-safe, `Arc`-shareable split-routing runtime coordinating the active
-/// [`SplitPolicy`], [`ExitGroupSelector`], [`StickyFlowTable`], live exit peer
-/// health, and IP-to-domain/CN classification cache.
+/// [`SplitPolicy`], [`ExitGroupSelector`], sharded [`StickyFlowTable`], live exit
+/// peer health, and IP-to-domain/CN classification cache.
 pub struct SplitRouteRuntime {
     policy: RwLock<Arc<SplitPolicy>>,
     policy_gen: AtomicU64,
     peer_health: RwLock<PeerHealthState>,
     group_selector: Mutex<ExitGroupSelector>,
-    flow_table: Mutex<StickyFlowTable>,
-    domain_cache: RwLock<DomainIpCache>,
+    flow_shards: [Mutex<StickyFlowTable>; FLOW_TABLE_SHARDS],
+    flow_shard_hasher: RandomState,
+    domain_cache: Mutex<DomainIpCache>,
     cn_table: RwLock<CnCidrTable>,
     ecs_client_prefix: RwLock<Option<IpNet>>,
     ecs_cache: Mutex<EcsDomainCache>,
@@ -155,44 +235,88 @@ impl SplitRouteRuntime {
         max_flows: usize,
         idle_ttl: Duration,
     ) -> Self {
+        let initial_ecs_prefix = policy.ecs_client_prefix();
+        let initial_cn_table = match policy.cn_cidrs() {
+            Some(cidrs) => CnCidrTable::from_cidr_list(cidrs.iter().copied()),
+            None => CnCidrTable::default_baseline(),
+        };
+        let flow_shards = std::array::from_fn(|i| {
+            let base = max_flows / FLOW_TABLE_SHARDS;
+            let extra = usize::from(i < (max_flows % FLOW_TABLE_SHARDS));
+            let shard_cap = (base + extra).max(1);
+            Mutex::new(StickyFlowTable::with_capacity_and_ttl(shard_cap, idle_ttl))
+        });
         Self {
             policy: RwLock::new(Arc::new(policy)),
             policy_gen: AtomicU64::new(1),
             peer_health: RwLock::new(PeerHealthState::default()),
             group_selector: Mutex::new(ExitGroupSelector::new()),
-            flow_table: Mutex::new(StickyFlowTable::with_capacity_and_ttl(max_flows, idle_ttl)),
-            domain_cache: RwLock::new(DomainIpCache::default()),
-            cn_table: RwLock::new(CnCidrTable::default_baseline()),
-            ecs_client_prefix: RwLock::new(None),
+            flow_shards,
+            flow_shard_hasher: RandomState::new(),
+            domain_cache: Mutex::new(DomainIpCache::default()),
+            cn_table: RwLock::new(initial_cn_table),
+            ecs_client_prefix: RwLock::new(initial_ecs_prefix),
             ecs_cache: Mutex::new(EcsDomainCache::new()),
         }
     }
 
+    #[inline]
+    fn canonicalize_key(key: FlowKey) -> FlowKey {
+        FlowKey {
+            src_ip: canonicalize_ip(key.src_ip),
+            dst_ip: canonicalize_ip(key.dst_ip),
+            ..key
+        }
+    }
+
+    #[inline]
+    fn shard_index(&self, key: &FlowKey) -> usize {
+        (self.flow_shard_hasher.hash_one(key) as usize) & (FLOW_TABLE_SHARDS - 1)
+    }
+
+    /// Return `true` if `key` is currently pinned in the sticky flow table to
+    /// `SplitDecision::Exit(peer)` (refreshing its idle TTL on hit).
+    pub fn is_flow_pinned_to_exit(&self, key: &FlowKey, peer: PeerId, now: Instant) -> bool {
+        let key = Self::canonicalize_key(*key);
+        let shard = &self.flow_shards[self.shard_index(&key)];
+        let mut flows = shard.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(flows.lookup(&key, now), Some(SplitDecision::Exit(p)) if p == peer)
+    }
+
     /// Hot-path 5-tuple routing decision.
     ///
-    /// Fast path: O(1) zero-allocation lookup in [`StickyFlowTable`].
-    /// Slow path (first packet of a new flow): evaluates the active policy,
-    /// resolves exit groups with hysteresis/fail-closed semantics, pins the
-    /// decision in the sticky slab, and returns it.
+    /// Fast path: O(1) zero-allocation lookup in the sharded [`StickyFlowTable`].
+    /// Slow path (first packet of a new flow or generation mismatch after policy
+    /// reload): evaluates the active policy, resolves exit groups with
+    /// hysteresis/fail-closed semantics, and pins non-blocking decisions.
     pub fn decide_flow(&self, key: FlowKey, now: Instant) -> SplitDecision {
-        {
-            let mut flows = self.flow_table.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(decision) = flows.lookup(&key, now) {
-                return decision;
-            }
-        }
+        let key = Self::canonicalize_key(key);
+        let current_gen = self.policy_gen.load(Ordering::Acquire);
+        let shard_idx = self.shard_index(&key);
 
-        let (cached_host, cached_cn) = {
-            let cache = self.domain_cache.read().unwrap_or_else(|e| e.into_inner());
-            match cache.get(&key.dst_ip) {
-                Some(entry) => (entry.host.clone(), entry.is_cn),
-                None => (None, false),
+        let stale_pin = {
+            let mut flows = self.flow_shards[shard_idx]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match flows.lookup_entry(&key, now) {
+                Some((decision, slot_gen)) if slot_gen == current_gen => return decision,
+                Some((decision, _)) => Some(decision),
+                None => None,
+            }
+        };
+
+        let (cached_hosts, cached_cn) = {
+            let mut cache = self.domain_cache.lock().unwrap_or_else(|e| e.into_inner());
+            match cache.get_mut(key.dst_ip, now) {
+                Some(entry) => (entry.hosts.clone(), entry.is_cn),
+                None => (Vec::new(), false),
             }
         };
         let is_cn = cached_cn || self.is_cn_cidr(key.dst_ip);
         let hour = current_utc_hour();
+        let host_refs: Vec<&str> = cached_hosts.iter().map(String::as_str).collect();
 
-        self.evaluate_and_pin(key, cached_host.as_deref(), is_cn, hour, now)
+        self.evaluate_and_pin(shard_idx, key, &host_refs, is_cn, hour, now, stale_pin)
     }
 
     /// Deterministic flow decision variant accepting explicit `host`, `is_cn`,
@@ -205,41 +329,56 @@ impl SplitRouteRuntime {
         hour: u8,
         now: Instant,
     ) -> SplitDecision {
-        {
-            let mut flows = self.flow_table.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(decision) = flows.lookup(&key, now) {
-                return decision;
-            }
-        }
+        let key = Self::canonicalize_key(key);
+        let current_gen = self.policy_gen.load(Ordering::Acquire);
+        let shard_idx = self.shard_index(&key);
 
-        self.evaluate_and_pin(key, host, is_cn, hour, now)
+        let stale_pin = {
+            let mut flows = self.flow_shards[shard_idx]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match flows.lookup_entry(&key, now) {
+                Some((decision, slot_gen)) if slot_gen == current_gen => return decision,
+                Some((decision, _)) => Some(decision),
+                None => None,
+            }
+        };
+
+        let host_slice: &[&str] = match &host {
+            Some(h) => std::slice::from_ref(h),
+            None => &[],
+        };
+        self.evaluate_and_pin(shard_idx, key, host_slice, is_cn, hour, now, stale_pin)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_and_pin(
         &self,
+        shard_idx: usize,
         key: FlowKey,
-        host: Option<&str>,
+        hosts: &[&str],
         is_cn: bool,
         hour: u8,
         now: Instant,
+        stale_pin: Option<SplitDecision>,
     ) -> SplitDecision {
         let policy = Arc::clone(&self.policy.read().unwrap_or_else(|e| e.into_inner()));
         let policy_gen = self.policy_gen.load(Ordering::Acquire);
         let health = self.peer_health.read().unwrap_or_else(|e| e.into_inner());
+        let health_empty = health.entries.is_empty();
 
-        let ctx = EvalContext {
-            host,
-            device: key.src_ip,
-            dst_ip: key.dst_ip,
-            port: key.dst_port,
-            proto: key.proto,
+        let outcome = policy.evaluate_hosts(
+            hosts,
+            key.src_ip,
+            key.dst_ip,
+            key.dst_port,
+            key.proto,
             hour,
             is_cn,
-            exit_health: &*health,
-        };
-        let outcome = policy.evaluate(&ctx);
+            &*health,
+        );
 
-        let decision = match &outcome.action {
+        let new_decision = match &outcome.action {
             TargetAction::Direct => SplitDecision::Direct,
             TargetAction::Block => SplitDecision::Block,
             TargetAction::Exit(name) => {
@@ -267,9 +406,35 @@ impl SplitRouteRuntime {
         };
         drop(health);
 
-        let mut flows = self.flow_table.lock().unwrap_or_else(|e| e.into_inner());
-        flows.insert(key, decision, policy_gen, now);
-        decision
+        let mut flows = self.flow_shards[shard_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        if new_decision == SplitDecision::Block {
+            if stale_pin.is_some() {
+                flows.remove(&key);
+            }
+            return SplitDecision::Block;
+        }
+
+        // On policy reload, preserve an existing Exit(peer) pin when the new
+        // policy still permits non-block egress so established TCP connections
+        // do not mutate public IPs mid-flow.
+        let final_decision = match stale_pin {
+            Some(prev @ SplitDecision::Exit(_)) => prev,
+            _ => new_decision,
+        };
+
+        // Never pin DefaultRoute when peer_health is empty (avoids 300s recovery blackout).
+        if final_decision == SplitDecision::DefaultRoute && health_empty {
+            if stale_pin.is_some() {
+                flows.remove(&key);
+            }
+            return final_decision;
+        }
+
+        flows.insert(key, final_decision, policy_gen, now);
+        final_decision
     }
 
     /// Pure read-only dry-run simulation against the active policy and live
@@ -286,12 +451,15 @@ impl SplitRouteRuntime {
         hour: u8,
         is_cn: Option<bool>,
     ) -> SimulationResult {
+        let device = canonicalize_ip(device);
+        let dst_ip = canonicalize_ip(dst_ip);
+        let now = Instant::now();
         let resolved_cn = is_cn.unwrap_or_else(|| {
             let cached = self
                 .domain_cache
-                .read()
+                .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(&dst_ip)
+                .peek(dst_ip, now)
                 .is_some_and(|e| e.is_cn);
             cached || self.is_cn_cidr(dst_ip)
         });
@@ -349,18 +517,36 @@ impl SplitRouteRuntime {
     ///
     /// Runs every inline `@assert` against live peer health first; if any
     /// assertion fails, returns `Err(AssertFailure)` and leaves the currently
-    /// running policy completely untouched. Existing pinned flows remain pinned
-    /// across reload so established TCP streams never mutate public IPs mid-flow.
+    /// running policy completely untouched. Existing pinned flows are re-checked
+    /// on next packet: if the new policy evaluates to `Block`, they are evicted
+    /// and blocked immediately; otherwise existing `Exit` pins are preserved.
     pub fn reload_policy(&self, policy: SplitPolicy) -> Result<usize, AssertFailure> {
         let verified = {
             let health = self.peer_health.read().unwrap_or_else(|e| e.into_inner());
             policy.verify_asserts(&*health)?
         };
 
+        let next_ecs_prefix = policy.ecs_client_prefix();
+        let next_cn_table = match policy.cn_cidrs() {
+            Some(cidrs) => CnCidrTable::from_cidr_list(cidrs.iter().copied()),
+            None => CnCidrTable::default_baseline(),
+        };
+
         let new_policy = Arc::new(policy);
         {
             let mut active = self.policy.write().unwrap_or_else(|e| e.into_inner());
             *active = Arc::clone(&new_policy);
+        }
+        {
+            let mut ecs = self
+                .ecs_client_prefix
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *ecs = next_ecs_prefix;
+        }
+        {
+            let mut cn = self.cn_table.write().unwrap_or_else(|e| e.into_inner());
+            *cn = next_cn_table;
         }
         self.policy_gen.fetch_add(1, Ordering::AcqRel);
 
@@ -405,8 +591,8 @@ impl SplitRouteRuntime {
 
     /// Record an IP-to-domain and CN classification entry (fed by MagicDNS/ECS).
     pub fn record_domain_ip(&self, ip: IpAddr, host: Option<String>, is_cn: bool) {
-        let mut cache = self.domain_cache.write().unwrap_or_else(|e| e.into_inner());
-        cache.insert(ip, DomainCacheEntry { host, is_cn });
+        let mut cache = self.domain_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(ip, host, is_cn, Instant::now());
     }
 
     /// Replace the CN CIDR table from a list of prefixes (uses `ts_bart` LPM).
@@ -504,7 +690,7 @@ impl SplitRouteRuntime {
     /// Number of entries currently held in the IP-to-domain classification cache.
     pub fn domain_cache_len(&self) -> usize {
         self.domain_cache
-            .read()
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
             .len()
     }
@@ -514,20 +700,20 @@ impl SplitRouteRuntime {
         self.policy_gen.load(Ordering::Acquire)
     }
 
-    /// Number of active pinned 5-tuple flows in this runtime.
+    /// Number of active pinned 5-tuple flows across all shards in this runtime.
     pub fn active_flows(&self) -> usize {
-        self.flow_table
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.flow_shards
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).len())
+            .sum()
     }
 
-    /// Purge expired sticky flows from this runtime's slab.
+    /// Purge expired sticky flows from all shards in this runtime's slab.
     pub fn purge_expired_flows(&self, now: Instant) -> usize {
-        self.flow_table
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .purge_expired(now)
+        self.flow_shards
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).purge_expired(now))
+            .sum()
     }
 
     /// Build a point-in-time status snapshot for `keel route status` and metrics.
@@ -535,10 +721,10 @@ impl SplitRouteRuntime {
         let policy = Arc::clone(&self.policy.read().unwrap_or_else(|e| e.into_inner()));
         let policy_generation = self.policy_gen.load(Ordering::Acquire);
 
-        let (active_flows, max_flows) = {
-            let flows = self.flow_table.lock().unwrap_or_else(|e| e.into_inner());
-            (flows.len(), flows.capacity())
-        };
+        let (active_flows, max_flows) = self.flow_shards.iter().fold((0usize, 0usize), |(a, m), s| {
+            let flows = s.lock().unwrap_or_else(|e| e.into_inner());
+            (a + flows.len(), m + flows.capacity())
+        });
 
         let group_selections = {
             let selector = self
@@ -733,7 +919,8 @@ mod tests {
         assert_eq!(snap.policy_generation, 2);
         assert_eq!(snap.rule_count, 2);
         assert_eq!(snap.group_count, 2);
-        assert_eq!(snap.active_flows, 4);
+        assert_eq!(snap.active_flows, 3);
+        assert_eq!(snap.max_flows, MAX_STICKY_FLOWS);
         assert_eq!(snap.domain_cache_entries, 2);
         assert_eq!(
             snap.group_selections.get("fast-asia"),
@@ -783,5 +970,129 @@ mod tests {
             vec!["223.5.5.5/32".parse::<IpNet>().unwrap()]
         );
         assert!(rt.prepare_dns_query_with_ecs(&q).is_none());
+    }
+
+    #[test]
+    fn reload_to_block_immediately_evicts_pinned_flow_and_never_pins_block() {
+        let initial = SplitPolicy::from_jsonc(
+            r#"{
+                "groups": { "g": ["tokyo", "block"] },
+                "rules": [],
+                "default": "group:g"
+            }"#,
+        )
+        .unwrap();
+        let rt = SplitRouteRuntime::new(initial);
+        rt.update_peer_health("tokyo", PeerId(1), true, Some(20));
+
+        let t0 = Instant::now();
+        let flow = FlowKey {
+            src_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            src_port: 51000,
+            dst_port: 443,
+            proto: 6,
+        };
+        assert_eq!(rt.decide_flow(flow, t0), SplitDecision::Exit(PeerId(1)));
+        assert!(rt.is_flow_pinned_to_exit(&flow, PeerId(1), t0));
+        assert_eq!(rt.active_flows(), 1);
+
+        // Hot-reload policy to Block -> already-pinned flow MUST be evicted and blocked immediately.
+        let block_policy = SplitPolicy::from_jsonc(
+            r#"{
+                "groups": {},
+                "rules": [],
+                "default": "block"
+            }"#,
+        )
+        .unwrap();
+        rt.reload_policy(block_policy).unwrap();
+        assert_eq!(
+            rt.decide_flow(flow, t0 + Duration::from_secs(1)),
+            SplitDecision::Block
+        );
+        assert_eq!(rt.active_flows(), 0);
+        assert!(!rt.is_flow_pinned_to_exit(&flow, PeerId(1), t0 + Duration::from_secs(1)));
+
+        // Fail-closed group drops MUST NOT pin Block so every packet increments the counter
+        // and peer recovery works immediately without waiting 300s.
+        let fc_policy = SplitPolicy::from_jsonc(
+            r#"{
+                "groups": { "fc": ["tokyo", "block"] },
+                "rules": [],
+                "default": "group:fc"
+            }"#,
+        )
+        .unwrap();
+        rt.reload_policy(fc_policy).unwrap();
+        rt.update_peer_health("tokyo", PeerId(1), false, None);
+        let drops_0 = split_route_fail_closed_drops_total();
+        assert_eq!(
+            rt.decide_flow(flow, t0 + Duration::from_secs(2)),
+            SplitDecision::Block
+        );
+        assert_eq!(
+            rt.decide_flow(flow, t0 + Duration::from_secs(3)),
+            SplitDecision::Block
+        );
+        assert!(split_route_fail_closed_drops_total() >= drops_0 + 2);
+        assert_eq!(rt.active_flows(), 0);
+
+        // Peer recovers -> next packet immediately routes without waiting 300s.
+        rt.update_peer_health("tokyo", PeerId(1), true, Some(20));
+        assert_eq!(
+            rt.decide_flow(flow, t0 + Duration::from_secs(4)),
+            SplitDecision::Exit(PeerId(1))
+        );
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_matches_ipv4_domain_cache_and_cidr_and_multi_domain_prevents_clobber() {
+        let policy = SplitPolicy::from_jsonc(
+            r#"{
+                "ecs_client_prefix": "223.5.5.0/24",
+                "cn_cidrs": ["203.0.113.0/24"],
+                "groups": {},
+                "rules": [
+                    { "name": "openai", "when": "suffix('openai.com') and cidr('104.18.0.0/16')", "target": "exit:us" }
+                ],
+                "default": "direct"
+            }"#,
+        )
+        .unwrap();
+        let rt = SplitRouteRuntime::new(policy);
+        assert_eq!(
+            rt.ecs_client_prefix(),
+            Some("223.5.5.0/24".parse::<IpNet>().unwrap())
+        );
+        assert!(rt.is_cn_cidr(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))));
+        rt.update_peer_health("us", PeerId(9), true, Some(30));
+
+        let shared_v4 = IpAddr::V4(Ipv4Addr::new(104, 18, 7, 192));
+        rt.record_domain_ip(shared_v4, Some("api.openai.com".into()), false);
+        // Attacker / unrelated domain resolving to the same CDN IP MUST NOT clobber api.openai.com!
+        rt.record_domain_ip(shared_v4, Some("evil.example".into()), false);
+
+        let mapped_v6: IpAddr = "::ffff:104.18.7.192".parse().unwrap();
+        let t0 = Instant::now();
+        let flow = FlowKey {
+            src_ip: "::ffff:100.64.0.2".parse().unwrap(),
+            dst_ip: mapped_v6,
+            src_port: 52000,
+            dst_port: 443,
+            proto: 6,
+        };
+        assert_eq!(rt.decide_flow(flow, t0), SplitDecision::Exit(PeerId(9)));
+        assert!(rt.is_flow_pinned_to_exit(
+            &FlowKey {
+                src_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)),
+                dst_ip: shared_v4,
+                src_port: 52000,
+                dst_port: 443,
+                proto: 6,
+            },
+            PeerId(9),
+            t0,
+        ));
     }
 }

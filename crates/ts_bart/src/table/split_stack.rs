@@ -59,6 +59,16 @@ where
         }
     }
 
+    /// Lookup the route that most closely covers `ip`, returning both the route
+    /// value and the matched prefix length (0 for a default route `0.0.0.0/0`
+    /// or `::/0`).
+    #[inline]
+    pub fn lookup_with_prefix_len(&self, ip: IpAddr) -> Option<(&Node::T, u8)> {
+        self.stack_table(ip.is_ipv4())
+            .lookup_prefix_lpm(ipnet::IpNet::from(ip))
+            .map(|(net, val)| (val, net.prefix_len()))
+    }
+
     #[inline]
     const fn stack_table(&self, ipv4: bool) -> &table::SimpleTable<Node> {
         if ipv4 { &self.table4 } else { &self.table6 }

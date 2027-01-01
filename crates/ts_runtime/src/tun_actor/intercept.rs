@@ -377,6 +377,7 @@ pub(super) fn rebuild_dns_view(
         prev.enable_ipv6,
     );
     next.tun_overlay_bind_v4 = prev.tun_overlay_bind_v4;
+    next.split_route = prev.split_route.clone();
     if update.dns_config.is_none() {
         next.cfg = prev.cfg.clone();
     }
@@ -438,6 +439,10 @@ pub(super) enum Intercept {
         /// ([`DnsView::upstream_tcp_retry`]). Read here, while the view borrow is held, for the
         /// same reason the plan is: the spawned forward no longer has the view.
         retry: TcpRetry,
+        /// Whether this query is recursive (eligible for tunnel-only ECS injection).
+        recursive: bool,
+        /// Optional multi-exit split-route runtime attached to the live `DnsView`.
+        split_route: Option<Arc<ts_split_route::SplitRouteRuntime>>,
         /// The reply's destination (the host stub resolver) — the query's source endpoint.
         src: SocketAddrV4,
     },
@@ -517,6 +522,8 @@ pub(super) fn plan_intercept_for(
                 query,
                 servfail,
                 retry: view.upstream_tcp_retry(),
+                recursive,
+                split_route: view.split_route.clone(),
                 src,
             }
         }

@@ -84,8 +84,10 @@ const MAX_IPV6_EXT_HEADERS: usize = 8;
 
 /// Safely extract a 5-tuple [`FlowKey`] from a raw IPv4 or IPv6 packet without panicking.
 ///
-/// For non-TCP/UDP protocols or non-initial IP fragments, `src_port` and `dst_port` are `0`.
-fn parse_flow_key(bytes: &[u8]) -> Option<FlowKey> {
+/// Returns `None` on malformed/truncated headers, non-initial IPv4/IPv6 fragments
+/// (`frag_offset > 0`), IPv6 extension header chains deeper than [`MAX_IPV6_EXT_HEADERS`] (8),
+/// or truncated TCP/UDP L4 port headers so callers can fail closed.
+pub fn parse_flow_key(bytes: &[u8]) -> Option<FlowKey> {
     let first = *bytes.first()?;
     match first >> 4 {
         4 => {
@@ -108,10 +110,11 @@ fn parse_flow_key(bytes: &[u8]) -> Option<FlowKey> {
                 *bytes.get(19)?,
             ));
             let frag_offset = u16::from_be_bytes([*bytes.get(6)?, *bytes.get(7)?]) & 0x1fff;
-            let (src_port, dst_port) = if frag_offset == 0
-                && (proto == 6 || proto == 17)
-                && let Some(l4) = bytes.get(hdr_len..hdr_len.saturating_add(4))
-            {
+            if frag_offset > 0 {
+                return None;
+            }
+            let (src_port, dst_port) = if proto == 6 || proto == 17 {
+                let l4 = bytes.get(hdr_len..hdr_len.checked_add(4)?)?;
                 (
                     u16::from_be_bytes([l4[0], l4[1]]),
                     u16::from_be_bytes([l4[2], l4[3]]),
@@ -138,49 +141,50 @@ fn parse_flow_key(bytes: &[u8]) -> Option<FlowKey> {
 
             let mut next_hdr = *bytes.get(6)?;
             let mut offset = 40usize;
-            let mut non_initial_frag = false;
+            let mut ext_count = 0usize;
 
-            for _ in 0..MAX_IPV6_EXT_HEADERS {
+            loop {
                 match next_hdr {
                     // Hop-by-Hop (0), Routing (43), Destination Options (60)
                     0 | 43 | 60 => {
-                        let Some(ext) = bytes.get(offset..offset.saturating_add(2)) else {
-                            break;
-                        };
-                        let hdr_len = (ext[1] as usize + 1).saturating_mul(8);
-                        let Some(next_off) = offset.checked_add(hdr_len) else {
-                            break;
-                        };
+                        if ext_count >= MAX_IPV6_EXT_HEADERS {
+                            return None;
+                        }
+                        ext_count += 1;
+                        let ext = bytes.get(offset..offset.checked_add(2)?)?;
+                        let hdr_len = (ext[1] as usize + 1).checked_mul(8)?;
+                        let next_off = offset.checked_add(hdr_len)?;
                         if next_off > bytes.len() {
-                            break;
+                            return None;
                         }
                         next_hdr = ext[0];
                         offset = next_off;
                     }
                     // Fragment Header (44): fixed 8 bytes
                     44 => {
-                        let Some(frag) = bytes.get(offset..offset.saturating_add(8)) else {
-                            break;
-                        };
-                        let frag_offset = u16::from_be_bytes([frag[2], frag[3]]) >> 3;
-                        next_hdr = frag[0];
-                        offset = offset.saturating_add(8);
-                        if frag_offset != 0 {
-                            non_initial_frag = true;
-                            break;
+                        if ext_count >= MAX_IPV6_EXT_HEADERS {
+                            return None;
                         }
+                        ext_count += 1;
+                        let frag = bytes.get(offset..offset.checked_add(8)?)?;
+                        let frag_offset = u16::from_be_bytes([frag[2], frag[3]]) >> 3;
+                        if frag_offset != 0 {
+                            return None;
+                        }
+                        next_hdr = frag[0];
+                        offset = offset.checked_add(8)?;
                     }
                     // Authentication Header (51)
                     51 => {
-                        let Some(ah) = bytes.get(offset..offset.saturating_add(2)) else {
-                            break;
-                        };
-                        let hdr_len = (ah[1] as usize + 2).saturating_mul(4);
-                        let Some(next_off) = offset.checked_add(hdr_len) else {
-                            break;
-                        };
+                        if ext_count >= MAX_IPV6_EXT_HEADERS {
+                            return None;
+                        }
+                        ext_count += 1;
+                        let ah = bytes.get(offset..offset.checked_add(2)?)?;
+                        let hdr_len = (ah[1] as usize + 2).checked_mul(4)?;
+                        let next_off = offset.checked_add(hdr_len)?;
                         if next_off > bytes.len() {
-                            break;
+                            return None;
                         }
                         next_hdr = ah[0];
                         offset = next_off;
@@ -189,10 +193,8 @@ fn parse_flow_key(bytes: &[u8]) -> Option<FlowKey> {
                 }
             }
 
-            let (src_port, dst_port) = if !non_initial_frag
-                && (next_hdr == 6 || next_hdr == 17)
-                && let Some(l4) = bytes.get(offset..offset.saturating_add(4))
-            {
+            let (src_port, dst_port) = if next_hdr == 6 || next_hdr == 17 {
+                let l4 = bytes.get(offset..offset.checked_add(4)?)?;
                 (
                     u16::from_be_bytes([l4[0], l4[1]]),
                     u16::from_be_bytes([l4[2], l4[3]]),
@@ -262,43 +264,42 @@ impl Router {
         addr: IpAddr,
         now: Instant,
     ) -> CachedHop {
-        // Never hijack local overlay transports (MagicDNS, PeerAPI loopback).
-        let table_action = self.table.lookup(addr);
-        if let Some(RouteAction::Loopback(id)) = table_action {
-            tracing::trace!(%addr, overlay_id = ?id, "route_outbound: loopback");
-            return CachedHop::Loopback(*id);
-        }
-
-        if let Some(key) = parse_flow_key(packet.as_ref()) {
-            match sr.decide_flow(key, now) {
-                SplitDecision::Exit(peer) => {
-                    tracing::trace!(%addr, %peer, "route_outbound: split_route exit");
-                    return CachedHop::Wireguard(peer);
-                }
-                SplitDecision::Block => {
-                    tracing::trace!(%addr, "route_outbound: split_route fail-closed block");
-                    return CachedHop::Drop;
-                }
-                SplitDecision::Direct | SplitDecision::DefaultRoute => {}
-            }
-        }
-
-        match table_action {
-            Some(RouteAction::Wireguard(peer)) => {
-                tracing::trace!(%addr, %peer, "route_outbound: wireguard");
-                CachedHop::Wireguard(*peer)
-            }
-            Some(RouteAction::Loopback(id)) => {
-                tracing::trace!(%addr, overlay_id = ?id, "route_outbound: loopback");
-                CachedHop::Loopback(*id)
-            }
-            Some(RouteAction::Drop) => {
-                tracing::trace!(%addr, "route_outbound: explicit drop");
-                CachedHop::Drop
-            }
+        match self.table.lookup_with_prefix_len(addr) {
             None => {
                 tracing::trace!(%addr, "route_outbound: no route");
                 CachedHop::Drop
+            }
+            Some((RouteAction::Drop, _)) => {
+                tracing::trace!(%addr, "route_outbound: explicit drop");
+                CachedHop::Drop
+            }
+            Some((RouteAction::Loopback(id), _)) => {
+                tracing::trace!(%addr, overlay_id = ?id, "route_outbound: loopback");
+                CachedHop::Loopback(*id)
+            }
+            Some((RouteAction::Wireguard(peer), prefix_len @ 1..=u8::MAX)) => {
+                tracing::trace!(%addr, %peer, prefix_len, "route_outbound: specific wireguard route");
+                CachedHop::Wireguard(*peer)
+            }
+            Some((RouteAction::Wireguard(default_peer), 0)) => {
+                let Some(key) = parse_flow_key(packet.as_ref()) else {
+                    tracing::trace!(%addr, "route_outbound: split_route fail-closed on unparseable packet");
+                    return CachedHop::Drop;
+                };
+                match sr.decide_flow(key, now) {
+                    SplitDecision::Exit(peer) => {
+                        tracing::trace!(%addr, %peer, "route_outbound: split_route exit");
+                        CachedHop::Wireguard(peer)
+                    }
+                    SplitDecision::Block => {
+                        tracing::trace!(%addr, "route_outbound: split_route fail-closed block");
+                        CachedHop::Drop
+                    }
+                    SplitDecision::Direct | SplitDecision::DefaultRoute => {
+                        tracing::trace!(%addr, peer = %default_peer, "route_outbound: wireguard default");
+                        CachedHop::Wireguard(*default_peer)
+                    }
+                }
             }
         }
     }
@@ -1401,6 +1402,182 @@ mod tests {
         assert_eq!(
             router.route_vec_into(vec![pkt.clone()], &mut wg_out, &mut loopback_out),
             FastVecResult::SingleWireguard(PeerId(7), vec![pkt])
+        );
+    }
+
+    #[test]
+    fn split_route_never_hijacks_drop_none_loopback_or_specific_mesh_routes() {
+        let policy = ts_split_route::SplitPolicy::from_jsonc(
+            r#"{
+                "groups": {},
+                "rules": [],
+                "default": "exit:catchall"
+            }"#,
+        )
+        .unwrap();
+        let rt = Arc::new(ts_split_route::SplitRouteRuntime::new(policy));
+        rt.update_peer_health("catchall", PeerId(77), true, Some(10));
+
+        // 1. Empty table (expired/unsigned node) MUST stay fail-closed (never hijacked).
+        let empty_router = Router::default().with_split_route(Some(Arc::clone(&rt)));
+        let internet_pkt = v4_tcp_packet(
+            Ipv4Addr::new(100, 64, 0, 2),
+            Ipv4Addr::new(1, 1, 1, 1),
+            55000,
+            443,
+            b"hi",
+        );
+        let mut wg_out = Vec::new();
+        let mut lb_out = Vec::new();
+        assert_eq!(
+            empty_router.route_vec_into(vec![internet_pkt.clone()], &mut wg_out, &mut lb_out),
+            FastVecResult::Empty
+        );
+
+        // 2. Populated table with Drop notch-out, Loopback, /32 mesh peer, and 0.0.0.0/0 default.
+        let magicdns: OverlayTransportId = 10.into();
+        let mut routes = Table::default();
+        routes.insert("0.0.0.0/0".parse().unwrap(), RouteAction::Wireguard(PeerId(1)));
+        routes.insert("169.254.0.0/16".parse().unwrap(), RouteAction::Drop);
+        routes.insert(
+            "100.100.100.100/32".parse().unwrap(),
+            RouteAction::Loopback(magicdns),
+        );
+        routes.insert(
+            "100.64.0.5/32".parse().unwrap(),
+            RouteAction::Wireguard(PeerId(5)),
+        );
+        let mut router = Router::default().with_split_route(Some(rt));
+        router.replace(routes);
+
+        let drop_pkt = v4_tcp_packet(
+            Ipv4Addr::new(100, 64, 0, 2),
+            Ipv4Addr::new(169, 254, 169, 254),
+            55001,
+            80,
+            b"meta",
+        );
+        let lb_pkt = v4_tcp_packet(
+            Ipv4Addr::new(100, 64, 0, 2),
+            Ipv4Addr::new(100, 100, 100, 100),
+            55002,
+            53,
+            b"dns",
+        );
+        let mesh_pkt = v4_tcp_packet(
+            Ipv4Addr::new(100, 64, 0, 2),
+            Ipv4Addr::new(100, 64, 0, 5),
+            55003,
+            22,
+            b"ssh",
+        );
+
+        assert_eq!(
+            router.route_vec_into(
+                vec![drop_pkt, lb_pkt.clone(), mesh_pkt.clone(), internet_pkt.clone()],
+                &mut wg_out,
+                &mut lb_out,
+            ),
+            FastVecResult::General
+        );
+        let wg_map: HashMap<PeerId, Vec<PacketMut>> = wg_out.drain(..).collect();
+        let lb_map: HashMap<OverlayTransportId, Vec<PacketMut>> = lb_out.drain(..).collect();
+        // Drop notch-out dropped, Loopback preserved, /32 mesh peer -> PeerId(5), 0.0.0.0/0 -> PeerId(77).
+        assert_eq!(lb_map.get(&magicdns), Some(&vec![lb_pkt]));
+        assert_eq!(wg_map.get(&PeerId(5)), Some(&vec![mesh_pkt]));
+        assert_eq!(wg_map.get(&PeerId(77)), Some(&vec![internet_pkt]));
+        assert_eq!(wg_map.len(), 2);
+    }
+
+    #[test]
+    fn split_route_fails_closed_on_malformed_fragments_and_deep_ipv6_ext_headers() {
+        let policy = ts_split_route::SplitPolicy::from_jsonc(
+            r#"{
+                "groups": {},
+                "rules": [],
+                "default": "exit:tokyo"
+            }"#,
+        )
+        .unwrap();
+        let rt = Arc::new(ts_split_route::SplitRouteRuntime::new(policy));
+        rt.update_peer_health("tokyo", PeerId(7), true, Some(20));
+
+        let mut routes = Table::default();
+        routes.insert("0.0.0.0/0".parse().unwrap(), RouteAction::Wireguard(PeerId(99)));
+        routes.insert("::/0".parse().unwrap(), RouteAction::Wireguard(PeerId(99)));
+        let mut router = Router::default().with_split_route(Some(rt));
+        router.replace(routes);
+
+        // Case 1: IPv4 bad IHL (< 5) -> parse_flow_key == None -> Dropped (never falls back to PeerId(99)).
+        let mut bad_ihl = PacketMut::new(40);
+        bad_ihl[0] = 0x44; // version=4, ihl=4 (< 5)
+        bad_ihl[9] = 6;
+        bad_ihl[12..16].copy_from_slice(&[100, 64, 0, 2]);
+        bad_ihl[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        assert!(parse_flow_key(bad_ihl.as_ref()).is_none());
+
+        // Case 2: Non-initial IPv4 fragment (frag_offset > 0) -> parse_flow_key == None -> Dropped.
+        let mut v4_frag = v4_tcp_packet(
+            Ipv4Addr::new(100, 64, 0, 2),
+            Ipv4Addr::new(1, 1, 1, 1),
+            50000,
+            443,
+            b"frag",
+        );
+        v4_frag[6] = 0x00;
+        v4_frag[7] = 0x08; // frag_offset = 8
+        assert!(parse_flow_key(v4_frag.as_ref()).is_none());
+
+        // Case 3: > 8 IPv6 extension headers (9 Hop-by-Hop headers) -> parse_flow_key == None -> Dropped.
+        let mut v6_deep = Vec::with_capacity(40 + 9 * 8 + 20);
+        v6_deep.extend_from_slice(&[0x60, 0, 0, 0]);
+        let payload_len = (9 * 8 + 20) as u16;
+        v6_deep.extend_from_slice(&payload_len.to_be_bytes());
+        v6_deep.push(0); // Hop-by-Hop
+        v6_deep.push(64);
+        v6_deep.extend_from_slice(&"fd7a:115c:a1e0::1".parse::<Ipv6Addr>().unwrap().octets());
+        v6_deep.extend_from_slice(
+            &"2606:2800:220:1:248:1893:25c8:1946"
+                .parse::<Ipv6Addr>()
+                .unwrap()
+                .octets(),
+        );
+        for i in 0..9 {
+            let next = if i == 8 { 6 } else { 0 };
+            v6_deep.extend_from_slice(&[next, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        v6_deep.extend_from_slice(&[0x12, 0x34, 0x01, 0xBB]);
+        v6_deep.extend_from_slice(&[0u8; 16]);
+        let v6_deep_pkt = PacketMut::from(v6_deep);
+        assert!(parse_flow_key(v6_deep_pkt.as_ref()).is_none());
+
+        // Case 4: Non-initial IPv6 fragment -> parse_flow_key == None -> Dropped.
+        let mut v6_frag = Vec::with_capacity(40 + 8 + 20);
+        v6_frag.extend_from_slice(&[0x60, 0, 0, 0]);
+        v6_frag.extend_from_slice(&28u16.to_be_bytes());
+        v6_frag.push(44); // Fragment header
+        v6_frag.push(64);
+        v6_frag.extend_from_slice(&"fd7a:115c:a1e0::1".parse::<Ipv6Addr>().unwrap().octets());
+        v6_frag.extend_from_slice(
+            &"2606:2800:220:1:248:1893:25c8:1946"
+                .parse::<Ipv6Addr>()
+                .unwrap()
+                .octets(),
+        );
+        v6_frag.extend_from_slice(&[6, 0, 0x00, 0x08, 0, 0, 0, 1]); // frag_offset = 1
+        v6_frag.extend_from_slice(&[0u8; 20]);
+        let v6_frag_pkt = PacketMut::from(v6_frag);
+        assert!(parse_flow_key(v6_frag_pkt.as_ref()).is_none());
+
+        let mut wg_out = Vec::new();
+        let mut lb_out = Vec::new();
+        assert_eq!(
+            router.route_vec_into(
+                vec![bad_ihl, v4_frag, v6_deep_pkt, v6_frag_pkt],
+                &mut wg_out,
+                &mut lb_out,
+            ),
+            FastVecResult::Empty
         );
     }
 }

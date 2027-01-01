@@ -1607,6 +1607,18 @@ mod tests {
             rt.decide_flow(flow, Instant::now()),
             ts_split_route::SplitDecision::Block
         );
+        // Pin a live non-blocking flow (`Direct`) as well, since `Block` flows are never pinned.
+        let live_flow = ts_split_route::FlowKey {
+            src_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 9)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            src_port: 49153,
+            dst_port: 443,
+            proto: 6,
+        };
+        assert_eq!(
+            rt.decide_flow(live_flow, Instant::now()),
+            ts_split_route::SplitDecision::Direct
+        );
 
         // Also populate an ECS domain cache entry with a synthetic domain to confirm zero PII leakage.
         let mut q = vec![

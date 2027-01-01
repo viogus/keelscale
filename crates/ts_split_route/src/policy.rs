@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 
+use ipnet::IpNet;
 use serde::Deserialize;
 
 use crate::expr::{EvalContext, ExitHealthView, Expr, ExprError, parse_proto_name};
@@ -267,6 +268,10 @@ struct RawPolicy {
     rules: Vec<RawRule>,
     #[serde(default)]
     default: Option<String>,
+    #[serde(default)]
+    ecs_client_prefix: Option<IpNet>,
+    #[serde(default)]
+    cn_cidrs: Option<Vec<IpNet>>,
     #[serde(default, rename = "@assert", alias = "assert")]
     asserts: Vec<RawAssert>,
 }
@@ -330,6 +335,8 @@ pub struct SplitPolicy {
     groups: BTreeMap<String, GroupConfig>,
     rules: Vec<PolicyRule>,
     default_action: TargetAction,
+    ecs_client_prefix: Option<IpNet>,
+    cn_cidrs: Option<Vec<IpNet>>,
     asserts: Vec<PolicyAssert>,
 }
 
@@ -438,6 +445,8 @@ impl SplitPolicy {
             groups,
             rules,
             default_action,
+            ecs_client_prefix: raw.ecs_client_prefix,
+            cn_cidrs: raw.cn_cidrs,
             asserts,
         })
     }
@@ -446,6 +455,63 @@ impl SplitPolicy {
     pub fn evaluate(&self, ctx: &EvalContext<'_>) -> MatchOutcome {
         for (idx, rule) in self.rules.iter().enumerate() {
             if rule.expr.eval(ctx) {
+                return MatchOutcome {
+                    rule_index: Some(idx),
+                    action: rule.target.clone(),
+                    reason: "rule",
+                };
+            }
+        }
+        MatchOutcome {
+            rule_index: None,
+            action: self.default_action.clone(),
+            reason: "default",
+        }
+    }
+
+    /// Evaluate ordered rules top-down against zero or more active domains
+    /// associated with `dst_ip`. A rule matches if any active host matches it
+    /// (or with `host: None` when `hosts` is empty).
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_hosts(
+        &self,
+        hosts: &[&str],
+        device: IpAddr,
+        dst_ip: IpAddr,
+        port: u16,
+        proto: u8,
+        hour: u8,
+        is_cn: bool,
+        exit_health: &dyn ExitHealthView,
+    ) -> MatchOutcome {
+        if hosts.is_empty() {
+            let ctx = EvalContext {
+                host: None,
+                device,
+                dst_ip,
+                port,
+                proto,
+                hour,
+                is_cn,
+                exit_health,
+            };
+            return self.evaluate(&ctx);
+        }
+        for (idx, rule) in self.rules.iter().enumerate() {
+            let matched = hosts.iter().any(|&h| {
+                let ctx = EvalContext {
+                    host: Some(h),
+                    device,
+                    dst_ip,
+                    port,
+                    proto,
+                    hour,
+                    is_cn,
+                    exit_health,
+                };
+                rule.expr.eval(&ctx)
+            });
+            if matched {
                 return MatchOutcome {
                     rule_index: Some(idx),
                     action: rule.target.clone(),
@@ -503,6 +569,14 @@ impl SplitPolicy {
 
     pub fn default_action(&self) -> &TargetAction {
         &self.default_action
+    }
+
+    pub fn ecs_client_prefix(&self) -> Option<IpNet> {
+        self.ecs_client_prefix
+    }
+
+    pub fn cn_cidrs(&self) -> Option<&[IpNet]> {
+        self.cn_cidrs.as_deref()
     }
 
     pub fn asserts(&self) -> &[PolicyAssert] {

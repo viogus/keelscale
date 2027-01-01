@@ -64,11 +64,23 @@ impl ExitHealthView for EmptyExitHealth {
     }
 }
 
-/// Read a route-policy file with an explicit `<= 1 MiB` size cap (checked via metadata AND a
-/// bounded `Read::take` guard to prevent TOCTOU or unbounded reads on special files).
+/// Read a route-policy file with an explicit `<= 1 MiB` size cap using
+/// `O_NOFOLLOW | O_NONBLOCK` (on Unix) + `fstat` on the open FD and a bounded
+/// `Read::take` guard to prevent symlink TOCTOU races and FIFO deadlocks.
 pub(crate) fn read_policy_file_bounded(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| format!("read route policy '{}': {e}", path.display()))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("open route policy '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat route policy '{}': {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!(
             "route policy '{}' is not a regular file",
@@ -84,8 +96,6 @@ pub(crate) fn read_policy_file_bounded(path: &Path) -> Result<String, String> {
         ));
     }
 
-    let file = std::fs::File::open(path)
-        .map_err(|e| format!("open route policy '{}': {e}", path.display()))?;
     let mut buf = Vec::with_capacity(meta.len().min(MAX_ROUTE_POLICY_BYTES) as usize);
     file.take(MAX_ROUTE_POLICY_BYTES + 1)
         .read_to_end(&mut buf)
@@ -108,9 +118,55 @@ pub(crate) fn load_and_parse_policy(path: &Path) -> Result<SplitPolicy, String> 
         .map_err(|e| format!("invalid route policy '{}': {e}", path.display()))
 }
 
-/// Pre-flight validate a `--route-policy` update (bounded read + JSONC + group refs + inline
-/// `@assert` verification against live peer health) without mutating any active state.
-pub(super) fn prepare_route_policy_update(
+struct SeededExitHealth(BTreeMap<String, (bool, Option<u32>)>);
+
+impl ExitHealthView for SeededExitHealth {
+    fn is_up(&self, name: &str) -> bool {
+        self.0.get(name).is_some_and(|&(up, _)| up)
+    }
+
+    fn rtt_ms(&self, name: &str) -> Option<u32> {
+        self.0.get(name).and_then(|&(_, rtt)| rtt)
+    }
+}
+
+/// Build an initial [`SeededExitHealth`] map from the live `Device` peer status
+/// when `ctx.split_route` is not yet attached, so initial `--route-policy`
+/// `@assert` verification sees real peer liveness and RTT instead of `EmptyExitHealth`.
+async fn seed_health_from_live_device(ctx: &DaemonCtx) -> Option<SeededExitHealth> {
+    let status = {
+        let guard = ctx.device.read().await;
+        match guard.as_ref() {
+            Some(running) => running.device.status().await.ok(),
+            None => None,
+        }
+    }?;
+    let mut map = BTreeMap::new();
+    for peer in status.peers {
+        let bare = peer
+            .display_name
+            .split('.')
+            .next()
+            .unwrap_or(&peer.display_name)
+            .trim();
+        let name = if !bare.is_empty() {
+            bare.to_string()
+        } else {
+            peer.stable_id.0.clone()
+        };
+        let up = peer.online != Some(false);
+        let rtt_ms = peer
+            .path_rtt_ms
+            .map(|v| v.min(u64::from(u32::MAX)) as u32);
+        map.insert(name, (up, rtt_ms));
+    }
+    Some(SeededExitHealth(map))
+}
+
+/// Pre-flight validate a `--route-policy` update (bounded blocking read + JSONC +
+/// group refs + inline `@assert` verification against live peer health) without
+/// mutating any active state.
+pub(super) async fn prepare_route_policy_update(
     ctx: &DaemonCtx,
     update: &RoutePolicyUpdate,
 ) -> Result<PreparedRoutePolicy, String> {
@@ -122,8 +178,10 @@ pub(super) fn prepare_route_policy_update(
             if trimmed.is_empty() {
                 return Ok(PreparedRoutePolicy::Clear);
             }
-            let path = Path::new(trimmed);
-            let policy = load_and_parse_policy(path)?;
+            let path_buf = Path::new(trimmed).to_path_buf();
+            let policy = tokio::task::spawn_blocking(move || load_and_parse_policy(&path_buf))
+                .await
+                .map_err(|e| format!("route policy read task failed: {e}"))??;
 
             let health_snap = {
                 let guard = ctx
@@ -134,14 +192,19 @@ pub(super) fn prepare_route_policy_update(
                     .as_ref()
                     .map(|active| SnapshotExitHealth(active.runtime.status_snapshot().peers))
             };
-            let verify_res = match &health_snap {
-                Some(h) => policy.verify_asserts(h),
-                None => policy.verify_asserts(&EmptyExitHealth),
+            let live_seeded = if health_snap.is_none() {
+                seed_health_from_live_device(ctx).await
+            } else {
+                None
+            };
+            let verify_res = match (&health_snap, &live_seeded) {
+                (Some(h), _) => policy.verify_asserts(h),
+                (None, Some(h)) => policy.verify_asserts(h),
+                (None, None) => policy.verify_asserts(&EmptyExitHealth),
             };
             verify_res.map_err(|e| {
                 format!(
-                    "route policy '{}' failed pre-flight verification: {e}",
-                    path.display()
+                    "route policy '{trimmed}' failed pre-flight verification: {e}"
                 )
             })?;
 
@@ -149,6 +212,61 @@ pub(super) fn prepare_route_policy_update(
                 path: trimmed.to_string(),
                 policy,
             })
+        }
+    }
+}
+
+/// Snapshot the currently active route policy so multi-flag mutations can roll
+/// back cleanly if a subsequent preference/device update fails.
+pub(super) fn snapshot_active_route_policy(
+    ctx: &DaemonCtx,
+) -> Option<(String, Arc<SplitRouteRuntime>, Arc<SplitPolicy>)> {
+    let guard = ctx
+        .split_route
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .as_ref()
+        .map(|a| (a.path.clone(), Arc::clone(&a.runtime), Arc::clone(&a.policy)))
+}
+
+/// Restore a previously snapshotted active route policy on both `DaemonCtx` and
+/// the live `Device` (best-effort rollback).
+pub(super) async fn restore_active_route_policy(
+    ctx: &DaemonCtx,
+    prev: Option<(String, Arc<SplitRouteRuntime>, Arc<SplitPolicy>)>,
+) {
+    match prev {
+        None => {
+            {
+                let mut slot = ctx
+                    .split_route
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *slot = None;
+            }
+            let guard = ctx.device.read().await;
+            if let Some(ref running) = *guard {
+                let _ = running.device.set_split_route(None).await;
+            }
+        }
+        Some((path, runtime, policy)) => {
+            drop(runtime.reload_policy((*policy).clone()));
+            {
+                let mut slot = ctx
+                    .split_route
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *slot = Some(ActiveRoutePolicy {
+                    path,
+                    runtime: Arc::clone(&runtime),
+                    policy,
+                });
+            }
+            let guard = ctx.device.read().await;
+            if let Some(ref running) = *guard {
+                let _ = running.device.set_split_route(Some(runtime)).await;
+            }
         }
     }
 }
@@ -224,8 +342,9 @@ pub(super) async fn apply_prepared_route_policy(
     }
 }
 
-/// Load a persisted route policy at daemon boot (best-effort: logs a warning and leaves policy
-/// inactive if the file was deleted or became invalid on disk).
+/// Load a persisted route policy at daemon boot (best-effort: validates JSONC
+/// syntax and group references strictly, and installs the policy without running
+/// live `up()`/`rtt()` `@assert` checks against `EmptyExitHealth` before peers sync).
 pub(super) fn load_persisted_route_policy_on_boot(path_str: &str) -> Option<ActiveRoutePolicy> {
     let trimmed = path_str.trim();
     if trimmed.is_empty() {
@@ -239,10 +358,6 @@ pub(super) fn load_persisted_route_policy_on_boot(path_str: &str) -> Option<Acti
             return None;
         }
     };
-    if let Err(err) = policy.verify_asserts(&EmptyExitHealth) {
-        tracing::warn!(path = %trimmed, error = %err, "persisted route policy failed @assert check on boot");
-        return None;
-    }
     let policy_arc = Arc::new(policy.clone());
     let runtime = Arc::new(SplitRouteRuntime::new(policy));
     Some(ActiveRoutePolicy {

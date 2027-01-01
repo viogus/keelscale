@@ -92,13 +92,13 @@ async fn serve(
                 let split_route = view.split_route.clone();
                 forwards.spawn(async move {
                     let _permit = permit;
-                    let wire_query = maybe_inject_ecs_query(split_route.as_deref(), &query);
                     let resp = match plan {
                         RecursivePlan::Upstreams(upstreams) => {
+                            // Never inject ECS on split-DNS or plain-UDP local/upstream paths.
                             forward_query(
                                 &channel,
                                 &upstreams,
-                                &wire_query,
+                                &query,
                                 servfail,
                                 ClientTransport::Udp,
                                 retry,
@@ -106,9 +106,15 @@ async fn serve(
                             .await
                         }
                         RecursivePlan::Doh(doh_addr) => {
-                            crate::peerapi_doh::forward_doh(
+                            let wire_query = if recursive {
+                                maybe_inject_ecs_query(split_route.as_deref(), &query)
+                            } else {
+                                std::borrow::Cow::Borrowed(query.as_slice())
+                            };
+                            crate::peerapi_doh::forward_doh_with_wire_query(
                                 &channel,
                                 doh_addr,
+                                &query,
                                 &wire_query,
                                 servfail,
                                 ClientTransport::Udp,
@@ -350,7 +356,6 @@ impl Message<Query> for MagicDnsActor {
                     let split_route = view.split_route.clone();
                     self._joinset.spawn(async move {
                         let _permit = permit;
-                        let wire_query = maybe_inject_ecs_query(split_route.as_deref(), &query);
                         let (response, resolvers_consulted) = match plan {
                             RecursivePlan::Upstreams(upstreams) => {
                                 let consulted = upstreams
@@ -360,7 +365,7 @@ impl Message<Query> for MagicDnsActor {
                                 let resp = forward_query(
                                     &channel,
                                     &upstreams,
-                                    &wire_query,
+                                    &query,
                                     servfail,
                                     ClientTransport::Udp,
                                     retry,
@@ -369,9 +374,15 @@ impl Message<Query> for MagicDnsActor {
                                 (resp, consulted)
                             }
                             RecursivePlan::Doh(doh_addr) => {
-                                let resp = crate::peerapi_doh::forward_doh(
+                                let wire_query = if recursive {
+                                    maybe_inject_ecs_query(split_route.as_deref(), &query)
+                                } else {
+                                    std::borrow::Cow::Borrowed(query.as_slice())
+                                };
+                                let resp = crate::peerapi_doh::forward_doh_with_wire_query(
                                     &channel,
                                     doh_addr,
+                                    &query,
                                     &wire_query,
                                     servfail,
                                     ClientTransport::Udp,

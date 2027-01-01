@@ -1067,7 +1067,7 @@ async fn handle_up(
     )
     .await?;
     let prepared_route_policy =
-        route_ops::prepare_route_policy_update(ctx, &params.route_policy)?;
+        route_ops::prepare_route_policy_update(ctx, &params.route_policy).await?;
 
     let (need_rebuild, switching_existing_server, prev_prefs, next_prefs) = {
         let st = ctx
@@ -1123,8 +1123,14 @@ async fn handle_up(
         read_authkey_env,
     )?;
 
+    let prev_route_policy = route_ops::snapshot_active_route_policy(ctx);
+    route_ops::apply_prepared_route_policy(ctx, prepared_route_policy).await?;
     let has_running = ctx.device.read().await.is_some();
-    if !has_running || need_rebuild || reauth_plan.explicit_reauth || reauth_plan.auth.is_some() {
+    let apply_res = if !has_running
+        || need_rebuild
+        || reauth_plan.explicit_reauth
+        || reauth_plan.auth.is_some()
+    {
         rebuild_device_with_rollback(
             ctx,
             has_running,
@@ -1133,12 +1139,12 @@ async fn handle_up(
             reauth_plan.auth,
             reauth_plan.explicit_reauth,
         )
-        .await?;
+        .await
     } else {
-        apply_live_update_with_commit(ctx, &prev_prefs, &next_prefs, parsed.exit_selector).await?;
-    }
-    if let Err(err) = route_ops::apply_prepared_route_policy(ctx, prepared_route_policy).await {
-        drop(commit_prefs_to_state(ctx, &prev_prefs).await);
+        apply_live_update_with_commit(ctx, &prev_prefs, &next_prefs, parsed.exit_selector).await
+    };
+    if let Err(err) = apply_res {
+        route_ops::restore_active_route_policy(ctx, prev_route_policy).await;
         return Err(err);
     }
 
@@ -1168,7 +1174,7 @@ async fn handle_set(ctx: &Arc<DaemonCtx>, params: &SetParams) -> Result<StatusPa
     )
     .await?;
     let prepared_route_policy =
-        route_ops::prepare_route_policy_update(ctx, &params.route_policy)?;
+        route_ops::prepare_route_policy_update(ctx, &params.route_policy).await?;
 
     let (need_rebuild, prev_prefs, next_prefs) = {
         let st = ctx
@@ -1204,8 +1210,10 @@ async fn handle_set(ctx: &Arc<DaemonCtx>, params: &SetParams) -> Result<StatusPa
         (need_rebuild, old, next)
     };
 
+    let prev_route_policy = route_ops::snapshot_active_route_policy(ctx);
+    route_ops::apply_prepared_route_policy(ctx, prepared_route_policy).await?;
     let has_running = ctx.device.read().await.is_some();
-    if !has_running {
+    let apply_res: Result<(), String> = if !has_running {
         // `[M-07]`, `[L-07]`: Arm or update the offline Linux/FreeBSD exit-node standby
         // kill-switch AND standby DNS pin BEFORE committing `next_prefs` to disk, failing closed
         // and rolling back if either fails.
@@ -1218,9 +1226,8 @@ async fn handle_set(ctx: &Arc<DaemonCtx>, params: &SetParams) -> Result<StatusPa
             ) {
                 tracing::error!(error = %re, "rolling back offline standby after ensure_standby failure failed");
             }
-            return Err(err);
-        }
-        if let Err(err) =
+            Err(err)
+        } else if let Err(err) =
             crate::daemon_exit_guard::try_reconcile_standby_dns(&ctx.args, Some(&next_prefs))
         {
             if let Err(re) = crate::daemon_exit_guard::rollback_offline_standby(
@@ -1231,9 +1238,8 @@ async fn handle_set(ctx: &Arc<DaemonCtx>, params: &SetParams) -> Result<StatusPa
             ) {
                 tracing::error!(error = %re, "rolling back offline standby after DNS pin failure failed");
             }
-            return Err(format!("standby exit DNS pinning failed: {err}"));
-        }
-        if let Err(err) = commit_prefs_to_state(ctx, &next_prefs).await {
+            Err(format!("standby exit DNS pinning failed: {err}"))
+        } else if let Err(err) = commit_prefs_to_state(ctx, &next_prefs).await {
             if let Err(re) = crate::daemon_exit_guard::rollback_offline_standby(
                 &ctx.exit_guard,
                 &ctx.args,
@@ -1242,15 +1248,17 @@ async fn handle_set(ctx: &Arc<DaemonCtx>, params: &SetParams) -> Result<StatusPa
             ) {
                 tracing::error!(error = %re, "rolling back offline standby after prefs commit failure failed");
             }
-            return Err(err);
+            Err(err)
+        } else {
+            Ok(())
         }
     } else if need_rebuild {
-        rebuild_device_with_rollback(ctx, true, &prev_prefs, &next_prefs, None, false).await?;
+        rebuild_device_with_rollback(ctx, true, &prev_prefs, &next_prefs, None, false).await
     } else {
-        apply_live_update_with_commit(ctx, &prev_prefs, &next_prefs, parsed.exit_selector).await?;
-    }
-    if let Err(err) = route_ops::apply_prepared_route_policy(ctx, prepared_route_policy).await {
-        drop(commit_prefs_to_state(ctx, &prev_prefs).await);
+        apply_live_update_with_commit(ctx, &prev_prefs, &next_prefs, parsed.exit_selector).await
+    };
+    if let Err(err) = apply_res {
+        route_ops::restore_active_route_policy(ctx, prev_route_policy).await;
         return Err(err);
     }
 

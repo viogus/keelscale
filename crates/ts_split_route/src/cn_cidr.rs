@@ -4,11 +4,15 @@
 //! baseline of major Chinese IPv4/IPv6 prefixes plus custom CIDR lists/files.
 
 use std::fmt;
+use std::io::Read as _;
 use std::net::IpAddr;
 use std::path::Path;
 
 use ipnet::{IpNet, Ipv4Net};
 use ts_bart::{RoutingTable, Table};
+
+/// Maximum allowed size (`4 MiB`) when loading a CN CIDR list from disk.
+pub const MAX_CN_CIDR_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Error returned when loading a CN CIDR list from disk.
 #[derive(Debug)]
@@ -121,7 +125,7 @@ pub fn canonicalize_ip(ip: IpAddr) -> IpAddr {
 /// Canonicalize an [`IpNet`] (truncating host bits and converting IPv4-mapped
 /// IPv6 prefixes `::ffff:0:0/96..=/128` into IPv4 prefixes).
 #[inline]
-fn canonicalize_net(net: IpNet) -> IpNet {
+pub(crate) fn canonicalize_net(net: IpNet) -> IpNet {
     let trunc = net.trunc();
     match trunc {
         IpNet::V4(_) => trunc,
@@ -203,9 +207,36 @@ impl CnCidrTable {
         Ok(table)
     }
 
-    /// Load a CN CIDR list from a text file on disk.
+    /// Load a CN CIDR list from a regular file on disk with a strict
+    /// [`MAX_CN_CIDR_FILE_BYTES`] size cap.
     pub fn load_file(path: &Path) -> Result<Self, CnCidrLoadError> {
-        let text = std::fs::read_to_string(path).map_err(CnCidrLoadError::Io)?;
+        let file = std::fs::File::open(path).map_err(CnCidrLoadError::Io)?;
+        let meta = file.metadata().map_err(CnCidrLoadError::Io)?;
+        if !meta.is_file() {
+            return Err(CnCidrLoadError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "CN CIDR path is not a regular file",
+            )));
+        }
+        if meta.len() > MAX_CN_CIDR_FILE_BYTES {
+            return Err(CnCidrLoadError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("CN CIDR file exceeds {MAX_CN_CIDR_FILE_BYTES} bytes"),
+            )));
+        }
+        let mut buf = Vec::with_capacity(meta.len().min(MAX_CN_CIDR_FILE_BYTES) as usize);
+        file.take(MAX_CN_CIDR_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(CnCidrLoadError::Io)?;
+        if buf.len() as u64 > MAX_CN_CIDR_FILE_BYTES {
+            return Err(CnCidrLoadError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("CN CIDR file exceeds {MAX_CN_CIDR_FILE_BYTES} bytes"),
+            )));
+        }
+        let text = String::from_utf8(buf).map_err(|e| {
+            CnCidrLoadError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        })?;
         Self::from_cidr_str(&text)
             .map_err(|(line, source)| CnCidrLoadError::Parse { line, source })
     }

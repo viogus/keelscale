@@ -599,6 +599,7 @@ impl Runtime {
                     tun_queues_tx.clone(),
                     live_filter_rx,
                     tun_preserve_standby.clone(),
+                    split_route_tx.subscribe(),
                 ));
                 security.watch(&tun);
                 security.ready(&tun).await?;

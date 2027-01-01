@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,6 +18,11 @@ use crate::cn_cidr::CnCidrTable;
 
 /// Maximum number of cached domain classification entries.
 pub const MAX_ECS_CACHE_ENTRIES: usize = 4096;
+
+/// Maximum allowed size (`8 MiB`) when loading a persisted ECS cache file from disk.
+pub const MAX_ECS_CACHE_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+const MAX_CNAME_CHAIN: usize = 16;
 
 /// EDNS0 Option code for Client Subnet (RFC 7871).
 pub const EDNS_OPTION_ECS: u16 = 8;
@@ -43,11 +49,10 @@ pub fn split_route_ecs_cache_entries() -> usize {
 /// Encode an RFC 7871 EDNS0 Option 8 (Client Subnet) TLV payload.
 fn encode_ecs_option(client_prefix: IpNet) -> Vec<u8> {
     let trunc = client_prefix.trunc();
-    let (family, src_prefix_len, full_octets): (u16, u8, &[u8]) = match &trunc {
-        IpNet::V4(v4) => (ECS_FAMILY_IPV4, v4.prefix_len(), &[]),
-        IpNet::V6(v6) => (ECS_FAMILY_IPV6, v6.prefix_len(), &[]),
+    let (family, src_prefix_len): (u16, u8) = match &trunc {
+        IpNet::V4(v4) => (ECS_FAMILY_IPV4, v4.prefix_len()),
+        IpNet::V6(v6) => (ECS_FAMILY_IPV6, v6.prefix_len()),
     };
-    let _ = full_octets;
 
     let addr_len = usize::from(src_prefix_len).div_ceil(8);
     let opt_len = (4 + addr_len) as u16;
@@ -319,11 +324,13 @@ pub fn extract_dns_query_name(dns_msg: &[u8]) -> Option<String> {
 }
 
 /// Safely extract all `IN` class `A` (IPv4) and `AAAA` (IPv6) answer IP
-/// addresses from a DNS response message.
+/// addresses from a DNS response message whose RR `NAME` matches the queried
+/// `QNAME` (or a valid `CNAME` chain starting at `QNAME`).
 ///
-/// Protected against truncated headers/RRs, invalid `RDLENGTH`s, and
-/// compression pointer loops (`max_jumps = 16`, strict backward offset check,
-/// `max_len = 255`). Never panics on malformed input.
+/// Unrelated / injected / glue `A`/`AAAA` records in the Answer section are
+/// ignored to prevent cache poisoning. Protected against truncated headers/RRs,
+/// invalid `RDLENGTH`s, and compression pointer loops (`max_jumps = 16`, strict
+/// backward offset check, `max_len = 255`). Never panics on malformed input.
 pub fn extract_dns_answer_ips(dns_resp: &[u8]) -> Vec<IpAddr> {
     if dns_resp.len() < DNS_HEADER_LEN {
         return Vec::new();
@@ -331,15 +338,22 @@ pub fn extract_dns_answer_ips(dns_resp: &[u8]) -> Vec<IpAddr> {
 
     let qdcount = u16::from_be_bytes([dns_resp[4], dns_resp[5]]);
     let ancount = u16::from_be_bytes([dns_resp[6], dns_resp[7]]);
-    if ancount == 0 {
+    if qdcount == 0 || ancount == 0 {
         return Vec::new();
     }
 
     let mut offset = DNS_HEADER_LEN;
-    for _ in 0..qdcount {
-        let Some(next) = skip_dns_name(dns_resp, offset) else {
+    let mut qname = String::new();
+    for q_idx in 0..qdcount {
+        let Some((name, next)) = read_dns_name(dns_resp, offset) else {
             return Vec::new();
         };
+        if q_idx == 0 {
+            if name.is_empty() {
+                return Vec::new();
+            }
+            qname = name;
+        }
         let Some(after_q) = next.checked_add(4) else {
             return Vec::new();
         };
@@ -349,9 +363,11 @@ pub fn extract_dns_answer_ips(dns_resp: &[u8]) -> Vec<IpAddr> {
         offset = after_q;
     }
 
-    let mut ips = Vec::new();
+    let mut cnames: Vec<(String, String)> = Vec::new();
+    let mut addr_records: Vec<(String, IpAddr)> = Vec::new();
+
     for _ in 0..ancount {
-        let Some(after_name) = skip_dns_name(dns_resp, offset) else {
+        let Some((rr_name, after_name)) = read_dns_name(dns_resp, offset) else {
             break;
         };
         let Some(rdata_start) = after_name.checked_add(10) else {
@@ -374,25 +390,50 @@ pub fn extract_dns_answer_ips(dns_resp: &[u8]) -> Vec<IpAddr> {
         }
 
         if rclass == 1 {
-            if rtype == 1 && rdlen == 4 {
+            if rtype == 5 {
+                // CNAME: follow only well-formed target names bounded within RDATA.
+                if let Some((target, next)) = read_dns_name(dns_resp, rdata_start)
+                    && next == rdata_end
+                    && !target.is_empty()
+                {
+                    cnames.push((rr_name, target));
+                }
+            } else if rtype == 1 && rdlen == 4 {
                 let ip = Ipv4Addr::new(
                     dns_resp[rdata_start],
                     dns_resp[rdata_start + 1],
                     dns_resp[rdata_start + 2],
                     dns_resp[rdata_start + 3],
                 );
-                ips.push(IpAddr::V4(ip));
+                addr_records.push((rr_name, IpAddr::V4(ip)));
             } else if rtype == 28 && rdlen == 16 {
                 let mut octets = [0u8; 16];
                 octets.copy_from_slice(&dns_resp[rdata_start..rdata_end]);
-                ips.push(IpAddr::V6(Ipv6Addr::from(octets)));
+                addr_records.push((rr_name, IpAddr::V6(Ipv6Addr::from(octets))));
             }
         }
 
         offset = rdata_end;
     }
 
-    ips
+    let mut allowed_names = HashSet::new();
+    allowed_names.insert(qname);
+    for _ in 0..MAX_CNAME_CHAIN {
+        let mut added = false;
+        for (owner, target) in &cnames {
+            if allowed_names.contains(owner) && allowed_names.insert(target.clone()) {
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    addr_records
+        .into_iter()
+        .filter_map(|(rr_name, ip)| allowed_names.contains(&rr_name).then_some(ip))
+        .collect()
 }
 
 /// Persistent classification record for a resolved domain.
@@ -628,9 +669,36 @@ impl EcsDomainCache {
         std::fs::write(path, json).map_err(EcsCacheIoError::Io)
     }
 
-    /// Load a bounded cache from a JSON file on disk.
+    /// Load a bounded cache from a regular JSON file on disk with a strict
+    /// [`MAX_ECS_CACHE_FILE_BYTES`] size cap.
     pub fn load_from_file(path: &Path, max_entries: usize) -> Result<Self, EcsCacheIoError> {
-        let json = std::fs::read_to_string(path).map_err(EcsCacheIoError::Io)?;
+        let file = std::fs::File::open(path).map_err(EcsCacheIoError::Io)?;
+        let meta = file.metadata().map_err(EcsCacheIoError::Io)?;
+        if !meta.is_file() {
+            return Err(EcsCacheIoError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "ECS cache path is not a regular file",
+            )));
+        }
+        if meta.len() > MAX_ECS_CACHE_FILE_BYTES {
+            return Err(EcsCacheIoError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("ECS cache file exceeds {MAX_ECS_CACHE_FILE_BYTES} bytes"),
+            )));
+        }
+        let mut buf = Vec::with_capacity(meta.len().min(MAX_ECS_CACHE_FILE_BYTES) as usize);
+        file.take(MAX_ECS_CACHE_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(EcsCacheIoError::Io)?;
+        if buf.len() as u64 > MAX_ECS_CACHE_FILE_BYTES {
+            return Err(EcsCacheIoError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("ECS cache file exceeds {MAX_ECS_CACHE_FILE_BYTES} bytes"),
+            )));
+        }
+        let json = String::from_utf8(buf).map_err(|e| {
+            EcsCacheIoError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        })?;
         Self::from_json_str(&json, max_entries).map_err(EcsCacheIoError::Json)
     }
 
@@ -918,5 +986,32 @@ mod tests {
         let prefixes = classifier.cache().direct_bypass_prefixes();
         assert_eq!(prefixes, vec!["223.5.5.5/32".parse::<IpNet>().unwrap()]);
         assert!(split_route_ecs_cache_entries() >= 1);
+    }
+
+    #[test]
+    fn extract_dns_answer_ips_follows_cname_and_rejects_injected_unrelated_rrs() {
+        let mut resp = build_simple_query("api.openai.com", 1);
+        resp[2] = 0x81;
+        // 3 answers: CNAME api.openai.com -> edge.cdn.net, A edge.cdn.net -> 104.18.7.192,
+        // and injected unrelated A evil.example -> 1.2.3.4.
+        resp[6..8].copy_from_slice(&3u16.to_be_bytes());
+
+        // RR1: api.openai.com (pointer to 0x0C) CNAME edge.cdn.net
+        resp.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x05, 0x00, 0x01, 0, 0, 0, 60]);
+        let cname_rdata: &[u8] = &[4, b'e', b'd', b'g', b'e', 3, b'c', b'd', b'n', 3, b'n', b'e', b't', 0];
+        resp.extend_from_slice(&(cname_rdata.len() as u16).to_be_bytes());
+        let cname_off = resp.len() as u16;
+        resp.extend_from_slice(cname_rdata);
+
+        // RR2: edge.cdn.net (pointer to cname_off) A 104.18.7.192
+        resp.extend_from_slice(&(0xC000 | cname_off).to_be_bytes());
+        resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0x00, 0x04, 104, 18, 7, 192]);
+
+        // RR3: unrelated evil.example A 1.2.3.4 (must be ignored!)
+        resp.extend_from_slice(&[4, b'e', b'v', b'i', b'l', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0]);
+        resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0x00, 0x04, 1, 2, 3, 4]);
+
+        let ips = extract_dns_answer_ips(&resp);
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(104, 18, 7, 192))]);
     }
 }

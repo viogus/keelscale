@@ -1565,4 +1565,39 @@ mod ecs_hook_tests {
         );
         assert_eq!(decision, ts_split_route::SplitDecision::Direct);
     }
+
+    #[test]
+    fn edns_1232_query_with_ecs_injected_does_not_set_tc_on_900b_response() {
+        // Build a client DNS query advertising EDNS(0) UDP payload size = 1232 with RDLEN = 0.
+        let mut client_query = sample_query("large.example.com");
+        client_query[10..12].copy_from_slice(&1u16.to_be_bytes()); // ARCOUNT = 1
+        client_query.push(0x00); // root NAME
+        client_query.extend_from_slice(&41u16.to_be_bytes()); // TYPE = OPT
+        client_query.extend_from_slice(&1232u16.to_be_bytes()); // CLASS = 1232 UDP payload
+        client_query.extend_from_slice(&[0, 0, 0, 0]); // TTL (ext-rcode=0, ver=0, flags=0)
+        client_query.extend_from_slice(&0u16.to_be_bytes()); // RDLEN = 0
+
+        let wire_query = ts_split_route::inject_edns_ecs(
+            &client_query,
+            "223.5.5.0/24".parse().unwrap(),
+        )
+        .expect("ECS Option 8 injected into existing OPT RR");
+        assert!(wire_query.len() > client_query.len());
+
+        // Regression check: `find_opt_record` returns None on `wire_query` (RDLEN > 0 -> 512B),
+        // whereas `client_query` advertises 1232B.
+        assert_eq!(client_udp_limit(&client_query), 1232);
+        assert_eq!(client_udp_limit(&wire_query), NO_EDNS_UDP_LIMIT);
+
+        // A 900-byte response checked against the original `client_query` MUST NOT set TC=1.
+        let mut resp = vec![0u8; 900];
+        resp[0..2].copy_from_slice(&client_query[0..2]);
+        resp[2] = 0x81; // QR=1, RD=1, TC=0
+        let checked = check_response_size_and_set_tc(&client_query, resp, ClientTransport::Udp);
+        assert_eq!(
+            checked[2] & 0x02,
+            0,
+            "900B response for 1232B EDNS client must NOT have TC=1 set"
+        );
+    }
 }

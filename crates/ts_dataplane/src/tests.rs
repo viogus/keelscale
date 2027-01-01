@@ -4444,6 +4444,156 @@ fn dataplane_set_split_route_persists_across_overlay_table_rebuilds_and_routes_o
     assert!(dp.split_route().is_none());
 }
 
+#[test]
+fn dataplane_multi_exit_return_packet_admitted_while_unsolicited_and_notched_out_dropped() {
+    struct AllowAllFilter;
+    impl ts_packetfilter::Filter for AllowAllFilter {
+        fn match_for(
+            &self,
+            _info: &ts_packetfilter::PacketInfo,
+            _caps: &mut dyn Iterator<Item = &str>,
+        ) -> Option<&str> {
+            Some("allow")
+        }
+    }
+
+    let local_keys = NodeKeyPair::new();
+    let exit2_keys = NodeKeyPair::new();
+    let exit2_id = PeerId(2);
+    let exit2_wg_id = ts_tunnel::PeerId(2);
+    let local_wg_id = ts_tunnel::PeerId(1);
+    let local_id = PeerId(1);
+    let underlay: UnderlayTransportId = 1.into();
+    let local_overlay: OverlayTransportId = 7.into();
+
+    let mut dp = DataPlane::new(local_keys.clone());
+    let mut exit2_dp = DataPlane::new(exit2_keys.clone());
+
+    dp.wireguard.upsert_peer(
+        exit2_wg_id,
+        ts_tunnel::PeerConfig {
+            key: exit2_keys.public,
+            psk: [0u8; 32].into(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    dp.ur_out.table.insert(exit2_id, underlay);
+
+    exit2_dp.wireguard.upsert_peer(
+        local_wg_id,
+        ts_tunnel::PeerConfig {
+            key: local_keys.public,
+            psk: [0u8; 32].into(),
+            persistent_keepalive_interval: None,
+        },
+    );
+    exit2_dp.ur_out.table.insert(local_id, underlay);
+
+    // Configure split-route policy sending dst 1.1.1.1:443 to secondary exit `PeerId(2)`.
+    let policy = ts_split_route::SplitPolicy::from_jsonc(
+        r#"{
+            "groups": {},
+            "rules": [{ "name": "cf-exit2", "when": "port == 443", "target": "exit:secondary" }],
+            "default": "direct"
+        }"#,
+    )
+    .unwrap();
+    let rt = Arc::new(ts_split_route::SplitRouteRuntime::new(policy));
+    rt.update_peer_health("secondary", exit2_id, true, Some(15));
+    dp.set_split_route(Some(Arc::clone(&rt)));
+
+    // Outbound default route points to primary exit PeerId(99); src_filter_in maps 0.0.0.0/0 ->
+    // PeerId(99) and notches out self IP 100.64.0.2/32 -> None!
+    let mut routes = ts_bart::Table::default();
+    routes.insert(
+        "0.0.0.0/0".parse().unwrap(),
+        or::outbound::RouteAction::Wireguard(PeerId(99)),
+    );
+    dp.or_out.replace(routes);
+
+    let mut in_routes = ts_bart::Table::default();
+    in_routes.insert(
+        "100.64.0.2/32".parse().unwrap(),
+        or::inbound::RouteAction::ToOverlay(local_overlay),
+    );
+    dp.or_in.swap(in_routes);
+
+    let mut src_filter = ts_bart::Table::default();
+    src_filter.insert("0.0.0.0/0".parse().unwrap(), Some(PeerId(99)));
+    src_filter.insert("100.64.0.2/32".parse().unwrap(), None);
+    dp.src_filter_in = Arc::new(src_filter);
+    dp.set_packet_filter(Arc::new(AllowAllFilter));
+
+    // Exit2 routes everything back to local.
+    let mut exit2_routes = ts_bart::Table::default();
+    exit2_routes.insert(
+        "0.0.0.0/0".parse().unwrap(),
+        or::outbound::RouteAction::Wireguard(local_id),
+    );
+    exit2_dp.or_out.replace(exit2_routes);
+
+    let take = |out: HashMap<(UnderlayTransportId, PeerId), Vec<PacketMut>>| {
+        out.into_values().flatten().collect::<Vec<_>>()
+    };
+
+    let make_tcp_v4 = |src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16| -> PacketMut {
+        let mut p = PacketMut::new(40);
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&40u16.to_be_bytes());
+        p[8] = 64;
+        p[9] = 6;
+        p[12..16].copy_from_slice(&src);
+        p[16..20].copy_from_slice(&dst);
+        p[20..22].copy_from_slice(&sport.to_be_bytes());
+        p[22..24].copy_from_slice(&dport.to_be_bytes());
+        p[32] = 0x50; // TCP data offset = 5 (20 bytes)
+        p
+    };
+
+    // Step 1: Send outbound packet via dp -> pins (100.64.0.2:54321 -> 1.1.1.1:443, TCP) to PeerId(2)
+    // and completes the WireGuard handshake.
+    let outbound_pkt = make_tcp_v4([100, 64, 0, 2], [1, 1, 1, 1], 54321, 443);
+
+    let out1 = dp.process_outbound(vec![outbound_pkt]);
+    let init_pkts = take(out1.to_peers);
+    assert!(!init_pkts.is_empty(), "outbound split-route must initiate handshake to PeerId(2)");
+    let resp_pkts = take(exit2_dp.process_inbound(init_pkts).to_peers);
+    assert!(!resp_pkts.is_empty(), "exit2 must respond to handshake");
+    let follow_up = take(dp.process_inbound(resp_pkts).to_peers);
+    if !follow_up.is_empty() {
+        drop(exit2_dp.process_inbound(follow_up));
+    }
+
+    // Step 2: Build three inbound packets from secondary exit2 -> dp:
+    // (a) Valid return packet matching reversed pinned 5-tuple (1.1.1.1:443 -> 100.64.0.2:54321)
+    let valid_ret = make_tcp_v4([1, 1, 1, 1], [100, 64, 0, 2], 443, 54321);
+
+    // (b) Unsolicited inbound packet from secondary exit (different port 9999 -> not pinned)
+    let unsolicited = make_tcp_v4([1, 1, 1, 1], [100, 64, 0, 2], 443, 9999);
+
+    // (c) Spoofed notched-out src IP (100.64.0.2 -> 100.64.0.2) MUST remain dropped even if pinned.
+    let spoofed_notch = make_tcp_v4([100, 64, 0, 2], [100, 64, 0, 2], 443, 54321);
+
+    let wg_pkts = take(
+        exit2_dp
+            .process_outbound(vec![valid_ret.clone(), unsolicited, spoofed_notch])
+            .to_peers,
+    );
+    assert_eq!(wg_pkts.len(), 3);
+
+    let res = dp.process_inbound(wg_pkts);
+    let delivered = res
+        .to_local
+        .get(&local_overlay)
+        .expect("pinned return 5-tuple from secondary exit must be admitted");
+    assert_eq!(
+        delivered.len(),
+        1,
+        "only the single pinned return 5-tuple from secondary exit must be admitted"
+    );
+    assert_eq!(&delivered[0].as_ref()[..40], valid_ret.as_ref());
+}
+
 #[cfg(feature = "async_tokio")]
 #[tokio::test]
 async fn async_dataplane_set_split_route_persists_across_apply_peer_routes() {

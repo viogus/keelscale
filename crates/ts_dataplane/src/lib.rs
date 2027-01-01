@@ -958,25 +958,54 @@ impl DataPlane {
                     )
                     .entered();
 
+                    let split_route = self.or_out.split_route();
                     let mut cached_src: Option<(std::net::IpAddr, bool)> = None;
                     zeroize_retain_packets(&mut packets, |packet| {
-                    let Some(src) = packet.get_src_addr() else {
-                        tracing::trace!("does not look like ip packet");
-                        return false;
-                    };
-                    if let Some((last_ip, last_ok)) = cached_src
-                        && last_ip == src
-                    {
-                        return last_ok;
-                    }
-                    let verdict = self.src_filter_in.lookup(src) == Some(&Some(PeerId(peer_id.0)));
-                    if !verdict {
-                        tracing::trace!(remote_ip = %src, "source IP rejected by src_filter_in");
-                    }
-                    cached_src = Some((src, verdict));
-                    tracing::trace!(?src, verdict);
-                    verdict
-                });
+                        let Some(src) = packet.get_src_addr() else {
+                            tracing::trace!("does not look like ip packet");
+                            return false;
+                        };
+                        if split_route.is_none()
+                            && let Some((last_ip, last_ok)) = cached_src
+                            && last_ip == src
+                        {
+                            return last_ok;
+                        }
+                        let verdict = match self.src_filter_in.lookup(src) {
+                            Some(Some(expected)) if *expected == PeerId(peer_id.0) => true,
+                            // Never override explicit notch-outs (self/loopback/link-local/reserved).
+                            Some(None) => false,
+                            _ => {
+                                if let Some(sr) = split_route
+                                    && let Some(key) =
+                                        or::outbound::parse_flow_key(packet.as_ref())
+                                {
+                                    let reverse_key = ts_split_route::FlowKey {
+                                        src_ip: key.dst_ip,
+                                        dst_ip: key.src_ip,
+                                        src_port: key.dst_port,
+                                        dst_port: key.src_port,
+                                        proto: key.proto,
+                                    };
+                                    sr.is_flow_pinned_to_exit(
+                                        &reverse_key,
+                                        PeerId(peer_id.0),
+                                        filter_now,
+                                    )
+                                } else {
+                                    false
+                                }
+                            }
+                        };
+                        if !verdict {
+                            tracing::trace!(remote_ip = %src, "source IP rejected by src_filter_in");
+                        }
+                        if split_route.is_none() {
+                            cached_src = Some((src, verdict));
+                        }
+                        tracing::trace!(?src, verdict);
+                        verdict
+                    });
                 }
 
                 let peer_id = PeerId(peer_id.0);
@@ -1574,18 +1603,46 @@ impl DataplaneSnap {
 
         let mut filter_peer_packets =
             |peer_id: ts_tunnel::PeerId, mut packets: Vec<PacketMut>| -> Vec<PacketMut> {
+                let split_route = self.or_out.split_route();
                 let mut cached_src: Option<(std::net::IpAddr, bool)> = None;
                 zeroize_retain_packets(&mut packets, |packet| {
                     let Some(src) = packet.get_src_addr() else {
                         return false;
                     };
-                    if let Some((last_ip, last_ok)) = cached_src
+                    if split_route.is_none()
+                        && let Some((last_ip, last_ok)) = cached_src
                         && last_ip == src
                     {
                         return last_ok;
                     }
-                    let verdict = self.src_filter_in.lookup(src) == Some(&Some(PeerId(peer_id.0)));
-                    cached_src = Some((src, verdict));
+                    let verdict = match self.src_filter_in.lookup(src) {
+                        Some(Some(expected)) if *expected == PeerId(peer_id.0) => true,
+                        // Never override explicit notch-outs (self/loopback/link-local/reserved).
+                        Some(None) => false,
+                        _ => {
+                            if let Some(sr) = split_route
+                                && let Some(key) = or::outbound::parse_flow_key(packet.as_ref())
+                            {
+                                let reverse_key = ts_split_route::FlowKey {
+                                    src_ip: key.dst_ip,
+                                    dst_ip: key.src_ip,
+                                    src_port: key.dst_port,
+                                    dst_port: key.src_port,
+                                    proto: key.proto,
+                                };
+                                sr.is_flow_pinned_to_exit(
+                                    &reverse_key,
+                                    PeerId(peer_id.0),
+                                    filter_now,
+                                )
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if split_route.is_none() {
+                        cached_src = Some((src, verdict));
+                    }
                     verdict
                 });
 

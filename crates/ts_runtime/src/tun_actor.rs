@@ -928,6 +928,7 @@ impl Actor for TunActor {
         watch::Sender<usize>,
         crate::packetfilter::LiveFilterRx,
         StandbyExitPreserveCell,
+        watch::Receiver<Option<Arc<ts_split_route::SplitRouteRuntime>>>,
     );
     type Error = Error;
 
@@ -944,6 +945,7 @@ impl Actor for TunActor {
             tun_queues_tx,
             live_filter_rx,
             preserve_standby,
+            mut split_route_rx,
         ): Self::Args,
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
@@ -972,8 +974,24 @@ impl Actor for TunActor {
             accept_routes: env.accept_routes(),
             exit_node_configured: env.exit_node().is_some(),
             local_subnets_v4: local_throw_subnets_v4(&env.advertised_routes()),
+            split_route: split_route_rx.borrow().clone(),
             ..DnsView::default()
         }));
+
+        let mut joinset = JoinSet::new();
+        {
+            let dns_view_tx = dns_view.clone();
+            joinset.spawn(async move {
+                while split_route_rx.changed().await.is_ok() {
+                    let sr = split_route_rx.borrow().clone();
+                    dns_view_tx.send_modify(|view| {
+                        let mut next = (**view).clone();
+                        next.split_route = sr.clone();
+                        *view = Arc::new(next);
+                    });
+                }
+            });
+        }
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let pre_tun_exit_guard = if env.exit_node().is_some() {
@@ -1033,7 +1051,7 @@ impl Actor for TunActor {
         let applied_self_v6 = watch::channel(None).0;
 
         Ok(Self {
-            _joinset: JoinSet::new(),
+            _joinset: joinset,
             env,
             tun_config,
             overlay_to_dataplane: Some(overlay_to_dataplane),
