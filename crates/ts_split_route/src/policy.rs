@@ -7,6 +7,15 @@ use serde::Deserialize;
 
 use crate::expr::{EvalContext, ExitHealthView, Expr, ExprError, parse_proto_name};
 
+/// Maximum number of routing rules permitted in a single [`SplitPolicy`].
+pub const MAX_POLICY_RULES: usize = 2048;
+
+/// Maximum number of exit groups permitted in a single [`SplitPolicy`].
+pub const MAX_POLICY_GROUPS: usize = 256;
+
+/// Maximum number of inline `@assert` checks permitted in a single [`SplitPolicy`].
+pub const MAX_POLICY_ASSERTS: usize = 512;
+
 /// Target action produced by evaluating a [`SplitPolicy`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetAction {
@@ -186,6 +195,11 @@ pub enum PolicyError {
     UndefinedGroup { name: String },
     InvalidRuleExpr { rule_index: usize, source: ExprError },
     InvalidAssert { index: usize, details: String },
+    LimitExceeded {
+        kind: &'static str,
+        count: usize,
+        max: usize,
+    },
 }
 
 impl fmt::Display for PolicyError {
@@ -213,6 +227,9 @@ impl fmt::Display for PolicyError {
             }
             Self::InvalidAssert { index, details } => {
                 write!(f, "invalid @assert[{index}]: {details}")
+            }
+            Self::LimitExceeded { kind, count, max } => {
+                write!(f, "policy {kind} count {count} exceeds maximum {max}")
             }
         }
     }
@@ -346,6 +363,28 @@ impl SplitPolicy {
         let stripped = strip_jsonc_comments(src);
         let raw: RawPolicy =
             serde_json::from_str(&stripped).map_err(|e| PolicyError::Json(e.to_string()))?;
+
+        if raw.groups.len() > MAX_POLICY_GROUPS {
+            return Err(PolicyError::LimitExceeded {
+                kind: "groups",
+                count: raw.groups.len(),
+                max: MAX_POLICY_GROUPS,
+            });
+        }
+        if raw.rules.len() > MAX_POLICY_RULES {
+            return Err(PolicyError::LimitExceeded {
+                kind: "rules",
+                count: raw.rules.len(),
+                max: MAX_POLICY_RULES,
+            });
+        }
+        if raw.asserts.len() > MAX_POLICY_ASSERTS {
+            return Err(PolicyError::LimitExceeded {
+                kind: "asserts",
+                count: raw.asserts.len(),
+                max: MAX_POLICY_ASSERTS,
+            });
+        }
 
         let mut groups = BTreeMap::new();
         for (name, raw_group) in raw.groups {
@@ -749,6 +788,49 @@ mod tests {
         assert!(matches!(
             SplitPolicy::from_jsonc(empty_group),
             Err(PolicyError::EmptyGroup { name }) if name == "empty"
+        ));
+    }
+
+    #[test]
+    fn split_policy_rejects_excessive_rule_count() {
+        let rules: Vec<String> = (0..=MAX_POLICY_RULES)
+            .map(|i| format!(r#"{{"name":"r{i}","when":"cn","target":"direct"}}"#))
+            .collect();
+        let json = format!(r#"{{"rules":[{}]}}"#, rules.join(","));
+        let err = SplitPolicy::from_jsonc(&json).unwrap_err();
+        assert!(matches!(
+            err,
+            PolicyError::LimitExceeded {
+                kind: "rules",
+                count,
+                max: MAX_POLICY_RULES,
+            } if count == MAX_POLICY_RULES + 1
+        ));
+
+        let groups: Vec<String> = (0..=MAX_POLICY_GROUPS)
+            .map(|i| format!(r#""g{i}":["exit-{i}"]"#))
+            .collect();
+        let groups_json = format!(r#"{{"groups":{{{}}}}}"#, groups.join(","));
+        assert!(matches!(
+            SplitPolicy::from_jsonc(&groups_json),
+            Err(PolicyError::LimitExceeded {
+                kind: "groups",
+                count,
+                max: MAX_POLICY_GROUPS,
+            }) if count == MAX_POLICY_GROUPS + 1
+        ));
+
+        let asserts: Vec<String> = (0..=MAX_POLICY_ASSERTS)
+            .map(|_| r#"{"expect":"direct"}"#.to_string())
+            .collect();
+        let asserts_json = format!(r#"{{"@assert":[{}]}}"#, asserts.join(","));
+        assert!(matches!(
+            SplitPolicy::from_jsonc(&asserts_json),
+            Err(PolicyError::LimitExceeded {
+                kind: "asserts",
+                count,
+                max: MAX_POLICY_ASSERTS,
+            }) if count == MAX_POLICY_ASSERTS + 1
         ));
     }
 }

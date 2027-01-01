@@ -13,7 +13,7 @@ pub mod group;
 pub mod policy;
 
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher as _;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,8 +41,9 @@ pub use group::{
     ExitGroupSelector, GROUP_HYSTERESIS_MS, SplitDecision, split_route_fail_closed_drops_total,
 };
 pub use policy::{
-    AssertFailure, GroupConfig, GroupMember, GroupStrategy, MatchOutcome, PolicyAssert,
-    PolicyError, PolicyRule, SplitPolicy, TargetAction, strip_jsonc_comments,
+    AssertFailure, GroupConfig, GroupMember, GroupStrategy, MAX_POLICY_ASSERTS, MAX_POLICY_GROUPS,
+    MAX_POLICY_RULES, MatchOutcome, PolicyAssert, PolicyError, PolicyRule, SplitPolicy,
+    TargetAction, strip_jsonc_comments,
 };
 
 /// Maximum number of IP-to-domain/CN classification entries retained in memory.
@@ -107,40 +108,107 @@ impl ExitHealthView for PeerHealthState {
 
 #[derive(Debug, Clone)]
 struct DomainCacheEntry {
-    hosts: Vec<String>,
+    hosts: [Option<Arc<str>>; MAX_DOMAINS_PER_IP],
+    host_len: usize,
     is_cn: bool,
     updated_at: Instant,
 }
 
-#[derive(Debug, Default)]
+impl DomainCacheEntry {
+    fn new(host: Option<String>, is_cn: bool, updated_at: Instant) -> Self {
+        let mut entry = Self {
+            hosts: [const { None }; MAX_DOMAINS_PER_IP],
+            host_len: 0,
+            is_cn,
+            updated_at,
+        };
+        if let Some(h) = host {
+            entry.push_host(h);
+        }
+        entry
+    }
+
+    fn clear_hosts(&mut self) {
+        self.hosts = [const { None }; MAX_DOMAINS_PER_IP];
+        self.host_len = 0;
+    }
+
+    fn push_host(&mut self, host: String) {
+        if let Some(pos) = self.hosts[..self.host_len]
+            .iter()
+            .position(|slot| slot.as_deref() == Some(host.as_str()))
+        {
+            self.hosts[pos..self.host_len].rotate_left(1);
+            return;
+        }
+        let arc: Arc<str> = Arc::from(host);
+        if self.host_len >= MAX_DOMAINS_PER_IP {
+            self.hosts[0] = None;
+            self.hosts.rotate_left(1);
+            self.hosts[MAX_DOMAINS_PER_IP - 1] = Some(arc);
+        } else {
+            self.hosts[self.host_len] = Some(arc);
+            self.host_len += 1;
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DomainLruNode {
+    key: IpAddr,
+    entry: DomainCacheEntry,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// O(1) intrusive doubly-linked slab LRU cache for IP-to-domain/CN mappings.
+#[derive(Debug)]
 struct DomainIpCache {
-    entries: HashMap<IpAddr, DomainCacheEntry>,
-    order: VecDeque<IpAddr>,
+    max_entries: usize,
+    index: HashMap<IpAddr, usize>,
+    nodes: Vec<Option<DomainLruNode>>,
+    free_list: Vec<usize>,
+    head: Option<usize>, // LRU (oldest)
+    tail: Option<usize>, // MRU (newest)
+}
+
+impl Default for DomainIpCache {
+    fn default() -> Self {
+        Self::with_capacity(MAX_DOMAIN_CACHE_ENTRIES)
+    }
 }
 
 impl DomainIpCache {
+    fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            free_list: Vec::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
     fn get_mut(&mut self, ip: IpAddr, now: Instant) -> Option<&DomainCacheEntry> {
         let canonical = canonicalize_ip(ip);
-        if let Some(entry) = self.entries.get(&canonical)
-            && now.saturating_duration_since(entry.updated_at) >= DOMAIN_CACHE_TTL
-        {
-            self.entries.remove(&canonical);
-            if let Some(pos) = self.order.iter().position(|k| *k == canonical) {
-                self.order.remove(pos);
-            }
+        let idx = *self.index.get(&canonical)?;
+        let expired = self.nodes[idx]
+            .as_ref()
+            .is_some_and(|n| now.saturating_duration_since(n.entry.updated_at) >= DOMAIN_CACHE_TTL);
+        if expired {
+            self.index.remove(&canonical);
+            self.remove_node(idx);
             return None;
         }
-        if self.entries.contains_key(&canonical) {
-            self.touch_lru(canonical);
-            self.entries.get(&canonical)
-        } else {
-            None
-        }
+        self.move_to_mru(idx);
+        self.nodes[idx].as_ref().map(|n| &n.entry)
     }
 
     fn peek(&self, ip: IpAddr, now: Instant) -> Option<&DomainCacheEntry> {
         let canonical = canonicalize_ip(ip);
-        let entry = self.entries.get(&canonical)?;
+        let idx = *self.index.get(&canonical)?;
+        let entry = &self.nodes[idx].as_ref()?.entry;
         if now.saturating_duration_since(entry.updated_at) >= DOMAIN_CACHE_TTL {
             return None;
         }
@@ -153,56 +221,117 @@ impl DomainIpCache {
             .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
             .filter(|h| !h.is_empty());
 
-        if let Some(existing) = self.entries.get_mut(&canonical) {
-            if now.saturating_duration_since(existing.updated_at) >= DOMAIN_CACHE_TTL {
-                existing.hosts.clear();
-            }
-            if let Some(h) = norm_host {
-                if let Some(pos) = existing.hosts.iter().position(|x| *x == h) {
-                    existing.hosts.remove(pos);
-                } else if existing.hosts.len() >= MAX_DOMAINS_PER_IP {
-                    existing.hosts.remove(0);
+        if let Some(&idx) = self.index.get(&canonical) {
+            if let Some(node) = self.nodes[idx].as_mut() {
+                if now.saturating_duration_since(node.entry.updated_at) >= DOMAIN_CACHE_TTL {
+                    node.entry.clear_hosts();
                 }
-                existing.hosts.push(h);
+                if let Some(h) = norm_host {
+                    node.entry.push_host(h);
+                }
+                node.entry.is_cn = is_cn;
+                node.entry.updated_at = now;
             }
-            existing.is_cn = is_cn;
-            existing.updated_at = now;
-            self.touch_lru(canonical);
+            self.move_to_mru(idx);
             return;
         }
 
-        while self.entries.len() >= MAX_DOMAIN_CACHE_ENTRIES {
-            let Some(oldest) = self.order.pop_front() else {
+        while self.index.len() >= self.max_entries {
+            if !self.evict_lru() {
                 break;
-            };
-            self.entries.remove(&oldest);
+            }
         }
 
-        let mut hosts = Vec::with_capacity(1);
-        if let Some(h) = norm_host {
-            hosts.push(h);
-        }
-        self.entries.insert(
-            canonical,
-            DomainCacheEntry {
-                hosts,
-                is_cn,
-                updated_at: now,
-            },
-        );
-        self.order.push_back(canonical);
+        let entry = DomainCacheEntry::new(norm_host, is_cn, now);
+        let idx = self.alloc_node(DomainLruNode {
+            key: canonical,
+            entry,
+            prev: None,
+            next: None,
+        });
+        self.index.insert(canonical, idx);
+        self.push_back_mru(idx);
     }
 
-    fn touch_lru(&mut self, ip: IpAddr) {
-        if let Some(pos) = self.order.iter().position(|k| *k == ip)
-            && let Some(item) = self.order.remove(pos)
-        {
-            self.order.push_back(item);
+    fn alloc_node(&mut self, node: DomainLruNode) -> usize {
+        if let Some(idx) = self.free_list.pop() {
+            self.nodes[idx] = Some(node);
+            idx
+        } else {
+            let idx = self.nodes.len();
+            self.nodes.push(Some(node));
+            idx
+        }
+    }
+
+    fn detach(&mut self, idx: usize) {
+        let (prev, next) = match self.nodes[idx].as_mut() {
+            Some(node) => (node.prev.take(), node.next.take()),
+            None => return,
+        };
+        if let Some(p) = prev {
+            if let Some(p_node) = self.nodes[p].as_mut() {
+                p_node.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            if let Some(n_node) = self.nodes[n].as_mut() {
+                n_node.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+    }
+
+    fn push_back_mru(&mut self, idx: usize) {
+        let old_tail = self.tail;
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = old_tail;
+            node.next = None;
+        }
+        if let Some(t) = old_tail {
+            if let Some(t_node) = self.nodes[t].as_mut() {
+                t_node.next = Some(idx);
+            }
+        } else {
+            self.head = Some(idx);
+        }
+        self.tail = Some(idx);
+    }
+
+    fn move_to_mru(&mut self, idx: usize) {
+        if self.tail == Some(idx) {
+            return;
+        }
+        self.detach(idx);
+        self.push_back_mru(idx);
+    }
+
+    fn remove_node(&mut self, idx: usize) -> Option<DomainLruNode> {
+        self.detach(idx);
+        let removed = self.nodes[idx].take();
+        if removed.is_some() {
+            self.free_list.push(idx);
+        }
+        removed
+    }
+
+    fn evict_lru(&mut self) -> bool {
+        let Some(oldest_idx) = self.head else {
+            return false;
+        };
+        if let Some(removed) = self.remove_node(oldest_idx) {
+            self.index.remove(&removed.key);
+            true
+        } else {
+            false
         }
     }
 
     fn len(&self) -> usize {
-        self.entries.len()
+        self.index.len()
     }
 }
 
@@ -324,18 +453,33 @@ impl SplitRouteRuntime {
             }
         };
 
-        let (cached_hosts, cached_cn) = {
+        let (cached_hosts, cached_host_len, cached_cn) = {
             let mut cache = self.domain_cache.lock().unwrap_or_else(|e| e.into_inner());
             match cache.get_mut(key.dst_ip, now) {
-                Some(entry) => (entry.hosts.clone(), entry.is_cn),
-                None => (Vec::new(), false),
+                Some(entry) => (entry.hosts.clone(), entry.host_len, entry.is_cn),
+                None => ([const { None }; MAX_DOMAINS_PER_IP], 0, false),
             }
         };
         let is_cn = cached_cn || self.is_cn_cidr(key.dst_ip);
         let hour = current_utc_hour();
-        let host_refs: Vec<&str> = cached_hosts.iter().map(String::as_str).collect();
+        let mut host_refs = [""; MAX_DOMAINS_PER_IP];
+        let mut host_ref_len = 0usize;
+        for slot in cached_hosts.iter().take(cached_host_len) {
+            if let Some(h) = slot.as_deref() {
+                host_refs[host_ref_len] = h;
+                host_ref_len += 1;
+            }
+        }
 
-        self.evaluate_and_pin(shard_idx, key, &host_refs, is_cn, hour, now, stale_pin)
+        self.evaluate_and_pin(
+            shard_idx,
+            key,
+            &host_refs[..host_ref_len],
+            is_cn,
+            hour,
+            now,
+            stale_pin,
+        )
     }
 
     /// Deterministic flow decision variant accepting explicit `host`, `is_cn`,
@@ -1119,5 +1263,41 @@ mod tests {
             PeerId(9),
             t0,
         ));
+    }
+
+    #[test]
+    fn domain_ip_cache_o1_lru_evicts_least_recently_used_at_capacity() {
+        let mut cache = DomainIpCache::with_capacity(3);
+        let t0 = Instant::now();
+        let ip1 = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+        let ip2 = IpAddr::V4(Ipv4Addr::new(2, 2, 2, 2));
+        let ip3 = IpAddr::V4(Ipv4Addr::new(3, 3, 3, 3));
+        let ip4 = IpAddr::V4(Ipv4Addr::new(4, 4, 4, 4));
+        let ip5 = IpAddr::V4(Ipv4Addr::new(5, 5, 5, 5));
+
+        cache.insert(ip1, Some("one.example".into()), false, t0);
+        cache.insert(ip2, Some("two.example".into()), false, t0);
+        cache.insert(ip3, Some("three.example".into()), false, t0);
+        assert_eq!(cache.len(), 3);
+
+        // Touch ip1 -> promotes ip1 to MRU; LRU is now ip2.
+        assert!(cache.get_mut(ip1, t0).is_some());
+
+        // Inserting ip4 at capacity must evict ip2 (the LRU), keeping ip1, ip3, ip4.
+        cache.insert(ip4, Some("four.example".into()), false, t0);
+        assert_eq!(cache.len(), 3);
+        assert!(cache.peek(ip2, t0).is_none());
+        assert!(cache.peek(ip1, t0).is_some());
+        assert!(cache.peek(ip3, t0).is_some());
+        assert!(cache.peek(ip4, t0).is_some());
+
+        // Updating ip3 via insert promotes ip3 to MRU; LRU is now ip1.
+        cache.insert(ip3, Some("three-alt.example".into()), true, t0);
+        cache.insert(ip5, Some("five.example".into()), false, t0);
+        assert_eq!(cache.len(), 3);
+        assert!(cache.peek(ip1, t0).is_none());
+        assert!(cache.peek(ip3, t0).is_some());
+        assert!(cache.peek(ip4, t0).is_some());
+        assert!(cache.peek(ip5, t0).is_some());
     }
 }

@@ -3,12 +3,12 @@
 //! RFC 7871 EDNS Client Subnet (Option 8) query injector, loop-protected DNS
 //! answer IP extractor, and bounded persistent domain-IP classification cache.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
@@ -486,12 +486,22 @@ fn now_unix_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Bounded LRU cache mapping resolved domain names to their classified IPs and
-/// domestic (`is_cn`) status, with JSON persistence helpers.
+struct EcsLruNode {
+    entry: EcsCacheEntry,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Bounded O(1) intrusive doubly-linked slab LRU cache mapping resolved domain
+/// names to their classified IPs and domestic (`is_cn`) status, with atomic
+/// JSON persistence helpers.
 pub struct EcsDomainCache {
     max_entries: usize,
-    entries: HashMap<String, EcsCacheEntry>,
-    order: VecDeque<String>,
+    index: HashMap<String, usize>,
+    nodes: Vec<Option<EcsLruNode>>,
+    free_list: Vec<usize>,
+    head: Option<usize>, // LRU (oldest)
+    tail: Option<usize>, // MRU (newest)
 }
 
 impl Default for EcsDomainCache {
@@ -502,8 +512,8 @@ impl Default for EcsDomainCache {
 
 impl Drop for EcsDomainCache {
     fn drop(&mut self) {
-        if !self.entries.is_empty() {
-            SPLIT_ROUTE_ECS_CACHE_ENTRIES.fetch_sub(self.entries.len(), Ordering::Relaxed);
+        if !self.index.is_empty() {
+            SPLIT_ROUTE_ECS_CACHE_ENTRIES.fetch_sub(self.index.len(), Ordering::Relaxed);
         }
     }
 }
@@ -519,21 +529,24 @@ impl EcsDomainCache {
         let cap = max_entries.max(1);
         Self {
             max_entries: cap,
-            entries: HashMap::new(),
-            order: VecDeque::new(),
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            free_list: Vec::new(),
+            head: None,
+            tail: None,
         }
     }
 
     /// Number of entries currently stored in this cache.
     #[inline]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.index.len()
     }
 
     /// Whether the cache is empty.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.index.is_empty()
     }
 
     /// Maximum number of entries this cache will hold.
@@ -545,59 +558,70 @@ impl EcsDomainCache {
     /// Read-only lookup without mutating LRU order.
     pub fn peek(&self, domain: &str) -> Option<&EcsCacheEntry> {
         let key = canonical_domain(domain);
-        self.entries.get(&key)
+        let idx = *self.index.get(&key)?;
+        self.nodes[idx].as_ref().map(|n| &n.entry)
     }
 
-    /// Lookup `domain` and promote it to most-recently-used.
+    /// Lookup `domain` and promote it to most-recently-used in O(1).
     pub fn get(&mut self, domain: &str) -> Option<&EcsCacheEntry> {
         let key = canonical_domain(domain);
-        if self.entries.contains_key(&key) {
-            self.touch_lru(&key);
-            self.entries.get(&key)
-        } else {
-            None
-        }
+        let idx = *self.index.get(&key)?;
+        self.move_to_mru(idx);
+        self.nodes[idx].as_ref().map(|n| &n.entry)
     }
 
     /// Insert or update a classified domain entry, evicting the least-recently
-    /// used entry when at capacity.
+    /// used entry when at capacity in O(1).
     pub fn insert(&mut self, domain: impl Into<String>, ips: Vec<IpAddr>, is_cn: bool) {
         let key = canonical_domain(&domain.into());
         if key.is_empty() {
             return;
         }
         let entry = EcsCacheEntry {
-            domain: key.clone(),
+            domain: key,
             ips,
             is_cn,
             updated_unix_secs: now_unix_secs(),
         };
+        self.insert_entry(entry);
+    }
 
-        if let Some(existing) = self.entries.get_mut(&key) {
-            *existing = entry;
-            self.touch_lru(&key);
+    fn insert_entry(&mut self, entry: EcsCacheEntry) {
+        let key = entry.domain.clone();
+        if let Some(&idx) = self.index.get(&key) {
+            if let Some(node) = self.nodes[idx].as_mut() {
+                node.entry = entry;
+            }
+            self.move_to_mru(idx);
             return;
         }
 
-        while self.entries.len() >= self.max_entries {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if self.entries.remove(&oldest).is_some() {
+        while self.index.len() >= self.max_entries {
+            if self.evict_lru() {
                 SPLIT_ROUTE_ECS_CACHE_ENTRIES.fetch_sub(1, Ordering::Relaxed);
+            } else {
+                break;
             }
         }
 
-        self.entries.insert(key.clone(), entry);
-        self.order.push_back(key);
+        let idx = self.alloc_node(EcsLruNode {
+            entry,
+            prev: None,
+            next: None,
+        });
+        self.index.insert(key, idx);
+        self.push_back_mru(idx);
         SPLIT_ROUTE_ECS_CACHE_ENTRIES.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Remove all entries from the cache.
     pub fn clear(&mut self) {
-        let removed = self.entries.len();
-        self.entries.clear();
-        self.order.clear();
+        let removed = self.index.len();
+        self.index.clear();
+        self.nodes.clear();
+        self.free_list.clear();
+        self.head = None;
+        self.tail = None;
         if removed > 0 {
             SPLIT_ROUTE_ECS_CACHE_ENTRIES.fetch_sub(removed, Ordering::Relaxed);
         }
@@ -608,30 +632,38 @@ impl EcsDomainCache {
     pub fn direct_bypass_prefixes(&self) -> Vec<IpNet> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for entry in self.entries.values() {
-            if !entry.is_cn {
-                continue;
-            }
-            for &ip in &entry.ips {
-                let net = match ip {
-                    IpAddr::V4(v4) => IpNet::V4(Ipv4Net::from(v4)),
-                    IpAddr::V6(v6) => IpNet::V6(Ipv6Net::from(v6)),
-                };
-                if seen.insert(net) {
-                    out.push(net);
+        let mut cursor = self.head;
+        while let Some(idx) = cursor {
+            let Some(node) = self.nodes[idx].as_ref() else {
+                break;
+            };
+            if node.entry.is_cn {
+                for &ip in &node.entry.ips {
+                    let net = match ip {
+                        IpAddr::V4(v4) => IpNet::V4(Ipv4Net::from(v4)),
+                        IpAddr::V6(v6) => IpNet::V6(Ipv6Net::from(v6)),
+                    };
+                    if seen.insert(net) {
+                        out.push(net);
+                    }
                 }
             }
+            cursor = node.next;
         }
         out
     }
 
     /// Serialize cache entries in LRU-to-MRU order as a JSON string.
     pub fn to_json_string(&self) -> Result<String, serde_json::Error> {
-        let ordered: Vec<&EcsCacheEntry> = self
-            .order
-            .iter()
-            .filter_map(|k| self.entries.get(k))
-            .collect();
+        let mut ordered = Vec::with_capacity(self.index.len());
+        let mut cursor = self.head;
+        while let Some(idx) = cursor {
+            let Some(node) = self.nodes[idx].as_ref() else {
+                break;
+            };
+            ordered.push(&node.entry);
+            cursor = node.next;
+        }
         serde_json::to_string(&ordered)
     }
 
@@ -645,34 +677,85 @@ impl EcsDomainCache {
             if key.is_empty() {
                 continue;
             }
-            let entry = EcsCacheEntry {
-                domain: key.clone(),
+            cache.insert_entry(EcsCacheEntry {
+                domain: key,
                 ..item
-            };
-            if let Some(existing) = cache.entries.get_mut(&key) {
-                *existing = entry;
-                cache.touch_lru(&key);
-                continue;
-            }
-            while cache.entries.len() >= cache.max_entries {
-                let Some(oldest) = cache.order.pop_front() else {
-                    break;
-                };
-                if cache.entries.remove(&oldest).is_some() {
-                    SPLIT_ROUTE_ECS_CACHE_ENTRIES.fetch_sub(1, Ordering::Relaxed);
-                }
-            }
-            cache.entries.insert(key.clone(), entry);
-            cache.order.push_back(key);
-            SPLIT_ROUTE_ECS_CACHE_ENTRIES.fetch_add(1, Ordering::Relaxed);
+            });
         }
         Ok(cache)
     }
 
-    /// Persist the cache to a JSON file on disk.
+    /// Atomically persist the cache to a JSON file on disk with `0600`
+    /// permissions (on Unix) by writing to a unique sibling temp file,
+    /// calling `sync_all`, and renaming into place.
     pub fn save_to_file(&self, path: &Path) -> Result<(), EcsCacheIoError> {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
         let json = self.to_json_string().map_err(EcsCacheIoError::Json)?;
-        std::fs::write(path, json).map_err(EcsCacheIoError::Io)
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let base_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("ecs-cache");
+        let pid = std::process::id();
+
+        let mut last_err = None;
+        let mut tmp_file_and_path = None;
+        for _ in 0..16 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = parent.join(format!(".{base_name}.tmp.{pid}.{seq}"));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            match opts.open(&tmp_path) {
+                Ok(file) => {
+                    tmp_file_and_path = Some((file, tmp_path));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                }
+                Err(e) => return Err(EcsCacheIoError::Io(e)),
+            }
+        }
+
+        let (mut file, tmp_path) = match tmp_file_and_path {
+            Some(pair) => pair,
+            None => {
+                return Err(EcsCacheIoError::Io(last_err.unwrap_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "failed to allocate unique temp file for ECS cache",
+                    )
+                })));
+            }
+        };
+
+        let write_result = (|| -> std::io::Result<()> {
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+
+        if let Err(err) = write_result {
+            let _unused = std::fs::remove_file(&tmp_path);
+            return Err(EcsCacheIoError::Io(err));
+        }
+
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _unused = std::fs::remove_file(&tmp_path);
+            return Err(EcsCacheIoError::Io(err));
+        }
+
+        Ok(())
     }
 
     /// Load a bounded cache from a regular JSON file on disk with a strict
@@ -716,11 +799,80 @@ impl EcsDomainCache {
         Self::from_json_str(&json, max_entries).map_err(EcsCacheIoError::Json)
     }
 
-    fn touch_lru(&mut self, key: &str) {
-        if let Some(pos) = self.order.iter().position(|k| k == key)
-            && let Some(item) = self.order.remove(pos)
-        {
-            self.order.push_back(item);
+    fn alloc_node(&mut self, node: EcsLruNode) -> usize {
+        if let Some(idx) = self.free_list.pop() {
+            self.nodes[idx] = Some(node);
+            idx
+        } else {
+            let idx = self.nodes.len();
+            self.nodes.push(Some(node));
+            idx
+        }
+    }
+
+    fn detach(&mut self, idx: usize) {
+        let (prev, next) = match self.nodes[idx].as_mut() {
+            Some(node) => (node.prev.take(), node.next.take()),
+            None => return,
+        };
+        if let Some(p) = prev {
+            if let Some(p_node) = self.nodes[p].as_mut() {
+                p_node.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            if let Some(n_node) = self.nodes[n].as_mut() {
+                n_node.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+    }
+
+    fn push_back_mru(&mut self, idx: usize) {
+        let old_tail = self.tail;
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = old_tail;
+            node.next = None;
+        }
+        if let Some(t) = old_tail {
+            if let Some(t_node) = self.nodes[t].as_mut() {
+                t_node.next = Some(idx);
+            }
+        } else {
+            self.head = Some(idx);
+        }
+        self.tail = Some(idx);
+    }
+
+    fn move_to_mru(&mut self, idx: usize) {
+        if self.tail == Some(idx) {
+            return;
+        }
+        self.detach(idx);
+        self.push_back_mru(idx);
+    }
+
+    fn remove_node(&mut self, idx: usize) -> Option<EcsLruNode> {
+        self.detach(idx);
+        let removed = self.nodes[idx].take();
+        if removed.is_some() {
+            self.free_list.push(idx);
+        }
+        removed
+    }
+
+    fn evict_lru(&mut self) -> bool {
+        let Some(oldest_idx) = self.head else {
+            return false;
+        };
+        if let Some(removed) = self.remove_node(oldest_idx) {
+            self.index.remove(&removed.entry.domain);
+            true
+        } else {
+            false
         }
     }
 }
@@ -1027,5 +1179,78 @@ mod tests {
 
         let ips = extract_dns_answer_ips(&resp);
         assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(104, 18, 7, 192))]);
+    }
+
+    #[test]
+    fn ecs_cache_save_to_file_is_atomic_0600_and_rejects_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "keelscale-ecs-cache-test-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cache_path = dir.join("ecs-cache.json");
+        let mut cache = EcsDomainCache::with_capacity(3);
+        cache.insert(
+            "a.example.cn",
+            vec![IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))],
+            true,
+        );
+        cache.insert(
+            "b.example.com",
+            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+            false,
+        );
+        cache.insert(
+            "c.example.cn",
+            vec![IpAddr::V4(Ipv4Addr::new(114, 114, 114, 114))],
+            true,
+        );
+        // Touch a.example.cn so b.example.com becomes LRU, then insert d -> evicts b.
+        assert!(cache.get("a.example.cn").is_some());
+        cache.insert(
+            "d.example.com",
+            vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))],
+            false,
+        );
+        assert!(cache.peek("b.example.com").is_none());
+        assert_eq!(cache.len(), 3);
+
+        cache.save_to_file(&cache_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "saved ECS cache file must have 0600 mode");
+        }
+
+        // No leftover temp files in parent directory.
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["ecs-cache.json".to_string()]);
+
+        // Reload preserves entries and LRU order.
+        let loaded = EcsDomainCache::load_from_file(&cache_path, 3).unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert!(loaded.peek("a.example.cn").is_some());
+        assert!(loaded.peek("c.example.cn").is_some());
+        assert!(loaded.peek("d.example.com").is_some());
+        assert!(loaded.peek("b.example.com").is_none());
+
+        // Symlink must be rejected on load_from_file.
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("ecs-cache-link.json");
+            std::os::unix::fs::symlink(&cache_path, &link_path).unwrap();
+            let err = EcsDomainCache::load_from_file(&link_path, 3);
+            assert!(matches!(err, Err(EcsCacheIoError::Io(_))));
+        }
+
+        drop(std::fs::remove_dir_all(&dir));
     }
 }
