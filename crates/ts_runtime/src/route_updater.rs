@@ -47,6 +47,8 @@ pub struct RouteUpdater {
     /// `None` only if the direct manager was unreachable at startup — in which case we never route
     /// direct (fail-closed to DERP).
     direct_tid: Option<UnderlayTransportId>,
+    /// Live handle to `MagicSock` for consulting per-peer rotated TCP-TLS `:443` DERP regions.
+    direct_sock: Option<Arc<ts_magicsock::MagicSock>>,
     default_overlay_transport: OverlayTransportId,
     /// The forwarder netstack's overlay transport. Inbound packets for advertised subnet routes /
     /// the exit-node default route are delivered here (the any-IP forwarder netstack), while the
@@ -148,6 +150,7 @@ impl Actor for RouteUpdater {
                 None
             }
         };
+        let direct_sock = direct.ask(direct::SockHandle).await.ok().flatten();
 
         // Periodically poke ourselves to re-evaluate direct-path availability, and wake
         // immediately whenever disco confirms a new direct path. Holds a weak ref so the loop exits
@@ -175,6 +178,7 @@ impl Actor for RouteUpdater {
             multiderp,
             direct,
             direct_tid,
+            direct_sock,
             default_overlay_transport: default_transport,
             forwarder_overlay_transport: forwarder_transport,
             is_tun_mode,
@@ -578,39 +582,70 @@ impl RouteUpdater {
             // region got no route at all, so every WireGuard packet to it — handshake included —
             // was discarded, symmetric, and the dial timed out). This is the connectivity floor; the
             // disco machinery still upgrades to a direct path on top whenever one opens.
-            let region = match peer.derp_region {
-                Some(region) => Some(region),
-                None => match self
+            let tcp443_region = peer
+                .disco_key
+                .and_then(|disco| self.direct_sock.as_deref()?.peer_tcp443_derp_region(&disco))
+                .and_then(|r| core::num::NonZeroU32::new(u32::from(r)))
+                .map(ts_derp::RegionId);
+            let mut resolved_tid = None;
+            if let Some(rot_region) = tcp443_region {
+                match self
                     .multiderp
-                    .ask(multiderp::RegionForPeer { peer: **id })
+                    .ask(multiderp::TransportIdForRegion { id: rot_region })
                     .await
                 {
-                    Ok(region) => region,
+                    Ok(Some(transport_id)) => {
+                        resolved_tid = Some(transport_id);
+                    }
+                    Ok(None) => {
+                        tracing::trace!(
+                            parent: &span,
+                            region = %rot_region,
+                            "rotated tcp443 derp region unavailable in multiderp; falling back"
+                        );
+                    }
                     Err(e) => {
                         tracing::error!(error = %e, "multiderp unavailable");
-                        None
                     }
-                },
-            };
-            let Some(region) = region else {
-                tracing::trace!(parent: &span, "peer has no derp region and none could be inferred");
-                continue;
-            };
-
-            match self
-                .multiderp
-                .ask(multiderp::TransportIdForRegion { id: region })
-                .await
-            {
-                Ok(Some(transport_id)) => {
-                    derp_underlay.insert(**id, transport_id);
                 }
-                Ok(None) => {
-                    tracing::error!(parent: &span, "no region stored in multiderp, no underlay route");
+            }
+            if resolved_tid.is_none() {
+                let region = match peer.derp_region {
+                    Some(region) => Some(region),
+                    None => match self
+                        .multiderp
+                        .ask(multiderp::RegionForPeer { peer: **id })
+                        .await
+                    {
+                        Ok(region) => region,
+                        Err(e) => {
+                            tracing::error!(error = %e, "multiderp unavailable");
+                            None
+                        }
+                    },
+                };
+                if let Some(region) = region {
+                    match self
+                        .multiderp
+                        .ask(multiderp::TransportIdForRegion { id: region })
+                        .await
+                    {
+                        Ok(Some(transport_id)) => {
+                            resolved_tid = Some(transport_id);
+                        }
+                        Ok(None) => {
+                            tracing::error!(parent: &span, "no region stored in multiderp, no underlay route");
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, "multiderp unavailable");
+                        }
+                    }
+                } else {
+                    tracing::trace!(parent: &span, "peer has no derp region and none could be inferred");
                 }
-                Err(e) => {
-                    tracing::error!(error = %e, "multiderp unavailable");
-                }
+            }
+            if let Some(transport_id) = resolved_tid {
+                derp_underlay.insert(**id, transport_id);
             }
         }
 

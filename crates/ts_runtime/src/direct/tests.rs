@@ -5952,3 +5952,101 @@ async fn t5_f1_f2_inspect_peer_path_delegates_off_mailbox_bounds_filtered_hub_an
     p1_u2c.abort();
 }
 
+#[tokio::test]
+async fn select_derp_region_prefers_rotated_tcp443_region_over_static_home() {
+    let a_sk = DiscoPrivateKey::random();
+    let b_sk = DiscoPrivateKey::random();
+    let a_pub = a_sk.public_key();
+    let b_pub = b_sk.public_key();
+    let allow_all: BindingVerifier = Arc::new(|_, _| true);
+    let sock_a = Arc::new(
+        MagicSock::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            a_sk,
+            NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all.clone())
+        .with_member_verifier(Arc::new(|_| true)),
+    );
+    let sock_b = Arc::new(
+        MagicSock::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            b_sk,
+            NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap()
+        .with_binding_verifier(allow_all)
+        .with_member_verifier(Arc::new(|_| true)),
+    );
+    let b_addr = sock_b.local_addr().unwrap();
+    let a_addr = sock_a.local_addr().unwrap();
+    sock_a.set_netmap_endpoints(b_pub, [b_addr]);
+    sock_b.set_netmap_endpoints(a_pub, [a_addr]);
+
+    // Pump sock_a and sock_b until a direct UDP path is confirmed via Disco ping/pong.
+    let pump_a = tokio::spawn({
+        let s = sock_a.clone();
+        async move { while let Ok(Some(_)) = s.recv_data().await {} }
+    });
+    let pump_b = tokio::spawn({
+        let s = sock_b.clone();
+        async move { while let Ok(Some(_)) = s.recv_data().await {} }
+    });
+    let (addr, _rtt) = sock_a
+        .ping_now(&b_pub, Duration::from_secs(2))
+        .await
+        .unwrap()
+        .expect("loopback Disco ping_now must establish a trusted direct UDP leg");
+    assert_eq!(addr, b_addr);
+    assert_eq!(sock_a.best_addr(&b_pub), Some(b_addr));
+
+    // Stop sock_b to simulate a total UDP blackhole and pause tokio time for instant advance.
+    pump_b.abort();
+    drop(sock_b);
+    tokio::time::pause();
+
+    let static_home = Some(ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap()));
+    let rotated = ts_derp::RegionId(core::num::NonZeroU32::new(202).unwrap());
+
+    // Before latching TCP-TLS :443 fallback, static home region is chosen even if rotated.
+    assert_eq!(select_derp_region(&sock_a, &b_pub, static_home), static_home);
+    assert_eq!(
+        sock_a.rotate_peer_tcp443_derp_region(&b_pub, &[202, 303]),
+        Some(202)
+    );
+    assert_eq!(select_derp_region(&sock_a, &b_pub, static_home), static_home);
+
+    // Send a non-keepalive WireGuard transport packet (type 4, len > 32) to arm unanswered UDP TX.
+    let pkt = [4u8; 64];
+    drop(sock_a.send_wireguard(&b_pub, &pkt).await);
+    assert!(!sock_a.is_peer_in_tcp443_fallback(&b_pub));
+
+    // Advance past TCP443_FALLBACK_MAX (2.5s) and send again to latch TCP-TLS :443 fallback.
+    tokio::time::advance(Duration::from_millis(2600)).await;
+    drop(sock_a.send_wireguard(&b_pub, &pkt).await);
+    assert!(
+        sock_a.is_peer_in_tcp443_fallback(&b_pub),
+        "sustained all-UDP blackhole must latch TCP-TLS :443 fallback"
+    );
+    assert_eq!(sock_a.peer_tcp443_derp_region(&b_pub), Some(202));
+    assert_eq!(
+        select_derp_region(&sock_a, &b_pub, static_home),
+        Some(rotated)
+    );
+
+    // Rotating again advances to the next available DERP region immediately.
+    assert_eq!(
+        sock_a.rotate_peer_tcp443_derp_region(&b_pub, &[202, 303]),
+        Some(303)
+    );
+    assert_eq!(
+        select_derp_region(&sock_a, &b_pub, static_home),
+        Some(ts_derp::RegionId(core::num::NonZeroU32::new(303).unwrap()))
+    );
+
+    pump_a.abort();
+}
+

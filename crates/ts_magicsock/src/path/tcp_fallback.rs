@@ -113,6 +113,13 @@ impl Tcp443FallbackState {
         self.active
     }
 
+    /// Currently active rotated DERP region while latched in TCP-TLS `:443` fallback,
+    /// or `None` when inactive or not yet rotated.
+    #[inline]
+    pub fn active_derp_region(&self) -> Option<u16> {
+        self.active.then_some(self.active_derp_region).flatten()
+    }
+
     /// Evaluate whether the unanswered outbound UDP TX window has elapsed into an all-UDP
     /// blackhole, transitioning into TCP-TLS `:443` fallback on the `Inactive -> Active` edge.
     pub(crate) fn poll_fallback(
@@ -331,5 +338,33 @@ mod tests {
         );
         assert!(!st.next_recovery_probe_due(t_enter2 + Duration::from_secs(14)));
         assert!(st.next_recovery_probe_due(t_enter2 + Duration::from_secs(15)));
+    }
+
+    #[test]
+    fn active_derp_region_tracks_rotation_and_clears_on_udp_recovery() {
+        let t0 = Instant::now();
+        let mut st = Tcp443FallbackState::default();
+
+        // Inactive state reports None even before or after rotation attempts.
+        assert_eq!(st.active_derp_region(), None);
+        assert_eq!(st.rotate_derp_region(&[10, 20]), Some(10));
+        assert_eq!(st.active_derp_region(), None);
+
+        // Enter TCP-TLS :443 fallback and rotate across regions.
+        st.record_udp_tx(t0);
+        let t_enter = t0 + Duration::from_millis(2500);
+        assert_eq!(st.poll_fallback(t_enter, None), Tcp443Action::EnterFallback);
+        assert_eq!(st.active_derp_region(), Some(10));
+
+        assert_eq!(st.rotate_derp_region(&[10, 20, 30]), Some(20));
+        assert_eq!(st.active_derp_region(), Some(20));
+
+        assert_eq!(st.rotate_derp_region(&[10, 20, 30]), Some(30));
+        assert_eq!(st.active_derp_region(), Some(30));
+
+        // Authenticated UDP RX clears active fallback and active_derp_region back to None.
+        st.record_udp_rx(t_enter + Duration::from_secs(1));
+        assert!(!st.is_active());
+        assert_eq!(st.active_derp_region(), None);
     }
 }

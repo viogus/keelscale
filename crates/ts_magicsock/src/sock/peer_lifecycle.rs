@@ -413,6 +413,17 @@ impl MagicSock {
         self.has_tcp443_fallback.load(Ordering::Acquire)
     }
 
+    /// Return the active rotated DERP region for `peer` while latched in TCP-TLS `:443` fast
+    /// fallback, or `None` when inactive or not rotated.
+    pub fn peer_tcp443_derp_region(&self, peer: &DiscoPublicKey) -> Option<u16> {
+        if !self.has_tcp443_fallback.load(Ordering::Acquire) {
+            return None;
+        }
+        lock(&self.paths)
+            .get(peer)
+            .and_then(|pp| pp.tcp_fallback().active_derp_region())
+    }
+
     /// Collect all peers currently latched in TCP-TLS `:443` fast fallback whose bounded
     /// `15s -> 30s -> 60s` UDP recovery probe is due at `now`.
     pub fn collect_tcp443_recovery_probe_peers(&self, now: Instant) -> Vec<DiscoPublicKey> {

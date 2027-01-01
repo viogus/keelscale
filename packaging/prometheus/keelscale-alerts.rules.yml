@@ -172,6 +172,16 @@ groups:
           summary: "Active data session stuck on TCP/TLS DERP fallback for {{ $value }} peer(s) ({{ $labels.instance }})"
           description: "{{ $value }} peer(s) with active data traffic on {{ $labels.instance }} have had neither a confirmed direct UDP leg nor a 2-hop Geneve PeerRelay leg (keelscaled_peers_derp_fallback_active > 0, excluding idle peers) for >= 5m. Run `keel path --probe <peer>` to inspect UDP firewall rules, carrier UDP QoS, or PeerRelay port reachability."
 
+      - alert: KeelscaledTcp443FastFallbackBurst
+        expr: "increase(keelscaled_tcp443_fast_fallbacks_total[5m]) >= 3"
+        for: 2m
+        labels:
+          severity: warning
+          component: keelscaled
+        annotations:
+          summary: "Repeated all-UDP blackhole TCP-TLS :443 fast fallbacks ({{ $labels.instance }})"
+          description: "keelscaled on {{ $labels.instance }} recorded {{ $value }} transitions into 1.5-2.5s TCP-TLS :443 (DERP) fast fallback in 5m (keelscaled_tcp443_fast_fallbacks_total). Inspect WAN UDP blocking, carrier NAT timeouts, or firewall rules."
+
       - alert: KeelscaledDirectUdpSendErrors
         expr: "rate(magicsock_send_udp_error[5m]) > 1"
         for: 5m

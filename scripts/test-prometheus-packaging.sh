@@ -4418,7 +4418,7 @@ jobs = validate_prom_cfg_doc(cfg_doc)
 rules_doc = parse_yaml_subset(rules_text)
 ref_metrics, seen_alerts = validate_rules_doc(rules_doc)
 
-EXPECTED_ALERT_COUNT = 25
+EXPECTED_ALERT_COUNT = 26
 if len(seen_alerts) != EXPECTED_ALERT_COUNT:
     raise SystemExit(
         f"keelscale-alerts.rules.yml defines {len(seen_alerts)} alert rules, expected {EXPECTED_ALERT_COUNT}"
@@ -4446,6 +4446,10 @@ if derp_fb_expr != "keelscaled_peers_derp_fallback_active > 0":
     raise SystemExit(
         f"KeelscaledActiveSessionOnDerpFallback must alert on 'keelscaled_peers_derp_fallback_active > 0', got {derp_fb_expr!r}"
     )
+if "KeelscaledTcp443FastFallbackBurst" not in rules_by_name:
+    raise SystemExit("missing KeelscaledTcp443FastFallbackBurst alert rule")
+if "keelscaled_tcp443_fast_fallbacks_total" not in rules_by_name["KeelscaledTcp443FastFallbackBurst"]["expr"]:
+    raise SystemExit("KeelscaledTcp443FastFallbackBurst must reference keelscaled_tcp443_fast_fallbacks_total")
 
 REQUIRED_ALERT_METRICS = {
     "keel_control_state_persistence_healthy",
@@ -4456,6 +4460,7 @@ REQUIRED_ALERT_METRICS = {
     "keelscaled_up",
     "keelscaled_peers_mtu_blackhole_active",
     "keelscaled_peers_derp_fallback_active",
+    "keelscaled_tcp443_fast_fallbacks_total",
     "keel_derper_client_verification_enabled",
     "keel_derper_tls_cert_remaining_seconds",
     "keel_derper_reloads_total",

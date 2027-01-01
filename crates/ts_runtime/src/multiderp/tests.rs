@@ -838,3 +838,35 @@ fn cached_peer_db_lookup_hits_without_stale_leak_across_epoch_bump() {
         "epoch bump must immediately invalidate cached NodePublicKey -> PeerId mapping"
     );
 }
+
+#[test]
+fn restarting_reconnect_delay_staggers_and_clamps_bounds() {
+    use rand::SeedableRng;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0x0009_14C2);
+
+    // Zero reconnect_in + zero try_for must clamp up to 100ms (no spin-loop).
+    for _ in 0..16 {
+        let d = restarting_reconnect_delay(Duration::ZERO, Duration::ZERO, &mut rng);
+        assert_eq!(d, ts_derp::RESTARTING_DELAY_MIN);
+    }
+
+    // Normal window staggers within [reconnect_in, reconnect_in + try_for].
+    let mut saw_distinct = std::collections::HashSet::new();
+    for _ in 0..32 {
+        let d = restarting_reconnect_delay(
+            Duration::from_secs(2),
+            Duration::from_secs(8),
+            &mut rng,
+        );
+        assert!(d >= Duration::from_secs(2) && d <= Duration::from_secs(10));
+        saw_distinct.insert(d.as_millis());
+    }
+    assert!(saw_distinct.len() > 4, "expected jittered spread across try_for window");
+
+    // Absurd u32::MAX durations clamp safely at 60s (no indefinite hang).
+    let huge = Duration::from_millis(u64::from(u32::MAX));
+    for _ in 0..16 {
+        let d = restarting_reconnect_delay(huge, huge, &mut rng);
+        assert_eq!(d, ts_derp::RESTARTING_DELAY_MAX);
+    }
+}

@@ -84,6 +84,16 @@ impl DerpBackoff {
     }
 }
 
+/// Compute the bounded staggered reconnect sleep after a DERP `FrameType::Restarting` frame:
+/// `reconnect_in + uniform_jitter(0..=try_for)`, clamped to `[100 ms, 60 s]`.
+fn restarting_reconnect_delay(
+    reconnect_in: Duration,
+    try_for: Duration,
+    rng: &mut impl rand::RngExt,
+) -> Duration {
+    ts_derp::ReceivedMessage::staggered_reconnect_delay(reconnect_in, try_for, rng.random::<f64>())
+}
+
 /// Consumes derp map updates and spawns a task per region that runs an underlay transport.
 /// Also consumes home derp indications (for this node) to notify the relevant task that it
 /// should keep the transport awake even if there is no traffic.
@@ -124,6 +134,8 @@ pub struct Multiderp {
     /// Cached DNS resolution for `UseDns` STUN hostnames (e.g. private DERPs), keyed by
     /// `(hostname, stun_port)` -> `(recorded_at, resolved_ok, addrs)`.
     stun_dns_cache: Arc<StdMutex<StunDnsCacheMap>>,
+    /// Sorted list of currently configured DERP region IDs for TCP-TLS `:443` stall rotation.
+    available_regions: Arc<RwLock<Vec<u16>>>,
     tasks: JoinSet<()>,
 }
 
@@ -190,6 +202,7 @@ impl Multiderp {
         let peer_db_epoch = self.peer_db_epoch.clone();
         let direct_sock = self.direct_sock.clone();
         let observed_routes = self.observed_routes.clone();
+        let available_regions = self.available_regions.clone();
         let task_env = self.env.clone();
 
         let abort = self.tasks.spawn(async move {
@@ -200,6 +213,7 @@ impl Multiderp {
                 let keys = node_key_rx.borrow_and_update().clone();
                 let node_key_watch_open = node_key_rx.has_changed().is_ok();
                 let mut connected_at: Option<Instant> = None;
+                let mut restarting_hint: Option<ts_derp::ReceivedMessage> = None;
                 tokio::select! {
                     _ = shutdown.changed() => {
                         break;
@@ -225,10 +239,14 @@ impl Multiderp {
                         &peer_db_epoch,
                         &direct_sock,
                         &observed_routes,
+                        &available_regions,
                         &mut connected_at,
+                        &mut restarting_hint,
                     ) => match ret {
                         // A clean return (e.g. the connection closed without error) resets the
                         // backoff so the next failure starts from the bottom of the schedule.
+                        // If the server sent `FrameType::Restarting`, sleep the staggered window
+                        // instead of reconnecting immediately at 0ms.
                         Ok(()) => {
                             if consecutive_errors > 0 {
                                 tracing::info!(
@@ -239,12 +257,59 @@ impl Multiderp {
                                 consecutive_errors = 0;
                             }
                             backoff.reset();
+                            if let Some(ts_derp::ReceivedMessage::Restarting {
+                                reconnect_in,
+                                try_for,
+                            }) = restarting_hint.take()
+                            {
+                                let delay = restarting_reconnect_delay(
+                                    reconnect_in,
+                                    try_for,
+                                    &mut rand::rng(),
+                                );
+                                tracing::info!(
+                                    region_id = %id,
+                                    delay_ms = delay.as_millis() as u64,
+                                    "derp server restarting; staggering reconnect"
+                                );
+                                if !*shutdown.borrow() {
+                                    tokio::select! {
+                                        _ = shutdown.changed() => break,
+                                        _ = tokio::time::sleep(delay) => {}
+                                    }
+                                }
+                            }
                         }
-                        // On error, drain stale outbound frames on non-home regions and wait a
-                        // jittered n² delay (5s max for home, 30s max for non-home) before
-                        // reconnecting. Log first / power-of-2 home errors at warn! and repeats
-                        // at debug! so unreachable regions do not spam production logs.
+                        // On error, if the server preceded EOF with `FrameType::Restarting`, honor
+                        // the bounded staggered reconnect window instead of error backoff or 0ms
+                        // reconnect. Otherwise drain stale outbound frames on non-home regions and
+                        // wait a jittered n² delay (5s max for home, 30s max for non-home).
                         Err(e) => {
+                            if let Some(ts_derp::ReceivedMessage::Restarting {
+                                reconnect_in,
+                                try_for,
+                            }) = restarting_hint.take()
+                            {
+                                backoff.reset();
+                                consecutive_errors = 0;
+                                let delay = restarting_reconnect_delay(
+                                    reconnect_in,
+                                    try_for,
+                                    &mut rand::rng(),
+                                );
+                                tracing::info!(
+                                    region_id = %id,
+                                    delay_ms = delay.as_millis() as u64,
+                                    "derp server closed after Restarting; staggering reconnect"
+                                );
+                                if !*shutdown.borrow() {
+                                    tokio::select! {
+                                        _ = shutdown.changed() => break,
+                                        _ = tokio::time::sleep(delay) => {}
+                                    }
+                                }
+                                continue;
+                            }
                             if connected_at
                                 .take()
                                 .is_some_and(|t| t.elapsed() >= Duration::from_secs(60))
@@ -365,6 +430,14 @@ pub struct SendDisco {
 pub struct AvailableRegions;
 
 impl Multiderp {
+    fn tcp443_override_region(&self, disco: Option<ts_keys::DiscoPublicKey>) -> Option<RegionId> {
+        let disco = disco?;
+        let sock = poisoned_read(&self.direct_sock).clone()?;
+        let id = sock.peer_tcp443_derp_region(&disco)?;
+        let region = RegionId(core::num::NonZeroU32::new(u32::from(id))?);
+        self.derps.contains_key(&region).then_some(region)
+    }
+
     pub fn transport_id_for_region(&self, id: RegionId) -> Option<UnderlayTransportId> {
         Some(self.derps.get(&id)?.transport_id)
     }
@@ -372,21 +445,31 @@ impl Multiderp {
     /// The relay region to reach `peer` on when the netmap carried no home region for it.
     ///
     /// Resolution order (mirrors Go's netmap-home → `derpRoute` learned route, plus a bounded
-    /// last resort): an **observed** route (a region we have actually received a frame from this
-    /// peer on — the peer is demonstrably listening there), else our **own current home region**
-    /// as a last resort. The home-region fallback is a deliberate, interop-safe divergence from
-    /// strict Go (which returns no route): it rendezvouses a *co-regional* peer — the dominant
-    /// geo-close / same-tailnet deployment — even when a self-hosted control plane never echoes the
-    /// peer's `preferred_derp`. If the peer is not connected to that region the DERP server simply
-    /// drops the relayed frame (no host dial, no leak); it is strictly better than dropping the peer
+    /// last resort): an active TCP-TLS `:443` rotated region (when set and live), else an
+    /// **observed** route (a region we have actually received a frame from this peer on — the
+    /// peer is demonstrably listening there), else our **own current home region** as a last
+    /// resort. The home-region fallback is a deliberate, interop-safe divergence from strict Go
+    /// (which returns no route): it rendezvouses a *co-regional* peer — the dominant geo-close /
+    /// same-tailnet deployment — even when a self-hosted control plane never echoes the peer's
+    /// `preferred_derp`. If the peer is not connected to that region the DERP server simply drops
+    /// the relayed frame (no host dial, no leak); it is strictly better than dropping the peer
     /// outright, and self-heals to the peer's real region the moment one is observed or the netmap
     /// supplies it. `None` only if we have learned no route *and* have no home region yet.
     pub fn region_for_peer(&self, peer: PeerId) -> Option<RegionId> {
-        let allowed = poisoned_read(&self.peer_db)
-            .as_ref()
-            .is_some_and(|db| db.is_tunnel_peer_owner(peer));
+        let (allowed, disco) = {
+            let db = poisoned_read(&self.peer_db);
+            match db.as_ref() {
+                Some(d) if d.is_tunnel_peer_owner(peer) => {
+                    (true, d.get(&peer).and_then(|(_, n)| n.disco_key))
+                }
+                _ => (false, None),
+            }
+        };
         if !allowed {
             return None;
+        }
+        if let Some(rot) = self.tcp443_override_region(disco) {
+            return Some(rot);
         }
         let observed = poisoned_read(&self.observed_routes).get(&peer).copied();
         resolve_region_for_peer(observed, self.current_home_derp, |r| {
@@ -399,7 +482,7 @@ impl Multiderp {
     /// to a `PeerId` via the peer db, then applies the same observed-route → home-region inference.
     /// `None` if the key isn't a current netmap member, or if no live region can be inferred.
     pub fn region_for_node(&self, node: NodePublicKey) -> Option<RegionId> {
-        let peer = {
+        let (peer, disco) = {
             let db = poisoned_read(&self.peer_db);
             let db = db.as_ref()?;
             let (id, peer_node) = db.get(&node)?;
@@ -407,8 +490,11 @@ impl Multiderp {
             {
                 return None;
             }
-            id
+            (id, peer_node.disco_key)
         };
+        if let Some(rot) = self.tcp443_override_region(disco) {
+            return Some(rot);
+        }
         let observed = poisoned_read(&self.observed_routes).get(&peer).copied();
         resolve_region_for_peer(observed, self.current_home_derp, |r| {
             self.derps.contains_key(&r)
@@ -440,7 +526,10 @@ impl Multiderp {
                     .filter(|db| db.is_tunnel_peer_owner(id))
                     .and_then(|db| db.get(&id))
                     .filter(|(_, node)| !node.expired && !node.unsigned_peer_api_only)
-                    .and_then(|(_, node)| node.derp_region)
+                    .and_then(|(_, node)| {
+                        self.tcp443_override_region(node.disco_key)
+                            .or(node.derp_region)
+                    })
                     .or_else(|| observed.get(&id).copied())
             },
             self.current_home_derp,
@@ -1095,6 +1184,50 @@ where
     }
 }
 
+/// Rotate TCP-TLS `:443` DERP region for any fallback-latched peer whose outbound DERP send
+/// stalled/failed, even during total UDP blackholes (`!have_reflexive`), and wake `RouteUpdater`.
+fn maybe_rotate_tcp443_on_derp_stall(
+    peer_ids: &[PeerId],
+    peer_db: &RwLock<Option<Arc<PeerDb>>>,
+    direct_sock: &RwLock<Option<Arc<MagicSock>>>,
+    available_regions: &RwLock<Vec<u16>>,
+    env: &Env,
+) {
+    let Some(sock) = poisoned_read(direct_sock).clone() else {
+        return;
+    };
+    if !sock.has_tcp443_fallback() {
+        return;
+    }
+    let available = poisoned_read(available_regions).clone();
+    if available.is_empty() {
+        return;
+    }
+    let discos: Vec<ts_keys::DiscoPublicKey> = {
+        let db = poisoned_read(peer_db);
+        let Some(db) = db.as_ref() else {
+            return;
+        };
+        peer_ids
+            .iter()
+            .filter_map(|pid| db.get(pid).and_then(|(_, node)| node.disco_key))
+            .collect()
+    };
+    let mut rotated = false;
+    for disco in discos {
+        if sock.is_peer_in_tcp443_fallback(&disco)
+            && sock
+                .rotate_peer_tcp443_derp_region(&disco, &available)
+                .is_some()
+        {
+            rotated = true;
+        }
+    }
+    if rotated {
+        env.direct_path_changed.notify_one();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(skip_all, fields(region_id = %id), name = "derp runner")]
 async fn run_derp_once(
@@ -1111,7 +1244,9 @@ async fn run_derp_once(
     peer_db_epoch: &std::sync::atomic::AtomicU64,
     direct_sock: &RwLock<Option<Arc<MagicSock>>>,
     observed_routes: &RwLock<HashMap<PeerId, RegionId>>,
+    available_regions: &RwLock<Vec<u16>>,
     connected_at: &mut Option<Instant>,
+    restarting_hint: &mut Option<ts_derp::ReceivedMessage>,
 ) -> Result<(), ts_derp::Error> {
     // A non-home DERP connection is closed after this long without activity, matching wireguard-go's
     // `derpInactiveCleanupTime = 60 * time.Second` (wgengine/magicsock/derp.go).
@@ -1161,7 +1296,7 @@ async fn run_derp_once(
     // Hold the client in an `Arc` so we can both wrap a clone with the PeerId<->NodeKey
     // lookup (for dataplane traffic) and keep a raw handle for `send_one` (disco frames
     // addressed directly by node public key, bypassing the PeerId mapping).
-    let client = tokio::time::timeout(
+    let client = match tokio::time::timeout(
         DERP_CONNECT_TIMEOUT,
         ts_derp::DefaultClient::connect(&region.servers, &keys),
     )
@@ -1171,7 +1306,21 @@ async fn run_derp_once(
             std::io::ErrorKind::TimedOut,
             "DERP connect/handshake timeout",
         ))
-    })??;
+    }) {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) | Err(e) => {
+            if let Some((peer_id, _)) = pending.as_ref() {
+                maybe_rotate_tcp443_on_derp_stall(
+                    &[*peer_id],
+                    peer_db,
+                    direct_sock,
+                    available_regions,
+                    env,
+                );
+            }
+            return Err(e);
+        }
+    };
     *connected_at = Some(Instant::now());
     let client = Arc::new(client);
     let mut pong_rx = client.take_pong_rx();
@@ -1179,6 +1328,7 @@ async fn run_derp_once(
     let transport = client.clone().with_key_lookup(&peer_lookup);
 
     if let Some(pending) = pending {
+        let pending_peer = pending.0;
         tracing::trace!("sending queued packet");
         let send_res = tokio::time::timeout(DERP_WRITE_TIMEOUT, transport.send([pending]))
             .await
@@ -1190,7 +1340,16 @@ async fn run_derp_once(
             });
         let (sent_pkts, sent_bytes) = client.take_sent_counts();
         ts_magicsock::record_derp_send(sent_pkts, sent_bytes);
-        send_res??;
+        if let Err(e) = send_res.and_then(|r| r) {
+            maybe_rotate_tcp443_on_derp_stall(
+                &[pending_peer],
+                peer_db,
+                direct_sock,
+                available_regions,
+                env,
+            );
+            return Err(e);
+        }
     }
 
     if let Some((node_key, frame)) = pending_disco {
@@ -1235,6 +1394,9 @@ async fn run_derp_once(
                 last_activity = Instant::now();
                 pong_seq_baseline = None;
                 pong_deadline = None;
+                if let Some(msg) = client.take_restarting() {
+                    *restarting_hint = Some(msg);
+                }
 
                 // Inbound disco-over-DERP demux (npts-C2). A peer that can only reach us over
                 // the relay (e.g. symmetric NAT on both sides) sends its CallMeMaybe over DERP;
@@ -1413,6 +1575,7 @@ async fn run_derp_once(
                     "packets to derp server"
                 );
 
+                let batch_peers: Vec<PeerId> = outbound_batches.iter().map(|(p, _)| *p).collect();
                 let send_res =
                     tokio::time::timeout(DERP_WRITE_TIMEOUT, transport.send(outbound_batches))
                         .await
@@ -1424,7 +1587,16 @@ async fn run_derp_once(
                         });
                 let (sent_pkts, sent_bytes) = client.take_sent_counts();
                 ts_magicsock::record_derp_send(sent_pkts, sent_bytes);
-                send_res??;
+                if let Err(e) = send_res.and_then(|r| r) {
+                    maybe_rotate_tcp443_on_derp_stall(
+                        &batch_peers,
+                        peer_db,
+                        direct_sock,
+                        available_regions,
+                        env,
+                    );
+                    return Err(e);
+                }
             },
 
             _ = option_timeout(inactivity_timeout) => {
@@ -1623,6 +1795,7 @@ impl Actor for Multiderp {
             direct_sock: Default::default(),
             stun_dns_cache: Default::default(),
             observed_routes: Default::default(),
+            available_regions: Default::default(),
             derps: Default::default(),
             regions: Default::default(),
             tasks,
@@ -1684,6 +1857,13 @@ impl Message<Arc<ts_control::StateUpdate>> for Multiderp {
                 derp.home_derp.send_replace(true);
             }
         }
+        let mut ids: Vec<u16> = self
+            .regions
+            .keys()
+            .filter_map(|r| u16::try_from(r.0.get()).ok())
+            .collect();
+        ids.sort_unstable();
+        *poisoned_write(&self.available_regions) = ids;
     }
 }
 

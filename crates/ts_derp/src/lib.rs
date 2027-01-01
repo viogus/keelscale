@@ -18,7 +18,8 @@ pub mod rate_limit;
 
 pub use client::{
     Client, DefaultClient, DerpStream, MAX_READ_BATCH_FRAMES, MAX_WRITE_COALESCE_BYTES,
-    MAX_WRITE_COALESCE_FRAMES, connect,
+    MAX_WRITE_COALESCE_FRAMES, RESTARTING_DELAY_MAX, RESTARTING_DELAY_MIN, ReceivedMessage,
+    connect,
 };
 pub use error::Error;
 

@@ -38,6 +38,58 @@ pub const MAX_WRITE_COALESCE_FRAMES: usize = 32;
 pub const MAX_WRITE_COALESCE_BYTES: usize = 16 * 1024;
 /// Max already-buffered inbound DERP frames drained under one `read_conn` lock wakeup.
 pub const MAX_READ_BATCH_FRAMES: usize = 32;
+/// Minimum staggered reconnect delay enforced after a DERP `FrameType::Restarting` frame
+/// so `reconnect_in_ms = 0, try_for_ms = 0` can never spin-loop.
+pub const RESTARTING_DELAY_MIN: core::time::Duration = core::time::Duration::from_millis(100);
+/// Maximum staggered reconnect delay / component bound enforced for DERP `FrameType::Restarting`
+/// so absurd values (e.g. `u32::MAX`) can never hang reconnect indefinitely.
+pub const RESTARTING_DELAY_MAX: core::time::Duration = core::time::Duration::from_secs(60);
+
+/// Structured control event decoded from a DERP server stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceivedMessage {
+    /// Server announced a graceful restart (`FrameType::Restarting`, `0x15`).
+    ///
+    /// Both `reconnect_in` and `try_for` are clamped to `<= RESTARTING_DELAY_MAX` (`60s`).
+    Restarting {
+        reconnect_in: core::time::Duration,
+        try_for: core::time::Duration,
+    },
+}
+
+impl ReceivedMessage {
+    /// Build a clamped [`ReceivedMessage::Restarting`] from raw wire millisecond fields.
+    pub fn restarting_from_ms(reconnect_in_ms: u32, try_for_ms: u32) -> Self {
+        let max_ms = RESTARTING_DELAY_MAX.as_millis() as u64;
+        let reconnect_in =
+            core::time::Duration::from_millis(u64::from(reconnect_in_ms).min(max_ms));
+        let try_for = core::time::Duration::from_millis(u64::from(try_for_ms).min(max_ms));
+        Self::Restarting {
+            reconnect_in,
+            try_for,
+        }
+    }
+
+    /// Compute the bounded staggered sleep duration given a uniform `jitter_fraction` in
+    /// `[0.0, 1.0]`: `(reconnect_in + try_for * jitter_fraction).clamp(100ms, 60s)`.
+    pub fn staggered_reconnect_delay(
+        reconnect_in: core::time::Duration,
+        try_for: core::time::Duration,
+        jitter_fraction: f64,
+    ) -> core::time::Duration {
+        let clamped_reconnect = reconnect_in.min(RESTARTING_DELAY_MAX);
+        let clamped_try_for = try_for.min(RESTARTING_DELAY_MAX);
+        let frac = if jitter_fraction.is_finite() {
+            jitter_fraction.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let jitter = clamped_try_for.mul_f64(frac);
+        clamped_reconnect
+            .saturating_add(jitter)
+            .clamp(RESTARTING_DELAY_MIN, RESTARTING_DELAY_MAX)
+    }
+}
 
 /// Upgraded DERP transport stream, downcasting `hyper::upgrade::Upgraded` to the concrete
 /// [`ts_http_util::tls::TlsStream<tokio::net::TcpStream>`] when possible so framed DERP reads
@@ -176,6 +228,8 @@ pub struct Client<Io> {
     pong_tx: tokio::sync::mpsc::Sender<[u8; 8]>,
     pong_rx: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<[u8; 8]>>>,
     last_health_warn: std::sync::Mutex<Option<Instant>>,
+    /// Latest [`ReceivedMessage::Restarting`] hint sent by the DERP server before closing.
+    restarting: std::sync::Mutex<Option<ReceivedMessage>>,
     /// Deferred decode/EOF error encountered after `>= 1` valid data packets in [`Self::recv_batch`],
     /// surfaced on the immediately following receive call so valid prefix packets are never lost.
     pending_recv_err: std::sync::Mutex<Option<Error>>,
@@ -292,6 +346,7 @@ where
             pong_tx,
             pong_rx: std::sync::Mutex::new(Some(pong_rx)),
             last_health_warn: std::sync::Mutex::new(None),
+            restarting: std::sync::Mutex::new(None),
             pending_recv_err: std::sync::Mutex::new(None),
             tx_packets: AtomicU64::new(0),
             tx_bytes: AtomicU64::new(0),
@@ -662,11 +717,25 @@ where
             }
             FrameType::Restarting => {
                 match frame.as_type::<Restarting>() {
-                    Some((restarting, _rest)) => tracing::info!(
-                        reconnect_in_ms = restarting.reconnect.get(),
-                        try_for_ms = restarting.total.get(),
-                        "derp server is restarting"
-                    ),
+                    Some((restarting, _rest)) => {
+                        let msg = ReceivedMessage::restarting_from_ms(
+                            restarting.reconnect.get(),
+                            restarting.total.get(),
+                        );
+                        let ReceivedMessage::Restarting {
+                            reconnect_in,
+                            try_for,
+                        } = msg;
+                        tracing::info!(
+                            reconnect_in_ms = reconnect_in.as_millis() as u64,
+                            try_for_ms = try_for.as_millis() as u64,
+                            "derp server is restarting"
+                        );
+                        *self
+                            .restarting
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(msg);
+                    }
                     None => tracing::warn!("dropping short derp server-restarting frame"),
                 }
                 None
@@ -687,6 +756,14 @@ where
                 None
             }
         }
+    }
+
+    /// Take the latest [`ReceivedMessage::Restarting`] hint received from the DERP server, if any.
+    pub fn take_restarting(&self) -> Option<ReceivedMessage> {
+        self.restarting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// Waits for a single data packet from a peer to arrive via this DERP server and returns it.
@@ -1021,8 +1098,8 @@ mod tests {
         }
     }
 
-    /// Regression: a `Restarting` frame (0x15) — two big-endian u32 ms durations — is likewise
-    /// skipped, not fatal.
+    /// Regression: a `Restarting` frame (0x15) — two big-endian u32 ms durations — is recorded as
+    /// a clamped [`ReceivedMessage::Restarting`] hint and does not fatally fail framing.
     #[tokio::test]
     async fn restarting_frame_is_skipped_not_fatal() {
         // Restarting: reconnect_in = 1234ms, try_for = 5678ms (big-endian u32s).
@@ -1035,6 +1112,82 @@ mod tests {
             Err(Error::IoFailure(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
             other => panic!("expected EOF after a skipped Restarting frame, got {other:?}"),
         }
+        assert_eq!(
+            client.take_restarting(),
+            Some(ReceivedMessage::Restarting {
+                reconnect_in: core::time::Duration::from_millis(1234),
+                try_for: core::time::Duration::from_millis(5678),
+            })
+        );
+        assert_eq!(client.take_restarting(), None);
+    }
+
+    #[tokio::test]
+    async fn restarting_frame_clamps_zero_normal_and_u32_max_bounds() {
+        // Zero values never spin-loop: staggered delay clamps up to RESTARTING_DELAY_MIN (100ms).
+        let mut zero_body = Vec::new();
+        zero_body.extend_from_slice(&0u32.to_be_bytes());
+        zero_body.extend_from_slice(&0u32.to_be_bytes());
+        let client_zero = client_fed(&[(FrameType::Restarting, &zero_body)]).await;
+        drop(client_zero.recv_one().await);
+        assert_eq!(
+            client_zero.take_restarting(),
+            Some(ReceivedMessage::Restarting {
+                reconnect_in: core::time::Duration::ZERO,
+                try_for: core::time::Duration::ZERO,
+            })
+        );
+        assert_eq!(
+            ReceivedMessage::staggered_reconnect_delay(
+                core::time::Duration::ZERO,
+                core::time::Duration::ZERO,
+                0.0,
+            ),
+            RESTARTING_DELAY_MIN
+        );
+
+        // u32::MAX values never hang forever: fields and total delay clamp at 60s.
+        let mut max_body = Vec::new();
+        max_body.extend_from_slice(&u32::MAX.to_be_bytes());
+        max_body.extend_from_slice(&u32::MAX.to_be_bytes());
+        let client_max = client_fed(&[(FrameType::Restarting, &max_body)]).await;
+        drop(client_max.recv_one().await);
+        assert_eq!(
+            client_max.take_restarting(),
+            Some(ReceivedMessage::Restarting {
+                reconnect_in: RESTARTING_DELAY_MAX,
+                try_for: RESTARTING_DELAY_MAX,
+            })
+        );
+        assert_eq!(
+            ReceivedMessage::staggered_reconnect_delay(
+                RESTARTING_DELAY_MAX,
+                RESTARTING_DELAY_MAX,
+                1.0,
+            ),
+            RESTARTING_DELAY_MAX
+        );
+
+        // Normal values interpolate cleanly within [reconnect_in, reconnect_in + try_for].
+        let base = core::time::Duration::from_secs(5);
+        let span = core::time::Duration::from_secs(10);
+        assert_eq!(
+            ReceivedMessage::staggered_reconnect_delay(base, span, 0.0),
+            core::time::Duration::from_secs(5)
+        );
+        assert_eq!(
+            ReceivedMessage::staggered_reconnect_delay(base, span, 0.5),
+            core::time::Duration::from_secs(10)
+        );
+        assert_eq!(
+            ReceivedMessage::staggered_reconnect_delay(base, span, 1.0),
+            core::time::Duration::from_secs(15)
+        );
+        // Non-finite jitter fraction falls back safely to 0.0.
+        assert_eq!(
+            ReceivedMessage::staggered_reconnect_delay(base, span, f64::NAN),
+            core::time::Duration::from_secs(5)
+        );
     }
 
     /// Regression for the forward-compatible catch-all: a known-but-unhandled server frame type

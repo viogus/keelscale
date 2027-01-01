@@ -1108,18 +1108,18 @@ async fn run_pinger(sock: Arc<MagicSock>, mut shutdown: tokio::sync::watch::Rece
                     }
                 }
             }
-            if sock.has_tcp443_fallback() {
-                let probe_now = discovery_now();
-                for peer in sock.collect_tcp443_recovery_probe_peers(probe_now) {
-                    drop(sock.send_discovery_pings(&peer, probe_now).await);
-                }
-            }
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => break,
                 res = sock.drive_fast_failover_at(discovery_now()) => {
                     next_fast_wait = res.unwrap_or(None);
                 }
+            }
+        }
+        if sock.has_tcp443_fallback() {
+            let probe_now = discovery_now();
+            for peer in sock.collect_tcp443_recovery_probe_peers(probe_now) {
+                drop(sock.send_discovery_pings(&peer, probe_now).await);
             }
         }
     }
@@ -1509,6 +1509,17 @@ fn have_reflexive(sock: &MagicSock) -> bool {
 /// WireGuard floor came up over DERP but the direct upgrade was never even attempted for a
 /// no-region peer). The frame carries our [`MagicSock::self_endpoints`] — the same set advertised
 /// to control — so no host-identifying address beyond that is disclosed.
+/// Prefer an active rotated TCP-TLS `:443` DERP region over the peer's static home region.
+pub(crate) fn select_derp_region(
+    sock: &MagicSock,
+    disco: &DiscoPublicKey,
+    static_region: Option<ts_derp::RegionId>,
+) -> Option<ts_derp::RegionId> {
+    sock.peer_tcp443_derp_region(disco)
+        .and_then(|id| std::num::NonZeroU32::new(u32::from(id)).map(ts_derp::RegionId))
+        .or(static_region)
+}
+
 async fn send_call_me_maybe(
     sock: &MagicSock,
     relay: &impl DiscoRelay,
@@ -1519,23 +1530,13 @@ async fn send_call_me_maybe(
     if sock.only_tcp_443() {
         return;
     }
-    let region = match netmap_region {
+    let region = match select_derp_region(sock, &disco, netmap_region) {
         Some(region) => Some(region),
         None => relay.region_for_node(node_key).await,
     };
-    let Some(region) = region else {
-        // No region from netmap, no observed route, no home region yet: nothing to relay through
-        // this round. Recovered on the next cadence once one appears.
-        return;
-    };
+    let Some(region) = region else { return; };
 
-    let frame = match sock.seal_call_me_maybe(&disco) {
-        Ok(frame) => frame,
-        Err(e) => {
-            tracing::trace!(error = %e, "sealing call-me-maybe");
-            return;
-        }
-    };
+    let Ok(frame) = sock.seal_call_me_maybe(&disco) else { return; };
 
     if !relay.send_disco(node_key, region, frame.clone()).await
         && sock.is_peer_in_tcp443_fallback(&disco)
@@ -1545,9 +1546,7 @@ async fn send_call_me_maybe(
             && let Some(next_nz) = std::num::NonZeroU32::new(u32::from(next_id))
             && ts_derp::RegionId(next_nz) != region
         {
-            let _ = relay
-                .send_disco(node_key, ts_derp::RegionId(next_nz), frame)
-                .await;
+            let _ = relay.send_disco(node_key, ts_derp::RegionId(next_nz), frame).await;
         }
     }
 }
@@ -1579,10 +1578,11 @@ async fn run_call_me_maybe(
                 next_tick = tokio::time::Instant::now() + advertise_interval_delay();
                 // Skip direct DERP `CallMeMaybe` endpoint advertisements when `relay-only`
                 // forbids direct UDP paths or before we have a reflexive/port-mapped candidate.
+                let has_reflexive = have_reflexive(&sock);
                 if !live_self_node_seen.load(Ordering::Acquire)
                     || sock.only_tcp_443()
                     || !sock.path_policy().allows_direct()
-                    || !have_reflexive(&sock)
+                    || (!has_reflexive && !sock.has_tcp443_fallback())
                 {
                     continue;
                 }
@@ -1611,6 +1611,9 @@ async fn run_call_me_maybe(
                                 return None;
                             }
                             let disco = node.disco_key?;
+                            if !has_reflexive && !sock.is_peer_in_tcp443_fallback(&disco) {
+                                return None;
+                            }
                             // Only prompt peers with traffic that don't already have a confirmed
                             // direct path.
                             if !sock.is_peer_active(&disco, now) || sock.best_addr(&disco).is_some() {
