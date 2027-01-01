@@ -43,6 +43,7 @@ ts_netstack_smoltcp = { workspace = true, features = ["tokio"] }
 # sockets to the gateway's port 5351 only; never a forwarding path.
 ts_portmapper = { workspace = true, optional = true }
 ts_router.workspace = true
+ts_split_route.workspace = true
 ts_packet = { workspace = true, features = ["std"] }
 ts_packetfilter = { workspace = true, features = ["bart", "checking-filter", "serde-state"] }
 ts_transport.workspace = true

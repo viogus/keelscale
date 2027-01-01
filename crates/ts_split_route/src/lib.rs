@@ -4,6 +4,8 @@
 //! evaluator, exit-node group selector, bounded 5-tuple sticky flow slab, and
 //! inline `@assert` verifier.
 
+pub mod cn_cidr;
+pub mod ecs;
 pub mod expr;
 pub mod flow_table;
 pub mod group;
@@ -18,6 +20,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ipnet::IpNet;
 use ts_transport::PeerId;
 
+pub use cn_cidr::{CnCidrLoadError, CnCidrTable};
+pub use ecs::{
+    DNS_OPT_TYPE, EDNS_OPTION_ECS, EcsCacheEntry, EcsCacheIoError, EcsClassifier, EcsDomainCache,
+    MAX_ECS_CACHE_ENTRIES, extract_dns_answer_ips, extract_dns_query_name, inject_edns_ecs,
+    split_route_ecs_cache_entries,
+};
 pub use expr::{
     EvalContext, ExitHealthView, Expr, ExprError, MAX_EXPR_DEPTH, MAX_EXPR_NODES, glob_match,
 };
@@ -128,7 +136,9 @@ pub struct SplitRouteRuntime {
     group_selector: Mutex<ExitGroupSelector>,
     flow_table: Mutex<StickyFlowTable>,
     domain_cache: RwLock<DomainIpCache>,
-    cn_cidrs: RwLock<Vec<IpNet>>,
+    cn_table: RwLock<CnCidrTable>,
+    ecs_client_prefix: RwLock<Option<IpNet>>,
+    ecs_cache: Mutex<EcsDomainCache>,
 }
 
 impl SplitRouteRuntime {
@@ -151,7 +161,9 @@ impl SplitRouteRuntime {
             group_selector: Mutex::new(ExitGroupSelector::new()),
             flow_table: Mutex::new(StickyFlowTable::with_capacity_and_ttl(max_flows, idle_ttl)),
             domain_cache: RwLock::new(DomainIpCache::default()),
-            cn_cidrs: RwLock::new(Vec::new()),
+            cn_table: RwLock::new(CnCidrTable::default_baseline()),
+            ecs_client_prefix: RwLock::new(None),
+            ecs_cache: Mutex::new(EcsDomainCache::new()),
         }
     }
 
@@ -396,10 +408,96 @@ impl SplitRouteRuntime {
         cache.insert(ip, DomainCacheEntry { host, is_cn });
     }
 
-    /// Replace the CN CIDR prefix list used for `cn` classification.
+    /// Replace the CN CIDR table from a list of prefixes (uses `ts_bart` LPM).
     pub fn set_cn_cidrs(&self, cidrs: Vec<IpNet>) {
-        let mut list = self.cn_cidrs.write().unwrap_or_else(|e| e.into_inner());
-        *list = cidrs;
+        self.set_cn_table(CnCidrTable::from_cidr_list(cidrs));
+    }
+
+    /// Replace the [`CnCidrTable`] used for `cn` classification and ECS answer
+    /// classification.
+    pub fn set_cn_table(&self, table: CnCidrTable) {
+        let mut guard = self.cn_table.write().unwrap_or_else(|e| e.into_inner());
+        *guard = table;
+    }
+
+    /// Configure the optional domestic ECS client prefix (RFC 7871 Option 8)
+    /// attached to tunnel-forwarded DNS queries for uncached domains.
+    pub fn set_ecs_client_prefix(&self, prefix: Option<IpNet>) {
+        let mut guard = self
+            .ecs_client_prefix
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = prefix;
+    }
+
+    /// Return the currently configured ECS client prefix, if enabled.
+    pub fn ecs_client_prefix(&self) -> Option<IpNet> {
+        *self
+            .ecs_client_prefix
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// If ECS auto-direct is enabled and the query's domain is not yet cached,
+    /// return a modified query buffer with RFC 7871 Option 8 attached.
+    pub fn prepare_dns_query_with_ecs(&self, dns_query: &[u8]) -> Option<Vec<u8>> {
+        let prefix = self.ecs_client_prefix()?;
+        let domain = extract_dns_query_name(dns_query)?;
+        {
+            let cache = self.ecs_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.peek(&domain).is_some() {
+                return None;
+            }
+        }
+        inject_edns_ecs(dns_query, prefix)
+    }
+
+    /// Inspect a forwarded DNS response, classify each returned A/AAAA IP
+    /// against the live [`CnCidrTable`], populate both the runtime's
+    /// `IP -> (domain, is_cn)` map and bounded [`EcsDomainCache`], and return
+    /// the classified `(ip, is_cn)` pairs.
+    pub fn record_dns_response(&self, dns_query: &[u8], dns_resp: &[u8]) -> Vec<(IpAddr, bool)> {
+        let domain =
+            extract_dns_query_name(dns_query).or_else(|| extract_dns_query_name(dns_resp));
+        let ips = extract_dns_answer_ips(dns_resp);
+        if ips.is_empty() {
+            return Vec::new();
+        }
+
+        let classified: Vec<(IpAddr, bool)> = {
+            let table = self.cn_table.read().unwrap_or_else(|e| e.into_inner());
+            ips.iter().map(|&ip| (ip, table.is_cn(ip))).collect()
+        };
+
+        for &(ip, is_cn) in &classified {
+            self.record_domain_ip(ip, domain.clone(), is_cn);
+        }
+
+        if let Some(domain) = domain {
+            let all_cn = classified.iter().all(|&(_, is_cn)| is_cn);
+            let mut cache = self.ecs_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.insert(domain, ips, all_cn);
+        }
+
+        classified
+    }
+
+    /// Return host-route direct-bypass prefixes (`/32` / `/128`) learned from
+    /// ECS-classified domestic DNS responses.
+    pub fn direct_bypass_prefixes(&self) -> Vec<IpNet> {
+        self.ecs_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .direct_bypass_prefixes()
+    }
+
+    /// Number of entries currently stored in this runtime's bounded ECS domain
+    /// classification cache.
+    pub fn ecs_cache_len(&self) -> usize {
+        self.ecs_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// Number of entries currently held in the IP-to-domain classification cache.
@@ -479,8 +577,10 @@ impl SplitRouteRuntime {
     }
 
     fn is_cn_cidr(&self, ip: IpAddr) -> bool {
-        let list = self.cn_cidrs.read().unwrap_or_else(|e| e.into_inner());
-        list.iter().any(|net| net.contains(&ip))
+        self.cn_table
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_cn(ip)
     }
 }
 
@@ -650,5 +750,37 @@ mod tests {
         );
         assert_eq!(sim.outcome.action, TargetAction::Group("clean-home".into()));
         assert_eq!(sim.decision, SplitDecision::Block);
+
+        // ECS tunnel query preparation & response classification on SplitRouteRuntime.
+        rt.set_ecs_client_prefix(Some("223.5.5.0/24".parse().unwrap()));
+        let mut q = vec![
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        for label in ["cdn", "example", "cn"] {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.push(0);
+        q.extend_from_slice(&1u16.to_be_bytes());
+        q.extend_from_slice(&1u16.to_be_bytes());
+        assert!(rt.prepare_dns_query_with_ecs(&q).is_some());
+
+        let mut resp = q.clone();
+        resp[2] = 0x81;
+        resp[6..8].copy_from_slice(&1u16.to_be_bytes());
+        resp.extend_from_slice(&[
+            0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 223, 5, 5, 5,
+        ]);
+        let classified = rt.record_dns_response(&q, &resp);
+        assert_eq!(
+            classified,
+            vec![(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)), true)]
+        );
+        assert_eq!(rt.ecs_cache_len(), 1);
+        assert_eq!(
+            rt.direct_bypass_prefixes(),
+            vec!["223.5.5.5/32".parse::<IpNet>().unwrap()]
+        );
+        assert!(rt.prepare_dns_query_with_ecs(&q).is_none());
     }
 }

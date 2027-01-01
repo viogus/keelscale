@@ -83,6 +83,8 @@ mod plans;
 #[cfg(test)]
 use actor::servfail_response;
 pub use actor::{DnsQueryResult, MagicDnsActor, Query};
+#[allow(unused_imports)]
+pub use actor::SetSplitRouteRuntime;
 #[cfg(feature = "tun")]
 pub(crate) use forward::forward_query_tun;
 #[cfg(test)]
@@ -95,7 +97,7 @@ use forward::{RCODE_SERVFAIL, is_valid_upstream_v4};
 use forward::{UDP_RACE_TIMEOUT, ask_upstream};
 pub(crate) use forward::{
     UpstreamTransport, cap_response, check_response_size_and_set_tc, forward_query,
-    response_matches_query,
+    maybe_inject_ecs_query, record_forwarded_dns_response, response_matches_query,
 };
 pub(crate) use plans::{ClientTransport, RecursivePlan, forward_plan, recursive_plan};
 #[cfg(feature = "tun")]
@@ -228,6 +230,10 @@ pub(crate) struct DnsView {
     /// Locally advertised private LAN IPv4 subnets excluded from overlay routing (mirrors Linux
     /// `table 5280` `RTN_THROW` exceptions).
     pub(crate) local_subnets_v4: Vec<ipnet::Ipv4Net>,
+    /// Optional multi-exit split-routing runtime. When `Some` with an ECS client prefix configured,
+    /// tunnel-forwarded queries for uncached domains carry RFC 7871 Option 8 and returned A/AAAA
+    /// answers populate the runtime's `IP -> (domain, is_cn)` and bounded ECS caches.
+    pub(crate) split_route: Option<Arc<ts_split_route::SplitRouteRuntime>>,
 }
 
 impl DnsView {

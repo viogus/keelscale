@@ -1434,6 +1434,35 @@ where
     .await
 }
 
+/// Attach RFC 7871 EDNS Client Subnet (Option 8) to a tunnel-forwarded DNS query when split-route
+/// ECS auto-direct is enabled and the queried domain is not yet cached. Returns the original query
+/// borrowed when disabled, already cached, or malformed.
+pub(crate) fn maybe_inject_ecs_query<'a>(
+    split_route: Option<&ts_split_route::SplitRouteRuntime>,
+    query: &'a [u8],
+) -> std::borrow::Cow<'a, [u8]> {
+    if let Some(rt) = split_route
+        && let Some(injected) = rt.prepare_dns_query_with_ecs(query)
+    {
+        return std::borrow::Cow::Owned(injected);
+    }
+    std::borrow::Cow::Borrowed(query)
+}
+
+/// Classify a forwarded `NOERROR` DNS response's A/AAAA records against the active `CnCidrTable`
+/// and populate `SplitRouteRuntime`'s `IP -> (domain, is_cn)` and bounded ECS domain caches.
+pub(crate) fn record_forwarded_dns_response(
+    split_route: Option<&ts_split_route::SplitRouteRuntime>,
+    original_query: &[u8],
+    resp: &[u8],
+) {
+    if let Some(rt) = split_route
+        && response_rcode(resp) == Some(0)
+    {
+        drop(rt.record_dns_response(original_query, resp));
+    }
+}
+
 /// An upstream's own SERVFAIL or REFUSED, as `forward_walk` relays it when the forward failed.
 ///
 /// Go relays `rcodeResponseError.res` as it was read. `sendUDP` and `sendTCP` return it from their
@@ -1454,4 +1483,86 @@ pub(super) fn relay_soft_error(soft: UpstreamAnswer, client: ClientTransport) ->
         resp.truncate(MAX_UPSTREAM_RESPONSE);
     }
     resp
+}
+
+#[cfg(test)]
+mod ecs_hook_tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn sample_query(name: &str) -> Vec<u8> {
+        let mut q = vec![
+            0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        for label in name.split('.') {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.push(0);
+        q.extend_from_slice(&1u16.to_be_bytes());
+        q.extend_from_slice(&1u16.to_be_bytes());
+        q
+    }
+
+    #[test]
+    fn magic_dns_ecs_hook_injects_opt8_and_records_cn_classification() {
+        let policy = ts_split_route::SplitPolicy::from_jsonc(
+            r#"{
+                "groups": {},
+                "rules": [{ "name": "cn-direct", "when": "cn", "target": "direct" }],
+                "default": "block"
+            }"#,
+        )
+        .unwrap();
+        let rt = ts_split_route::SplitRouteRuntime::new(policy);
+
+        let q = sample_query("shop.example.cn");
+        // Disabled by default (no ECS prefix): query is borrowed unchanged.
+        assert!(matches!(
+            maybe_inject_ecs_query(Some(&rt), &q),
+            std::borrow::Cow::Borrowed(_)
+        ));
+
+        // Enable domestic ECS prefix.
+        rt.set_ecs_client_prefix(Some("223.5.5.0/24".parse().unwrap()));
+        let injected = maybe_inject_ecs_query(Some(&rt), &q);
+        assert!(matches!(injected, std::borrow::Cow::Owned(_)));
+        assert!(injected.len() > q.len());
+
+        // Construct a NOERROR A response pointing to 223.5.5.5 (CN baseline).
+        let mut resp = q.clone();
+        resp[2] = 0x81;
+        resp[3] = 0x80;
+        resp[6..8].copy_from_slice(&1u16.to_be_bytes());
+        resp.extend_from_slice(&[
+            0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 223, 5, 5, 5,
+        ]);
+        assert!(response_matches_query(&injected, &resp));
+
+        record_forwarded_dns_response(Some(&rt), &q, &resp);
+        assert_eq!(rt.ecs_cache_len(), 1);
+        assert_eq!(
+            rt.direct_bypass_prefixes(),
+            vec!["223.5.5.5/32".parse::<ipnet::IpNet>().unwrap()]
+        );
+
+        // Second query for the now-cached domain skips ECS re-injection.
+        assert!(matches!(
+            maybe_inject_ecs_query(Some(&rt), &q),
+            std::borrow::Cow::Borrowed(_)
+        ));
+
+        // Routing decision for 223.5.5.5 resolves to Direct.
+        let decision = rt.decide_flow(
+            ts_split_route::FlowKey {
+                src_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)),
+                dst_ip: IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+                src_port: 40000,
+                dst_port: 443,
+                proto: 6,
+            },
+            std::time::Instant::now(),
+        );
+        assert_eq!(decision, ts_split_route::SplitDecision::Direct);
+    }
 }

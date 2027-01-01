@@ -1601,6 +1601,7 @@ dependencies = [
  "keelscale_packetfilter",
  "keelscale_portmapper",
  "keelscale_router",
+ "keelscale_split_route",
  "keelscale_transport",
  "keelscale_tunnel",
  "proptest",
@@ -1620,6 +1621,7 @@ name = "keelscale_split_route"
 version = "0.9.12"
 dependencies = [
  "ipnet",
+ "keelscale_bart",
  "keelscale_transport",
  "serde",
  "serde_json",

@@ -20,7 +20,8 @@ use crate::{
 use super::{
     ClientTransport, Decision, DnsView, MAGIC_DNS_IP, MAGIC_DNS_PORT, MAX_INFLIGHT_FORWARDS,
     RecursivePlan, UpstreamTarget, check_response_size_and_set_tc, decide, forward::response_rcode,
-    forward_plan, forward_query, peer_satisfies_exit_v4,
+    forward_plan, forward_query, maybe_inject_ecs_query, peer_satisfies_exit_v4,
+    record_forwarded_dns_response,
 };
 
 /// Run the receive/answer loop for the bound socket until it (or the netstack) goes away.
@@ -85,17 +86,19 @@ async fn serve(
                 };
                 let socket = socket.clone();
                 let channel = channel.clone();
-                // Read the retry switch off the same view this query was decided against, before
-                // the spawn takes the query away from it.
+                // Read the retry switch and optional split-route runtime off the same view this
+                // query was decided against, before the spawn takes the query away from it.
                 let retry = view.upstream_tcp_retry();
+                let split_route = view.split_route.clone();
                 forwards.spawn(async move {
                     let _permit = permit;
+                    let wire_query = maybe_inject_ecs_query(split_route.as_deref(), &query);
                     let resp = match plan {
                         RecursivePlan::Upstreams(upstreams) => {
                             forward_query(
                                 &channel,
                                 &upstreams,
-                                &query,
+                                &wire_query,
                                 servfail,
                                 ClientTransport::Udp,
                                 retry,
@@ -106,13 +109,14 @@ async fn serve(
                             crate::peerapi_doh::forward_doh(
                                 &channel,
                                 doh_addr,
-                                &query,
+                                &wire_query,
                                 servfail,
                                 ClientTransport::Udp,
                             )
                             .await
                         }
                     };
+                    record_forwarded_dns_response(split_route.as_deref(), &query, &resp);
                     if let Err(e) = socket.send_to(src, &resp).await {
                         tracing::warn!(error = %e, %src, "magic dns forwarded response send failed");
                     }
@@ -343,8 +347,10 @@ impl Message<Query> for MagicDnsActor {
                     while self._joinset.try_join_next().is_some() {}
                     let channel = self.channel.clone();
                     let retry = view.upstream_tcp_retry();
+                    let split_route = view.split_route.clone();
                     self._joinset.spawn(async move {
                         let _permit = permit;
+                        let wire_query = maybe_inject_ecs_query(split_route.as_deref(), &query);
                         let (response, resolvers_consulted) = match plan {
                             RecursivePlan::Upstreams(upstreams) => {
                                 let consulted = upstreams
@@ -354,7 +360,7 @@ impl Message<Query> for MagicDnsActor {
                                 let resp = forward_query(
                                     &channel,
                                     &upstreams,
-                                    &query,
+                                    &wire_query,
                                     servfail,
                                     ClientTransport::Udp,
                                     retry,
@@ -366,7 +372,7 @@ impl Message<Query> for MagicDnsActor {
                                 let resp = crate::peerapi_doh::forward_doh(
                                     &channel,
                                     doh_addr,
-                                    &query,
+                                    &wire_query,
                                     servfail,
                                     ClientTransport::Udp,
                                 )
@@ -374,6 +380,7 @@ impl Message<Query> for MagicDnsActor {
                                 (resp, vec![doh_addr])
                             }
                         };
+                        record_forwarded_dns_response(split_route.as_deref(), &query, &response);
                         let rcode = response_rcode(&response).unwrap_or(0);
                         replier.send(DnsQueryResult {
                             response,
@@ -529,6 +536,26 @@ impl Message<crate::route_updater::ActiveExitNode> for MagicDnsActor {
             let mut next = (**view).clone();
             next.exit_doh = exit_doh;
             refresh_routing_fields(&env, &mut next, Some(has_active));
+            *view = Arc::new(next);
+        });
+    }
+}
+
+/// Attach, replace, or detach the optional [`ts_split_route::SplitRouteRuntime`]
+/// used by MagicDNS for tunnel-ECS query injection and CN CIDR answer classification.
+pub struct SetSplitRouteRuntime(pub Option<Arc<ts_split_route::SplitRouteRuntime>>);
+
+impl Message<SetSplitRouteRuntime> for MagicDnsActor {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        msg: SetSplitRouteRuntime,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) {
+        self.view_tx.send_modify(|view| {
+            let mut next = (**view).clone();
+            next.split_route = msg.0;
             *view = Arc::new(next);
         });
     }
