@@ -85,7 +85,7 @@ const MAX_IPV6_EXT_HEADERS: usize = 8;
 /// Safely extract a 5-tuple [`FlowKey`] from a raw IPv4 or IPv6 packet without panicking.
 ///
 /// Returns `None` on malformed/truncated headers, non-initial IPv4/IPv6 fragments
-/// (`frag_offset > 0`), IPv6 extension header chains deeper than [`MAX_IPV6_EXT_HEADERS`] (8),
+/// (`frag_offset > 0`), IPv6 extension header chains deeper than `MAX_IPV6_EXT_HEADERS` (8),
 /// or truncated TCP/UDP L4 port headers so callers can fail closed.
 pub fn parse_flow_key(bytes: &[u8]) -> Option<FlowKey> {
     let first = *bytes.first()?;
