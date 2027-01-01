@@ -1,12 +1,18 @@
 //! Outbound overlay routing, for originating from the local device.
 
-use std::{collections::HashMap, net::IpAddr, sync::Arc};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::Arc,
+    time::Instant,
+};
 
 use ts_bart::{RoutingTable, Table};
 use ts_packet::{
     PacketMut,
     pool::{acquire_packet_vec, recycle_packet_vec},
 };
+use ts_split_route::{FlowKey, SplitDecision, SplitRouteRuntime};
 use ts_transport::{OverlayTransportId, PeerId};
 
 /// An outbound routing action.
@@ -31,6 +37,7 @@ pub enum RouteAction {
 #[derive(Clone, Default)]
 pub struct Router {
     table: Arc<Table<RouteAction>>,
+    split_route: Option<Arc<SplitRouteRuntime>>,
 }
 
 /// The result of routing a batch of packets.
@@ -72,10 +79,211 @@ enum CachedHop {
     Loopback(OverlayTransportId),
 }
 
+/// Maximum number of IPv6 extension headers traversed when extracting L4 ports.
+const MAX_IPV6_EXT_HEADERS: usize = 8;
+
+/// Safely extract a 5-tuple [`FlowKey`] from a raw IPv4 or IPv6 packet without panicking.
+///
+/// For non-TCP/UDP protocols or non-initial IP fragments, `src_port` and `dst_port` are `0`.
+fn parse_flow_key(bytes: &[u8]) -> Option<FlowKey> {
+    let first = *bytes.first()?;
+    match first >> 4 {
+        4 => {
+            let ihl = (first & 0x0f) as usize;
+            let hdr_len = ihl.checked_mul(4)?;
+            if ihl < 5 || bytes.len() < hdr_len {
+                return None;
+            }
+            let proto = *bytes.get(9)?;
+            let src_ip = IpAddr::V4(Ipv4Addr::new(
+                *bytes.get(12)?,
+                *bytes.get(13)?,
+                *bytes.get(14)?,
+                *bytes.get(15)?,
+            ));
+            let dst_ip = IpAddr::V4(Ipv4Addr::new(
+                *bytes.get(16)?,
+                *bytes.get(17)?,
+                *bytes.get(18)?,
+                *bytes.get(19)?,
+            ));
+            let frag_offset = u16::from_be_bytes([*bytes.get(6)?, *bytes.get(7)?]) & 0x1fff;
+            let (src_port, dst_port) = if frag_offset == 0
+                && (proto == 6 || proto == 17)
+                && let Some(l4) = bytes.get(hdr_len..hdr_len.saturating_add(4))
+            {
+                (
+                    u16::from_be_bytes([l4[0], l4[1]]),
+                    u16::from_be_bytes([l4[2], l4[3]]),
+                )
+            } else {
+                (0, 0)
+            };
+            Some(FlowKey {
+                src_ip,
+                dst_ip,
+                src_port,
+                dst_port,
+                proto,
+            })
+        }
+        6 => {
+            if bytes.len() < 40 {
+                return None;
+            }
+            let src_octets: [u8; 16] = bytes.get(8..24)?.try_into().ok()?;
+            let dst_octets: [u8; 16] = bytes.get(24..40)?.try_into().ok()?;
+            let src_ip = IpAddr::V6(Ipv6Addr::from(src_octets));
+            let dst_ip = IpAddr::V6(Ipv6Addr::from(dst_octets));
+
+            let mut next_hdr = *bytes.get(6)?;
+            let mut offset = 40usize;
+            let mut non_initial_frag = false;
+
+            for _ in 0..MAX_IPV6_EXT_HEADERS {
+                match next_hdr {
+                    // Hop-by-Hop (0), Routing (43), Destination Options (60)
+                    0 | 43 | 60 => {
+                        let Some(ext) = bytes.get(offset..offset.saturating_add(2)) else {
+                            break;
+                        };
+                        let hdr_len = (ext[1] as usize + 1).saturating_mul(8);
+                        let Some(next_off) = offset.checked_add(hdr_len) else {
+                            break;
+                        };
+                        if next_off > bytes.len() {
+                            break;
+                        }
+                        next_hdr = ext[0];
+                        offset = next_off;
+                    }
+                    // Fragment Header (44): fixed 8 bytes
+                    44 => {
+                        let Some(frag) = bytes.get(offset..offset.saturating_add(8)) else {
+                            break;
+                        };
+                        let frag_offset = u16::from_be_bytes([frag[2], frag[3]]) >> 3;
+                        next_hdr = frag[0];
+                        offset = offset.saturating_add(8);
+                        if frag_offset != 0 {
+                            non_initial_frag = true;
+                            break;
+                        }
+                    }
+                    // Authentication Header (51)
+                    51 => {
+                        let Some(ah) = bytes.get(offset..offset.saturating_add(2)) else {
+                            break;
+                        };
+                        let hdr_len = (ah[1] as usize + 2).saturating_mul(4);
+                        let Some(next_off) = offset.checked_add(hdr_len) else {
+                            break;
+                        };
+                        if next_off > bytes.len() {
+                            break;
+                        }
+                        next_hdr = ah[0];
+                        offset = next_off;
+                    }
+                    _ => break,
+                }
+            }
+
+            let (src_port, dst_port) = if !non_initial_frag
+                && (next_hdr == 6 || next_hdr == 17)
+                && let Some(l4) = bytes.get(offset..offset.saturating_add(4))
+            {
+                (
+                    u16::from_be_bytes([l4[0], l4[1]]),
+                    u16::from_be_bytes([l4[2], l4[3]]),
+                )
+            } else {
+                (0, 0)
+            };
+            Some(FlowKey {
+                src_ip,
+                dst_ip,
+                src_port,
+                dst_port,
+                proto: next_hdr,
+            })
+        }
+        _ => None,
+    }
+}
+
 impl Router {
+    /// Attach (`Some`) or detach (`None`) a multi-exit [`SplitRouteRuntime`] on this router.
+    pub fn with_split_route(mut self, rt: Option<Arc<SplitRouteRuntime>>) -> Self {
+        self.split_route = rt;
+        self
+    }
+
+    /// Install (`Some`) or clear (`None`) the multi-exit [`SplitRouteRuntime`] in place.
+    ///
+    /// Preserved across subsequent [`Self::replace`] and [`Self::swap`] table updates.
+    pub fn set_split_route(&mut self, rt: Option<Arc<SplitRouteRuntime>>) {
+        self.split_route = rt;
+    }
+
+    /// Return the currently attached [`SplitRouteRuntime`], if any.
+    #[inline]
+    pub fn split_route(&self) -> Option<&Arc<SplitRouteRuntime>> {
+        self.split_route.as_ref()
+    }
+
     #[inline]
     fn resolve_hop(&self, addr: IpAddr) -> CachedHop {
         match self.table.lookup(addr) {
+            Some(RouteAction::Wireguard(peer)) => {
+                tracing::trace!(%addr, %peer, "route_outbound: wireguard");
+                CachedHop::Wireguard(*peer)
+            }
+            Some(RouteAction::Loopback(id)) => {
+                tracing::trace!(%addr, overlay_id = ?id, "route_outbound: loopback");
+                CachedHop::Loopback(*id)
+            }
+            Some(RouteAction::Drop) => {
+                tracing::trace!(%addr, "route_outbound: explicit drop");
+                CachedHop::Drop
+            }
+            None => {
+                tracing::trace!(%addr, "route_outbound: no route");
+                CachedHop::Drop
+            }
+        }
+    }
+
+    #[inline]
+    fn resolve_hop_with_split(
+        &self,
+        sr: &SplitRouteRuntime,
+        packet: &PacketMut,
+        addr: IpAddr,
+        now: Instant,
+    ) -> CachedHop {
+        // Never hijack local overlay transports (MagicDNS, PeerAPI loopback).
+        let table_action = self.table.lookup(addr);
+        if let Some(RouteAction::Loopback(id)) = table_action {
+            tracing::trace!(%addr, overlay_id = ?id, "route_outbound: loopback");
+            return CachedHop::Loopback(*id);
+        }
+
+        if let Some(key) = parse_flow_key(packet.as_ref()) {
+            match sr.decide_flow(key, now) {
+                SplitDecision::Exit(peer) => {
+                    tracing::trace!(%addr, %peer, "route_outbound: split_route exit");
+                    return CachedHop::Wireguard(peer);
+                }
+                SplitDecision::Block => {
+                    tracing::trace!(%addr, "route_outbound: split_route fail-closed block");
+                    return CachedHop::Drop;
+                }
+                SplitDecision::Direct | SplitDecision::DefaultRoute => {}
+            }
+        }
+
+        match table_action {
             Some(RouteAction::Wireguard(peer)) => {
                 tracing::trace!(%addr, %peer, "route_outbound: wireguard");
                 CachedHop::Wireguard(*peer)
@@ -123,6 +331,9 @@ impl Router {
         if packets.is_empty() {
             recycle_packet_vec(packets);
             return FastResult::Empty;
+        }
+        if let Some(sr) = &self.split_route {
+            return self.route_vec_fast_split(packets, sr);
         }
 
         let mut cached_addr: Option<IpAddr> = None;
@@ -221,6 +432,9 @@ impl Router {
         if packets.is_empty() {
             recycle_packet_vec(packets);
             return FastVecResult::Empty;
+        }
+        if let Some(sr) = &self.split_route {
+            return self.route_vec_into_split(packets, wg_out, loopback_out, sr);
         }
 
         let mut cached_addr: Option<IpAddr> = None;
@@ -337,6 +551,235 @@ impl Router {
         }
     }
 
+    fn route_vec_fast_split(
+        &self,
+        mut packets: Vec<PacketMut>,
+        sr: &SplitRouteRuntime,
+    ) -> FastResult {
+        let now = Instant::now();
+        let mut single_peer: Option<PeerId> = None;
+        let mut write = 0usize;
+        let len = packets.len();
+        let mut idx = 0usize;
+
+        while idx < len {
+            let Some(addr) = packets[idx].get_dst_addr() else {
+                idx += 1;
+                continue;
+            };
+            let hop = self.resolve_hop_with_split(sr, &packets[idx], addr, now);
+            match hop {
+                CachedHop::Drop => {
+                    idx += 1;
+                }
+                CachedHop::Wireguard(peer)
+                    if single_peer.is_none() || single_peer == Some(peer) =>
+                {
+                    single_peer = Some(peer);
+                    if write != idx {
+                        packets.swap(write, idx);
+                    }
+                    write += 1;
+                    idx += 1;
+                }
+                _ => {
+                    let mut ret = Result::default();
+                    let mut tail = packets.split_off(idx);
+                    if write < packets.len() {
+                        ts_packet::pool::recycle_batch(packets.drain(write..));
+                    }
+                    let mut active_wg = match single_peer {
+                        Some(peer) => Some((peer, packets)),
+                        None => {
+                            recycle_packet_vec(packets);
+                            None
+                        }
+                    };
+                    self.route_into_split(tail.drain(..), 0, sr, now, &mut active_wg, &mut ret);
+                    recycle_packet_vec(tail);
+                    Self::flush_active_wg(active_wg, &mut ret);
+                    return FastResult::General(ret);
+                }
+            }
+        }
+
+        if write < packets.len() {
+            ts_packet::pool::recycle_batch(packets.drain(write..));
+        }
+        match single_peer {
+            Some(peer) if !packets.is_empty() => FastResult::SingleWireguard(peer, packets),
+            _ => {
+                recycle_packet_vec(packets);
+                FastResult::Empty
+            }
+        }
+    }
+
+    fn route_vec_into_split(
+        &self,
+        mut packets: Vec<PacketMut>,
+        wg_out: &mut Vec<(PeerId, Vec<PacketMut>)>,
+        loopback_out: &mut Vec<(OverlayTransportId, Vec<PacketMut>)>,
+        sr: &SplitRouteRuntime,
+    ) -> FastVecResult {
+        let now = Instant::now();
+        let mut single_peer: Option<PeerId> = None;
+        let mut write = 0usize;
+        let len = packets.len();
+        let mut idx = 0usize;
+
+        while idx < len {
+            let Some(addr) = packets[idx].get_dst_addr() else {
+                idx += 1;
+                continue;
+            };
+            let hop = self.resolve_hop_with_split(sr, &packets[idx], addr, now);
+            match hop {
+                CachedHop::Drop => {
+                    idx += 1;
+                }
+                CachedHop::Wireguard(peer)
+                    if single_peer.is_none() || single_peer == Some(peer) =>
+                {
+                    single_peer = Some(peer);
+                    if write != idx {
+                        packets.swap(write, idx);
+                    }
+                    write += 1;
+                    idx += 1;
+                }
+                _ => {
+                    let mut tail = acquire_packet_vec(len - idx);
+                    tail.extend(packets.drain(idx..));
+                    ts_packet::pool::zeroize_and_recycle_tail(&mut packets, write);
+                    let mut last_wg_idx: Option<(PeerId, usize)> = if let Some(peer) = single_peer {
+                        wg_out.push((peer, packets));
+                        Some((peer, 0))
+                    } else {
+                        ts_packet::pool::zeroize_and_recycle_packet_vec(packets);
+                        None
+                    };
+
+                    for packet in tail.drain(..) {
+                        let Some(addr) = packet.get_dst_addr() else {
+                            ts_packet::pool::zeroize_and_recycle_packet(packet);
+                            continue;
+                        };
+                        let hop = self.resolve_hop_with_split(sr, &packet, addr, now);
+                        match hop {
+                            CachedHop::Wireguard(peer) => {
+                                if let Some((lp, li)) = last_wg_idx
+                                    && lp == peer
+                                {
+                                    wg_out[li].1.push(packet);
+                                } else if let Some(pos) =
+                                    wg_out.iter().position(|(p, _)| *p == peer)
+                                {
+                                    wg_out[pos].1.push(packet);
+                                    last_wg_idx = Some((peer, pos));
+                                } else {
+                                    let mut v = acquire_packet_vec(4);
+                                    v.push(packet);
+                                    let pos = wg_out.len();
+                                    wg_out.push((peer, v));
+                                    last_wg_idx = Some((peer, pos));
+                                }
+                            }
+                            CachedHop::Loopback(id) => {
+                                if let Some((_, v)) =
+                                    loopback_out.iter_mut().find(|(oid, _)| *oid == id)
+                                {
+                                    v.push(packet);
+                                } else {
+                                    let mut v = acquire_packet_vec(4);
+                                    v.push(packet);
+                                    loopback_out.push((id, v));
+                                }
+                            }
+                            CachedHop::Drop => {
+                                ts_packet::pool::zeroize_and_recycle_packet(packet);
+                            }
+                        }
+                    }
+                    recycle_packet_vec(tail);
+                    return if wg_out.is_empty() && loopback_out.is_empty() {
+                        FastVecResult::Empty
+                    } else {
+                        FastVecResult::General
+                    };
+                }
+            }
+        }
+
+        ts_packet::pool::zeroize_and_recycle_tail(&mut packets, write);
+        match single_peer {
+            Some(peer) if !packets.is_empty() => FastVecResult::SingleWireguard(peer, packets),
+            _ => {
+                ts_packet::pool::zeroize_and_recycle_packet_vec(packets);
+                FastVecResult::Empty
+            }
+        }
+    }
+
+    fn route_into_split(
+        &self,
+        iter: impl Iterator<Item = PacketMut>,
+        lower: usize,
+        sr: &SplitRouteRuntime,
+        now: Instant,
+        active_wg: &mut Option<(PeerId, Vec<PacketMut>)>,
+        ret: &mut Result,
+    ) {
+        for packet in iter {
+            let Some(addr) = packet.get_dst_addr() else {
+                ts_packet::pool::zeroize_and_recycle_packet(packet);
+                continue;
+            };
+            let hop = self.resolve_hop_with_split(sr, &packet, addr, now);
+            match hop {
+                CachedHop::Wireguard(peer) => match active_wg {
+                    Some((cur_peer, vec)) if *cur_peer == peer => vec.push(packet),
+                    Some((cur_peer, vec)) => {
+                        let mut next_vec = ret
+                            .to_wireguard
+                            .remove(&peer)
+                            .unwrap_or_else(|| acquire_packet_vec(0));
+                        next_vec.push(packet);
+                        let prev_peer = std::mem::replace(cur_peer, peer);
+                        let prev_vec = std::mem::replace(vec, next_vec);
+                        match ret.to_wireguard.entry(prev_peer) {
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                e.insert(prev_vec);
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut e) => {
+                                let mut prev_vec = prev_vec;
+                                e.get_mut().append(&mut prev_vec);
+                                recycle_packet_vec(prev_vec);
+                            }
+                        }
+                    }
+                    None => {
+                        let mut next_vec = ret
+                            .to_wireguard
+                            .remove(&peer)
+                            .unwrap_or_else(|| acquire_packet_vec(lower));
+                        next_vec.push(packet);
+                        *active_wg = Some((peer, next_vec));
+                    }
+                },
+                CachedHop::Loopback(id) => {
+                    ret.loopback
+                        .entry(id)
+                        .or_insert_with(|| acquire_packet_vec(0))
+                        .push(packet);
+                }
+                CachedHop::Drop => {
+                    ts_packet::pool::zeroize_and_recycle_packet(packet);
+                }
+            }
+        }
+    }
+
     fn flush_active_wg(active_wg: Option<(PeerId, Vec<PacketMut>)>, ret: &mut Result) {
         if let Some((peer, mut vec)) = active_wg {
             if let Some(existing) = ret.to_wireguard.get_mut(&peer) {
@@ -350,17 +793,21 @@ impl Router {
 
     fn route_iter(&self, iter: impl Iterator<Item = PacketMut>, lower: usize) -> Result {
         let mut ret = Result::default();
-        let mut cached_addr: Option<IpAddr> = None;
-        let mut cached_hop = CachedHop::Drop;
         let mut active_wg: Option<(PeerId, Vec<PacketMut>)> = None;
-        self.route_into(
-            iter,
-            lower,
-            &mut cached_addr,
-            &mut cached_hop,
-            &mut active_wg,
-            &mut ret,
-        );
+        if let Some(sr) = &self.split_route {
+            self.route_into_split(iter, lower, sr, Instant::now(), &mut active_wg, &mut ret);
+        } else {
+            let mut cached_addr: Option<IpAddr> = None;
+            let mut cached_hop = CachedHop::Drop;
+            self.route_into(
+                iter,
+                lower,
+                &mut cached_addr,
+                &mut cached_hop,
+                &mut active_wg,
+                &mut ret,
+            );
+        }
         Self::flush_active_wg(active_wg, &mut ret);
         ret
     }
@@ -680,5 +1127,280 @@ mod tests {
             FastResult::SingleWireguard(peer, _) => assert_eq!(peer, PeerId(2)),
             other => panic!("expected live router to route to PeerId(2), got {other:?}"),
         }
+    }
+
+    fn v4_tcp_packet(
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        payload: &[u8],
+    ) -> PacketMut {
+        let mut packet = PacketMut::new(40);
+        packet[0] = 0x45;
+        packet[9] = 6; // TCP
+        packet[12..16].copy_from_slice(&src.octets());
+        packet[16..20].copy_from_slice(&dst.octets());
+        packet[20..22].copy_from_slice(&src_port.to_be_bytes());
+        packet[22..24].copy_from_slice(&dst_port.to_be_bytes());
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    fn v6_tcp_packet_with_ext_headers(
+        src: std::net::Ipv6Addr,
+        dst: std::net::Ipv6Addr,
+        src_port: u16,
+        dst_port: u16,
+        payload: &[u8],
+    ) -> PacketMut {
+        // 40-byte IPv6 header + 8-byte Hop-by-Hop (0) + 8-byte Routing (43) + 20-byte TCP
+        let mut packet = PacketMut::new(76);
+        packet[0] = 0x60;
+        packet[6] = 0; // Next Header = Hop-by-Hop
+        packet[8..24].copy_from_slice(&src.octets());
+        packet[24..40].copy_from_slice(&dst.octets());
+        // Hop-by-Hop extension header (8 bytes, hdr_ext_len = 0)
+        packet[40] = 43; // Next Header = Routing
+        packet[41] = 0;
+        // Routing extension header (8 bytes, hdr_ext_len = 0)
+        packet[48] = 6; // Next Header = TCP
+        packet[49] = 0;
+        // TCP ports at offset 56
+        packet[56..58].copy_from_slice(&src_port.to_be_bytes());
+        packet[58..60].copy_from_slice(&dst_port.to_be_bytes());
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    #[test]
+    fn split_route_routes_different_flows_to_different_exits_and_pins_established_tcp() {
+        let policy = ts_split_route::SplitPolicy::from_jsonc(
+            r#"{
+                "groups": {
+                    "fast-asia": {
+                        "strategy": "lowest-rtt",
+                        "members": ["tokyo", "osaka"]
+                    }
+                },
+                "rules": [
+                    {
+                        "name": "alt-port",
+                        "when": "port == 8443",
+                        "target": "exit:osaka"
+                    }
+                ],
+                "default": "group:fast-asia"
+            }"#,
+        )
+        .unwrap();
+        let rt = Arc::new(ts_split_route::SplitRouteRuntime::new(policy));
+        rt.update_peer_health("tokyo", PeerId(1), true, Some(40));
+        rt.update_peer_health("osaka", PeerId(2), true, Some(55));
+
+        let mut routes = Table::default();
+        routes.insert(
+            "0.0.0.0/0".parse().unwrap(),
+            RouteAction::Wireguard(PeerId(99)),
+        );
+        let mut router = Router::default().with_split_route(Some(Arc::clone(&rt)));
+        router.replace(routes);
+
+        let src = Ipv4Addr::new(100, 64, 0, 2);
+        let dst = Ipv4Addr::new(93, 184, 216, 34);
+        let flow_a_pkt1 = v4_tcp_packet(src, dst, 50000, 443, b"a1");
+        let flow_b_pkt1 = v4_tcp_packet(src, dst, 50001, 8443, b"b1");
+
+        let mut wg_out = Vec::new();
+        let mut loopback_out = Vec::new();
+        let res = router.route_vec_into(
+            vec![flow_a_pkt1.clone(), flow_b_pkt1.clone()],
+            &mut wg_out,
+            &mut loopback_out,
+        );
+        assert_eq!(res, FastVecResult::General);
+        assert!(loopback_out.is_empty());
+        let routed: HashMap<PeerId, Vec<PacketMut>> = wg_out.drain(..).collect();
+        assert_eq!(routed.get(&PeerId(1)), Some(&vec![flow_a_pkt1]));
+        assert_eq!(routed.get(&PeerId(2)), Some(&vec![flow_b_pkt1]));
+
+        // Flip fast-asia winner from tokyo (40ms) to osaka (20ms, >= 12ms better).
+        rt.update_peer_health("osaka", PeerId(2), true, Some(20));
+
+        // Existing flow A MUST stay pinned to PeerId(1), while new flow C goes to PeerId(2).
+        let flow_a_pkt2 = v4_tcp_packet(src, dst, 50000, 443, b"a2");
+        let flow_c_pkt1 = v4_tcp_packet(src, dst, 50002, 443, b"c1");
+        let res2 = router.route_vec_into(
+            vec![flow_a_pkt2.clone(), flow_c_pkt1.clone()],
+            &mut wg_out,
+            &mut loopback_out,
+        );
+        assert_eq!(res2, FastVecResult::General);
+        let routed2: HashMap<PeerId, Vec<PacketMut>> = wg_out.drain(..).collect();
+        assert_eq!(routed2.get(&PeerId(1)), Some(&vec![flow_a_pkt2]));
+        assert_eq!(routed2.get(&PeerId(2)), Some(&vec![flow_c_pkt1]));
+    }
+
+    #[test]
+    fn split_route_fail_closed_drops_packets_instead_of_default_exit() {
+        let policy = ts_split_route::SplitPolicy::from_jsonc(
+            r#"{
+                "groups": {
+                    "clean-home": ["home-isp", "block"]
+                },
+                "rules": [
+                    {
+                        "name": "openai",
+                        "when": "suffix('openai.com')",
+                        "target": "group:clean-home"
+                    }
+                ],
+                "default": "direct"
+            }"#,
+        )
+        .unwrap();
+        let rt = Arc::new(ts_split_route::SplitRouteRuntime::new(policy));
+        // home-isp is OFFLINE.
+        rt.update_peer_health("home-isp", PeerId(10), false, None);
+        let dst_openai = Ipv4Addr::new(104, 18, 7, 192);
+        rt.record_domain_ip(IpAddr::V4(dst_openai), Some("api.openai.com".into()), false);
+
+        // Default route in routing table points to PeerId(99) — MUST NOT leak!
+        let mut routes = Table::default();
+        routes.insert(
+            "0.0.0.0/0".parse().unwrap(),
+            RouteAction::Wireguard(PeerId(99)),
+        );
+        let mut router = Router::default().with_split_route(Some(rt));
+        router.replace(routes);
+
+        let pkt = v4_tcp_packet(Ipv4Addr::new(100, 64, 0, 2), dst_openai, 51000, 443, b"x");
+        let mut wg_out = Vec::new();
+        let mut loopback_out = Vec::new();
+        assert_eq!(
+            router.route_vec_into(vec![pkt.clone()], &mut wg_out, &mut loopback_out),
+            FastVecResult::Empty
+        );
+        assert!(wg_out.is_empty());
+        assert!(loopback_out.is_empty());
+        // Also verify route_vec_fast and route() enforce fail-closed.
+        assert!(matches!(
+            router.route_vec_fast(vec![pkt.clone()]),
+            FastResult::Empty
+        ));
+        assert_eq!(router.route(vec![pkt]), Result::default());
+    }
+
+    #[test]
+    fn split_route_never_hijacks_loopback_transports() {
+        // Policy blocks everything by default — MagicDNS & PeerAPI loopback MUST still win.
+        let policy = ts_split_route::SplitPolicy::from_jsonc(
+            r#"{
+                "groups": {},
+                "rules": [],
+                "default": "block"
+            }"#,
+        )
+        .unwrap();
+        let rt = Arc::new(ts_split_route::SplitRouteRuntime::new(policy));
+
+        let magicdns: OverlayTransportId = 42.into();
+        let peerapi: OverlayTransportId = 99.into();
+        let mut routes = Table::default();
+        routes.insert(
+            "100.100.100.100/32".parse().unwrap(),
+            RouteAction::Loopback(magicdns),
+        );
+        routes.insert(
+            "100.64.255.1/32".parse().unwrap(),
+            RouteAction::Loopback(peerapi),
+        );
+        routes.insert(
+            "0.0.0.0/0".parse().unwrap(),
+            RouteAction::Wireguard(PeerId(1)),
+        );
+
+        let mut router = Router::default().with_split_route(Some(rt));
+        router.replace(routes);
+
+        let dns_pkt = v4_tcp_packet(
+            Ipv4Addr::new(100, 64, 0, 2),
+            Ipv4Addr::new(100, 100, 100, 100),
+            53000,
+            53,
+            b"dns",
+        );
+        let api_pkt = v4_tcp_packet(
+            Ipv4Addr::new(100, 64, 0, 2),
+            Ipv4Addr::new(100, 64, 255, 1),
+            53001,
+            8080,
+            b"api",
+        );
+        let blocked_pkt = v4_tcp_packet(
+            Ipv4Addr::new(100, 64, 0, 2),
+            Ipv4Addr::new(1, 1, 1, 1),
+            53002,
+            443,
+            b"drop",
+        );
+
+        let mut wg_out = Vec::new();
+        let mut loopback_out = Vec::new();
+        assert_eq!(
+            router.route_vec_into(
+                vec![dns_pkt.clone(), api_pkt.clone(), blocked_pkt],
+                &mut wg_out,
+                &mut loopback_out,
+            ),
+            FastVecResult::General
+        );
+        assert!(wg_out.is_empty());
+        let got_lb: HashMap<OverlayTransportId, Vec<PacketMut>> = loopback_out.drain(..).collect();
+        assert_eq!(got_lb.get(&magicdns), Some(&vec![dns_pkt]));
+        assert_eq!(got_lb.get(&peerapi), Some(&vec![api_pkt]));
+    }
+
+    #[test]
+    fn split_route_ipv6_extension_headers_and_swap_preservation() {
+        let policy = ts_split_route::SplitPolicy::from_jsonc(
+            r#"{
+                "groups": {},
+                "rules": [
+                    {
+                        "name": "https-v6",
+                        "when": "port == 443",
+                        "target": "exit:tokyo"
+                    }
+                ],
+                "default": "direct"
+            }"#,
+        )
+        .unwrap();
+        let rt = Arc::new(ts_split_route::SplitRouteRuntime::new(policy));
+        rt.update_peer_health("tokyo", PeerId(7), true, Some(25));
+
+        let mut router = Router::default().with_split_route(Some(rt));
+        // Replace table with a new one and verify split_route is preserved.
+        let mut routes = Table::default();
+        routes.insert(
+            "::/0".parse().unwrap(),
+            RouteAction::Wireguard(PeerId(99)),
+        );
+        router.replace(routes);
+
+        let pkt = v6_tcp_packet_with_ext_headers(
+            "fd7a:115c:a1e0::1".parse().unwrap(),
+            "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap(),
+            54321,
+            443,
+            b"v6",
+        );
+        let mut wg_out = Vec::new();
+        let mut loopback_out = Vec::new();
+        assert_eq!(
+            router.route_vec_into(vec![pkt.clone()], &mut wg_out, &mut loopback_out),
+            FastVecResult::SingleWireguard(PeerId(7), vec![pkt])
+        );
     }
 }

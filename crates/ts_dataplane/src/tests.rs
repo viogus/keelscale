@@ -4365,3 +4365,115 @@ fn replacing_wireguard_endpoint_with_matching_generation_still_syncs_timers() {
         "replacing dp.wireguard must resync wg_next even when numeric scheduler generation collides"
     );
 }
+
+#[test]
+fn dataplane_set_split_route_persists_across_overlay_table_rebuilds_and_routes_outbound() {
+    let mut dp = DataPlane::new(NodeKeyPair::new());
+    assert!(dp.split_route().is_none());
+
+    let policy = ts_split_route::SplitPolicy::from_jsonc(
+        r#"{
+            "groups": {
+                "clean-home": ["home-isp", "block"]
+            },
+            "rules": [
+                {
+                    "name": "openai",
+                    "when": "suffix('openai.com')",
+                    "target": "group:clean-home"
+                }
+            ],
+            "default": "direct"
+        }"#,
+    )
+    .unwrap();
+    let rt = Arc::new(ts_split_route::SplitRouteRuntime::new(policy));
+    rt.update_peer_health("home-isp", PeerId(10), false, None);
+    let dst_openai = std::net::Ipv4Addr::new(104, 18, 7, 192);
+    rt.record_domain_ip(
+        std::net::IpAddr::V4(dst_openai),
+        Some("api.openai.com".into()),
+        false,
+    );
+
+    dp.set_split_route(Some(Arc::clone(&rt)));
+    assert!(dp.split_route().is_some());
+
+    // Simulate a netmap rebuild replacing the overlay routing table.
+    let mut routes = ts_bart::Table::default();
+    let magicdns: OverlayTransportId = 42.into();
+    routes.insert(
+        "100.100.100.100/32".parse().unwrap(),
+        or::outbound::RouteAction::Loopback(magicdns),
+    );
+    routes.insert(
+        "0.0.0.0/0".parse().unwrap(),
+        or::outbound::RouteAction::Wireguard(PeerId(99)),
+    );
+    dp.or_out.replace(routes);
+
+    // Split route runtime MUST survive `or_out.replace(...)`.
+    assert!(dp.split_route().is_some());
+
+    // Build an outbound TCP packet to api.openai.com (fail-closed -> dropped) and one to MagicDNS (loopback).
+    let mut blocked = PacketMut::new(40);
+    blocked[0] = 0x45;
+    blocked[9] = 6;
+    blocked[12..16].copy_from_slice(&[100, 64, 0, 2]);
+    blocked[16..20].copy_from_slice(&dst_openai.octets());
+    blocked[20..22].copy_from_slice(&50000u16.to_be_bytes());
+    blocked[22..24].copy_from_slice(&443u16.to_be_bytes());
+
+    let mut dns = PacketMut::new(40);
+    dns[0] = 0x45;
+    dns[9] = 17;
+    dns[12..16].copy_from_slice(&[100, 64, 0, 2]);
+    dns[16..20].copy_from_slice(&[100, 100, 100, 100]);
+    dns[20..22].copy_from_slice(&50001u16.to_be_bytes());
+    dns[22..24].copy_from_slice(&53u16.to_be_bytes());
+
+    let out = dp.process_outbound(vec![blocked, dns.clone()]);
+    assert!(
+        out.to_peers.is_empty(),
+        "fail-closed split_route must not leak to default WireGuard peer"
+    );
+    assert_eq!(out.loopback.get(&magicdns), Some(&vec![dns]));
+
+    // Detaching restores normal routing.
+    dp.set_split_route(None);
+    assert!(dp.split_route().is_none());
+}
+
+#[cfg(feature = "async_tokio")]
+#[tokio::test]
+async fn async_dataplane_set_split_route_persists_across_apply_peer_routes() {
+    let dp = crate::async_tokio::DataPlane::new(NodeKeyPair::new());
+    assert!(dp.split_route().is_none());
+
+    let policy = ts_split_route::SplitPolicy::from_jsonc(
+        r#"{
+            "groups": {},
+            "rules": [],
+            "default": "direct"
+        }"#,
+    )
+    .unwrap();
+    let rt = Arc::new(ts_split_route::SplitRouteRuntime::new(policy));
+    dp.set_split_route(Some(Arc::clone(&rt))).await;
+    assert!(dp.split_route().is_some());
+
+    let mut or_out = ts_bart::Table::default();
+    or_out.insert(
+        "100.64.0.1/32".parse().unwrap(),
+        or::outbound::RouteAction::Wireguard(PeerId(1)),
+    );
+    dp.apply_peer_routes(or_out, HashMap::new()).await;
+
+    let installed = dp
+        .split_route()
+        .expect("split_route must survive apply_peer_routes");
+    assert!(Arc::ptr_eq(&installed, &rt));
+
+    dp.set_split_route(None).await;
+    assert!(dp.split_route().is_none());
+}

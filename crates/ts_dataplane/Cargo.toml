@@ -26,6 +26,7 @@ ts_metrics.workspace = true
 ts_packet = { workspace = true, features = ["std"] }
 ts_packetfilter.workspace = true
 ts_router.workspace = true
+ts_split_route.workspace = true
 ts_transport.workspace = true
 ts_tunnel.workspace = true
 

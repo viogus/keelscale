@@ -1330,6 +1330,7 @@ dependencies = [
  "keelscale_packet",
  "keelscale_packetfilter",
  "keelscale_router",
+ "keelscale_split_route",
  "keelscale_transport",
  "keelscale_tunnel",
  "tokio",
@@ -1565,6 +1566,7 @@ version = "0.9.12"
 dependencies = [
  "keelscale_bart",
  "keelscale_packet",
+ "keelscale_split_route",
  "keelscale_transport",
  "tracing",
 ]

@@ -789,6 +789,34 @@ impl DataPlane {
         self.refresh_control_snap(&ctrl).await;
     }
 
+    /// Install (`Some`) or clear (`None`) the multi-exit [`ts_split_route::SplitRouteRuntime`]
+    /// on the outbound overlay router and publish a fresh dataplane snapshot atomically.
+    ///
+    /// Preserved across subsequent [`Self::apply_peer_routes`] and
+    /// [`Self::apply_peer_routes_with_fallback`] updates.
+    pub async fn set_split_route(&self, rt: Option<Arc<ts_split_route::SplitRouteRuntime>>) {
+        let ctrl = self.control_lock.lock().await;
+        let mut slot = self
+            .fast_dp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dp = slot.as_mut().expect("fast_dp present under control_lock");
+        dp.set_split_route(rt);
+        let dp_snap = dp.build_snap();
+        drop(self.publish_built_snap(&ctrl, dp_snap, true));
+    }
+
+    /// Return the currently installed [`ts_split_route::SplitRouteRuntime`], if any.
+    pub fn split_route(&self) -> Option<Arc<ts_split_route::SplitRouteRuntime>> {
+        self.snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .dp
+            .or_out
+            .split_route()
+            .cloned()
+    }
+
     /// Atomically install new outbound overlay + underlay routing tables and re-emit any pending
     /// WireGuard handshake initiations for peers whose underlay transport just changed.
     pub async fn apply_peer_routes(

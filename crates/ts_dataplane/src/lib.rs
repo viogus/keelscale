@@ -533,6 +533,20 @@ impl DataPlane {
         self.flows.clear();
     }
 
+    /// Install (`Some`) or clear (`None`) the multi-exit [`ts_split_route::SplitRouteRuntime`]
+    /// on the outbound overlay router.
+    ///
+    /// Preserved across subsequent `or_out.replace(...)` / `or_out.swap(...)` route table updates.
+    pub fn set_split_route(&mut self, rt: Option<Arc<ts_split_route::SplitRouteRuntime>>) {
+        self.or_out.set_split_route(rt);
+    }
+
+    /// Return the currently installed [`ts_split_route::SplitRouteRuntime`], if any.
+    #[inline]
+    pub fn split_route(&self) -> Option<&Arc<ts_split_route::SplitRouteRuntime>> {
+        self.or_out.split_route()
+    }
+
     /// Replace the local WireGuard static keypair in-place and synchronize scheduled timers.
     pub fn set_node_key(&mut self, my_key: NodeKeyPair) -> bool {
         let changed = self.wireguard.set_node_key(my_key);
