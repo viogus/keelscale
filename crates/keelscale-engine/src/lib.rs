@@ -116,7 +116,8 @@ pub use ts_runtime::fallback_tcp::{
 pub use ts_runtime::{
     AclDropRecord, ActiveDiscoPingResult, ActiveDiscoPong, ActiveUdpLeg, DeviceState, DiscoPingLeg,
     DnsQueryResult, ExitNodeSuggestion, IpnBusWatcher, NetcheckReport, Notify, NotifyWatchOpt,
-    PathPolicy, PortMapFacets, PortMapStatus, RegionLatency, RegistrationError, Status, StatusNode,
+    FecMode, PathPolicy, PortMapFacets, PortMapStatus, RegionLatency, RegistrationError, Status,
+    StatusNode,
     WhoIs, exit_lan_drops_total, express_lane_promoted_packets, gso_adaptive_clamps_total,
     gso_blackhole_fallbacks_total,
 };
@@ -1270,6 +1271,12 @@ impl Device {
             .set_port_hop_interval(interval_secs)
             .await
             .map_err(Into::into)
+    }
+
+    /// Update the capability-negotiated UDP Forward Error Correction mode (`off`, `auto`, `on`)
+    /// live on the running underlay socket.
+    pub async fn set_fec_mode(&self, mode: FecMode) -> Result<(), Error> {
+        self.runtime.set_fec_mode(mode).await.map_err(Into::into)
     }
 
     /// Trigger an immediate Make-Before-Break ephemeral UDP source-port hop (`keel debug port-hop`),

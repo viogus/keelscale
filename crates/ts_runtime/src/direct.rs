@@ -58,7 +58,7 @@ pub use self::{
         PeerPathReport, RelayCandidateRankReport,
     },
     port_hop::{ConfigurePortHopInterval, MIN_PORT_HOP_INTERVAL_SECS, PortHopNow, PortHopState},
-    relay_driver::{ConfigurePathPolicy, ConfigureRelayServer, PeerUdpPaths},
+    relay_driver::{ConfigureFecMode, ConfigurePathPolicy, ConfigureRelayServer, PeerUdpPaths},
 };
 
 /// How often to (re)ping candidate endpoints. [`MagicSock::send_pings`] only pings paths that
@@ -766,6 +766,16 @@ impl Message<ConfigurePathPolicy> for DirectManager {
             sock.set_path_policy(msg.policy);
             sock.set_relay_cost_permille(msg.relay_cost_permille);
             sock.set_allow_private_relay_addrs(msg.allow_private_relay_addrs);
+        }
+    }
+}
+
+impl Message<ConfigureFecMode> for DirectManager {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: ConfigureFecMode, _ctx: &mut Context<Self, Self::Reply>) {
+        if let Some(sock) = self.sock.as_ref() {
+            sock.set_fec_mode(msg.mode);
         }
     }
 }

@@ -61,6 +61,12 @@ pub struct ConfigurePathPolicy {
     pub allow_private_relay_addrs: bool,
 }
 
+/// Runtime actor message updating capability-negotiated UDP FEC mode (`--udp-fec off|auto|on`).
+#[derive(Debug, Clone, Copy)]
+pub struct ConfigureFecMode {
+    pub mode: ts_magicsock::FecMode,
+}
+
 /// Query per-peer active UDP leg summaries (`Direct` or `PeerRelay`, EWMA RTT, loss %, score).
 #[derive(Debug, Clone)]
 pub struct PeerUdpPaths {

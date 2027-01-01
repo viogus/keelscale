@@ -215,6 +215,8 @@ pub struct SetParams {
     pub relay_cost_permille: RelayCostUpdate,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port_hop_interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_fec: Option<String>,
     #[serde(default)]
     pub route_policy: RoutePolicyUpdate,
 }
@@ -260,6 +262,8 @@ struct SetParamsWire {
     #[serde(default)]
     port_hop_interval_secs: Option<u64>,
     #[serde(default)]
+    udp_fec: Option<String>,
+    #[serde(default)]
     route_policy: RoutePolicyUpdate,
 }
 
@@ -286,6 +290,7 @@ impl From<SetParamsWire> for SetParams {
             path_policy: w.path_policy,
             relay_cost_permille: w.relay_cost_permille,
             port_hop_interval_secs: w.port_hop_interval_secs,
+            udp_fec: w.udp_fec,
             route_policy: w.route_policy,
         }
     }
@@ -313,6 +318,7 @@ impl SetParams {
             && self.path_policy.is_none()
             && self.relay_cost_permille == RelayCostUpdate::Keep
             && self.port_hop_interval_secs.is_none()
+            && self.udp_fec.is_none()
             && self.route_policy == RoutePolicyUpdate::Keep
     }
 }
@@ -353,6 +359,8 @@ pub struct UpParams {
     pub relay_cost_permille: RelayCostUpdate,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port_hop_interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_fec: Option<String>,
     #[serde(default)]
     pub route_policy: RoutePolicyUpdate,
     /// Explicit `--force-reauth` override (`Some(true)` forces node-key rotation + re-auth;
@@ -405,6 +413,8 @@ struct UpParamsWire {
     #[serde(default)]
     port_hop_interval_secs: Option<u64>,
     #[serde(default)]
+    udp_fec: Option<String>,
+    #[serde(default)]
     route_policy: RoutePolicyUpdate,
     #[serde(default)]
     force_reauth: Option<bool>,
@@ -443,6 +453,7 @@ impl From<UpParamsWire> for UpParams {
             path_policy: w.path_policy.take(),
             relay_cost_permille: w.relay_cost_permille,
             port_hop_interval_secs: w.port_hop_interval_secs,
+            udp_fec: w.udp_fec.take(),
             route_policy: std::mem::take(&mut w.route_policy),
             force_reauth: w.force_reauth,
             auth_key: w.auth_key.take(),
@@ -486,6 +497,7 @@ impl fmt::Debug for UpParams {
             .field("path_policy", &self.path_policy)
             .field("relay_cost_permille", &self.relay_cost_permille)
             .field("port_hop_interval_secs", &self.port_hop_interval_secs)
+            .field("udp_fec", &self.udp_fec)
             .field("route_policy", &self.route_policy)
             .field("force_reauth", &self.force_reauth)
             .field("auth_key", &self.auth_key.as_ref().map(|_| "<redacted>"))
@@ -673,6 +685,8 @@ pub struct StatusPayload {
     pub allow_private_relay_addrs: bool,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub port_hop_interval_secs: u64,
+    #[serde(default = "default_udp_fec")]
+    pub udp_fec: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_policy: Option<String>,
 }
@@ -717,6 +731,8 @@ struct StatusPayloadWire {
     allow_private_relay_addrs: bool,
     #[serde(default)]
     port_hop_interval_secs: u64,
+    #[serde(default = "default_udp_fec")]
+    udp_fec: String,
     #[serde(default)]
     route_policy: Option<String>,
 }
@@ -751,6 +767,7 @@ impl From<StatusPayloadWire> for StatusPayload {
             relay_cost_permille: w.relay_cost_permille,
             allow_private_relay_addrs: w.allow_private_relay_addrs,
             port_hop_interval_secs: w.port_hop_interval_secs,
+            udp_fec: w.udp_fec,
             route_policy: w.route_policy,
         }
     }
@@ -758,6 +775,10 @@ impl From<StatusPayloadWire> for StatusPayload {
 
 fn default_tun_mtu() -> u16 {
     crate::state::DEFAULT_TUN_MTU
+}
+
+fn default_udp_fec() -> String {
+    "off".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

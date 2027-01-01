@@ -202,6 +202,7 @@ Options:
       --path-policy <auto|direct-first|relay-preferred|relay-only>
       --relay-cost <PERMILLE|auto>
       --port-hop-interval <SECS|0>
+      --udp-fec <off|auto|on>
       --route-policy <PATH|\"\">
       --force-reauth [BOOL]
       --socket <SOCKET>
@@ -233,6 +234,7 @@ Options:
       --path-policy <auto|direct-first|relay-preferred|relay-only>
       --relay-cost <PERMILLE|auto>
       --port-hop-interval <SECS|0>
+      --udp-fec <off|auto|on>
       --route-policy <PATH|\"\">
       --shields-up [BOOL]
       --socket <SOCKET>
@@ -562,6 +564,8 @@ pub struct UpCliArgs {
     pub relay_cost: Option<String>,
     /// Periodic Make-Before-Break ephemeral UDP source-port hop interval in seconds (`0` = off, else `>= 30`).
     pub port_hop_interval: Option<String>,
+    /// Capability-negotiated UDP Forward Error Correction mode (`off`, `auto`, `on`).
+    pub udp_fec: Option<String>,
     /// Path to a JSONC multi-exit split-route policy file (or `""` to clear).
     pub route_policy: Option<String>,
     /// Force node-key rotation and re-registration using `KEEL_AUTHKEY` / `TS_AUTHKEY`.
@@ -605,6 +609,8 @@ pub struct SetCliArgs {
     pub relay_cost: Option<String>,
     /// Periodic Make-Before-Break ephemeral UDP source-port hop interval in seconds (`0` = off, else `>= 30`).
     pub port_hop_interval: Option<String>,
+    /// Capability-negotiated UDP Forward Error Correction mode (`off`, `auto`, `on`).
+    pub udp_fec: Option<String>,
     /// Path to a JSONC multi-exit split-route policy file (or `""` to clear).
     pub route_policy: Option<String>,
     /// Drop all non-self incoming tailnet connections (`shields-up`).
@@ -1135,6 +1141,7 @@ fn parse_up(
             path_policy: &mut up.path_policy,
             relay_cost: &mut up.relay_cost,
             port_hop_interval: &mut up.port_hop_interval,
+            udp_fec: &mut up.udp_fec,
             route_policy: &mut up.route_policy,
         };
         if !try_parse_common_pref_flag(flag, inline, args, idx, &mut common)? {
@@ -1198,6 +1205,7 @@ fn parse_set(
             path_policy: &mut set.path_policy,
             relay_cost: &mut set.relay_cost,
             port_hop_interval: &mut set.port_hop_interval,
+            udp_fec: &mut set.udp_fec,
             route_policy: &mut set.route_policy,
         };
         if try_parse_common_pref_flag(flag, inline, args, idx, &mut common)? {
@@ -1644,6 +1652,7 @@ async fn run_up(socket: &Path, up: UpCliArgs) -> Result<(), String> {
         parse_relay_ports_cli(up.relay_server_port.as_deref())?;
     let relay_cost_permille = parse_relay_cost_cli(up.relay_cost.as_deref())?;
     let port_hop_interval_secs = parse_port_hop_interval_cli(up.port_hop_interval.as_deref())?;
+    let udp_fec = parse_udp_fec_cli(up.udp_fec.as_deref())?;
     let advertise_tags = normalize_advertise_tags_cli(up.advertise_tags);
     let exit_node = parse_exit_node_cli(up.exit_node.as_deref());
     let route_policy = absolutize_route_policy_update(parse_route_policy_cli(
@@ -1671,6 +1680,7 @@ async fn run_up(socket: &Path, up: UpCliArgs) -> Result<(), String> {
         path_policy: up.path_policy,
         relay_cost_permille,
         port_hop_interval_secs,
+        udp_fec,
         route_policy,
         force_reauth: up.force_reauth,
         auth_key: auth_key.take(),
@@ -1697,6 +1707,7 @@ async fn run_set(socket: &Path, set: SetCliArgs) -> Result<(), String> {
         parse_relay_ports_cli(set.relay_server_port.as_deref())?;
     let relay_cost_permille = parse_relay_cost_cli(set.relay_cost.as_deref())?;
     let port_hop_interval_secs = parse_port_hop_interval_cli(set.port_hop_interval.as_deref())?;
+    let udp_fec = parse_udp_fec_cli(set.udp_fec.as_deref())?;
     let advertise_tags = normalize_advertise_tags_cli(set.advertise_tags);
     let exit_node = parse_exit_node_cli(set.exit_node.as_deref());
     let route_policy = absolutize_route_policy_update(parse_route_policy_cli(
@@ -1723,6 +1734,7 @@ async fn run_set(socket: &Path, set: SetCliArgs) -> Result<(), String> {
         path_policy: set.path_policy,
         relay_cost_permille,
         port_hop_interval_secs,
+        udp_fec,
         route_policy,
     };
     if params.is_empty() {
@@ -2204,10 +2216,11 @@ pub(crate) fn format_status_table(s: &crate::ipc::StatusPayload) -> String {
         || (!s.path_policy.is_empty() && s.path_policy != "auto")
         || s.relay_cost_permille.is_some()
         || s.allow_private_relay_addrs
+        || (!s.udp_fec.is_empty() && s.udp_fec != "off")
     {
         let _ = writeln!(
             out,
-            "SmartPath: policy={} relay-server-port={} relay-cost={} allow-private-relay-addrs={}",
+            "SmartPath: policy={} relay-server-port={} relay-cost={} allow-private-relay-addrs={} udp-fec={}",
             if s.path_policy.is_empty() {
                 "auto".to_string()
             } else {
@@ -2218,6 +2231,11 @@ pub(crate) fn format_status_table(s: &crate::ipc::StatusPayload) -> String {
                 .map(|c| format!("{c}‰"))
                 .unwrap_or_else(|| "auto".to_string()),
             s.allow_private_relay_addrs,
+            if s.udp_fec.is_empty() {
+                "off".to_string()
+            } else {
+                clean_term(&s.udp_fec)
+            },
         );
     }
     if s.exit_node.is_some() || s.active_exit_node_id.is_some() {

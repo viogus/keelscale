@@ -553,3 +553,31 @@ fn persisted_prefs_route_policy_backward_compatible_roundtrip() {
         Some("/etc/keelscale/route.jsonc")
     );
 }
+
+#[test]
+fn persisted_prefs_udp_fec_defaults_off_and_roundtrips() {
+    let legacy: PersistedPrefs = serde_json::from_str("{}").unwrap();
+    assert_eq!(legacy.udp_fec, None);
+    let raw = serde_json::to_string(&legacy).unwrap();
+    assert!(
+        !raw.contains("udp_fec"),
+        "default off udp_fec must be omitted from serialized state JSON: {raw}"
+    );
+
+    // Explicit "off" or unknown/corrupted disk values normalize cleanly to None (off).
+    for raw_mode in ["off", "OFF", "bogus", ""] {
+        let prefs: PersistedPrefs =
+            serde_json::from_str(&format!(r#"{{"udp_fec":"{raw_mode}"}}"#)).unwrap();
+        assert_eq!(prefs.udp_fec, None, "udp_fec={raw_mode}");
+    }
+
+    // Valid active modes normalize to lowercase canonical strings and roundtrip cleanly.
+    for (raw_mode, expected) in [("auto", "auto"), ("AUTO", "auto"), ("on", "on"), ("On", "on")] {
+        let prefs: PersistedPrefs =
+            serde_json::from_str(&format!(r#"{{"udp_fec":"{raw_mode}"}}"#)).unwrap();
+        assert_eq!(prefs.udp_fec.as_deref(), Some(expected));
+        let encoded = serde_json::to_string(&prefs).unwrap();
+        let decoded: PersistedPrefs = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.udp_fec.as_deref(), Some(expected));
+    }
+}

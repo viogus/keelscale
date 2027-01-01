@@ -691,6 +691,11 @@ pub struct Config {
     #[serde(default)]
     pub port_hop_interval_secs: u64,
 
+    /// Capability-negotiated UDP Forward Error Correction mode (`"off"`, `"auto"`, `"on"`).
+    /// Defaults to `None` (`"off"`).
+    #[serde(default)]
+    pub udp_fec: Option<String>,
+
     /// Live callback reporting whether an exit node is currently configured at runtime (including
     /// dynamic `Device::set_exit_node` updates after startup, `[M-04]`). When `None`, falls back
     /// to `self.exit_node.is_some()`.
@@ -1005,6 +1010,7 @@ impl Default for Config {
             path_policy: None,
             relay_cost_permille: None,
             port_hop_interval_secs: 0,
+            udp_fec: None,
             live_exit_node_configured: None,
         }
     }

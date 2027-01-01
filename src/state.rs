@@ -79,6 +79,8 @@ pub struct PersistedPrefs {
     #[serde(default, skip_serializing_if = "crate::ipc::is_zero_u64")]
     pub port_hop_interval_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_fec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_policy: Option<String>,
 }
 
@@ -133,6 +135,8 @@ struct PersistedPrefsWire {
     #[serde(default)]
     port_hop_interval_secs: u64,
     #[serde(default)]
+    udp_fec: Option<String>,
+    #[serde(default)]
     route_policy: Option<String>,
 }
 
@@ -174,6 +178,12 @@ impl From<PersistedPrefsWire> for PersistedPrefs {
             } else {
                 w.port_hop_interval_secs.min(MAX_PORT_HOP_INTERVAL_SECS)
             },
+            udp_fec: w.udp_fec.as_deref().and_then(|s| {
+                match s.parse::<keelscale_engine::FecMode>().ok()? {
+                    keelscale_engine::FecMode::Off => None,
+                    mode => Some(mode.as_str().to_string()),
+                }
+            }),
             route_policy: w.route_policy,
         }
     }
@@ -245,6 +255,7 @@ impl Default for PersistedPrefs {
             path_policy: None,
             relay_cost_permille: None,
             port_hop_interval_secs: 0,
+            udp_fec: None,
             route_policy: None,
         }
     }

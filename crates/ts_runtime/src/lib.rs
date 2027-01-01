@@ -83,7 +83,7 @@ pub use status::{NetcheckReport, RegionLatency, Status, StatusNode, WhoIs};
 pub use ts_control::{PortMapFacets, StunFacts};
 pub use ts_dataplane::{AclDropRecord, CaptureHook, CapturePath, express_lane_promoted_packets};
 pub use ts_magicsock::{
-    ActiveDiscoPong, ActiveUdpLeg, DiscoPingLeg, PathPolicy, gso_adaptive_clamps_total,
+    ActiveDiscoPong, ActiveUdpLeg, DiscoPingLeg, FecMode, PathPolicy, gso_adaptive_clamps_total,
     gso_blackhole_fallbacks_total,
 };
 pub use ts_packetfilter::exit_lan_drops_total;
@@ -412,6 +412,24 @@ impl Runtime {
             direct
                 .ask(direct::ConfigurePortHopInterval {
                     interval_secs: config.port_hop_interval_secs,
+                })
+                .await?;
+        }
+        let initial_fec_mode = config
+            .udp_fec
+            .as_deref()
+            .map(|s| s.parse::<FecMode>())
+            .transpose()
+            .map_err(|_| Error {
+                kind: ErrorKind::ReplyErr,
+                message_ty: Some("FecMode"),
+                target_actor: None,
+            })?
+            .unwrap_or_default();
+        if initial_fec_mode != FecMode::Off {
+            direct
+                .ask(direct::ConfigureFecMode {
+                    mode: initial_fec_mode,
                 })
                 .await?;
         }
@@ -1737,6 +1755,13 @@ impl Runtime {
         self.direct
             .ask(direct::ConfigurePortHopInterval { interval_secs })
             .await?;
+        Ok(())
+    }
+
+    /// Update the capability-negotiated UDP Forward Error Correction mode (`off`, `auto`, `on`)
+    /// live on the running [`MagicSock`](ts_magicsock::MagicSock).
+    pub async fn set_fec_mode(&self, mode: FecMode) -> Result<(), Error> {
+        self.direct.ask(direct::ConfigureFecMode { mode }).await?;
         Ok(())
     }
 

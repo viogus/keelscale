@@ -497,6 +497,10 @@ pub struct Config {
     /// Periodic Make-Before-Break ephemeral UDP source-port hop interval in seconds (`0` = off,
     /// else `>= 30`, fired on jittered `[0.8 * T, 1.2 * T)` intervals while traffic is active).
     pub port_hop_interval_secs: u64,
+
+    /// Capability-negotiated UDP Forward Error Correction mode (`"off"`, `"auto"`, `"on"`).
+    /// Defaults to `None` (`"off"`).
+    pub udp_fec: Option<String>,
 }
 
 impl Config {
@@ -734,6 +738,7 @@ impl From<&Config> for ts_control::Config {
             path_policy: value.path_policy.clone(),
             relay_cost_permille: value.relay_cost_permille,
             port_hop_interval_secs: value.port_hop_interval_secs,
+            udp_fec: value.udp_fec.clone(),
             live_exit_node_configured: None,
         }
     }
@@ -797,6 +802,7 @@ impl Default for Config {
             path_policy: None,
             relay_cost_permille: None,
             port_hop_interval_secs: 0,
+            udp_fec: None,
         }
     }
 }
@@ -863,6 +869,7 @@ mod tests {
             path_policy: Some("relay-preferred".to_owned()),
             relay_cost_permille: Some(1250),
             port_hop_interval_secs: 300,
+            udp_fec: Some("auto".to_owned()),
             ..Default::default()
         };
 
@@ -953,6 +960,7 @@ mod tests {
         assert_eq!(control.path_policy.as_deref(), Some("relay-preferred"));
         assert_eq!(control.relay_cost_permille, Some(1250));
         assert_eq!(control.port_hop_interval_secs, 300);
+        assert_eq!(control.udp_fec.as_deref(), Some("auto"));
     }
 
     /// A [`ts_control::LocalApi`] that serves nothing, used to prove the hook itself crosses the

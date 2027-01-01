@@ -630,6 +630,7 @@ struct ParsedPrefInputs {
     path_policy: Option<keelscale_engine::PathPolicy>,
     relay_cost_permille: Option<Option<u32>>,
     port_hop_interval_secs: Option<u64>,
+    udp_fec: Option<keelscale_engine::FecMode>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -643,6 +644,7 @@ async fn parse_pref_inputs(
     path_policy: Option<&str>,
     relay_cost: RelayCostUpdate,
     port_hop_interval_secs: Option<u64>,
+    udp_fec: Option<&str>,
 ) -> Result<ParsedPrefInputs, String> {
     let tags = advertise_tags.map(parse_advertise_tags_arg).transpose()?;
     let mut routes = None;
@@ -664,6 +666,7 @@ async fn parse_pref_inputs(
         RelayCostUpdate::Permille(v) => Some(Some(validate_relay_cost_permille(v)?)),
     };
     let port_hop_interval_secs = validate_port_hop_interval_ipc(port_hop_interval_secs)?;
+    let udp_fec = udp_fec.map(parse_udp_fec_arg).transpose()?;
     Ok(ParsedPrefInputs {
         tags,
         routes,
@@ -674,6 +677,7 @@ async fn parse_pref_inputs(
         path_policy,
         relay_cost_permille,
         port_hop_interval_secs,
+        udp_fec,
     })
 }
 
@@ -808,6 +812,12 @@ fn apply_common_pref_patch(
     }
     if let Some(hop_secs) = parsed.port_hop_interval_secs {
         next.port_hop_interval_secs = hop_secs;
+    }
+    if let Some(fec) = parsed.udp_fec {
+        next.udp_fec = match fec {
+            keelscale_engine::FecMode::Off => None,
+            mode => Some(mode.as_str().to_string()),
+        };
     }
     if next.advertise_exit_node && next.exit_node.is_some() {
         return Err(
@@ -1064,6 +1074,7 @@ async fn handle_up(
         params.path_policy.as_deref(),
         params.relay_cost_permille,
         params.port_hop_interval_secs,
+        params.udp_fec.as_deref(),
     )
     .await?;
     let prepared_route_policy =
@@ -1171,6 +1182,7 @@ async fn handle_set(ctx: &Arc<DaemonCtx>, params: &SetParams) -> Result<StatusPa
         params.path_policy.as_deref(),
         params.relay_cost_permille,
         params.port_hop_interval_secs,
+        params.udp_fec.as_deref(),
     )
     .await?;
     let prepared_route_policy =
@@ -1311,12 +1323,64 @@ async fn apply_live_prefs_update(
     next: &PersistedPrefs,
     exit_selector: Option<keelscale_engine::ExitNodeSelector>,
 ) -> Result<(), String> {
-    let mut changed_relay_srv = false;
-    let mut changed_path_policy = false;
-    let mut changed_port_hop = false;
+    let mut rev = LivePolicyRevert::default();
     let mut changed_allow_lan = false;
     let mut changed_exit = false;
     let mut changed_routes = false;
+
+    #[derive(Default, Clone, Copy)]
+    struct LivePolicyRevert {
+        relay_srv: bool,
+        path_policy: bool,
+        port_hop: bool,
+        udp_fec: bool,
+    }
+    async fn revert_relay_and_policy(
+        running: &mut RunningDevice,
+        prev: &PersistedPrefs,
+        rev: LivePolicyRevert,
+    ) {
+        if rev.udp_fec {
+            let prev_fec = prev
+                .udp_fec
+                .as_deref()
+                .and_then(|s| parse_udp_fec_arg(s).ok())
+                .unwrap_or_default();
+            let _ = running.device.set_fec_mode(prev_fec).await;
+        }
+        if rev.port_hop {
+            let _ = running
+                .device
+                .set_port_hop_interval(prev.port_hop_interval_secs)
+                .await;
+        }
+        if rev.path_policy {
+            let prev_pol = prev
+                .path_policy
+                .as_deref()
+                .and_then(|s| parse_path_policy_arg(s).ok())
+                .unwrap_or_default();
+            let _ = running
+                .device
+                .set_path_policy(
+                    prev_pol,
+                    prev.relay_cost_permille,
+                    prev.allow_private_relay_addrs,
+                )
+                .await;
+        }
+        if rev.relay_srv {
+            drop(
+                running
+                    .device
+                    .set_relay_server_ports(
+                        prev.effective_relay_server_ports(),
+                        prev.relay_server_static_endpoints.clone(),
+                    )
+                    .await,
+            );
+        }
+    }
 
     let prev_relay_ports = prev.effective_relay_server_ports();
     let next_relay_ports = next.effective_relay_server_ports();
@@ -1331,7 +1395,7 @@ async fn apply_live_prefs_update(
             )
             .await
             .map_err(|e| format!("apply --relay-server-port: {e}"))?;
-        changed_relay_srv = true;
+        rev.relay_srv = true;
     }
 
     if prev.path_policy != next.path_policy
@@ -1353,20 +1417,10 @@ async fn apply_live_prefs_update(
             )
             .await
         {
-            if changed_relay_srv {
-                drop(
-                    running
-                        .device
-                        .set_relay_server_ports(
-                            prev_relay_ports,
-                            prev.relay_server_static_endpoints.clone(),
-                        )
-                        .await,
-                );
-            }
+            revert_relay_and_policy(running, prev, rev).await;
             return Err(format!("apply --path-policy: {e}"));
         }
-        changed_path_policy = true;
+        rev.path_policy = true;
     }
 
     if prev.port_hop_interval_secs != next.port_hop_interval_secs {
@@ -1375,76 +1429,24 @@ async fn apply_live_prefs_update(
             .set_port_hop_interval(next.port_hop_interval_secs)
             .await
         {
-            if changed_path_policy {
-                let prev_pol = prev
-                    .path_policy
-                    .as_deref()
-                    .and_then(|s| parse_path_policy_arg(s).ok())
-                    .unwrap_or_default();
-                let _ = running
-                    .device
-                    .set_path_policy(
-                        prev_pol,
-                        prev.relay_cost_permille,
-                        prev.allow_private_relay_addrs,
-                    )
-                    .await;
-            }
-            if changed_relay_srv {
-                drop(
-                    running
-                        .device
-                        .set_relay_server_ports(
-                            prev.effective_relay_server_ports(),
-                            prev.relay_server_static_endpoints.clone(),
-                        )
-                        .await,
-                );
-            }
+            revert_relay_and_policy(running, prev, rev).await;
             return Err(format!("apply --port-hop-interval: {e}"));
         }
-        changed_port_hop = true;
+        rev.port_hop = true;
     }
 
-    async fn revert_relay_and_policy(
-        running: &mut RunningDevice,
-        prev: &PersistedPrefs,
-        changed_relay_srv: bool,
-        changed_path_policy: bool,
-        changed_port_hop: bool,
-    ) {
-        if changed_port_hop {
-            let _ = running
-                .device
-                .set_port_hop_interval(prev.port_hop_interval_secs)
-                .await;
+    if prev.udp_fec != next.udp_fec {
+        let mode = next
+            .udp_fec
+            .as_deref()
+            .map(parse_udp_fec_arg)
+            .transpose()?
+            .unwrap_or_default();
+        if let Err(e) = running.device.set_fec_mode(mode).await {
+            revert_relay_and_policy(running, prev, rev).await;
+            return Err(format!("apply --udp-fec: {e}"));
         }
-        if changed_path_policy {
-            let prev_pol = prev
-                .path_policy
-                .as_deref()
-                .and_then(|s| parse_path_policy_arg(s).ok())
-                .unwrap_or_default();
-            let _ = running
-                .device
-                .set_path_policy(
-                    prev_pol,
-                    prev.relay_cost_permille,
-                    prev.allow_private_relay_addrs,
-                )
-                .await;
-        }
-        if changed_relay_srv {
-            drop(
-                running
-                    .device
-                    .set_relay_server_ports(
-                        prev.effective_relay_server_ports(),
-                        prev.relay_server_static_endpoints.clone(),
-                    )
-                    .await,
-            );
-        }
+        rev.udp_fec = true;
     }
 
     if prev.exit_node_allow_lan_access != next.exit_node_allow_lan_access {
@@ -1453,14 +1455,7 @@ async fn apply_live_prefs_update(
             .set_exit_node_allow_lan_access(next.exit_node_allow_lan_access)
             .await
         {
-            revert_relay_and_policy(
-                running,
-                prev,
-                changed_relay_srv,
-                changed_path_policy,
-                changed_port_hop,
-            )
-            .await;
+            revert_relay_and_policy(running, prev, rev).await;
             return Err(format!("apply --exit-node-allow-lan-access: {e}"));
         }
         running.exit_node_allow_lan_access = next.exit_node_allow_lan_access;
@@ -1477,14 +1472,7 @@ async fn apply_live_prefs_update(
             {
                 running.exit_node_allow_lan_access = prev.exit_node_allow_lan_access;
             }
-            revert_relay_and_policy(
-                running,
-                prev,
-                changed_relay_srv,
-                changed_path_policy,
-                changed_port_hop,
-            )
-            .await;
+            revert_relay_and_policy(running, prev, rev).await;
             return Err(format!("apply --exit-node: {e}"));
         }
         running.exit_node = next.exit_node.clone();
@@ -1510,14 +1498,7 @@ async fn apply_live_prefs_update(
             {
                 running.exit_node_allow_lan_access = prev.exit_node_allow_lan_access;
             }
-            revert_relay_and_policy(
-                running,
-                prev,
-                changed_relay_srv,
-                changed_path_policy,
-                changed_port_hop,
-            )
-            .await;
+            revert_relay_and_policy(running, prev, rev).await;
             return Err(format!("apply --accept-routes: {e}"));
         }
         running.accept_routes = next.accept_routes;
@@ -1557,14 +1538,7 @@ async fn apply_live_prefs_update(
             {
                 running.exit_node_allow_lan_access = prev.exit_node_allow_lan_access;
             }
-            revert_relay_and_policy(
-                running,
-                prev,
-                changed_relay_srv,
-                changed_path_policy,
-                changed_port_hop,
-            )
-            .await;
+            revert_relay_and_policy(running, prev, rev).await;
             return Err(format!("apply --accept-dns: {e}"));
         }
         running.accept_dns = next.accept_dns;
@@ -2304,6 +2278,7 @@ fn build_engine_config(
         path_policy: prefs.path_policy.clone(),
         relay_cost_permille: prefs.relay_cost_permille,
         port_hop_interval_secs: prefs.port_hop_interval_secs,
+        udp_fec: prefs.udp_fec.clone(),
         ..Config::default()
     })
 }

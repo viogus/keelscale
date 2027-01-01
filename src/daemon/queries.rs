@@ -216,6 +216,10 @@ pub(super) async fn build_status(ctx: &Arc<DaemonCtx>) -> Result<StatusPayload, 
                 relay_cost_permille: prefs_snapshot.relay_cost_permille,
                 allow_private_relay_addrs: prefs_snapshot.allow_private_relay_addrs,
                 port_hop_interval_secs: prefs_snapshot.port_hop_interval_secs,
+                udp_fec: prefs_snapshot
+                    .udp_fec
+                    .clone()
+                    .unwrap_or_else(|| "off".to_string()),
                 route_policy: prefs_snapshot.route_policy,
             });
         };
@@ -282,6 +286,7 @@ pub(super) async fn build_status(ctx: &Arc<DaemonCtx>) -> Result<StatusPayload, 
         relay_cost_permille: prefs_snapshot.relay_cost_permille,
         allow_private_relay_addrs: prefs_snapshot.allow_private_relay_addrs,
         port_hop_interval_secs: prefs_snapshot.port_hop_interval_secs,
+        udp_fec: prefs_snapshot.udp_fec.unwrap_or_else(|| "off".to_string()),
         route_policy: prefs_snapshot.route_policy,
     })
 }
@@ -367,6 +372,11 @@ pub(super) fn parse_relay_static_endpoints_arg(raw: &[String]) -> Result<Vec<Soc
 
 pub(super) fn parse_path_policy_arg(raw: &str) -> Result<keelscale_engine::PathPolicy, String> {
     raw.parse::<keelscale_engine::PathPolicy>()
+}
+
+pub(super) fn parse_udp_fec_arg(raw: &str) -> Result<keelscale_engine::FecMode, String> {
+    raw.parse::<keelscale_engine::FecMode>()
+        .map_err(|e| format!("invalid --udp-fec '{raw}': {e}"))
 }
 
 pub(super) fn validate_relay_cost_permille(val: u32) -> Result<u32, String> {

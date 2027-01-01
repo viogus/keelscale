@@ -23,6 +23,7 @@ pub(super) struct CommonPrefFields<'a> {
     pub(super) path_policy: &'a mut Option<String>,
     pub(super) relay_cost: &'a mut Option<String>,
     pub(super) port_hop_interval: &'a mut Option<String>,
+    pub(super) udp_fec: &'a mut Option<String>,
     pub(super) route_policy: &'a mut Option<String>,
 }
 
@@ -114,6 +115,9 @@ pub(super) fn try_parse_common_pref_flag(
         "--port-hop-interval" => {
             *fields.port_hop_interval =
                 Some(take_value(args, idx, "--port-hop-interval", inline)?);
+        }
+        "--udp-fec" => {
+            *fields.udp_fec = Some(take_value(args, idx, "--udp-fec", inline)?);
         }
         "--route-policy" => {
             *fields.route_policy = Some(take_value(args, idx, "--route-policy", inline)?);
@@ -240,6 +244,18 @@ pub(super) fn parse_port_hop_interval_cli(raw: Option<&str>) -> Result<Option<u6
                 ));
             }
             Ok(Some(secs))
+        }
+    }
+}
+
+pub(super) fn parse_udp_fec_cli(raw: Option<&str>) -> Result<Option<String>, String> {
+    match raw {
+        None => Ok(None),
+        Some(v) => {
+            let mode: keelscale_engine::FecMode = v
+                .parse()
+                .map_err(|e| format!("invalid --udp-fec '{v}': {e}"))?;
+            Ok(Some(mode.as_str().to_string()))
         }
     }
 }

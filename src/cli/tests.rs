@@ -442,6 +442,7 @@ async fn run_cli_executes_set_ip_whois_and_debug_drops_over_socket() {
                         relay_cost_permille: None,
                         allow_private_relay_addrs: false,
                         port_hop_interval_secs: 0,
+                        udp_fec: "off".into(),
                         route_policy: None,
                     }))
                 }
@@ -500,6 +501,7 @@ async fn run_cli_executes_set_ip_whois_and_debug_drops_over_socket() {
                     relay_cost_permille: None,
                     allow_private_relay_addrs: false,
                     port_hop_interval_secs: 0,
+                    udp_fec: "off".into(),
                     route_policy: None,
                 })),
                 IpcRequest::WhoIs { target } => {
@@ -1065,6 +1067,7 @@ fn print_status_formats_peer_relay_hub_name_with_raw_vni_and_legacy_fallback() {
         relay_cost_permille: None,
         allow_private_relay_addrs: false,
         port_hop_interval_secs: 0,
+        udp_fec: "off".into(),
         route_policy: None,
     };
 
@@ -1406,4 +1409,87 @@ fn cli_parses_route_policy_and_route_test_subcommand() {
     assert_eq!(sim.action, "group:clean");
     assert_eq!(sim.decision, "block");
     drop(std::fs::remove_file(&path));
+}
+
+#[test]
+fn cli_parses_udp_fec_flag_for_up_and_set_and_rejects_invalid() {
+    let up = CliArgs::try_parse_from(["keel", "up", "--udp-fec", "auto"]).unwrap();
+    match up.command {
+        CliCommand::Up(args) => {
+            assert_eq!(args.udp_fec.as_deref(), Some("auto"));
+            assert_eq!(
+                super::parse_udp_fec_cli(args.udp_fec.as_deref()).unwrap(),
+                Some("auto".to_string())
+            );
+        }
+        other => panic!("expected Up, got {other:?}"),
+    }
+
+    for (raw, expected) in [("off", "off"), ("AUTO", "auto"), ("on", "on")] {
+        let set = CliArgs::try_parse_from(["keel", "set", &format!("--udp-fec={raw}")]).unwrap();
+        match set.command {
+            CliCommand::Set(args) => {
+                assert_eq!(args.udp_fec.as_deref(), Some(raw));
+                assert_eq!(
+                    super::parse_udp_fec_cli(args.udp_fec.as_deref()).unwrap(),
+                    Some(expected.to_string())
+                );
+            }
+            other => panic!("expected Set, got {other:?}"),
+        }
+    }
+
+    assert_eq!(super::parse_udp_fec_cli(None).unwrap(), None);
+    for invalid in ["", "yes", "true", "4+1", "bogus"] {
+        assert!(
+            super::parse_udp_fec_cli(Some(invalid)).is_err(),
+            "parse_udp_fec_cli must reject '{invalid}'"
+        );
+    }
+
+    // Backward-compatible IPC serde roundtrip for `udp_fec`.
+    let legacy_set: crate::ipc::SetParams = serde_json::from_str("{}").unwrap();
+    assert_eq!(legacy_set.udp_fec, None);
+    assert!(legacy_set.is_empty());
+
+    let set_params = crate::ipc::SetParams {
+        udp_fec: Some("auto".to_string()),
+        ..Default::default()
+    };
+    assert!(!set_params.is_empty());
+    let set_enc = serde_json::to_string(&set_params).unwrap();
+    let set_dec: crate::ipc::SetParams = serde_json::from_str(&set_enc).unwrap();
+    assert_eq!(set_dec.udp_fec.as_deref(), Some("auto"));
+
+    let legacy_up: crate::ipc::UpParams = serde_json::from_str("{}").unwrap();
+    assert_eq!(legacy_up.udp_fec, None);
+
+    // StatusPayload backward compatibility: missing `udp_fec` defaults to `"off"`,
+    // and active `udp_fec` renders in `SmartPath:`.
+    let legacy_status_json = serde_json::json!({
+        "backend_state": "Running",
+        "control_url": "https://hs.example.com",
+        "tun_name": "keel0",
+        "self_node": null,
+        "peers": [],
+        "magic_dns_suffix": null,
+        "preferred_derp": null,
+        "reflexive_addrs": [],
+        "acl_drops": 0,
+        "health": [],
+        "accept_routes": false,
+        "accept_dns": false,
+        "snat_subnet_routes": true,
+        "advertise_routes": []
+    });
+    let mut status: crate::ipc::StatusPayload =
+        serde_json::from_value(legacy_status_json).unwrap();
+    assert_eq!(status.udp_fec, "off");
+    assert!(!super::format_status_table(&status).contains("udp-fec="));
+    status.udp_fec = "auto".to_string();
+    let rendered = super::format_status_table(&status);
+    assert!(
+        rendered.contains("SmartPath:") && rendered.contains("udp-fec=auto"),
+        "expected SmartPath with udp-fec=auto, got:\n{rendered}"
+    );
 }
