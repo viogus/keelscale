@@ -17,6 +17,7 @@ name = "ts_split_route"
 ipnet = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
+ts_transport = { workspace = true }
 
 [lints]
 workspace = true

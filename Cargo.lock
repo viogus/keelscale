@@ -1618,6 +1618,7 @@ name = "keelscale_split_route"
 version = "0.9.12"
 dependencies = [
  "ipnet",
+ "keelscale_transport",
  "serde",
  "serde_json",
 ]

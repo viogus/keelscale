@@ -1,0 +1,559 @@
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::group::SplitDecision;
+
+/// Default maximum number of concurrently pinned 5-tuple flows.
+pub const MAX_STICKY_FLOWS: usize = 8192;
+
+/// Default idle TTL after which an unrefreshed sticky flow expires.
+pub const DEFAULT_FLOW_IDLE_TTL: Duration = Duration::from_secs(300);
+
+const NONE_IDX: u32 = u32::MAX;
+
+static SPLIT_ROUTE_FLOWS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Current number of active pinned 5-tuple flows across split-route tables.
+pub fn split_route_flows_active() -> usize {
+    SPLIT_ROUTE_FLOWS_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// 5-tuple key identifying a transport flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FlowKey {
+    pub src_ip: IpAddr,
+    pub dst_ip: IpAddr,
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub proto: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FlowSlot {
+    occupied: bool,
+    key: FlowKey,
+    decision: SplitDecision,
+    policy_gen: u64,
+    last_seen: Instant,
+    prev: u32,
+    next: u32,
+}
+
+/// Fixed-capacity, generation-fenced 5-tuple sticky flow slab with O(1) lookup,
+/// idle TTL expiry, bounded LRU eviction, and zero steady-state heap allocations.
+pub struct StickyFlowTable {
+    slots: Box<[FlowSlot]>,
+    buckets: Box<[u32]>,
+    hasher: RandomState,
+    idle_ttl: Duration,
+    len: usize,
+    free_head: u32,
+    lru_head: u32,
+    lru_tail: u32,
+}
+
+impl StickyFlowTable {
+    /// Create a sticky flow table with [`MAX_STICKY_FLOWS`] capacity and
+    /// [`DEFAULT_FLOW_IDLE_TTL`] idle timeout.
+    pub fn new() -> Self {
+        Self::with_capacity_and_ttl(MAX_STICKY_FLOWS, DEFAULT_FLOW_IDLE_TTL)
+    }
+
+    /// Create a sticky flow table with pre-allocated fixed `capacity` (`>= 1`)
+    /// and `idle_ttl`. No heap allocations occur after construction.
+    pub fn with_capacity_and_ttl(capacity: usize, idle_ttl: Duration) -> Self {
+        let cap = capacity.clamp(1, (u32::MAX - 1) as usize);
+        let bucket_len = (cap.saturating_mul(2)).next_power_of_two().max(4);
+        let now = Instant::now();
+        let empty_key = FlowKey {
+            src_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            dst_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            src_port: 0,
+            dst_port: 0,
+            proto: 0,
+        };
+
+        let mut slots = Vec::with_capacity(cap);
+        for i in 0..cap {
+            let next_free = if i + 1 < cap { (i + 1) as u32 } else { NONE_IDX };
+            slots.push(FlowSlot {
+                occupied: false,
+                key: empty_key,
+                decision: SplitDecision::DefaultRoute,
+                policy_gen: 0,
+                last_seen: now,
+                prev: NONE_IDX,
+                next: next_free,
+            });
+        }
+
+        let buckets = vec![NONE_IDX; bucket_len].into_boxed_slice();
+
+        Self {
+            slots: slots.into_boxed_slice(),
+            buckets,
+            hasher: RandomState::new(),
+            idle_ttl,
+            len: 0,
+            free_head: 0,
+            lru_head: NONE_IDX,
+            lru_tail: NONE_IDX,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    pub fn idle_ttl(&self) -> Duration {
+        self.idle_ttl
+    }
+
+    /// O(1) zero-alloc lookup. Refreshes `last_seen` and promotes the flow to
+    /// MRU on hit; lazily evicts and returns `None` if expired.
+    pub fn lookup(&mut self, key: &FlowKey, now: Instant) -> Option<SplitDecision> {
+        self.lookup_entry(key, now).map(|(decision, _)| decision)
+    }
+
+    /// O(1) zero-alloc lookup returning `(SplitDecision, policy_gen)`.
+    pub fn lookup_entry(&mut self, key: &FlowKey, now: Instant) -> Option<(SplitDecision, u64)> {
+        let bucket_pos = self.find_bucket(key)?;
+        let slot_idx = self.buckets[bucket_pos];
+        let slot = self.slots[slot_idx as usize];
+
+        if self.is_expired(slot.last_seen, now) {
+            self.remove_slot_at_bucket(bucket_pos, slot_idx);
+            return None;
+        }
+
+        self.slots[slot_idx as usize].last_seen = now;
+        self.lru_move_to_head(slot_idx);
+        Some((slot.decision, slot.policy_gen))
+    }
+
+    /// Refresh an existing non-expired flow's `last_seen` timestamp without
+    /// altering its pinned decision. Returns `true` if the flow was active.
+    pub fn refresh(&mut self, key: &FlowKey, now: Instant) -> bool {
+        self.lookup_entry(key, now).is_some()
+    }
+
+    /// Pin `key` to `decision` at `policy_gen`. If `key` already exists, its
+    /// decision, generation, and timestamp are updated in place. If the table is
+    /// at capacity, the least-recently-used (oldest idle) flow is evicted in O(1)
+    /// with zero heap allocations.
+    pub fn insert(
+        &mut self,
+        key: FlowKey,
+        decision: SplitDecision,
+        policy_gen: u64,
+        now: Instant,
+    ) {
+        if let Some(bucket_pos) = self.find_bucket(&key) {
+            let slot_idx = self.buckets[bucket_pos];
+            let slot = &mut self.slots[slot_idx as usize];
+            slot.decision = decision;
+            slot.policy_gen = policy_gen;
+            slot.last_seen = now;
+            self.lru_move_to_head(slot_idx);
+            return;
+        }
+
+        // Acquire a slot: pop from free list or evict LRU tail in O(1).
+        let slot_idx = if self.free_head != NONE_IDX {
+            let idx = self.free_head;
+            self.free_head = self.slots[idx as usize].next;
+            self.len += 1;
+            SPLIT_ROUTE_FLOWS_ACTIVE.fetch_add(1, Ordering::Relaxed);
+            idx
+        } else {
+            // Table is full: evict LRU tail and reuse its slot (net len delta = 0).
+            let victim = self.lru_tail;
+            debug_assert!(victim != NONE_IDX);
+            let victim_key = self.slots[victim as usize].key;
+            if let Some(victim_bucket) = self.find_bucket(&victim_key) {
+                self.remove_bucket_at(victim_bucket);
+            }
+            self.lru_detach(victim);
+            victim
+        };
+
+        self.slots[slot_idx as usize] = FlowSlot {
+            occupied: true,
+            key,
+            decision,
+            policy_gen,
+            last_seen: now,
+            prev: NONE_IDX,
+            next: NONE_IDX,
+        };
+
+        self.insert_bucket(slot_idx, &key);
+        self.lru_push_head(slot_idx);
+    }
+
+    /// Explicitly remove a flow by key.
+    pub fn remove(&mut self, key: &FlowKey) -> Option<SplitDecision> {
+        let bucket_pos = self.find_bucket(key)?;
+        let slot_idx = self.buckets[bucket_pos];
+        let decision = self.slots[slot_idx as usize].decision;
+        self.remove_slot_at_bucket(bucket_pos, slot_idx);
+        Some(decision)
+    }
+
+    /// Purge all flows whose idle duration at `now` is `>= idle_ttl`.
+    /// Walks from the LRU tail so it visits only expired entries + 1.
+    pub fn purge_expired(&mut self, now: Instant) -> usize {
+        let mut purged = 0;
+        while self.lru_tail != NONE_IDX {
+            let tail = self.lru_tail;
+            let slot = self.slots[tail as usize];
+            if !self.is_expired(slot.last_seen, now) {
+                break;
+            }
+            let key = slot.key;
+            if let Some(bucket_pos) = self.find_bucket(&key) {
+                self.remove_slot_at_bucket(bucket_pos, tail);
+            } else {
+                // Defensive: should never happen, but keep list consistent.
+                self.lru_detach(tail);
+                self.release_slot(tail);
+            }
+            purged += 1;
+        }
+        purged
+    }
+
+    /// Remove all entries from the table without deallocating backing storage.
+    pub fn clear(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        let prev_len = self.len;
+        self.buckets.fill(NONE_IDX);
+        let cap = self.slots.len();
+        for i in 0..cap {
+            let next_free = if i + 1 < cap { (i + 1) as u32 } else { NONE_IDX };
+            self.slots[i].occupied = false;
+            self.slots[i].prev = NONE_IDX;
+            self.slots[i].next = next_free;
+        }
+        self.len = 0;
+        self.free_head = 0;
+        self.lru_head = NONE_IDX;
+        self.lru_tail = NONE_IDX;
+        SPLIT_ROUTE_FLOWS_ACTIVE.fetch_sub(prev_len, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn is_expired(&self, last_seen: Instant, now: Instant) -> bool {
+        now.saturating_duration_since(last_seen) >= self.idle_ttl
+    }
+
+    #[inline]
+    fn bucket_index(&self, key: &FlowKey) -> usize {
+        let hash = self.hasher.hash_one(key) as usize;
+        hash & (self.buckets.len() - 1)
+    }
+
+    fn find_bucket(&self, key: &FlowKey) -> Option<usize> {
+        let mask = self.buckets.len() - 1;
+        let mut pos = self.bucket_index(key);
+        loop {
+            let slot_idx = self.buckets[pos];
+            if slot_idx == NONE_IDX {
+                return None;
+            }
+            let slot = &self.slots[slot_idx as usize];
+            if slot.occupied && slot.key == *key {
+                return Some(pos);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn insert_bucket(&mut self, slot_idx: u32, key: &FlowKey) {
+        let mask = self.buckets.len() - 1;
+        let mut pos = self.bucket_index(key);
+        while self.buckets[pos] != NONE_IDX {
+            pos = (pos + 1) & mask;
+        }
+        self.buckets[pos] = slot_idx;
+    }
+
+    /// Tombstone-free backward-shift deletion for linear probing.
+    fn remove_bucket_at(&mut self, mut hole: usize) {
+        let mask = self.buckets.len() - 1;
+        let mut scan = (hole + 1) & mask;
+        loop {
+            let slot_idx = self.buckets[scan];
+            if slot_idx == NONE_IDX {
+                self.buckets[hole] = NONE_IDX;
+                return;
+            }
+            let ideal = self.bucket_index(&self.slots[slot_idx as usize].key);
+            let dist_hole = hole.wrapping_sub(ideal) & mask;
+            let dist_scan = scan.wrapping_sub(ideal) & mask;
+            if dist_hole < dist_scan {
+                self.buckets[hole] = slot_idx;
+                hole = scan;
+            }
+            scan = (scan + 1) & mask;
+        }
+    }
+
+    fn remove_slot_at_bucket(&mut self, bucket_pos: usize, slot_idx: u32) {
+        self.remove_bucket_at(bucket_pos);
+        self.lru_detach(slot_idx);
+        self.release_slot(slot_idx);
+    }
+
+    fn release_slot(&mut self, slot_idx: u32) {
+        let slot = &mut self.slots[slot_idx as usize];
+        slot.occupied = false;
+        slot.prev = NONE_IDX;
+        slot.next = self.free_head;
+        self.free_head = slot_idx;
+        self.len -= 1;
+        SPLIT_ROUTE_FLOWS_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn lru_push_head(&mut self, slot_idx: u32) {
+        self.slots[slot_idx as usize].prev = NONE_IDX;
+        self.slots[slot_idx as usize].next = self.lru_head;
+        if self.lru_head != NONE_IDX {
+            self.slots[self.lru_head as usize].prev = slot_idx;
+        } else {
+            self.lru_tail = slot_idx;
+        }
+        self.lru_head = slot_idx;
+    }
+
+    fn lru_detach(&mut self, slot_idx: u32) {
+        let prev = self.slots[slot_idx as usize].prev;
+        let next = self.slots[slot_idx as usize].next;
+
+        if prev != NONE_IDX {
+            self.slots[prev as usize].next = next;
+        } else {
+            self.lru_head = next;
+        }
+
+        if next != NONE_IDX {
+            self.slots[next as usize].prev = prev;
+        } else {
+            self.lru_tail = prev;
+        }
+
+        self.slots[slot_idx as usize].prev = NONE_IDX;
+        self.slots[slot_idx as usize].next = NONE_IDX;
+    }
+
+    fn lru_move_to_head(&mut self, slot_idx: u32) {
+        if self.lru_head == slot_idx {
+            return;
+        }
+        self.lru_detach(slot_idx);
+        self.lru_push_head(slot_idx);
+    }
+}
+
+impl Default for StickyFlowTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for StickyFlowTable {
+    fn drop(&mut self) {
+        if self.len > 0 {
+            SPLIT_ROUTE_FLOWS_ACTIVE.fetch_sub(self.len, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::net::Ipv4Addr;
+    use ts_transport::PeerId;
+
+    use crate::expr::ExitHealthView;
+    use crate::group::ExitGroupSelector;
+
+    struct SimpleHealth(HashMap<String, (bool, Option<u32>)>);
+    impl ExitHealthView for SimpleHealth {
+        fn is_up(&self, name: &str) -> bool {
+            self.0.get(name).is_some_and(|(up, _)| *up)
+        }
+        fn rtt_ms(&self, name: &str) -> Option<u32> {
+            self.0.get(name).and_then(|(_, rtt)| *rtt)
+        }
+    }
+
+    fn make_key(src_port: u16, dst_port: u16) -> FlowKey {
+        FlowKey {
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            src_port,
+            dst_port,
+            proto: 6,
+        }
+    }
+
+    #[test]
+    fn sticky_flow_table_pins_existing_flow_across_group_switch_and_bounds_capacity() {
+        let mut selector = ExitGroupSelector::new();
+        let mut table = StickyFlowTable::new();
+        let members = vec!["tokyo".to_string(), "osaka".to_string()];
+        let mut peers = HashMap::new();
+        peers.insert("tokyo".to_string(), PeerId(1));
+        peers.insert("osaka".to_string(), PeerId(2));
+
+        let now = Instant::now();
+        let mut health = SimpleHealth(HashMap::from([
+            ("tokyo".to_string(), (true, Some(40))),
+            ("osaka".to_string(), (true, Some(50))),
+        ]));
+
+        // Flow A opens when tokyo is active -> pinned to tokyo.
+        let flow_a = make_key(40000, 443);
+        let decision_a = selector.select_for_group("asia", &members, &health, &peers);
+        assert_eq!(decision_a, SplitDecision::Exit(PeerId(1)));
+        table.insert(flow_a, decision_a, 1, now);
+
+        // Group switches to osaka (>= 12 ms improvement).
+        health.0.insert("osaka".to_string(), (true, Some(20)));
+        let new_group_winner = selector.select_for_group("asia", &members, &health, &peers);
+        assert_eq!(new_group_winner, SplitDecision::Exit(PeerId(2)));
+
+        // Existing flow A MUST stay pinned to tokyo.
+        assert_eq!(
+            table.lookup(&flow_a, now + Duration::from_secs(1)),
+            Some(SplitDecision::Exit(PeerId(1)))
+        );
+
+        // New flow B misses sticky table and pins to osaka.
+        let flow_b = make_key(40001, 443);
+        assert_eq!(table.lookup(&flow_b, now + Duration::from_secs(1)), None);
+        table.insert(flow_b, new_group_winner, 1, now + Duration::from_secs(1));
+        assert_eq!(
+            table.lookup(&flow_b, now + Duration::from_secs(2)),
+            Some(SplitDecision::Exit(PeerId(2)))
+        );
+
+        // Saturate beyond MAX_STICKY_FLOWS by +500 flows and verify strict capacity bound.
+        let base_t = now + Duration::from_secs(5);
+        for i in 0..(MAX_STICKY_FLOWS + 500) {
+            let key = FlowKey {
+                src_ip: IpAddr::V4(Ipv4Addr::new(
+                    10,
+                    0,
+                    ((i >> 8) & 0xff) as u8,
+                    (i & 0xff) as u8,
+                )),
+                dst_ip: IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+                src_port: (1024 + (i % 50_000)) as u16,
+                dst_port: 443,
+                proto: 6,
+            };
+            table.insert(
+                key,
+                SplitDecision::Exit(PeerId(2)),
+                1,
+                base_t + Duration::from_millis(i as u64),
+            );
+        }
+        assert!(table.len() <= MAX_STICKY_FLOWS);
+        assert_eq!(table.len(), MAX_STICKY_FLOWS);
+    }
+
+    #[test]
+    fn sticky_flow_table_lru_eviction_and_idle_ttl_expiry() {
+        let mut table = StickyFlowTable::with_capacity_and_ttl(3, Duration::from_secs(60));
+        let t0 = Instant::now();
+
+        let k1 = make_key(1001, 443);
+        let k2 = make_key(1002, 443);
+        let k3 = make_key(1003, 443);
+        let k4 = make_key(1004, 443);
+
+        table.insert(k1, SplitDecision::Exit(PeerId(1)), 1, t0);
+        table.insert(k2, SplitDecision::Exit(PeerId(2)), 1, t0 + Duration::from_secs(1));
+        table.insert(k3, SplitDecision::Exit(PeerId(3)), 1, t0 + Duration::from_secs(2));
+
+        // Refresh k1 so k2 becomes the least-recently-used flow.
+        assert_eq!(
+            table.lookup(&k1, t0 + Duration::from_secs(3)),
+            Some(SplitDecision::Exit(PeerId(1)))
+        );
+
+        // Inserting k4 must evict k2, keeping k1, k3, k4.
+        table.insert(k4, SplitDecision::Direct, 1, t0 + Duration::from_secs(4));
+        assert_eq!(table.len(), 3);
+        assert_eq!(table.lookup(&k2, t0 + Duration::from_secs(5)), None);
+        assert_eq!(
+            table.lookup(&k1, t0 + Duration::from_secs(5)),
+            Some(SplitDecision::Exit(PeerId(1)))
+        );
+        assert_eq!(
+            table.lookup(&k3, t0 + Duration::from_secs(5)),
+            Some(SplitDecision::Exit(PeerId(3)))
+        );
+        assert_eq!(
+            table.lookup(&k4, t0 + Duration::from_secs(5)),
+            Some(SplitDecision::Direct)
+        );
+
+        // Advance past idle TTL (60 s): k1/k3/k4 expire.
+        let t_expired = t0 + Duration::from_secs(70);
+        assert_eq!(table.purge_expired(t_expired), 3);
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn sticky_flow_table_churn_maintains_probe_integrity() {
+        let mut table = StickyFlowTable::with_capacity_and_ttl(64, Duration::from_secs(300));
+        let now = Instant::now();
+
+        for round in 0..4u16 {
+            for i in 0..64u16 {
+                let k = make_key(round * 100 + i, 443);
+                table.insert(k, SplitDecision::Exit(PeerId(u32::from(i))), 1, now);
+            }
+            assert_eq!(table.len(), 64);
+
+            // Remove every even key and verify every odd key is still findable.
+            for i in (0..64u16).step_by(2) {
+                let k = make_key(round * 100 + i, 443);
+                assert_eq!(table.remove(&k), Some(SplitDecision::Exit(PeerId(u32::from(i)))));
+            }
+            assert_eq!(table.len(), 32);
+
+            for i in (1..64u16).step_by(2) {
+                let k = make_key(round * 100 + i, 443);
+                assert_eq!(
+                    table.lookup(&k, now),
+                    Some(SplitDecision::Exit(PeerId(u32::from(i))))
+                );
+            }
+            table.clear();
+            assert!(table.is_empty());
+        }
+    }
+}
