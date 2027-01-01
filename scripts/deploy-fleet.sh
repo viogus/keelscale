@@ -21,6 +21,8 @@ trap 'on_signal 143' TERM
 REPO_ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 BIN_X86="$REPO_ROOT/target/x86_64-unknown-linux-musl/release/keelscaled"
 BIN_ARM="$REPO_ROOT/target/aarch64-unknown-linux-musl/release/keelscaled"
+BIN_FREEBSD_X86="$REPO_ROOT/target/x86_64-unknown-freebsd/release/keelscaled"
+BIN_FREEBSD_ARM="$REPO_ROOT/target/aarch64-unknown-freebsd/release/keelscaled"
 BIN_CTRL_X86="$REPO_ROOT/target/x86_64-unknown-linux-musl/release/keel-control"
 BIN_CTRL_ARM="$REPO_ROOT/target/aarch64-unknown-linux-musl/release/keel-control"
 INIT_SVC="$REPO_ROOT/scripts/init/keelscaled.service"
@@ -532,6 +534,8 @@ for _stage_entry in "canary:${FLEET_CANARY_NODES:-}" "vps:${FLEET_VPS_NODES:-}" 
   done
   set +f
 done
+NEED_FREEBSD_X86=0
+NEED_FREEBSD_ARM=0
 if stage_enabled "derp"; then
   set -f
   for _dr_entry in ${FLEET_DERP_RELAYS:-}; do
@@ -542,12 +546,25 @@ if stage_enabled "derp"; then
     [ "$#" -ge 5 ] || die "Invalid FLEET_DERP_RELAYS entry '$_dr_entry' (expected host:arch:init:sudo:service[:domain[:stun_port]])"
     _dr_host="$1"
     _dr_arch="$2"
+    _dr_init="$3"
     set +f
     node_selected "$_dr_host" || { set -f; continue; }
-    case "$_dr_arch" in
-      x86_64)  NEED_X86=1 ;;
-      aarch64) NEED_ARM_BIN=1 ;;
-      *) die "Unsupported arch '$_dr_arch' in FLEET_DERP_RELAYS entry '$_dr_entry'" ;;
+    case "$_dr_init" in
+      systemd|openrc)
+        case "$_dr_arch" in
+          x86_64)  NEED_X86=1 ;;
+          aarch64) NEED_ARM_BIN=1 ;;
+          *) die "Unsupported arch '$_dr_arch' in FLEET_DERP_RELAYS entry '$_dr_entry'" ;;
+        esac
+        ;;
+      freebsd)
+        case "$_dr_arch" in
+          x86_64)  NEED_FREEBSD_X86=1 ;;
+          aarch64) NEED_FREEBSD_ARM=1 ;;
+          *) die "Unsupported arch '$_dr_arch' in FLEET_DERP_RELAYS entry '$_dr_entry'" ;;
+        esac
+        ;;
+      *) die "Unsupported init system '$_dr_init' in FLEET_DERP_RELAYS entry '$_dr_entry' (expected systemd|openrc|freebsd)" ;;
     esac
     set -f
   done
@@ -921,8 +938,9 @@ stream_watchdog_to_node_stage() {
 }
 
 stream_derp_to_node_stage() {
-  local node="$1" use_sudo="$2" bin_src="$3"
-  local derp_stage='umask 077 && rm -rf /var/run/keel-derper-deploy && mkdir -m 0700 /var/run/keel-derper-deploy && { cat > /var/run/keel-derper-deploy/keel-derper.new || { rm -rf /var/run/keel-derper-deploy; exit 1; }; }'
+  local node="$1" use_sudo="$2" bin_src="$3" r_snip
+  r_snip=$(node_remote_root_snippet) || die "Invalid KEEL_DEPLOY_NODE_TEST_ROOT: ${KEEL_DEPLOY_NODE_TEST_ROOT:-}"
+  local derp_stage="${r_snip}; umask 077 && rm -rf \"\$R/var/run/keel-derper-deploy\" && mkdir -m 0700 \"\$R/var/run/keel-derper-deploy\" && { cat > \"\$R/var/run/keel-derper-deploy/keel-derper.new\" || { rm -rf \"\$R/var/run/keel-derper-deploy\"; exit 1; }; }"
   local prefix=""
   [ "$use_sudo" = "1" ] && prefix="sudo -n "
   ssh_node_io "$node" "${prefix}sh -eu -c '$derp_stage'" < "$bin_src" || return 1
@@ -968,20 +986,30 @@ local_sha256() {
 }
 
 validate_binary() {
-  # $1 = path, $2 = expected_arch (x86_64|aarch64), $3 = optional max_bytes (default MAX_BYTES)
-  local path="$1" arch="$2" max_sz="${3:-$MAX_BYTES}" sz finfo sha
+  # $1 = path, $2 = expected_arch (x86_64|aarch64), $3 = optional max_bytes (default MAX_BYTES), $4 = optional os_kind (linux|freebsd)
+  local path="$1" arch="$2" max_sz="${3:-$MAX_BYTES}" os_kind="${4:-linux}" sz finfo sha
   [ -f "$path" ] || die "Missing release binary: $path (run without --no-build)"
   sz=$(wc -c < "$path" | tr -d ' ')
   [ "$sz" -gt 0 ] && [ "$sz" -le "$max_sz" ] || die "$path size ${sz}B exceeds limit ${max_sz}B"
   finfo=$(file -b "$path")
   printf '%s' "$finfo" | grep -q 'ELF 64-bit' || die "$path is not ELF 64-bit: $finfo"
-  printf '%s' "$finfo" | grep -q 'static' || die "$path is not statically linked: $finfo"
+  case "$os_kind" in
+    linux)
+      printf '%s' "$finfo" | grep -q 'static' || die "$path is not statically linked: $finfo"
+      ;;
+    freebsd)
+      printf '%s' "$finfo" | grep -q 'FreeBSD' || die "$path is not a FreeBSD ELF binary: $finfo"
+      ;;
+    *)
+      die "Unsupported binary OS kind '$os_kind'"
+      ;;
+  esac
   case "$arch" in
     x86_64)  printf '%s' "$finfo" | grep -q 'x86-64' || die "$path arch mismatch: $finfo" ;;
     aarch64) printf '%s' "$finfo" | grep -q 'aarch64' || die "$path arch mismatch: $finfo" ;;
   esac
   sha=$(local_sha256 "$path")
-  log "Artifact OK ($(basename "$path")/$arch): ${sz}B sha256=${sha}"
+  log "Artifact OK ($(basename "$path")/${arch}/${os_kind}): ${sz}B sha256=${sha}"
 }
 
 inspect_apk() {
@@ -1417,6 +1445,14 @@ if [ "$NO_BUILD" = "0" ]; then
     # shellcheck disable=SC2086
     (cd "$REPO_ROOT" && cargo build --release --locked $BUILD_TARGETS -p keelscale --bin keelscaled --features portmapper)
   fi
+  FREEBSD_BUILD_TARGETS=""
+  [ "$NEED_FREEBSD_X86" = "1" ] && FREEBSD_BUILD_TARGETS="$FREEBSD_BUILD_TARGETS --target x86_64-unknown-freebsd"
+  [ "$NEED_FREEBSD_ARM" = "1" ] && FREEBSD_BUILD_TARGETS="$FREEBSD_BUILD_TARGETS --target aarch64-unknown-freebsd"
+  if [ -n "$FREEBSD_BUILD_TARGETS" ]; then
+    log "Building release FreeBSD keelscaled binaries ($FREEBSD_BUILD_TARGETS)..."
+    # shellcheck disable=SC2086
+    (cd "$REPO_ROOT" && cargo build --release --locked $FREEBSD_BUILD_TARGETS -p keelscale --bin keelscaled --features portmapper)
+  fi
   CTRL_BUILD_TARGETS=""
   [ "$NEED_CTRL_X86" = "1" ] && CTRL_BUILD_TARGETS="$CTRL_BUILD_TARGETS --target x86_64-unknown-linux-musl"
   [ "$NEED_CTRL_ARM" = "1" ] && CTRL_BUILD_TARGETS="$CTRL_BUILD_TARGETS --target aarch64-unknown-linux-musl"
@@ -1429,6 +1465,8 @@ fi
 
 SHA_X86=""
 SHA_ARM=""
+SHA_FREEBSD_X86=""
+SHA_FREEBSD_ARM=""
 if [ "$NEED_X86" = "1" ]; then
   validate_binary "$BIN_X86" x86_64 "$MAX_BYTES"
   SHA_X86=$(local_sha256 "$BIN_X86")
@@ -1436,6 +1474,14 @@ fi
 if [ "$NEED_ARM_BIN" = "1" ]; then
   validate_binary "$BIN_ARM" aarch64 "$MAX_BYTES"
   SHA_ARM=$(local_sha256 "$BIN_ARM")
+fi
+if [ "$NEED_FREEBSD_X86" = "1" ]; then
+  validate_binary "$BIN_FREEBSD_X86" x86_64 "$MAX_BYTES" freebsd
+  SHA_FREEBSD_X86=$(local_sha256 "$BIN_FREEBSD_X86")
+fi
+if [ "$NEED_FREEBSD_ARM" = "1" ]; then
+  validate_binary "$BIN_FREEBSD_ARM" aarch64 "$MAX_BYTES" freebsd
+  SHA_FREEBSD_ARM=$(local_sha256 "$BIN_FREEBSD_ARM")
 fi
 
 SHA_CTRL_X86=""
@@ -3561,8 +3607,8 @@ deploy_derp_one() {
     *) die "[derp] $host: invalid sudo flag '$use_sudo' (expected 0|1)" ;;
   esac
   case "$init_sys" in
-    systemd|openrc) ;;
-    *) die "[derp] $host: unsupported init system '$init_sys' (expected systemd|openrc)" ;;
+    systemd|openrc|freebsd) ;;
+    *) die "[derp] $host: unsupported init system '$init_sys' (expected systemd|openrc|freebsd)" ;;
   esac
   case "$service" in
     ""|-*|*[!A-Za-z0-9._@-]*) die "[derp] $host: invalid service name '$service'" ;;
@@ -3573,12 +3619,20 @@ deploy_derp_one() {
   [ "$derp_port" -le 65535 ] || die "[derp] invalid DERP_PORT '$derp_port'"
 
   local local_bin want_sha
-  case "$arch" in
-    x86_64)
+  case "${init_sys}:${arch}" in
+    freebsd:x86_64)
+      local_bin="$BIN_FREEBSD_X86"
+      want_sha="$SHA_FREEBSD_X86"
+      ;;
+    freebsd:aarch64)
+      local_bin="$BIN_FREEBSD_ARM"
+      want_sha="$SHA_FREEBSD_ARM"
+      ;;
+    *:x86_64)
       local_bin="$BIN_X86"
       want_sha="$SHA_X86"
       ;;
-    aarch64)
+    *:aarch64)
       local_bin="$BIN_ARM"
       want_sha="$SHA_ARM"
       ;;
@@ -3588,15 +3642,27 @@ deploy_derp_one() {
   esac
   local want_short
   want_short=$(printf '%s' "$want_sha" | cut -c1-8)
-  local rb_token
+  local rb_token r_snip
   rb_token=$(make_rb_token)
+  r_snip=$(node_remote_root_snippet) || die "Invalid KEEL_DEPLOY_NODE_TEST_ROOT: ${KEEL_DEPLOY_NODE_TEST_ROOT:-}"
 
   local probe
   probe=$(run_node_root_cmd "$host" "$use_sudo" "
+    $r_snip
     ARCH=\$(uname -m)
-    if [ -r /usr/local/bin/keel-derper ]; then
-      set -- \$(sha256sum /usr/local/bin/keel-derper)
-      SHA=\"\$1\"
+    if [ \"$init_sys\" = \"freebsd\" ]; then
+      case \"\$ARCH\" in
+        amd64) ARCH=\"x86_64\" ;;
+        arm64) ARCH=\"aarch64\" ;;
+      esac
+    fi
+    if [ -r \"\$R/usr/local/bin/keel-derper\" ]; then
+      if command -v sha256sum >/dev/null 2>&1; then
+        set -- \$(sha256sum \"\$R/usr/local/bin/keel-derper\")
+        SHA=\"\$1\"
+      else
+        SHA=\$(sha256 -q \"\$R/usr/local/bin/keel-derper\")
+      fi
     else
       SHA=\"none\"
     fi
@@ -3608,66 +3674,93 @@ deploy_derp_one() {
       openrc)
         if rc-service \"$service\" status >/dev/null 2>&1; then ACTIVE=1; fi
         ;;
+      freebsd)
+        if service \"$service\" onestatus >/dev/null 2>&1; then ACTIVE=1; fi
+        ;;
     esac
     DPID=\"\"
-    _init_mnt=\$(readlink /proc/1/ns/mnt 2>/dev/null || true)
-    for p in \$(pidof keel-derper 2>/dev/null || true); do
-      if [ -n \"\$_init_mnt\" ] && [ -L \"/proc/\$p/ns/mnt\" ]; then
-        _pmnt=\$(readlink \"/proc/\$p/ns/mnt\" 2>/dev/null || true)
-        [ -z \"\$_pmnt\" ] || [ \"\$_pmnt\" = \"\$_init_mnt\" ] || continue
-      fi
-      _uid=\"\"
-      if [ ! -r \"/proc/\$p/status\" ]; then
-        [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
-        [ -n \"\$_uid\" ] || continue
-      else
-        while read -r _k _v _rest; do
-          if [ \"\$_k\" = \"Uid:\" ]; then
-            _uid=\"\$_v\"
-            break
-          fi
-        done < \"/proc/\$p/status\" 2>/dev/null || true
-        if [ -z \"\$_uid\" ]; then
-          [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
-          [ -n \"\$_uid\" ] || continue
-        fi
-      fi
-      [ \"\$_uid\" = \"0\" ] || continue
-      cmdline=\$(tr \"\\0\" \" \" 2>/dev/null < \"/proc/\$p/cmdline\" || true)
-      case \"\$cmdline\" in
-        /usr/local/bin/keel-derper\\ *|keel-derper\\ *) DPID=\"\$p\"; break ;;
-      esac
-    done
     GO_DERPER=0
-    for p in \$(pidof derper 2>/dev/null || true); do
-      if [ -n \"\$_init_mnt\" ] && [ -L \"/proc/\$p/ns/mnt\" ]; then
-        _pmnt=\$(readlink \"/proc/\$p/ns/mnt\" 2>/dev/null || true)
-        [ -z \"\$_pmnt\" ] || [ \"\$_pmnt\" = \"\$_init_mnt\" ] || continue
-      fi
-      _uid=\"\"
-      if [ ! -r \"/proc/\$p/status\" ]; then
-        [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
-        [ -n \"\$_uid\" ] || continue
-      else
-        while read -r _k _v _rest; do
-          if [ \"\$_k\" = \"Uid:\" ]; then
-            _uid=\"\$_v\"
-            break
-          fi
-        done < \"/proc/\$p/status\" 2>/dev/null || true
-        if [ -z \"\$_uid\" ]; then
+    if [ \"$init_sys\" = \"freebsd\" ]; then
+      _ps_hdr=1
+      while read -r _p _u _cmd _rest; do
+        if [ \"\$_ps_hdr\" = \"1\" ]; then _ps_hdr=0; continue; fi
+        [ \"\$_u\" = \"0\" ] || continue
+        case \"\$_cmd\" in
+          /usr/local/bin/keel-derper|keel-derper)
+            [ -n \"\$DPID\" ] || DPID=\"\$_p\"
+            ;;
+          derper|*/derper)
+            GO_DERPER=1
+            ;;
+        esac
+      done <<EOF_PS
+\$(ps -axww -o pid,uid,args 2>/dev/null || true)
+EOF_PS
+    else
+      _init_mnt=\$(readlink /proc/1/ns/mnt 2>/dev/null || true)
+      for p in \$(pidof keel-derper 2>/dev/null || true); do
+        if [ -n \"\$_init_mnt\" ] && [ -L \"/proc/\$p/ns/mnt\" ]; then
+          _pmnt=\$(readlink \"/proc/\$p/ns/mnt\" 2>/dev/null || true)
+          [ -z \"\$_pmnt\" ] || [ \"\$_pmnt\" = \"\$_init_mnt\" ] || continue
+        fi
+        _uid=\"\"
+        if [ ! -r \"/proc/\$p/status\" ]; then
           [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
           [ -n \"\$_uid\" ] || continue
+        else
+          while read -r _k _v _rest; do
+            if [ \"\$_k\" = \"Uid:\" ]; then
+              _uid=\"\$_v\"
+              break
+            fi
+          done < \"/proc/\$p/status\" 2>/dev/null || true
+          if [ -z \"\$_uid\" ]; then
+            [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
+            [ -n \"\$_uid\" ] || continue
+          fi
         fi
-      fi
-      if [ \"\$_uid\" = \"0\" ]; then
-        GO_DERPER=1
-        break
-      fi
-    done
+        [ \"\$_uid\" = \"0\" ] || continue
+        cmdline=\$(tr \"\\0\" \" \" 2>/dev/null < \"/proc/\$p/cmdline\" || true)
+        case \"\$cmdline\" in
+          /usr/local/bin/keel-derper\\ *|keel-derper\\ *) DPID=\"\$p\"; break ;;
+        esac
+      done
+      for p in \$(pidof derper 2>/dev/null || true); do
+        if [ -n \"\$_init_mnt\" ] && [ -L \"/proc/\$p/ns/mnt\" ]; then
+          _pmnt=\$(readlink \"/proc/\$p/ns/mnt\" 2>/dev/null || true)
+          [ -z \"\$_pmnt\" ] || [ \"\$_pmnt\" = \"\$_init_mnt\" ] || continue
+        fi
+        _uid=\"\"
+        if [ ! -r \"/proc/\$p/status\" ]; then
+          [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
+          [ -n \"\$_uid\" ] || continue
+        else
+          while read -r _k _v _rest; do
+            if [ \"\$_k\" = \"Uid:\" ]; then
+              _uid=\"\$_v\"
+              break
+            fi
+          done < \"/proc/\$p/status\" 2>/dev/null || true
+          if [ -z \"\$_uid\" ]; then
+            [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
+            [ -n \"\$_uid\" ] || continue
+          fi
+        fi
+        if [ \"\$_uid\" = \"0\" ]; then
+          GO_DERPER=1
+          break
+        fi
+      done
+    fi
     HEALTH=0
-    if curl -ksf --max-time 3 \"https://127.0.0.1:${derp_port}/derp/latency-check\" >/dev/null 2>&1; then
-      HEALTH=1
+    if command -v curl >/dev/null 2>&1; then
+      if curl -ksf --max-time 3 \"https://127.0.0.1:${derp_port}/derp/latency-check\" >/dev/null 2>&1; then
+        HEALTH=1
+      fi
+    elif command -v fetch >/dev/null 2>&1; then
+      if fetch -q -T 3 --no-verify-peer --no-verify-hostname -o /dev/null \"https://127.0.0.1:${derp_port}/derp/latency-check\" >/dev/null 2>&1; then
+        HEALTH=1
+      fi
     fi
     echo \"\$ARCH \$SHA \$ACTIVE \${DPID:-none} \$GO_DERPER \$HEALTH\"
   ") || die "[derp] $host: remote probe failed"
@@ -3714,6 +3807,7 @@ deploy_derp_one() {
   case "$init_sys" in
     systemd) derp_restart_cmd="systemctl restart $service" ; derp_stop_cmd="systemctl stop $service" ;;
     openrc)  derp_restart_cmd="rc-service $service restart" ; derp_stop_cmd="rc-service $service stop" ;;
+    freebsd) derp_restart_cmd="service $service restart" ; derp_stop_cmd="service $service stop" ;;
   esac
 
   printf '  [%-7s] %-7s: UPDATING keel-derper (%s -> %s, %s/%s)...\n' "derp" "$host" "$r_short" "$want_short" "$init_sys" "$service"
@@ -3722,15 +3816,41 @@ deploy_derp_one() {
 
   local up_rc=0
   run_node_root_cmd "$host" "$use_sudo" "
+    $r_snip
     TMP_BIN=\"\"
-    RB=/var/run/keel-derper-rollback
-    cleanup_derp_deploy() { rm -rf /var/run/keel-derper-deploy; [ -z \"\$TMP_BIN\" ] || rm -f \"\$TMP_BIN\"; }
+    RB=\"\$R/var/run/keel-derper-rollback\"
+    SD=\"\$R/var/run/keel-derper-deploy\"
+    BIN=\"\$R/usr/local/bin/keel-derper\"
+    cleanup_derp_deploy() { rm -rf \"\$SD\"; [ -z \"\$TMP_BIN\" ] || rm -f \"\$TMP_BIN\"; }
     trap cleanup_derp_deploy EXIT
     trap \"exit 129\" HUP
     trap \"exit 130\" INT
     trap \"exit 143\" TERM
+    derp_http_ok() {
+      if command -v curl >/dev/null 2>&1; then
+        curl -ksf --max-time 3 \"https://127.0.0.1:${derp_port}/derp/latency-check\" >/dev/null 2>&1
+      elif command -v fetch >/dev/null 2>&1; then
+        fetch -q -T 3 --no-verify-peer --no-verify-hostname -o /dev/null \"https://127.0.0.1:${derp_port}/derp/latency-check\" >/dev/null 2>&1
+      else
+        return 1
+      fi
+    }
     listener_owned_by() {
       _lp_pid=\"\$1\"
+      if [ \"$init_sys\" = \"freebsd\" ]; then
+        _lp_hdr=1
+        while read -r _u _c _p _fd _proto _rest; do
+          if [ \"\$_lp_hdr\" = \"1\" ]; then _lp_hdr=0; continue; fi
+          if [ \"\$_p\" = \"\$_lp_pid\" ]; then
+            case \"\$_proto\" in
+              tcp*) return 0 ;;
+            esac
+          fi
+        done <<EOF_SS
+\$(sockstat -46 -l -p \"\$2\" 2>/dev/null || true)
+EOF_SS
+        return 1
+      fi
       _lp_port_hex=\$(printf \"%04X\" \"\$2\")
       _lp_inodes=\" \"
       for _lp_fd in /proc/\$_lp_pid/fd/*; do
@@ -3759,12 +3879,16 @@ deploy_derp_one() {
       done
       return 1
     }
-    RB=/var/run/keel-derper-rollback
-    [ -d /var/run/keel-derper-deploy ] && [ ! -L /var/run/keel-derper-deploy ]
-    [ -f /var/run/keel-derper-deploy/keel-derper.new ] && [ ! -L /var/run/keel-derper-deploy/keel-derper.new ]
-    set -- \$(sha256sum /var/run/keel-derper-deploy/keel-derper.new)
-    [ \"\$1\" = \"$want_sha\" ]
-    mkdir -p /usr/local/bin
+    [ -d \"\$SD\" ] && [ ! -L \"\$SD\" ]
+    [ -f \"\$SD/keel-derper.new\" ] && [ ! -L \"\$SD/keel-derper.new\" ]
+    if command -v sha256sum >/dev/null 2>&1; then
+      set -- \$(sha256sum \"\$SD/keel-derper.new\")
+      _st_sha=\"\$1\"
+    else
+      _st_sha=\$(sha256 -q \"\$SD/keel-derper.new\")
+    fi
+    [ \"\$_st_sha\" = \"$want_sha\" ]
+    mkdir -p \"\$R/usr/local/bin\"
     if ! mkdir -m 0700 \"\$RB\" 2>/dev/null; then
       if [ -f \"\$RB/applied\" ] && [ ! -L \"\$RB/applied\" ]; then
         echo \"PREVIOUS_ROLLBACK_PENDING: \$RB/applied exists from an interrupted keel-derper deployment; restore or remove it manually before retrying\" >&2
@@ -3774,54 +3898,38 @@ deploy_derp_one() {
       exit 75
     fi
     printf \"%s\\n\" \"$rb_token\" > \"\$RB/owner\" || exit 1
-    if [ -f /usr/local/bin/keel-derper ] && [ ! -L /usr/local/bin/keel-derper ]; then
-      ln -f /usr/local/bin/keel-derper /usr/local/bin/keel-derper.prev 2>/dev/null || cp -fp /usr/local/bin/keel-derper /usr/local/bin/keel-derper.prev
-      [ -f /usr/local/bin/keel-derper.prev ] || { echo \"DERP_BACKUP_FAILED\" >&2; exit 1; }
+    if [ -f \"\$BIN\" ] && [ ! -L \"\$BIN\" ]; then
+      ln -f \"\$BIN\" \"\${BIN}.prev\" 2>/dev/null || cp -fp \"\$BIN\" \"\${BIN}.prev\"
+      [ -f \"\${BIN}.prev\" ] || { echo \"DERP_BACKUP_FAILED\" >&2; exit 1; }
     else
       : > \"\$RB/bin.absent\"
     fi
-    TMP_BIN=\$(mktemp /usr/local/bin/.keel-derper.tmp.XXXXXX)
-    cp -f /var/run/keel-derper-deploy/keel-derper.new \"\$TMP_BIN\"
+    TMP_BIN=\$(mktemp \"\$R/usr/local/bin/.keel-derper.tmp.XXXXXX\")
+    cp -f \"\$SD/keel-derper.new\" \"\$TMP_BIN\"
     chown -h 0:0 \"\$TMP_BIN\" 2>/dev/null || true
     chmod 0755 \"\$TMP_BIN\"
-    rm -rf /var/run/keel-derper-deploy
-    [ ! -L /usr/local/bin/keel-derper ] && [ ! -d /usr/local/bin/keel-derper ]
+    rm -rf \"\$SD\"
+    [ ! -L \"\$BIN\" ] && [ ! -d \"\$BIN\" ]
     : > \"\$RB/applied\"
-    mv -f \"\$TMP_BIN\" /usr/local/bin/keel-derper
+    mv -f \"\$TMP_BIN\" \"\$BIN\"
     TMP_BIN=\"\"
     OLD_PID=\"\"
-    _init_mnt=\$(readlink /proc/1/ns/mnt 2>/dev/null || true)
-    for p in \$(pidof keel-derper 2>/dev/null || true); do
-      if [ -n \"\$_init_mnt\" ] && [ -L \"/proc/\$p/ns/mnt\" ]; then
-        _pmnt=\$(readlink \"/proc/\$p/ns/mnt\" 2>/dev/null || true)
-        [ -z \"\$_pmnt\" ] || [ \"\$_pmnt\" = \"\$_init_mnt\" ] || continue
-      fi
-      _uid=\"\"
-      if [ ! -r \"/proc/\$p/status\" ]; then
-        [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
-        [ -n \"\$_uid\" ] || continue
-      else
-        while read -r _k _v _rest; do
-          if [ \"\$_k\" = \"Uid:\" ]; then
-            _uid=\"\$_v\"
+    if [ \"$init_sys\" = \"freebsd\" ]; then
+      _ps_hdr=1
+      while read -r _p _u _cmd _rest; do
+        if [ \"\$_ps_hdr\" = \"1\" ]; then _ps_hdr=0; continue; fi
+        [ \"\$_u\" = \"0\" ] || continue
+        case \"\$_cmd\" in
+          /usr/local/bin/keel-derper|keel-derper)
+            OLD_PID=\"\$_p\"
             break
-          fi
-        done < \"/proc/\$p/status\" 2>/dev/null || true
-        if [ -z \"\$_uid\" ]; then
-          [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
-          [ -n \"\$_uid\" ] || continue
-        fi
-      fi
-      [ \"\$_uid\" = \"0\" ] || continue
-      cmdline=\$(tr \"\\0\" \" \" 2>/dev/null < \"/proc/\$p/cmdline\" || true)
-      case \"\$cmdline\" in
-        /usr/local/bin/keel-derper\\ *|keel-derper\\ *) OLD_PID=\"\$p\"; break ;;
-      esac
-    done
-    $derp_restart_cmd
-    i=0
-    while [ \"\$i\" -lt 20 ]; do
-      NEW_PID=\"\"
+            ;;
+        esac
+      done <<EOF_PS
+\$(ps -axww -o pid,uid,args 2>/dev/null || true)
+EOF_PS
+    else
+      _init_mnt=\$(readlink /proc/1/ns/mnt 2>/dev/null || true)
       for p in \$(pidof keel-derper 2>/dev/null || true); do
         if [ -n \"\$_init_mnt\" ] && [ -L \"/proc/\$p/ns/mnt\" ]; then
           _pmnt=\$(readlink \"/proc/\$p/ns/mnt\" 2>/dev/null || true)
@@ -3846,16 +3954,66 @@ deploy_derp_one() {
         [ \"\$_uid\" = \"0\" ] || continue
         cmdline=\$(tr \"\\0\" \" \" 2>/dev/null < \"/proc/\$p/cmdline\" || true)
         case \"\$cmdline\" in
-          /usr/local/bin/keel-derper\\ *|keel-derper\\ *)
-            if [ \"\$p\" != \"\$OLD_PID\" ]; then
-              NEW_PID=\"\$p\"
-              break
-            fi
-            ;;
+          /usr/local/bin/keel-derper\\ *|keel-derper\\ *) OLD_PID=\"\$p\"; break ;;
         esac
       done
-      if [ -n \"\$NEW_PID\" ] && listener_owned_by \"\$NEW_PID\" \"$derp_port\" && curl -ksf --max-time 3 \"https://127.0.0.1:${derp_port}/derp/latency-check\" >/dev/null 2>&1; then
-        rm -f /usr/local/bin/keel-derper.prev
+    fi
+    $derp_restart_cmd
+    i=0
+    while [ \"\$i\" -lt 20 ]; do
+      NEW_PID=\"\"
+      if [ \"$init_sys\" = \"freebsd\" ]; then
+        _ps_hdr=1
+        while read -r _p _u _cmd _rest; do
+          if [ \"\$_ps_hdr\" = \"1\" ]; then _ps_hdr=0; continue; fi
+          [ \"\$_u\" = \"0\" ] || continue
+          case \"\$_cmd\" in
+            /usr/local/bin/keel-derper|keel-derper)
+              if [ \"\$_p\" != \"\$OLD_PID\" ]; then
+                NEW_PID=\"\$_p\"
+                break
+              fi
+              ;;
+          esac
+        done <<EOF_PS
+\$(ps -axww -o pid,uid,args 2>/dev/null || true)
+EOF_PS
+      else
+        for p in \$(pidof keel-derper 2>/dev/null || true); do
+          if [ -n \"\$_init_mnt\" ] && [ -L \"/proc/\$p/ns/mnt\" ]; then
+            _pmnt=\$(readlink \"/proc/\$p/ns/mnt\" 2>/dev/null || true)
+            [ -z \"\$_pmnt\" ] || [ \"\$_pmnt\" = \"\$_init_mnt\" ] || continue
+          fi
+          _uid=\"\"
+          if [ ! -r \"/proc/\$p/status\" ]; then
+            [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
+            [ -n \"\$_uid\" ] || continue
+          else
+            while read -r _k _v _rest; do
+              if [ \"\$_k\" = \"Uid:\" ]; then
+                _uid=\"\$_v\"
+                break
+              fi
+            done < \"/proc/\$p/status\" 2>/dev/null || true
+            if [ -z \"\$_uid\" ]; then
+              [ -d \"/proc/\$p\" ] && _uid=\"0\" || true
+              [ -n \"\$_uid\" ] || continue
+            fi
+          fi
+          [ \"\$_uid\" = \"0\" ] || continue
+          cmdline=\$(tr \"\\0\" \" \" 2>/dev/null < \"/proc/\$p/cmdline\" || true)
+          case \"\$cmdline\" in
+            /usr/local/bin/keel-derper\\ *|keel-derper\\ *)
+              if [ \"\$p\" != \"\$OLD_PID\" ]; then
+                NEW_PID=\"\$p\"
+                break
+              fi
+              ;;
+          esac
+        done
+      fi
+      if [ -n \"\$NEW_PID\" ] && listener_owned_by \"\$NEW_PID\" \"$derp_port\" && derp_http_ok; then
+        rm -f \"\${BIN}.prev\"
         if [ \"\$(cat \"\$RB/owner\" 2>/dev/null || true)\" = \"$rb_token\" ]; then rm -rf \"\$RB\"; fi
         echo \"ACTIVE_OK \$i\"
         exit 0
@@ -3878,7 +4036,9 @@ deploy_derp_one() {
     warn "[derp] $host: failed health check within 20s; checking whether rollback is needed..."
     local derp_rb_rc=0
     run_node_root_cmd "$host" "$use_sudo" "
-      RB=/var/run/keel-derper-rollback
+      $r_snip
+      RB=\"\$R/var/run/keel-derper-rollback\"
+      BIN=\"\$R/usr/local/bin/keel-derper\"
       trap \"\" HUP INT TERM
       if [ -d \"\$RB\" ] && [ ! -L \"\$RB\" ]; then
         if [ ! -f \"\$RB/owner\" ] || [ \"\$(cat \"\$RB/owner\" 2>/dev/null || true)\" != \"$rb_token\" ]; then
@@ -3886,8 +4046,31 @@ deploy_derp_one() {
           exit 1
         fi
       fi
+      derp_http_ok() {
+        if command -v curl >/dev/null 2>&1; then
+          curl -ksf --max-time 3 \"https://127.0.0.1:${derp_port}/derp/latency-check\" >/dev/null 2>&1
+        elif command -v fetch >/dev/null 2>&1; then
+          fetch -q -T 3 --no-verify-peer --no-verify-hostname -o /dev/null \"https://127.0.0.1:${derp_port}/derp/latency-check\" >/dev/null 2>&1
+        else
+          return 1
+        fi
+      }
       listener_owned_by() {
         _lp_pid=\"\$1\"
+        if [ \"$init_sys\" = \"freebsd\" ]; then
+          _lp_hdr=1
+          while read -r _u _c _p _fd _proto _rest; do
+            if [ \"\$_lp_hdr\" = \"1\" ]; then _lp_hdr=0; continue; fi
+            if [ \"\$_p\" = \"\$_lp_pid\" ]; then
+              case \"\$_proto\" in
+                tcp*) return 0 ;;
+              esac
+            fi
+          done <<EOF_SS
+\$(sockstat -46 -l -p \"\$2\" 2>/dev/null || true)
+EOF_SS
+          return 1
+        fi
         _lp_port_hex=\$(printf \"%04X\" \"\$2\")
         _lp_inodes=\" \"
         for _lp_fd in /proc/\$_lp_pid/fd/*; do
@@ -3922,9 +4105,9 @@ deploy_derp_one() {
         if [ -f \"\$RB/bin.absent\" ] && [ ! -L \"\$RB/bin.absent\" ]; then
           NO_PREV_BIN=1
           $derp_stop_cmd 2>/dev/null || true
-          rm -f /usr/local/bin/keel-derper || { echo \"DERP_ROLLBACK_REMOVE_FAILED\" >&2; rc=1; }
-        elif [ -f /usr/local/bin/keel-derper.prev ] && [ ! -L /usr/local/bin/keel-derper.prev ] && [ ! -L /usr/local/bin/keel-derper ] && [ ! -d /usr/local/bin/keel-derper ]; then
-          mv -f /usr/local/bin/keel-derper.prev /usr/local/bin/keel-derper || { echo \"DERP_ROLLBACK_RESTORE_FAILED\" >&2; rc=1; }
+          rm -f \"\$BIN\" || { echo \"DERP_ROLLBACK_REMOVE_FAILED\" >&2; rc=1; }
+        elif [ -f \"\${BIN}.prev\" ] && [ ! -L \"\${BIN}.prev\" ] && [ ! -L \"\$BIN\" ] && [ ! -d \"\$BIN\" ]; then
+          mv -f \"\${BIN}.prev\" \"\$BIN\" || { echo \"DERP_ROLLBACK_RESTORE_FAILED\" >&2; rc=1; }
         else
           echo \"DERP_ROLLBACK_MISSING_PREV\" >&2
           rc=1
@@ -3940,14 +4123,29 @@ deploy_derp_one() {
           _init_mnt=\$(readlink /proc/1/ns/mnt 2>/dev/null || true)
           while [ \"\$rb_i\" -lt 20 ]; do
             rb_pid=\"\"
-            for p in \$(pidof keel-derper 2>/dev/null || true); do
-              if [ -n \"\$_init_mnt\" ] && [ -L \"/proc/\$p/ns/mnt\" ]; then
-                _pmnt=\$(readlink \"/proc/\$p/ns/mnt\" 2>/dev/null || true)
-                [ -z \"\$_pmnt\" ] || [ \"\$_pmnt\" = \"\$_init_mnt\" ] || continue
-              fi
-              if listener_owned_by \"\$p\" \"$derp_port\"; then rb_pid=\"\$p\"; break; fi
-            done
-            if [ -n \"\$rb_pid\" ] && curl -ksf --max-time 3 \"https://127.0.0.1:${derp_port}/derp/latency-check\" >/dev/null 2>&1; then
+            if [ \"$init_sys\" = \"freebsd\" ]; then
+              _ps_hdr=1
+              while read -r _p _u _cmd _rest; do
+                if [ \"\$_ps_hdr\" = \"1\" ]; then _ps_hdr=0; continue; fi
+                [ \"\$_u\" = \"0\" ] || continue
+                case \"\$_cmd\" in
+                  /usr/local/bin/keel-derper|keel-derper)
+                    if listener_owned_by \"\$_p\" \"$derp_port\"; then rb_pid=\"\$_p\"; break; fi
+                    ;;
+                esac
+              done <<EOF_PS
+\$(ps -axww -o pid,uid,args 2>/dev/null || true)
+EOF_PS
+            else
+              for p in \$(pidof keel-derper 2>/dev/null || true); do
+                if [ -n \"\$_init_mnt\" ] && [ -L \"/proc/\$p/ns/mnt\" ]; then
+                  _pmnt=\$(readlink \"/proc/\$p/ns/mnt\" 2>/dev/null || true)
+                  [ -z \"\$_pmnt\" ] || [ \"\$_pmnt\" = \"\$_init_mnt\" ] || continue
+                fi
+                if listener_owned_by \"\$p\" \"$derp_port\"; then rb_pid=\"\$p\"; break; fi
+              done
+            fi
+            if [ -n \"\$rb_pid\" ] && derp_http_ok; then
               rb_ok=1
               break
             fi
@@ -3957,7 +4155,7 @@ deploy_derp_one() {
           [ \"\$rb_ok\" = \"1\" ] || { echo \"DERP_ROLLBACK_HEALTH_FAILED\" >&2; rc=1; }
         fi
         if [ \"\$rc\" = \"0\" ]; then
-          rm -f /usr/local/bin/keel-derper.prev
+          rm -f \"\${BIN}.prev\"
           rm -rf \"\$RB\"
           if [ \"\$NO_PREV_BIN\" = \"1\" ]; then exit 76; fi
         else
@@ -3965,7 +4163,7 @@ deploy_derp_one() {
         fi
         exit \"\$rc\"
       else
-        rm -f /usr/local/bin/keel-derper.prev
+        rm -f \"\${BIN}.prev\"
         rm -rf \"\$RB\"
       fi
     " || derp_rb_rc=$?
