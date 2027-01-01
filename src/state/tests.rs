@@ -525,3 +525,11 @@ fn persisted_prefs_normalizes_sub_minimum_port_hop_interval_to_off() {
         assert_eq!(prefs.port_hop_interval_secs, secs);
     }
 }
+
+#[test]
+fn persisted_prefs_clamps_port_hop_interval_above_max() {
+    assert_eq!(MAX_PORT_HOP_INTERVAL_SECS, 31_536_000);
+    let prefs: PersistedPrefs =
+        serde_json::from_str(r#"{"port_hop_interval_secs":99999999}"#).unwrap();
+    assert_eq!(prefs.port_hop_interval_secs, MAX_PORT_HOP_INTERVAL_SECS);
+}

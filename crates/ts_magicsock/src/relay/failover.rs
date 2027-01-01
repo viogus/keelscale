@@ -813,6 +813,15 @@ impl RelayPaths {
                 out.next_wait = Some(out.next_wait.map_or(wait, |cur| cur.min(wait)));
                 return;
             }
+            if let Some(prev) = last_probe_at {
+                let since_prev = now.saturating_duration_since(prev);
+                if since_prev < probe_spacing {
+                    let wait = (probe_spacing - since_prev).max(Duration::from_millis(1));
+                    out.any_armed = true;
+                    out.next_wait = Some(out.next_wait.map_or(wait, |cur| cur.min(wait)));
+                    return;
+                }
+            }
             if let Some(retry) = slots[idx].take_due_rebind_retry(peer, now) {
                 out.rebind_actions.push(retry);
             }

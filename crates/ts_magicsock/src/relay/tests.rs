@@ -1693,3 +1693,82 @@ fn dm10_periodic_rebind_retries_skip_inactive_peer_without_consuming_budget() {
     assert_eq!(out.len(), 1, "active peer still gets its due 0x06 resend");
     assert_eq!(left(&paths), before.map(|l| l - 1));
 }
+
+#[test]
+fn rebind_retry_in_probes_sent_zero_respects_probe_spacing_when_pings_full() {
+    let peer = key(2);
+    let srv = key(48);
+    let p1: SocketAddr = "198.51.100.48:443".parse().unwrap();
+    let p2: SocketAddr = "198.51.100.48:8443".parse().unwrap();
+    let t0 = Instant::now();
+    let mut paths = RelayPaths::default();
+    let t1 = insert_confirmed_ecmp_slot(&mut paths, peer, srv, 935, vec![p1, p2], t0);
+
+    let t_tx = t1 + Duration::from_millis(200);
+    let probe_spacing = {
+        let slot = paths.get_slot_mut(&peer, &srv, 935).unwrap();
+        slot.begin_rebind(79, p1);
+        slot.note_answered_with_wire(p1, vec![0x06, 0xcc]);
+        assert!(!slot.is_rebind_settled(p1));
+        assert!(slot.note_relay_tx(t_tx, false));
+        // Saturate the local in-flight ping table so `has_ping_capacity` is false and
+        // `fast_probes_sent` stays 0 across ticks.
+        for i in 0..MAX_RELAY_PINGS_IN_FLIGHT {
+            let b = u8::try_from(i).unwrap();
+            assert!(slot.note_ping_sent([80 + b; 12], p1, t_tx));
+        }
+        slot.fast_failover_timings(t_tx).1
+    };
+
+    let retries_left = |paths: &RelayPaths| {
+        paths
+            .get_slot(&peer, &srv, 935)
+            .unwrap()
+            .rebind_cached_answer
+            .as_ref()
+            .map(|(_, _, left)| *left)
+    };
+    let initial_left = retries_left(&paths).unwrap();
+    assert_eq!(initial_left, failover::MAX_REBIND_ANSWER_RETRIES);
+
+    // First tick once `probe_spacing` has elapsed: consumes 1 rebind retry while `fast_probes_sent`
+    // remains 0 due to the full in-flight ping window.
+    let t_tick1 = t_tx + probe_spacing + Duration::from_millis(1);
+    let b1 = paths.step_all_fast_failover(t_tick1);
+    assert!(b1.any_armed);
+    assert_eq!(b1.rebind_actions.len(), 1);
+    assert_eq!(
+        paths.get_slot(&peer, &srv, 935).unwrap().fast_probes_sent,
+        0
+    );
+    assert_eq!(retries_left(&paths), Some(initial_left - 1));
+
+    // Repeated calls before `probe_spacing` elapses must not consume additional rebind retries.
+    let t_early = t_tick1 + Duration::from_millis(10);
+    let b_early = paths.step_all_fast_failover(t_early);
+    assert!(b_early.any_armed);
+    assert!(
+        b_early.rebind_actions.is_empty(),
+        "must not consume rebind retry before probe_spacing elapses"
+    );
+    assert!(
+        b_early.fast_probes.is_empty(),
+        "must not emit fast probe before probe_spacing elapses"
+    );
+    assert_eq!(
+        b_early.next_wait,
+        Some(probe_spacing - Duration::from_millis(10))
+    );
+    assert_eq!(
+        retries_left(&paths),
+        Some(initial_left - 1),
+        "retry budget must remain unchanged before probe_spacing elapses"
+    );
+
+    // Once `probe_spacing` elapses after `t_tick1`, the next retry is allowed.
+    let t_tick2 = t_tick1 + probe_spacing;
+    let b2 = paths.step_all_fast_failover(t_tick2);
+    assert!(b2.any_armed);
+    assert_eq!(b2.rebind_actions.len(), 1);
+    assert_eq!(retries_left(&paths), Some(initial_left - 2));
+}
