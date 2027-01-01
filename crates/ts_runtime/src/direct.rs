@@ -846,11 +846,13 @@ async fn run_direct_tx(
     }
     const MAX_TX_COALESCE_PKTS: usize = 128;
     const TX_IDLE_TRIM_AFTER: std::time::Duration = ts_packet::pool::POOL_IDLE_TRIM;
+    const SMOLTCP_IDLE_TRIM_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
     let mut lookup = CachedPeerToDisco::new(peer_db, peer_db_gen);
     let mut pending_tx: Option<(PeerId, Vec<ts_packet::PacketMut>)> = None;
     let mut fast_turns: u8 = 0;
     let mut idle_wait: Option<std::time::Duration> = None;
+    let mut smoltcp_trim_due: Option<std::time::Instant> = None;
 
     loop {
         if *shutdown.borrow() {
@@ -891,6 +893,20 @@ async fn run_direct_tx(
                                 }
                                 Err(_elapsed) => {
                                     idle_wait = ts_packet::pool::maybe_trim_idle();
+                                    if let Some(due) = smoltcp_trim_due {
+                                        let now = std::time::Instant::now();
+                                        if now >= due {
+                                            let _ =
+                                                ts_netstack_smoltcp::netcore::buf_pool::trim_idle(
+                                                    SMOLTCP_IDLE_TRIM_TTL,
+                                                );
+                                            smoltcp_trim_due = None;
+                                        } else {
+                                            let rem = due.saturating_duration_since(now);
+                                            idle_wait =
+                                                Some(idle_wait.map_or(rem, |w| w.min(rem)));
+                                        }
+                                    }
                                     continue;
                                 }
                             },
@@ -967,6 +983,7 @@ async fn run_direct_tx(
                 ts_packet::pool::recycle_packet_vec(pkts);
             }
             idle_wait = Some(TX_IDLE_TRIM_AFTER);
+            smoltcp_trim_due = Some(std::time::Instant::now() + SMOLTCP_IDLE_TRIM_TTL);
         }
     }
 }

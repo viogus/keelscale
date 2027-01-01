@@ -143,6 +143,103 @@ struct Slot {
     owner_src: Option<core::net::Ipv4Addr>,
 }
 
+/// Compact sparse port-state table: an `8 KiB` bitset (`[u64; 1024]`, 1 bit per port) for O(1)
+/// non-`Closed` fast checks paired with a sparse `HashMap<u16, Slot>` holding only non-`Closed`
+/// ports (bounded by `max_active`).
+///
+/// Invariant: bit `port` in `bitset` is set iff `slots.contains_key(&port)`, and every entry in
+/// `slots` has `slot.state != State::Closed`.
+struct PortTable {
+    bitset: Box<[u64; 1024]>,
+    slots: HashMap<u16, Slot>,
+}
+
+impl PortTable {
+    fn new() -> Self {
+        Self {
+            bitset: Box::new([0u64; 1024]),
+            slots: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn contains(&self, port: u16) -> bool {
+        (self.bitset[(port >> 6) as usize] & (1u64 << (port & 63))) != 0
+    }
+
+    #[inline]
+    fn get(&self, port: u16) -> Option<&Slot> {
+        if !self.contains(port) {
+            return None;
+        }
+        self.slots.get(&port)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, port: u16) -> Option<&mut Slot> {
+        if !self.contains(port) {
+            return None;
+        }
+        self.slots.get_mut(&port)
+    }
+
+    #[inline]
+    fn state(&self, port: u16) -> State {
+        self.get(port).map_or(State::Closed, |s| s.state)
+    }
+
+    #[inline]
+    fn insert(&mut self, port: u16, slot: Slot) {
+        debug_assert_ne!(slot.state, State::Closed);
+        if slot.state == State::Closed {
+            self.remove(port);
+            return;
+        }
+        self.bitset[(port >> 6) as usize] |= 1u64 << (port & 63);
+        self.slots.insert(port, slot);
+    }
+
+    #[inline]
+    fn remove(&mut self, port: u16) -> Option<Slot> {
+        self.bitset[(port >> 6) as usize] &= !(1u64 << (port & 63));
+        self.slots.remove(&port)
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = (&u16, &Slot)> {
+        self.slots.iter()
+    }
+
+    #[inline]
+    fn iter_mut(&mut self) -> impl Iterator<Item = (&u16, &mut Slot)> {
+        self.slots.iter_mut()
+    }
+
+    #[cfg(test)]
+    fn assert_invariants(&self) {
+        let mut set_bits = 0usize;
+        for port in 0..=u16::MAX {
+            let bit = self.contains(port);
+            let in_map = self.slots.contains_key(&port);
+            assert_eq!(
+                bit, in_map,
+                "PortTable invariant violated at port {port}: bit={bit}, in_map={in_map}"
+            );
+            if bit {
+                set_bits += 1;
+            }
+        }
+        assert_eq!(set_bits, self.slots.len());
+        for (&port, slot) in &self.slots {
+            assert_ne!(
+                slot.state,
+                State::Closed,
+                "Closed slot must not remain in sparse PortTable map (port={port})"
+            );
+        }
+    }
+}
+
 /// One port's listener generation: what the manager is asked to open and reports back about.
 pub(crate) type PortRef = (Proto, u16, u32);
 
@@ -437,8 +534,8 @@ struct Inner {
     ingress: WakingPipeSender,
     batch_ingress: bool,
     epoch: Instant,
-    tcp: Vec<Slot>,
-    udp: Vec<Slot>,
+    tcp: PortTable,
+    udp: PortTable,
     held: HashMap<(Proto, u16), Vec<HeldPacket>>,
     local_held_bytes: usize,
     budget: SharedPortBudget,
@@ -460,15 +557,11 @@ impl Drop for Inner {
             }
         }
         self.local_held_bytes = 0;
-        for (port, slot) in self.tcp.iter().enumerate() {
-            if slot.state != State::Closed {
-                b.release_port(Proto::Tcp, port as u16, slot.owner_src);
-            }
+        for (&port, slot) in self.tcp.iter() {
+            b.release_port(Proto::Tcp, port, slot.owner_src);
         }
-        for (port, slot) in self.udp.iter().enumerate() {
-            if slot.state != State::Closed {
-                b.release_port(Proto::Udp, port as u16, slot.owner_src);
-            }
+        for (&port, slot) in self.udp.iter() {
+            b.release_port(Proto::Udp, port, slot.owner_src);
         }
     }
 }
@@ -511,18 +604,12 @@ impl PortGate {
         budget: SharedPortBudget,
     ) -> (Self, OpenRequests) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let closed = Slot {
-            state: State::Closed,
-            generation: 0,
-            last: 0,
-            owner_src: None,
-        };
         let inner = Inner {
             ingress,
             batch_ingress: ts_netstack_smoltcp::netcore::experiment::rx_batch_enabled(),
             epoch: Instant::now(),
-            tcp: vec![closed; 1 << 16],
-            udp: vec![closed; 1 << 16],
+            tcp: PortTable::new(),
+            udp: PortTable::new(),
             held: HashMap::new(),
             local_held_bytes: 0,
             budget,
@@ -656,7 +743,7 @@ impl PortGate {
                     IpProtocol::Udp => Proto::Udp,
                     _ => return Admit::Dropped,
                 };
-                if inner.slots(proto)[port as usize].state != State::Open {
+                if inner.table(proto).state(port) != State::Open {
                     return Admit::Dropped;
                 }
                 if is_first_frag {
@@ -700,7 +787,7 @@ impl PortGate {
         let Some((proto, port, initiating, src_ip, _dst_ip)) = classify(packet) else {
             return inner.pass(packet, admit);
         };
-        let slot_state = inner.slots(proto)[port as usize].state;
+        let slot_state = inner.table(proto).state(port);
         match slot_state {
             State::Open => inner.pass(packet, admit),
             State::Opening if initiating => inner.hold(proto, port, src_quota_key(src_ip), packet),
@@ -768,7 +855,9 @@ impl PortGate {
     /// after the held packets. Returns how many held packets the ingress queue refused.
     pub(crate) fn mark_open(&self, (proto, port, generation): PortRef) -> usize {
         let mut inner = self.lock();
-        let slot = inner.slots(proto)[port as usize];
+        let Some(slot) = inner.table(proto).get(port).copied() else {
+            return 0;
+        };
         if slot.state != State::Opening || slot.generation != generation {
             return 0;
         }
@@ -784,9 +873,10 @@ impl PortGate {
             })
             .count();
         let now = inner.now();
-        let slot = &mut inner.slots(proto)[port as usize];
-        slot.state = State::Open;
-        slot.last = now;
+        if let Some(slot) = inner.table_mut(proto).get_mut(port) {
+            slot.state = State::Open;
+            slot.last = now;
+        }
         if inner.batch_ingress && !held.is_empty() {
             inner.ingress.notify_receive();
         }
@@ -796,9 +886,11 @@ impl PortGate {
 
     /// Return `true` iff `port_ref` is still the current `State::Opening` generation for its slot.
     pub(crate) fn is_opening(&self, (proto, port, generation): PortRef) -> bool {
-        let mut inner = self.lock();
-        let slot = inner.slots(proto)[port as usize];
-        slot.state == State::Opening && slot.generation == generation
+        let inner = self.lock();
+        inner
+            .table(proto)
+            .get(port)
+            .is_some_and(|slot| slot.state == State::Opening && slot.generation == generation)
     }
 
     /// Listener `port_ref` has ended (exited, failed, panicked or was aborted). Ignored unless it
@@ -807,7 +899,7 @@ impl PortGate {
     /// port closes and anything still held for it is dropped.
     pub(crate) fn listener_ended(&self, (proto, port, generation): PortRef) -> Option<PortRef> {
         let mut inner = self.lock();
-        let slot = inner.slots(proto)[port as usize];
+        let slot = inner.table(proto).get(port).copied()?;
         if slot.state == State::Closed || slot.generation != generation {
             return None;
         }
@@ -816,7 +908,10 @@ impl PortGate {
             .get(&(proto, port))
             .is_some_and(|h| !h.is_empty());
         if slot.state == State::Closing && has_held {
-            let old_owner = inner.slots(proto)[port as usize].owner_src.take();
+            let old_owner = inner
+                .table_mut(proto)
+                .get_mut(port)
+                .and_then(|s| s.owner_src.take());
             let raw_held = inner.held.remove(&(proto, port)).unwrap_or_default();
             let old_bytes: usize = raw_held.iter().map(|(_, p)| p.len()).sum();
             inner.local_held_bytes = inner.local_held_bytes.saturating_sub(old_bytes);
@@ -851,23 +946,25 @@ impl PortGate {
                 let new_generation = inner.bump_generation();
                 inner.local_held_bytes += kept_bytes;
                 inner.held.insert((proto, port), kept);
-                let slot = &mut inner.slots(proto)[port as usize];
-                slot.state = State::Opening;
-                slot.generation = new_generation;
-                slot.last = now;
-                slot.owner_src = Some(new_owner);
+                inner.table_mut(proto).insert(
+                    port,
+                    Slot {
+                        state: State::Opening,
+                        generation: new_generation,
+                        last: now,
+                        owner_src: Some(new_owner),
+                    },
+                );
                 return Some((proto, port, new_generation));
             }
-            let slot = &mut inner.slots(proto)[port as usize];
-            slot.state = State::Closed;
+            inner.table_mut(proto).remove(port);
             return None;
         }
         inner.take_held(proto, port);
-        let owner_src = {
-            let slot = &mut inner.slots(proto)[port as usize];
-            slot.state = State::Closed;
-            slot.owner_src.take()
-        };
+        let owner_src = inner
+            .table_mut(proto)
+            .remove(port)
+            .and_then(|s| s.owner_src);
         inner.budget.release_port(proto, port, owner_src);
         None
     }
@@ -903,8 +1000,7 @@ impl PortGate {
         let mut claimed = Vec::new();
         let mut stale_opening = Vec::new();
         for proto in [Proto::Tcp, Proto::Udp] {
-            for (port, slot) in inner.slots(proto).iter_mut().enumerate() {
-                let port = port as u16;
+            for (&port, slot) in inner.table_mut(proto).iter_mut() {
                 let age = now.saturating_sub(slot.last);
                 match slot.state {
                     State::Open => {
@@ -944,7 +1040,14 @@ impl Inner {
         u32::try_from(self.epoch.elapsed().as_secs()).unwrap_or(u32::MAX)
     }
 
-    fn slots(&mut self, proto: Proto) -> &mut [Slot] {
+    fn table(&self, proto: Proto) -> &PortTable {
+        match proto {
+            Proto::Tcp => &self.tcp,
+            Proto::Udp => &self.udp,
+        }
+    }
+
+    fn table_mut(&mut self, proto: Proto) -> &mut PortTable {
         match proto {
             Proto::Tcp => &mut self.tcp,
             Proto::Udp => &mut self.udp,
@@ -968,11 +1071,15 @@ impl Inner {
         let generation = self.bump_generation();
         // Manager gone: nothing will ever open the port.
         self.open_requests.send((proto, port, generation)).ok()?;
-        let slot = &mut self.slots(proto)[port as usize];
-        slot.state = State::Opening;
-        slot.generation = generation;
-        slot.last = now;
-        slot.owner_src = Some(src_ip);
+        self.table_mut(proto).insert(
+            port,
+            Slot {
+                state: State::Opening,
+                generation,
+                last: now,
+                owner_src: Some(src_ip),
+            },
+        );
         Some(generation)
     }
 
@@ -1585,9 +1692,9 @@ mod tests {
         g3.mark_open(r3);
         {
             let mut inner = g3.lock();
-            inner.slots(Proto::Udp)[5353].last = 0;
-            inner.slots(Proto::Tcp)[443].last = 0;
-            inner.slots(Proto::Tcp)[8443].last = 0;
+            inner.table_mut(Proto::Udp).get_mut(5353).unwrap().last = 0;
+            inner.table_mut(Proto::Tcp).get_mut(443).unwrap().last = 0;
+            inner.table_mut(Proto::Tcp).get_mut(8443).unwrap().last = 0;
             // Fake elapsed >= 20s by shifting epoch backwards isn't possible; simulate via age 0 vs idle 0/120.
         }
         let claimed = g3.claim_for_teardown_by_activity(
@@ -1747,5 +1854,110 @@ mod tests {
         assert_eq!(g_hold.ingress(&mk_udp(2, 20_001)), Admit::Dropped);
         assert_eq!(held_budget.lock().active, before_active);
         assert_eq!(held_budget.lock().held_bytes, before_held);
+    }
+
+    #[test]
+    fn port_gate_bitset_and_map_stay_in_sync_across_open_expire_reopen_and_cap() {
+        let check_sync = |g: &PortGate| {
+            let inner = g.lock();
+            inner.tcp.assert_invariants();
+            inner.udp.assert_invariants();
+        };
+
+        let (g, mut reqs, mut ns) = gate(4);
+        check_sync(&g);
+
+        // Rapid open -> mark_open -> claim_for_teardown -> SYN-during-closing reopen ->
+        // mark_open -> expire -> close churn on the same ports (including boundary ports 1, 63, 64, 65535).
+        let churn_ports: [u16; 4] = [1, 63, 64, u16::MAX];
+        for round in 0..5u32 {
+            let mut refs = Vec::new();
+            for &p in &churn_ports {
+                let pkt = if round % 2 == 0 {
+                    tcp(p, true, false)
+                } else {
+                    udp(p)
+                };
+                assert_eq!(g.ingress(&pkt), Admit::Held);
+                refs.push(reqs.0.try_recv().unwrap());
+            }
+            check_sync(&g);
+
+            // At max_active = 4, a 5th port must be dropped without mutating bitset or map.
+            assert_eq!(g.ingress(&tcp(5000, true, false)), Admit::Dropped);
+            assert_eq!(g.ingress(&udp(5001)), Admit::Dropped);
+            check_sync(&g);
+
+            for r in &refs {
+                g.mark_open(*r);
+            }
+            drain(&mut ns);
+            check_sync(&g);
+
+            // Claim all 4 idle ports for teardown -> Closing.
+            let claimed = g.claim_for_teardown(Duration::ZERO, Duration::MAX, never_busy);
+            assert_eq!(claimed.len(), 4);
+            check_sync(&g);
+
+            // While all 4 ports are Closing (at per-src cap = max_active = 4), an initiating packet
+            // from the saturated source is dropped cleanly without desynchronizing bitset and map.
+            let reopen_pkt = if round % 2 == 0 {
+                tcp(churn_ports[0], true, false)
+            } else {
+                udp(churn_ports[0])
+            };
+            assert_eq!(g.ingress(&reopen_pkt), Admit::Dropped);
+            check_sync(&g);
+
+            // End one of the other Closing ports to free a budget slot, then send an initiating
+            // packet to `churn_ports[0]` while it is still Closing so `listener_ended` transitions
+            // Closing -> Opening (reopen), while the remaining ports transition Closing -> Closed.
+            let mut remaining_claimed = Vec::new();
+            let mut freed_one = false;
+            for r in claimed {
+                if !freed_one && r.1 != churn_ports[0] {
+                    assert_eq!(g.listener_ended(r), None);
+                    freed_one = true;
+                    check_sync(&g);
+                } else {
+                    remaining_claimed.push(r);
+                }
+            }
+            assert_eq!(g.ingress(&reopen_pkt), Admit::Held);
+            check_sync(&g);
+
+            let mut reopened_ref = None;
+            for r in remaining_claimed {
+                let res = g.listener_ended(r);
+                if r.1 == churn_ports[0] {
+                    reopened_ref = Some(res.expect("held packet during Closing must reopen"));
+                } else {
+                    assert_eq!(res, None);
+                }
+                check_sync(&g);
+            }
+
+            // Now 3 slots are free and 1 slot (`churn_ports[0]`) is Opening.
+            let reopened = reopened_ref.unwrap();
+            assert!(g.is_opening(reopened));
+            g.mark_open(reopened);
+            drain(&mut ns);
+            check_sync(&g);
+
+            // Expire and close the reopened port cleanly.
+            let last_claimed = g.claim_for_teardown(Duration::ZERO, Duration::MAX, never_busy);
+            assert_eq!(last_claimed, vec![reopened]);
+            assert_eq!(g.listener_ended(reopened), None);
+            check_sync(&g);
+        }
+
+        // All ports closed: both tables must be completely empty with zero bits set.
+        {
+            let inner = g.lock();
+            assert!(inner.tcp.slots.is_empty());
+            assert!(inner.udp.slots.is_empty());
+            inner.tcp.assert_invariants();
+            inner.udp.assert_invariants();
+        }
     }
 }

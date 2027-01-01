@@ -77,6 +77,7 @@ mod std_pool {
         small: VecDeque<BytesMut>,
         mtu: VecDeque<BytesMut>,
         bulk: VecDeque<BytesMut>,
+        last_used: Option<std::time::Instant>,
     }
 
     impl ShardRings {
@@ -141,6 +142,7 @@ mod std_pool {
                     break;
                 };
                 if cand.try_reclaim(tier_cap) {
+                    guard.last_used = Some(std::time::Instant::now());
                     cand.clear();
                     return (cand, tag);
                 }
@@ -188,7 +190,48 @@ mod std_pool {
         let ring = guard.ring_mut(tag.tier);
         if ring.len() < max_slots {
             ring.push_back(slab);
+            guard.last_used = Some(std::time::Instant::now());
         }
+    }
+
+    /// Release all cached slabs from shards that have been idle for at least `idle_ttl` as of
+    /// `now`, dropping the freed [`BytesMut`] buffers strictly outside each shard's lock.
+    pub(super) fn trim_idle_at(now: std::time::Instant, idle_ttl: core::time::Duration) -> usize {
+        let Some(p) = POOL.get() else {
+            return 0;
+        };
+        let mut reclaimed = 0usize;
+        for shard in &p.shards {
+            let drained = {
+                let mut guard = shard
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let is_idle = guard
+                    .last_used
+                    .is_some_and(|ts| now.saturating_duration_since(ts) >= idle_ttl);
+                if !is_idle {
+                    None
+                } else {
+                    let small = core::mem::take(&mut guard.small);
+                    let mtu = core::mem::take(&mut guard.mtu);
+                    let bulk = core::mem::take(&mut guard.bulk);
+                    guard.last_used = None;
+                    Some((small, mtu, bulk))
+                }
+            };
+            if let Some((small, mtu, bulk)) = drained {
+                reclaimed += small.len() + mtu.len() + bulk.len();
+                drop(small);
+                drop(mtu);
+                drop(bulk);
+            }
+        }
+        reclaimed
+    }
+
+    pub(super) fn trim_idle(idle_ttl: core::time::Duration) -> usize {
+        trim_idle_at(std::time::Instant::now(), idle_ttl)
     }
 
     #[cfg(test)]
@@ -208,6 +251,20 @@ mod std_pool {
             }
         }
         count
+    }
+}
+
+/// Reclaim cached 320 B / 2 KiB / 64 KiB slabs from pool shards that have been idle for at least
+/// `idle_ttl`, releasing their memory back to the OS. Returns the total number of slabs reclaimed.
+pub fn trim_idle(idle_ttl: core::time::Duration) -> usize {
+    #[cfg(feature = "std")]
+    {
+        std_pool::trim_idle(idle_ttl)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let _ = idle_ttl;
+        0
     }
 }
 
@@ -268,8 +325,15 @@ mod tests {
 
     use super::*;
 
+    /// Serialize tests that inspect the process-global `POOL` so concurrent tests cannot
+    /// observe each other's trims or allocations.
+    static TEST_POOL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn split_to_and_clone_keep_backing_slab_intact_until_last_drop() {
+        let _guard = TEST_POOL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut pattern = [0u8; 1024];
         for (i, byte) in pattern.iter_mut().enumerate() {
             *byte = (i * 37 % 251) as u8;
@@ -301,6 +365,9 @@ mod tests {
 
     #[test]
     fn oversized_payload_above_64k_bypasses_pool_without_retaining_slab() {
+        let _guard = TEST_POOL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let big = alloc::vec![0xA5u8; 70_000];
         let before = total_pooled_in_tier(PoolTier::Bulk);
         let b = copy_to_pooled_bytes(&big);
@@ -332,6 +399,56 @@ mod tests {
         assert!(
             arch.contains("8-way sharded `320 B` / `2,048 B` / `65,536 B`"),
             "docs/ARCHITECTURE.md must match buf_pool SHARDS=8 and 320/2048/65536 tiers"
+        );
+    }
+
+    #[test]
+    fn global_buf_pool_trim_idle_reclaims_expired_slabs() {
+        let _guard = TEST_POOL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Populate all three tiers (Small <= 320 B, Mtu <= 2 KiB, Bulk <= 64 KiB) across shards.
+        let mut held = Vec::new();
+        for _ in 0..16 {
+            held.push(copy_to_pooled_bytes(&[0x11u8; 128]));
+            held.push(copy_to_pooled_bytes(&[0x22u8; 1024]));
+            held.push(copy_to_pooled_bytes(&[0x33u8; 32_768]));
+        }
+        drop(held);
+
+        assert!(
+            total_pooled_in_tier(PoolTier::Small) > 0
+                && total_pooled_in_tier(PoolTier::Mtu) > 0
+                && total_pooled_in_tier(PoolTier::Bulk) > 0,
+            "all tiers should hold pooled slabs before trim"
+        );
+
+        // A long TTL must not reclaim freshly used shards.
+        let early = trim_idle(core::time::Duration::from_secs(60));
+        assert_eq!(early, 0, "fresh shards must not be trimmed before idle_ttl");
+
+        // Advancing past idle_ttl must reclaim all expired slabs across all three tiers.
+        let reclaimed = std_pool::trim_idle_at(
+            std::time::Instant::now() + core::time::Duration::from_secs(31),
+            core::time::Duration::from_secs(30),
+        );
+        assert!(
+            reclaimed >= 48,
+            "expected all 48 slabs across Small/Mtu/Bulk tiers to be reclaimed, got {reclaimed}"
+        );
+
+        // Fresh allocations across all tiers must succeed cleanly after trimming, and the public
+        // `trim_idle` entry point must reclaim them once idle_ttl elapses.
+        let small = copy_to_pooled_bytes(&[0xAAu8; 64]);
+        let mtu = copy_to_pooled_bytes(&[0xBBu8; 1500]);
+        let bulk = copy_to_pooled_bytes(&[0xCCu8; 16_384]);
+        assert_eq!(&small[..], &[0xAAu8; 64]);
+        assert_eq!(&mtu[..], &[0xBBu8; 1500]);
+        assert_eq!(&bulk[..], &[0xCCu8; 16_384]);
+        drop((small, mtu, bulk));
+        assert!(
+            trim_idle(core::time::Duration::ZERO) >= 3,
+            "public trim_idle must reclaim freshly returned slabs at idle_ttl = 0"
         );
     }
 }

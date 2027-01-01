@@ -305,7 +305,7 @@ async fn run_tcp_all_ports_with_timeouts<D: RealDialer>(
                     g.store(ports.len(), Ordering::Relaxed);
                 }
             }
-            _ = reap.tick() => {
+            _ = reap.tick(), if !ports.is_empty() => {
                 let now = Instant::now();
                 let before = ports.len();
                 // Aborts each evicted listener and releases its SharedPortBudget slot via PortEntry::drop.
@@ -472,7 +472,7 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                     ports.remove(&port);
                 }
             }
-            _ = reap.tick() => {
+            _ = reap.tick(), if !ports.is_empty() => {
                 let now = Instant::now();
                 let before = ports.len();
                 ports.retain(|_, e| {
@@ -671,7 +671,7 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
                     start(reopen, &mut tasks, &mut task_ports, &mut listeners);
                 }
             }
-            _ = reap.tick() => {
+            _ = reap.tick(), if !listeners.is_empty() => {
                 let status = |proto, port| {
                     listeners.get(&(proto, port)).map_or((false, false), |l| {
                         let cur_act = l.activity_count.load(Ordering::Relaxed);

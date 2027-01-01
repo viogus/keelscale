@@ -346,7 +346,7 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                     }
                 }
             }
-            _ = reap.tick() => {
+            _ = reap.tick(), if !flows.is_empty() => {
                 let before = flows.len();
                 // Age, not a `now - idle` cutoff: near the epoch that cutoff saturates to 0, and a
                 // flow created in the port's first millisecond (`last == 0`, e.g. the gate's held
