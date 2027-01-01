@@ -42,7 +42,7 @@ zeroize.workspace = true
 
 [features]
 default = []
-# Transport data only. Handshake and cookie AEAD remain RustCrypto.
+# Transport data, handshake, and cookie AEAD via ring::aead.
 ring-aead = ["dep:ring"]
 
 [dev-dependencies]

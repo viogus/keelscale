@@ -129,6 +129,54 @@ fn wycheproof_xchacha20poly1305_adversarial_kat() {
                 TestResult::Acceptable => {}
             }
 
+            // When `ring-aead` is enabled, also validate our HChaCha20 + ring::aead::CHACHA20_POLY1305
+            // XChaCha20-Poly1305 construction against the exact same Wycheproof vector.
+            #[cfg(feature = "ring-aead")]
+            {
+                let key_arr: [u8; 32] = t.key.as_slice().try_into().expect("32-byte key");
+                let nonce_arr: [u8; 24] = t.nonce.as_slice().try_into().expect("24-byte nonce");
+                let tag_arr: [u8; 16] = t.tag.as_slice().try_into().expect("16-byte tag");
+                if matches!(t.result, TestResult::Valid) {
+                    let mut ring_buf = t.pt.to_vec();
+                    let ring_tag = ts_tunnel::xchacha20poly1305_seal_in_place_detached(
+                        &key_arr,
+                        &nonce_arr,
+                        &t.aad,
+                        &mut ring_buf,
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!("tc {} {:?}: ring xchacha seal failed: {e}", t.tc_id, t.flags)
+                    });
+                    assert_eq!(ring_buf.as_slice(), t.ct.as_slice());
+                    assert_eq!(ring_tag.as_slice(), t.tag.as_slice());
+                }
+                let mut ring_ct = t.ct.to_vec();
+                let ring_opened = ts_tunnel::xchacha20poly1305_open_in_place_detached(
+                    &key_arr,
+                    &nonce_arr,
+                    &t.aad,
+                    &mut ring_ct,
+                    &tag_arr,
+                );
+                match t.result {
+                    TestResult::Valid => {
+                        ring_opened.unwrap_or_else(|e| {
+                            panic!("tc {} {:?}: ring xchacha open failed: {e}", t.tc_id, t.flags)
+                        });
+                        assert_eq!(ring_ct.as_slice(), t.pt.as_slice());
+                    }
+                    TestResult::Invalid => {
+                        assert!(
+                            ring_opened.is_err(),
+                            "tc {} {:?}: CRITICAL auth-bypass in ring xchacha",
+                            t.tc_id,
+                            t.flags
+                        );
+                    }
+                    TestResult::Acceptable => {}
+                }
+            }
+
             ran += 1;
         }
     }

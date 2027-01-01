@@ -22,7 +22,7 @@ harness = false
 
 [dependencies]
 ts_capability.workspace = true
-ts_control.workspace = true
+ts_control = { workspace = true, default-features = false }
 ts_keys.workspace = true
 ts_packetfilter = { workspace = true, features = ["bart", "serde-state"] }
 bytes.workspace = true
@@ -48,6 +48,7 @@ zeroize.workspace = true
 zrip.workspace = true
 
 [dev-dependencies]
+ts_control = { workspace = true, features = ["async_tokio"] }
 ts_control_serde.workspace = true
 ts_derp.workspace = true
 

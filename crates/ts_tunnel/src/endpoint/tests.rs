@@ -84,8 +84,8 @@ fn bare_endpoint_state() -> EndpointState {
 }
 
 /// A random ChaCha20Poly1305 session key for building bare send/recv sessions in tests.
-fn random_session_key() -> chacha20poly1305::Key {
-    rand::random::<[u8; 32]>().into()
+fn random_session_key() -> [u8; 32] {
+    rand::random::<[u8; 32]>()
 }
 
 /// An instant safely older than `REJECT_AFTER_TIME` (so `expired()` is true), with a saturating
@@ -4004,8 +4004,8 @@ fn seed_direct_session_pair_at_for_miri(
     seed: u8,
     now: Instant,
 ) {
-    let k_gw_to_p: chacha20poly1305::Key = [seed ^ 0xA5; 32].into();
-    let k_p_to_gw: chacha20poly1305::Key = [seed ^ 0x5A; 32].into();
+    let k_gw_to_p: [u8; 32] = [seed ^ 0xA5; 32];
+    let k_p_to_gw: [u8; 32] = [seed ^ 0x5A; 32];
     let sid_on_p = peer_ep.state.ids.allocate_session(pid);
     let sid_on_gw = gw.state.ids.allocate_session(pid);
 
@@ -4052,7 +4052,7 @@ fn multipeer_send_parallelizes_active_peers_and_preserves_queued_expired_and_cla
     // Direct `encrypt_slice` check: clamped trailing packets past `REJECT_AFTER_MESSAGES` must be
     // zeroized and truncated in place rather than left as plaintext.
     {
-        let sess = TransmitSession::new([0x5Au8; 32].into(), SessionId::from(7), Instant::now());
+        let sess = TransmitSession::new([0x5Au8; 32], SessionId::from(7), Instant::now());
         sess.set_nonce_for_test(crate::session::REJECT_AFTER_MESSAGES - 2);
         let mut slice_pkts: Vec<PacketMut> = (0..4u8)
             .map(|i| PacketMut::from(vec![0xA0 | i; payload_len].as_slice()))

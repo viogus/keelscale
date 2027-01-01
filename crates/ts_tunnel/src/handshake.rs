@@ -1,13 +1,19 @@
 use std::{sync::Arc, time::Instant};
 
 use crate::scheduler::Handle;
+#[cfg(not(feature = "ring-aead"))]
 use aead::AeadInPlace;
 use blake2::{Blake2s256, Digest};
+#[cfg(not(feature = "ring-aead"))]
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
 use hkdf::SimpleHkdf;
+#[cfg(feature = "ring-aead")]
+use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use ts_keys::{NodeKeyPair, NodePrivateKey, NodePublicKey};
 use ts_packet::PacketMut;
 use zerocopy::{FromZeros, IntoBytes};
+#[cfg(feature = "ring-aead")]
+use zeroize::Zeroizing;
 
 use crate::{
     config::Psk,
@@ -21,8 +27,8 @@ use crate::{
 /// The symmetric session keys produced by a WireGuard handshake.
 #[derive(zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 struct SessionKeys {
-    initiator_to_responder: chacha20poly1305::Key,
-    responder_to_initiator: chacha20poly1305::Key,
+    initiator_to_responder: [u8; 32],
+    responder_to_initiator: [u8; 32],
 }
 
 /// The state of a partially processed handshake.
@@ -35,18 +41,29 @@ struct SessionKeys {
 /// Wipes its secret key-derivation material on drop: each `mix_*` step consumes `self` and produces
 /// a fresh state, so the superseded `chaining_key` (a live HKDF chaining secret) is dropped — and
 /// now zeroized — every step rather than lingering in freed stack memory. `cipher` is skipped
-/// because `ChaCha20Poly1305` is itself `ZeroizeOnDrop` (and not `Zeroize`); it wipes its own key
-/// via drop-glue. `hash` is not secret (it is a public transcript hash) but zeroizes for free as a
-/// fixed array. No `Debug` is derived, so none of this can leak through `{:?}`.
+/// because `ChaCha20Poly1305` / `Zeroizing<[u8; 32]>` is itself `ZeroizeOnDrop`; it wipes its own
+/// key via drop-glue. `hash` is not secret (it is a public transcript hash) but zeroizes for free
+/// as a fixed array. No `Debug` is derived, so none of this can leak through `{:?}`.
 #[derive(Clone, zeroize::ZeroizeOnDrop)]
 struct HandshakeState {
     hash: [u8; 32],
     chaining_key: [u8; 32],
+    #[cfg(feature = "ring-aead")]
+    #[zeroize(skip)]
+    cipher: Option<Zeroizing<[u8; 32]>>,
+    #[cfg(not(feature = "ring-aead"))]
     #[zeroize(skip)]
     cipher: Option<ChaCha20Poly1305>,
 }
 
+/// Initialize a handshake AEAD key/cipher with the given 32-byte key.
+#[cfg(feature = "ring-aead")]
+fn must_cipher(key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(*key)
+}
+
 /// Initialize a ChaCha20Poly1305 cipher with the given key.
+#[cfg(not(feature = "ring-aead"))]
 fn must_cipher(key: &[u8; 32]) -> ChaCha20Poly1305 {
     ChaCha20Poly1305::new(key.into())
 }
@@ -143,8 +160,8 @@ impl HandshakeState {
         let k1 = zeroize::Zeroizing::new(k1);
         let k2 = zeroize::Zeroizing::new(k2);
         SessionKeys {
-            initiator_to_responder: chacha20poly1305::Key::clone_from_slice(k1.as_ref()),
-            responder_to_initiator: chacha20poly1305::Key::clone_from_slice(k2.as_ref()),
+            initiator_to_responder: *k1,
+            responder_to_initiator: *k2,
         }
     }
 
@@ -177,12 +194,33 @@ impl HandshakeState {
         let (dst_body, dst_tag) = dst.split_at_mut(cleartext.len());
         dst_body.copy_from_slice(cleartext);
         let nonce = [0; 12];
-        // ChaCha20Poly1305 only fails if you try to encrypt more than ~274GiB in a single call.
-        // Handshake messages are fixed-size tiny buffers.
-        let Ok(tag) = cipher.encrypt_in_place_detached(&nonce.into(), &self.hash, dst_body) else {
-            unreachable!("Noise handshake payload cannot overflow ChaCha20 counter");
-        };
-        dst_tag.copy_from_slice(tag.as_slice());
+        #[cfg(feature = "ring-aead")]
+        {
+            let ring_cipher = LessSafeKey::new(
+                UnboundKey::new(&CHACHA20_POLY1305, cipher.as_ref())
+                    .expect("fixed-size ChaCha20-Poly1305 key"),
+            );
+            // ChaCha20Poly1305 only fails if you try to encrypt more than ~274GiB in a single call.
+            // Handshake messages are fixed-size tiny buffers.
+            let Ok(tag) = ring_cipher.seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(&self.hash),
+                dst_body,
+            ) else {
+                unreachable!("Noise handshake payload cannot overflow ChaCha20 counter");
+            };
+            dst_tag.copy_from_slice(tag.as_ref());
+        }
+        #[cfg(not(feature = "ring-aead"))]
+        {
+            // ChaCha20Poly1305 only fails if you try to encrypt more than ~274GiB in a single call.
+            // Handshake messages are fixed-size tiny buffers.
+            let Ok(tag) = cipher.encrypt_in_place_detached(&nonce.into(), &self.hash, dst_body)
+            else {
+                unreachable!("Noise handshake payload cannot overflow ChaCha20 counter");
+            };
+            dst_tag.copy_from_slice(tag.as_slice());
+        }
         self.mix_hash(dst)
     }
 
@@ -195,15 +233,47 @@ impl HandshakeState {
             return None;
         }
         let cipher = self.cipher.take()?;
-        // Awkward API, see the longer comment in encrypt() for details.
-        dst.copy_from_slice(ct_body);
         let nonce = [0; 12];
-        cipher
-            .decrypt_in_place_detached(&nonce.into(), &self.hash, dst, ct_tag.into())
-            .inspect_err(|e| {
-                tracing::warn!(error = %e, "decryption failed");
-            })
-            .ok()?;
+        #[cfg(feature = "ring-aead")]
+        {
+            let _ = ct_tag;
+            let ring_cipher = LessSafeKey::new(
+                UnboundKey::new(&CHACHA20_POLY1305, cipher.as_ref())
+                    .expect("fixed-size ChaCha20-Poly1305 key"),
+            );
+            let mut stack_buf = Zeroizing::new([0u8; 64]);
+            let mut heap_buf = Zeroizing::new(Vec::new());
+            let buf: &mut [u8] = if ciphertext.len() <= stack_buf.len() {
+                let s = &mut stack_buf[..ciphertext.len()];
+                s.copy_from_slice(ciphertext);
+                s
+            } else {
+                heap_buf.extend_from_slice(ciphertext);
+                heap_buf.as_mut_slice()
+            };
+            let plaintext = ring_cipher
+                .open_in_place(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::from(&self.hash),
+                    buf,
+                )
+                .inspect_err(|_| {
+                    tracing::warn!("decryption failed");
+                })
+                .ok()?;
+            dst.copy_from_slice(plaintext);
+        }
+        #[cfg(not(feature = "ring-aead"))]
+        {
+            // Awkward API, see the longer comment in encrypt() for details.
+            dst.copy_from_slice(ct_body);
+            cipher
+                .decrypt_in_place_detached(&nonce.into(), &self.hash, dst, ct_tag.into())
+                .inspect_err(|e| {
+                    tracing::warn!(error = %e, "decryption failed");
+                })
+                .ok()?;
+        }
         Some(self.mix_hash(ciphertext))
     }
 }
@@ -755,8 +825,8 @@ mod tests {
     fn derived_session_keys_wipe_both_directions() {
         use zeroize::Zeroize;
         let mut keys = SessionKeys {
-            initiator_to_responder: [0x42; 32].into(),
-            responder_to_initiator: [0x69; 32].into(),
+            initiator_to_responder: [0x42; 32],
+            responder_to_initiator: [0x69; 32],
         };
         keys.zeroize();
         assert!(keys.initiator_to_responder.iter().all(|&b| b == 0));
@@ -874,8 +944,8 @@ mod tests {
 
         // Go split: kdf2(ck, empty) → (send_key_i2r, recv_key_r2i), matching `finish()`'s
         // (initiator_to_responder, responder_to_initiator).
-        let i2r: [u8; 32] = session_keys.initiator_to_responder.into();
-        let r2i: [u8; 32] = session_keys.responder_to_initiator.into();
+        let i2r: [u8; 32] = session_keys.initiator_to_responder;
+        let r2i: [u8; 32] = session_keys.responder_to_initiator;
         assert_eq!(
             i2r,
             unhex32("a18cc809fd05b6b5f99644cf506f89dce368c2f54a9dbeb9a384f36c274317ef"),

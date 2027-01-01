@@ -20,7 +20,7 @@ use crate::{
     transport_aead::TransportCipher,
 };
 
-type SessionKey = chacha20poly1305::Key;
+type SessionKey = [u8; 32];
 
 /// Session age past which the transmit side is considered stale and a key rotation
 /// (rehandshake) should be initiated. This is `REKEY-AFTER-TIME` from the WireGuard
@@ -189,6 +189,7 @@ impl From<u64> for Nonce {
     }
 }
 
+#[cfg(any(test, not(feature = "ring-aead")))]
 impl AsRef<chacha20poly1305::Nonce> for Nonce {
     fn as_ref(&self) -> &chacha20poly1305::Nonce {
         let array: &[u8] = self.as_bytes();
@@ -1100,7 +1101,7 @@ mod tests {
             // the generator. `batch(n)` consumes n consecutive nonces starting at the current
             // value, so reserving `counter` of them leaves the next packet on `counter`.
             let session =
-                TransmitSession::new(key_bytes.into(), SessionId::from(0), Instant::now());
+                TransmitSession::new(key_bytes, SessionId::from(0), Instant::now());
             let _ = session.nonce.batch(*counter as usize);
 
             // This KAT pins the transport nonce PACKING and the raw ChaCha20Poly1305 seal against
@@ -1155,7 +1156,7 @@ mod tests {
         ];
 
         for (in_len, padded_len) in cases {
-            let session = TransmitSession::new(key.into(), SessionId::from(0), Instant::now());
+            let session = TransmitSession::new(key, SessionId::from(0), Instant::now());
             let mut pkt = [PacketMut::from(vec![0xABu8; in_len].as_slice())];
             session.encrypt(&mut pkt);
 
@@ -1167,7 +1168,7 @@ mod tests {
             );
 
             // And it must still decrypt back to the padded plaintext on a matching receive session.
-            let mut recv = ReceiveSession::new(key.into(), SessionId::from(0), Instant::now());
+            let mut recv = ReceiveSession::new(key, SessionId::from(0), Instant::now());
             assert!(
                 recv.decrypt_one(&mut pkt[0]),
                 "input {in_len}: must decrypt"
@@ -1195,7 +1196,7 @@ mod tests {
         let short = b"short"; // 5 bytes -> +11 zero pad
 
         for input in [&payload[..], &short[..]] {
-            let session = TransmitSession::new(key.into(), SessionId::from(7), Instant::now());
+            let session = TransmitSession::new(key, SessionId::from(7), Instant::now());
             let mut pkt = [PacketMut::from(input)];
             session.encrypt(&mut pkt);
 
@@ -1223,8 +1224,8 @@ mod tests {
         let k: [u8; 32] = rand::random();
         let session = SessionId::random();
         let now = Instant::now();
-        let send = TransmitSession::new(k.into(), session, now);
-        let mut recv = ReceiveSession::new(k.into(), session, now);
+        let send = TransmitSession::new(k, session, now);
+        let mut recv = ReceiveSession::new(k, session, now);
 
         // "foobar" (6 bytes) is zero-padded up to PADDING_MULTIPLE (16) before sealing, so the frame
         // is TransportDataHeader(16) || ciphertext(16) || tag(16) = 48 bytes, and decrypt yields the
@@ -1282,11 +1283,11 @@ mod tests {
                 frame.extend_front_from_slice(header.as_bytes());
                 let expected_frame = frame.as_ref().to_vec();
 
-                let mut recv = ReceiveSession::new(key.into(), id, now);
+                let mut recv = ReceiveSession::new(key, id, now);
                 assert!(recv.decrypt_one(&mut frame));
                 assert_eq!(frame.as_ref(), padded);
 
-                let send = TransmitSession::new(key.into(), id, now);
+                let send = TransmitSession::new(key, id, now);
                 send.nonce.set_count(counter);
                 let mut frames = [PacketMut::from(input.as_slice())];
                 send.encrypt(&mut frames);
@@ -1305,8 +1306,8 @@ mod tests {
         let key = [0x42u8; 32];
         let id = SessionId::from(17);
         let now = Instant::now();
-        let send = TransmitSession::new(key.into(), id, now);
-        let mut recv = ReceiveSession::new(key.into(), id, now);
+        let send = TransmitSession::new(key, id, now);
+        let mut recv = ReceiveSession::new(key, id, now);
         let mut frames = [PacketMut::from(&b"authenticated payload"[..])];
         send.encrypt(&mut frames);
         let wire = frames[0].as_ref().to_vec();
@@ -1342,8 +1343,8 @@ mod tests {
         let k: [u8; 32] = rand::random();
         let session = SessionId::random();
         let now = Instant::now();
-        let send = TransmitSession::new(k.into(), session, now);
-        let recv = ReceiveSession::new(k.into(), session, now);
+        let send = TransmitSession::new(k, session, now);
+        let recv = ReceiveSession::new(k, session, now);
 
         // stale() is keyed on REKEY_AFTER_TIME (120s): not stale before, stale after.
         assert!(!send.stale(now));
@@ -1390,7 +1391,7 @@ mod tests {
         let now = Instant::now();
 
         // Just below the rekey-volume threshold: a fresh session is neither stale nor expired.
-        let send = TransmitSession::new(k.into(), SessionId::random(), now);
+        let send = TransmitSession::new(k, SessionId::random(), now);
         send.nonce.set_count(REKEY_AFTER_MESSAGES - 1);
         assert!(
             !send.stale(now),
@@ -1399,7 +1400,7 @@ mod tests {
         assert!(!send.expired(now));
 
         // At/over the rekey-volume threshold (but below reject): stale → rekey, not yet expired.
-        let send = TransmitSession::new(k.into(), SessionId::random(), now);
+        let send = TransmitSession::new(k, SessionId::random(), now);
         send.nonce.set_count(REKEY_AFTER_MESSAGES);
         assert!(
             send.stale(now),
@@ -1411,7 +1412,7 @@ mod tests {
         );
 
         // At the hard reject ceiling: expired even at t=0 (the send session must stop).
-        let send = TransmitSession::new(k.into(), SessionId::random(), now);
+        let send = TransmitSession::new(k, SessionId::random(), now);
         send.nonce.set_count(REJECT_AFTER_MESSAGES);
         assert!(
             send.expired(now),
@@ -1466,7 +1467,7 @@ mod tests {
         let k: [u8; 32] = rand::random();
         let session = SessionId::random();
         let now = Instant::now();
-        let send = TransmitSession::new(k.into(), session, now);
+        let send = TransmitSession::new(k, session, now);
 
         // Emit several empty keepalives (the `encapsulate(&[])` path the endpoint uses).
         for _ in 0..5 {
@@ -1489,8 +1490,8 @@ mod tests {
         let key: [u8; 32] = [0x5Au8; 32];
         let id = SessionId::from(99);
         let now = Instant::now();
-        let send = TransmitSession::new(key.into(), id, now);
-        let mut recv = ReceiveSession::new(key.into(), id, now);
+        let send = TransmitSession::new(key, id, now);
+        let mut recv = ReceiveSession::new(key, id, now);
 
         let pool = CryptoPool::get();
         let payload_len = if cfg!(miri) { 128 } else { 1408 };
@@ -1597,8 +1598,8 @@ mod tests {
         let key: [u8; 32] = [0x3Cu8; 32];
         let id = SessionId::from(77);
         let now = Instant::now();
-        let send = TransmitSession::new(key.into(), id, now);
-        let mut recv = ReceiveSession::new(key.into(), id, now);
+        let send = TransmitSession::new(key, id, now);
+        let mut recv = ReceiveSession::new(key, id, now);
 
         // 192 packets (> INLINE_STATES = 128) with mid-batch corrupt tag and intra-batch duplicate.
         let payload_len = if cfg!(miri) { 64 } else { 1280 };
@@ -1661,8 +1662,8 @@ mod tests {
         let key: [u8; 32] = [0x5Au8; 32];
         let id = SessionId::from(91);
         let now = Instant::now();
-        let send = TransmitSession::new(key.into(), id, now);
-        let mut recv = ReceiveSession::new(key.into(), id, now);
+        let send = TransmitSession::new(key, id, now);
+        let mut recv = ReceiveSession::new(key, id, now);
 
         // 1. Exercise 3-phase `decrypt_shared` directly: Phase B ALWAYS opens intra-batch
         //    duplicates into plaintext regardless of `CryptoPool` byte thresholds, and Phase C

@@ -79,8 +79,8 @@ fn run_batch_sweep(backend: &str) {
             let now = Instant::now();
             let key = [7u8; 32];
             let id = messages::SessionId::from(1);
-            let send = session::TransmitSession::new(key.into(), id, now);
-            let mut recv = session::ReceiveSession::new(key.into(), id, now);
+            let send = session::TransmitSession::new(key, id, now);
+            let mut recv = session::ReceiveSession::new(key, id, now);
 
             let make_pkt = || {
                 let mut p = PacketMut::with_capacity(64 + size + 64);
@@ -155,8 +155,8 @@ fn run_ci_gate() {
     {
         let now = Instant::now();
         let id = messages::SessionId::from(99);
-        let send = session::TransmitSession::new([9u8; 32].into(), id, now);
-        let mut recv = session::ReceiveSession::new([9u8; 32].into(), id, now);
+        let send = session::TransmitSession::new([9u8; 32], id, now);
+        let mut recv = session::ReceiveSession::new([9u8; 32], id, now);
         let mut warm: Vec<PacketMut> = (0..128)
             .map(|_| {
                 let mut p = PacketMut::with_capacity(64 + 1280 + 64);
@@ -177,8 +177,8 @@ fn run_ci_gate() {
         let ops = ((80_000.0 * scale).round() as usize).max(200);
         let now = Instant::now();
         let id = messages::SessionId::from(1);
-        let send = session::TransmitSession::new([7u8; 32].into(), id, now);
-        let mut recv = session::ReceiveSession::new([7u8; 32].into(), id, now);
+        let send = session::TransmitSession::new([7u8; 32], id, now);
+        let mut recv = session::ReceiveSession::new([7u8; 32], id, now);
         let mut pkt = PacketMut::with_capacity(ops * 16 + 1280 + 64);
         pkt.extend_from_slice(&[0x42; 1280]);
         let mut batch = vec![pkt];
@@ -220,8 +220,8 @@ fn run_ci_gate() {
         let total_pkts = rounds * batch_sz;
         let now = Instant::now();
         let id = messages::SessionId::from(1);
-        let send = session::TransmitSession::new([7u8; 32].into(), id, now);
-        let mut recv = session::ReceiveSession::new([7u8; 32].into(), id, now);
+        let send = session::TransmitSession::new([7u8; 32], id, now);
+        let mut recv = session::ReceiveSession::new([7u8; 32], id, now);
         let make_pkt = || {
             let mut p = PacketMut::with_capacity(64 + size + 64);
             p.extend_from_slice(&[0u8; 32]);
@@ -512,7 +512,7 @@ fn main() {
         .unwrap_or(400_000);
     for size in [0, 64, 1280, 1312, 1500] {
         for sample in 0..5 {
-            let cipher = transport_aead::TransportCipher::new([7u8; 32].into());
+            let cipher = transport_aead::TransportCipher::new([7u8; 32]);
             let mut packet = PacketMut::with_capacity(size + 64);
             packet.extend_from_slice(&vec![0x42; size]);
             ALLOCATIONS.store(0, Ordering::Relaxed);
@@ -538,8 +538,8 @@ fn main() {
             let now = Instant::now();
             let key = [7u8; 32];
             let id = messages::SessionId::from(1);
-            let send = session::TransmitSession::new(key.into(), id, now);
-            let mut recv = session::ReceiveSession::new(key.into(), id, now);
+            let send = session::TransmitSession::new(key, id, now);
+            let mut recv = session::ReceiveSession::new(key, id, now);
             // Each open advances the buffer start by the 16-byte header; reserve
             // that cumulative space before timing to avoid allocator interference.
             let mut packet = PacketMut::with_capacity(n * 16 + size + 64);

@@ -27,3 +27,9 @@ pub use crate::{
     macs::MACReceiver,
     session::{ReceiveSession, TransmitSession},
 };
+
+#[doc(hidden)]
+#[cfg(feature = "ring-aead")]
+pub use crate::transport_aead::{
+    xchacha20poly1305_open_in_place_detached, xchacha20poly1305_seal_in_place_detached,
+};

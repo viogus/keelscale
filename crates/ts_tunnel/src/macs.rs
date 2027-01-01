@@ -3,8 +3,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use aead::{Aead, Payload, consts::U16};
+use aead::consts::U16;
+#[cfg(not(feature = "ring-aead"))]
+use aead::{Aead, Payload};
 use blake2::{Blake2s256, Blake2sMac, Digest, digest::FixedOutput};
+#[cfg(not(feature = "ring-aead"))]
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
 use ts_keys::NodePublicKey;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, TryFromBytes, Unaligned};
@@ -110,16 +113,36 @@ impl MACSender {
 
     /// Process a received cookie reply message.
     pub fn receive_cookie(&mut self, cookie: &CookieReply, handshake_mac: &Mac) {
-        let cipher = XChaCha20Poly1305::new(&self.mac2_key.into());
-        let msg = Payload {
-            msg: &cookie.cookie_sealed,
-            aad: handshake_mac,
+        #[cfg(feature = "ring-aead")]
+        let key: [u8; 16] = {
+            let mut buf = Zeroizing::new(cookie.cookie_sealed);
+            let Ok(len) = crate::transport_aead::xchacha20poly1305_open_in_place(
+                &self.mac2_key,
+                &cookie.nonce,
+                handshake_mac,
+                &mut buf[..],
+            ) else {
+                return;
+            };
+            let Ok(key) = <[u8; 16]>::try_from(&buf[..len]) else {
+                return;
+            };
+            key
         };
-        let Ok(cookie) = cipher.decrypt(&cookie.nonce.into(), msg) else {
-            return;
-        };
-        let Ok(key) = cookie.try_into() else {
-            return;
+        #[cfg(not(feature = "ring-aead"))]
+        let key: [u8; 16] = {
+            let cipher = XChaCha20Poly1305::new(&self.mac2_key.into());
+            let msg = Payload {
+                msg: &cookie.cookie_sealed,
+                aad: handshake_mac,
+            };
+            let Ok(cookie) = cipher.decrypt(&cookie.nonce.into(), msg) else {
+                return;
+            };
+            let Ok(key) = cookie.try_into() else {
+                return;
+            };
+            key
         };
         self.cookie = Some(Mac2Cookie {
             key,
@@ -215,22 +238,40 @@ impl CookieGenerator {
         let cookie = self.cookie(binding, now);
 
         let nonce: [u8; 24] = rand::random();
-        let cipher = XChaCha20Poly1305::new(&self.encryption_key.into());
-        let sealed = cipher
-            .encrypt(
-                &nonce.into(),
-                Payload {
-                    msg: &cookie,
-                    aad: &mac1,
-                },
+        #[cfg(feature = "ring-aead")]
+        let cookie_sealed: [u8; 32] = {
+            let mut sealed = [0u8; 32];
+            sealed[..16].copy_from_slice(&cookie);
+            let tag = crate::transport_aead::xchacha20poly1305_seal_in_place_detached(
+                &self.encryption_key,
+                &nonce,
+                &mac1,
+                &mut sealed[..16],
             )
             .ok()?;
+            sealed[16..].copy_from_slice(&tag);
+            sealed
+        };
+        #[cfg(not(feature = "ring-aead"))]
+        let cookie_sealed: [u8; 32] = {
+            let cipher = XChaCha20Poly1305::new(&self.encryption_key.into());
+            let sealed = cipher
+                .encrypt(
+                    &nonce.into(),
+                    Payload {
+                        msg: &cookie,
+                        aad: &mac1,
+                    },
+                )
+                .ok()?;
+            // A 16-byte cookie sealed with a 16-byte tag is exactly the 32 bytes the field holds.
+            sealed.try_into().ok()?
+        };
 
         Some(CookieReply {
             receiver_id,
             nonce,
-            // A 16-byte cookie sealed with a 16-byte tag is exactly the 32 bytes the field holds.
-            cookie_sealed: sealed.try_into().ok()?,
+            cookie_sealed,
             ..Default::default()
         })
     }

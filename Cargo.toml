@@ -79,7 +79,7 @@ smoltcp = { version = "0.14", default-features = false }
 thiserror = { version = "2", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros"] }
 tokio-util = { version = "0.7", default-features = false }
-tracing = { version = "0.1", default-features = false, features = ["attributes"] }
+tracing = { version = "0.1", default-features = false, features = ["attributes", "release_max_level_debug"] }
 tracing-test = "0.2"
 url = { version = "2", default-features = false }
 x25519-dalek = { version = "2.0.1", default-features = false, features = ["alloc", "precomputed-tables", "getrandom", "reusable_secrets", "static_secrets", "zeroize"] }
@@ -164,11 +164,11 @@ opt-level = 3
 [profile.release.package.keelscale_transport]
 opt-level = 3
 [profile.release.package.keelscale_magicsock]
-opt-level = 3
+opt-level = "s"
 [profile.release.package.ring]
 opt-level = 3
 [profile.release.package.etherparse]
-opt-level = 3
+opt-level = "s"
 [profile.release.package.bytes]
 opt-level = 3
 [profile.release.package.smallvec]
@@ -184,9 +184,9 @@ opt-level = 3
 [profile.release.package.flume]
 opt-level = 3
 [profile.release.package.mio]
-opt-level = 3
+opt-level = "s"
 [profile.release.package.socket2]
-opt-level = 3
+opt-level = "s"
 
 [package]
 name = "keelscale"
