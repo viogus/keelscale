@@ -5291,6 +5291,7 @@ async fn path_health_counts_distinguishes_idle_from_active_derp_and_clears_black
             peer_relay_active: 1,
             derp_fallback_active: 1,
             mtu_blackhole_active: 1,
+            header_mask_peers_active: 0,
         },
         "idle peers (4, 5, hub) must not inflate derp_fallback_active while active DERP peer 3 reports 1"
     );
@@ -5328,6 +5329,7 @@ async fn path_health_counts_distinguishes_idle_from_active_derp_and_clears_black
             peer_relay_active: 0,
             derp_fallback_active: 1,
             mtu_blackhole_active: 0,
+            header_mask_peers_active: 0,
         },
         "2 consecutive recovery padded Pongs must heal Peer 2 back to Direct and clear mtu_blackhole_active to 0"
     );
@@ -5483,6 +5485,10 @@ async fn path_health_counts_distinguishes_idle_from_active_derp_and_clears_black
     induce_blackhole(sock_a.clone(), p6_pub).await;
     assert_eq!(snap.snapshot().mtu_blackhole_active, 1);
 
+    sock_a.set_local_header_mask(true);
+    sock_a.set_peer_header_mask(p1_pub, true);
+    assert_eq!(snap.snapshot().header_mask_peers_active, 1);
+
     env.peer_activity.note_peers(&[pid3]);
     sock_a.set_only_tcp_443(true);
     assert_eq!(
@@ -5492,8 +5498,9 @@ async fn path_health_counts_distinguishes_idle_from_active_derp_and_clears_black
             peer_relay_active: 0,
             derp_fallback_active: 1,
             mtu_blackhole_active: 0,
+            header_mask_peers_active: 0,
         },
-        "only_tcp_443 must immediately report 0 active UDP/blackhole peers while counting active DERP fallback"
+        "only_tcp_443 must immediately report 0 active UDP/blackhole/header-mask peers while counting active DERP fallback"
     );
 
     // Advancing past `SESSION_ACTIVE_TIMEOUT` (45s) ages out idle DERP fallback to 0.

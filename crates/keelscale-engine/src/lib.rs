@@ -117,7 +117,8 @@ pub use ts_runtime::{
     AclDropRecord, ActiveDiscoPingResult, ActiveDiscoPong, ActiveUdpLeg, DeviceState, DiscoPingLeg,
     DnsQueryResult, ExitNodeSuggestion, IpnBusWatcher, NetcheckReport, Notify, NotifyWatchOpt,
     PathPolicy, PortMapFacets, PortMapStatus, RegionLatency, RegistrationError, Status, StatusNode,
-    WhoIs,
+    WhoIs, exit_lan_drops_total, express_lane_promoted_packets, gso_adaptive_clamps_total,
+    gso_blackhole_fallbacks_total,
 };
 /// The interactive-login URL type returned by [`Device::pop_browser_url`].
 #[doc(inline)]

@@ -46,7 +46,7 @@ pub(super) fn build_daemon_prometheus_metrics(ctx: &DaemonCtx) -> String {
     };
 
     let datapath_prom = keelscale_engine::write_prometheus_metrics();
-    let mut out = String::with_capacity(1536 + datapath_prom.len());
+    let mut out = String::with_capacity(2560 + datapath_prom.len());
     let version_escaped = DAEMON_VERSION_ESCAPED.as_str();
 
     let _ = writeln!(
@@ -100,11 +100,31 @@ pub(super) fn build_daemon_prometheus_metrics(ctx: &DaemonCtx) -> String {
          keelscaled_peers_derp_fallback_active {}\n\
          # HELP keelscaled_peers_mtu_blackhole_active Active non-expired peers whose direct UDP leg currently has an active PMTU blackhole.\n\
          # TYPE keelscaled_peers_mtu_blackhole_active gauge\n\
-         keelscaled_peers_mtu_blackhole_active {}",
+         keelscaled_peers_mtu_blackhole_active {}\n\
+         # HELP keelscaled_peers_header_mask_active Active peers with negotiated cap/udp-header-mask UDP header masking enabled.\n\
+         # TYPE keelscaled_peers_header_mask_active gauge\n\
+         keelscaled_peers_header_mask_active {}\n\
+         # HELP keelscaled_express_lane_packets_total Monotonic count of interactive packets promoted by the TUN outbound express lane.\n\
+         # TYPE keelscaled_express_lane_packets_total counter\n\
+         keelscaled_express_lane_packets_total {}\n\
+         # HELP keelscaled_gso_adaptive_clamps_total Monotonic count of UDP_SEGMENT (GSO) send bursts clamped by adaptive payload ceiling or burst pacing.\n\
+         # TYPE keelscaled_gso_adaptive_clamps_total counter\n\
+         keelscaled_gso_adaptive_clamps_total {}\n\
+         # HELP keelscaled_gso_blackhole_fallbacks_total Monotonic count of peer paths latched onto non-GSO fallback after closed-loop GSO blackhole detection.\n\
+         # TYPE keelscaled_gso_blackhole_fallbacks_total counter\n\
+         keelscaled_gso_blackhole_fallbacks_total {}\n\
+         # HELP keelscaled_exit_lan_drops_total Monotonic count of exit-node transit packets dropped by default host-LAN isolation.\n\
+         # TYPE keelscaled_exit_lan_drops_total counter\n\
+         keelscaled_exit_lan_drops_total {}",
         path_health.udp_direct_active,
         path_health.peer_relay_active,
         path_health.derp_fallback_active,
         path_health.mtu_blackhole_active,
+        path_health.header_mask_peers_active,
+        keelscale_engine::express_lane_promoted_packets(),
+        keelscale_engine::gso_adaptive_clamps_total(),
+        keelscale_engine::gso_blackhole_fallbacks_total(),
+        keelscale_engine::exit_lan_drops_total(),
     );
 
     out.push_str(&datapath_prom);

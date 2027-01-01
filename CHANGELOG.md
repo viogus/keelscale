@@ -4,6 +4,28 @@ All notable changes to Keelscale are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Capability-negotiated UDP header masking (`keelscale.io/cap/udp-header-mask`) for WireGuard, Geneve, and Disco (`crates/ts_capability`, `crates/ts_control`, `crates/ts_control_serde`, `crates/ts_magicsock`, `crates/ts_runtime`, `crates/keel-control`)**:
+  - Advertised `keelscale.io/cap/udp-header-mask` via `NodeCap` / `Hostinfo` and derived symmetric 32-byte `HeaderMaskKey`s via `HKDF-SHA256` from sorted `(local_pub_key, remote_pub_key)` + `"keelscale-udp-header-mask-v1"` with zero extra RTT (`crates/ts_magicsock/src/header_mask.rs`).
+  - Masked leading 16-byte WireGuard Type 1–4 headers (plus `0..=64` B random trailing padding on Type 1/2 handshakes, stripped cleanly on unmask by fixed `148 B`/`92 B` handshake lengths), 8-byte outer Geneve headers (`PeerRelay` client↔hub), and 6-byte Disco `TS💬` magic prefixes, with automatic cleartext RX fallback for hitless `v0.9.12` ↔ `v0.9.13` rolling upgrades.
+- **Default Exit-Node host-LAN isolation (`--exit-node-allow-host-lan`) & stateful `--shields-up` reverse-connect hardening (`crates/ts_packetfilter`, `crates/ts_runtime`, `crates/keelscale-engine`, `crates/ts_control`, `crates/ts_dataplane`, `src/`)**:
+  - Added `ExitNodeLanFilter<F>` (`crates/ts_packetfilter/src/exit_lan.rs`) active whenever `--advertise-exit-node=true` and `--exit-node-allow-host-lan=false` (default), blocking inbound transit packets destined for host-local private/special ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `127.0.0.0/8`, `fc00::/7`, `fe80::/10`, `::1/128`, and IPv4-mapped IPv6 equivalents) while automatically exempting `self_addrs` and explicitly advertised non-default `--advertise-routes` prefixes.
+  - Wired `--exit-node-allow-host-lan[=true|false]` across CLI (`keel up` / `keel set`), Unix IPC, persisted `state.json`, and `keel status`, and pinned stateful `--shields-up` reverse-connect isolation tests in `crates/ts_dataplane/src/tests.rs`.
+- **Zero-PII `v0.9.13` Phase-1 Prometheus observability metrics (`crates/ts_magicsock`, `crates/ts_dataplane`, `crates/ts_packetfilter`, `crates/ts_runtime`, `crates/keelscale-engine`, `src/daemon/queries.rs`)**:
+  - Exported `Weak`-backed scrape-time gauge `keelscaled_peers_header_mask_active` alongside monotonic counters `keelscaled_express_lane_packets_total`, `keelscaled_gso_adaptive_clamps_total`, `keelscaled_gso_blackhole_fallbacks_total`, and `keelscaled_exit_lan_drops_total` with zero per-peer labels and zero steady-state hot-path allocations.
+
+### Performance
+- **Zero-allocation TUN outbound interactive express lane (`crates/ts_dataplane/src/async_tokio/express_lane.rs`, `io_batches.rs`)**:
+  - Added bounded-quota (`(batch_len / 2).clamp(1, 32)`) in-place promotion at the entry of `execute_outbound_with_snap` for DNS (`:53`), ICMP/ICMPv6, TCP `SYN`/`SYN+ACK`, and zero-payload pure TCP `ACK` segments while strictly preserving same-5-tuple ordering for payload-bearing TCP segments and safely classifying truncated/malformed headers as `Normal`.
+- **Adaptive `UDP_SEGMENT` (GSO) burst capping & closed-loop blackhole fallback (`crates/ts_magicsock/src/path/gso.rs`, `batch.rs`, `path.rs`, `sock/`)**:
+  - Added per-candidate dynamic GSO payload ceiling (`64 KiB` healthy -> `12 KiB` degraded/lossy), shallow token-bucket micro-burst pacing (`24 KiB` burst), and closed-loop peer-RX-progress blackhole detection latching `gso_disabled = true` (`sendmmsg` fallback) when `>= 32 KiB` of GSO TX across `>= 2s` observes zero peer RX progress while non-GSO probes succeed, with automatic `60s -> 300s` recovery backoff.
+
+### Fixed
+- **Persisted `port_hop_interval_secs` clamping & `PeerRelay` rebind retry spacing (`src/state.rs`, `crates/ts_magicsock/src/relay/failover.rs`)**:
+  - Clamped out-of-range persisted `port_hop_interval_secs > 31_536_000` in `From<PersistedPrefsWire>` and gated `probes_sent == 0` periodic rebind retries by `probe_spacing` when the in-flight ping window is saturated.
+
 ## [0.9.12] - 2027-01-01
 
 ### Added

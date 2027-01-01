@@ -202,6 +202,11 @@ impl DirectMetricsSnapshotHandle {
             .unwrap_or_default();
         let now = discovery_now();
         let mut counts = PathHealthCounts::default();
+        if let Some(sock) = sock_opt.as_deref()
+            && !sock.only_tcp_443()
+        {
+            counts.header_mask_peers_active = sock.header_mask_peers_active();
+        }
 
         for (&pid, node) in db.peers() {
             if node.expired || node.unsigned_peer_api_only || !db.is_tunnel_peer_owner(pid) {

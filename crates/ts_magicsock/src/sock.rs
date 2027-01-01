@@ -148,6 +148,7 @@ pub struct PathHealthCounts {
     pub peer_relay_active: usize,
     pub derp_fallback_active: usize,
     pub mtu_blackhole_active: usize,
+    pub header_mask_peers_active: usize,
 }
 
 /// Upper bound on Linux `SO_REUSEPORT` multi-queue UDP sockets bound to a [`MagicSock`]'s single
