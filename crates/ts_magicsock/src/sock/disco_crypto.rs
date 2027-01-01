@@ -465,8 +465,6 @@ impl MagicSock {
         eff >= min_mt
     }
 
-    /// Charge the UDP/Geneve disco buckets for an **authenticated** sender/source (called strictly
-    /// after AEAD + nonce-replay verification). The legacy `pre_aead` name is retained for the
     /// Per-source pre-AEAD rate-limit check used before attempting speculative Disco header
     /// unmasking (and SHA-256 derivation) for datagrams arriving from unknown source addresses.
     pub(super) fn try_take_udp_pre_aead_src_unmask_token(&self, from_ip: IpAddr) -> bool {
@@ -482,6 +480,8 @@ impl MagicSock {
         )
     }
 
+    /// Charge the UDP/Geneve disco buckets for an **authenticated** sender/source (called strictly
+    /// after AEAD + nonce-replay verification). The legacy `pre_aead` name is retained for the
     /// bucket families' existing tests.
     pub(super) fn try_take_udp_pre_aead_disco_token(
         &self,

@@ -344,10 +344,15 @@ impl MagicSock {
             return;
         }
         // Cleartext Geneve (e.g. from a `v0.9.12` relay hub): still attempt inner masked Disco
-        // unmasking when the payload does not start with cleartext `TS💬` (Minor C6).
+        // unmasking when the payload does not start with cleartext `TS💬` (Minor C6), gated on
+        // active relay paths + known relay source or per-source pre-AEAD rate limiting so an
+        // off-path attacker cannot bypass `udp_pre_aead_src_buckets` with 8 constant bytes.
         if let Some((_, kind, offset)) = disco::geneve_prefix(datagram) {
             if matches!(kind, GeneveKind::Disco { .. })
                 && !disco::looks_like_disco(&datagram[offset..])
+                && self.has_relay_addrs.load(Ordering::Relaxed)
+                && (lock(&self.relay_paths).server_disco_for_addr(from).is_some()
+                    || self.try_take_udp_pre_aead_src_unmask_token(from.ip()))
                 && let Some(sender) = crate::header_mask::peek_masked_disco_sender(datagram, offset)
                 && let Some(dkey) = self.rx_header_mask_key(&sender)
             {
@@ -360,12 +365,12 @@ impl MagicSock {
             && let Some(rkey) = self.rx_header_mask_key(&srv_disco)
             && crate::header_mask::unmask_geneve_datagram(&rkey, datagram)
         {
-            if datagram.len() >= 8 + 62
-                && !disco::looks_like_disco(&datagram[8..])
-                && let Some(sender) = crate::header_mask::peek_masked_disco_sender(datagram, 8)
+            if let Some((_, GeneveKind::Disco { .. }, offset)) = disco::geneve_prefix(datagram)
+                && !disco::looks_like_disco(&datagram[offset..])
+                && let Some(sender) = crate::header_mask::peek_masked_disco_sender(datagram, offset)
                 && let Some(dkey) = self.rx_header_mask_key(&sender)
             {
-                let _ = dkey.unmask_disco_in_place(&mut datagram[8..]);
+                let _ = dkey.unmask_disco_in_place(&mut datagram[offset..]);
             }
             return;
         }

@@ -1696,6 +1696,7 @@ impl RelayPaths {
             self.incumbent_slot.remove(peer);
             self.by_peer.remove(peer);
         }
+        self.rebuild_addr_to_server_disco();
     }
 
     /// Resolve the owning active disco key for an inbound `0x05` `BindUdpRelayEndpointChallenge`,
