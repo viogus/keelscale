@@ -94,10 +94,20 @@ if [ -z "$MAX_TRIM" ] || [ "${#MAX_TRIM}" -gt 9 ]; then
 fi
 MAX_LINES="$MAX_TRIM"
 
+NL=$(printf '\nX')
+NL=${NL%X}
+
 if [ -z "$ROOT_DIR" ]; then
   printf "[check-rs-line-limit] ERROR: root directory does not exist: '%s'\n" "$ROOT_DIR" >&2
   exit 2
 fi
+
+case "$ROOT_DIR" in
+  *"$NL"*)
+    printf '%s\n' "[check-rs-line-limit] ERROR: --root must not contain newline characters" >&2
+    exit 2
+    ;;
+esac
 
 ROOT_LOOKUP="$ROOT_DIR"
 case "$ROOT_LOOKUP" in
@@ -128,9 +138,6 @@ if [ ! -d "$ROOT_ABS/src" ] || [ ! -d "$ROOT_ABS/crates" ]; then
   printf "[check-rs-line-limit] ERROR: missing required workspace directories ('src/' and 'crates/') under '%s'\n" "$ROOT_ABS" >&2
   exit 2
 fi
-
-NL=$(printf '\nX')
-NL=${NL%X}
 
 BAD_LIST=$(mktemp "${TMPDIR:-/tmp}/keel-rs-line-limit-bad.XXXXXX")
 RAW_LIST=$(mktemp "${TMPDIR:-/tmp}/keel-rs-line-limit-raw.XXXXXX")

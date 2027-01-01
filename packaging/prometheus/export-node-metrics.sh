@@ -88,7 +88,7 @@ file_uid() {
   esac
   case "$_fu_out" in
     ''|*[!0-9]*)
-      _fu_out=$(ls -ldn "$1" 2>/dev/null | awk 'NR==1 {print $3}')
+      _fu_out=$(ls -ldn "$1" 2>/dev/null | awk 'NR==1 {print $3}' || true)
       ;;
   esac
   case "$_fu_out" in
@@ -108,7 +108,7 @@ file_uid_deref() {
   esac
   case "$_fud_out" in
     ''|*[!0-9]*)
-      _fud_out=$(ls -ldnL "$1" 2>/dev/null | awk 'NR==1 {print $3}')
+      _fud_out=$(ls -ldnL "$1" 2>/dev/null | awk 'NR==1 {print $3}' || true)
       ;;
   esac
   case "$_fud_out" in

@@ -293,4 +293,22 @@ grep -Fq -- '--bad\tflag' "$TMP_ROOT/c11e_printf.out" \
   || fail "Case 11e printf diagnostic corrupted backslash sequence: $(cat "$TMP_ROOT/c11e_printf.out")"
 echo "ok: Case 11 no-EOF-newline max_seen, root build.rs, leading-dash --root, and printf diagnostics work"
 
-echo "[test-check-rs-line-limit] PASS (all 11 test cases succeeded)"
+# --- Case 12: --root containing trailing or embedded newline fails closed rc=2 even when stripped decoy exists ---
+WS12_DECOY="$TMP_ROOT/ws12_decoy"
+mk_workspace "$WS12_DECOY"
+write_n_lines "$WS12_DECOY/src/clean.rs" 10
+
+WS12_TRAIL="${WS12_DECOY}${NL}"
+mk_workspace "$WS12_TRAIL"
+write_n_lines "$WS12_TRAIL/src/over_limit.rs" 3000
+
+run_expect_rc 2 "$TMP_ROOT/c12_trail.out" --root "$WS12_TRAIL"
+run_expect_rc 2 "$TMP_ROOT/c12_trail_eq.out" "--root=$WS12_TRAIL"
+
+WS12_EMBED="$TMP_ROOT/ws12${NL}embed"
+mk_workspace "$WS12_EMBED"
+write_n_lines "$WS12_EMBED/src/clean.rs" 10
+run_expect_rc 2 "$TMP_ROOT/c12_embed.out" --root "$WS12_EMBED"
+echo "ok: Case 12 --root containing trailing or embedded newlines fails closed rc=2 (decoy bypass prevented)"
+
+echo "[test-check-rs-line-limit] PASS (all 12 test cases succeeded)"

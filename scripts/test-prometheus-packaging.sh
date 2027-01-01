@@ -279,10 +279,7 @@ def fold_block_lines(lines: list) -> str:
             empty_run += 1
         else:
             if empty_run > 0:
-                if out:
-                    out.append("\n" * empty_run)
-                else:
-                    out.append("\n" * empty_run)
+                out.append("\n" * empty_run)
                 empty_run = 0
             para.append(ln)
     if para:
@@ -321,8 +318,6 @@ def consume_block_scalar(
             continue
         bind = len(braw) - len(braw.lstrip(" "))
         if bind <= parent_indent:
-            break
-        if bind == 0 and braw in ("---", "..."):
             break
         if block_indent is None:
             block_indent = bind
@@ -1479,6 +1474,14 @@ def parse_host_port(target: str, jname: str) -> tuple:
         if rb <= 1 or rb + 1 >= len(t) or t[rb + 1] != ":":
             raise ValueError(f"job {jname}: invalid bracketed IPv6 target {target!r}")
         host = t[1:rb]
+        if "%" in host:
+            raise ValueError(f"job {jname}: bracketed IPv6 target with zone id is forbidden: {target!r}")
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError as exc:
+            raise ValueError(
+                f"job {jname}: bracketed target host must be a bare IPv6 literal: {target!r}"
+            ) from exc
         port_str = t[rb + 2 :]
     else:
         if t.count(":") != 1:
@@ -1771,7 +1774,6 @@ YAML_ANCHOR_OR_TAG_RE = re.compile(rf"^{YAML_META_ITEM_PAT}(?=$|[\s\[\"'`{{|>])"
 YAML_TAG_TOKEN_RE = re.compile(r"^(?:!<[^>\s]+>|![!A-Za-z0-9_/-]*)$")
 YAML_DOC_MARKER_RE = re.compile(r"^(?:---|\.\.\.)(?=$|[ \t])")
 BLOCK_SCALAR_HEADER_FULL_RE = re.compile(r"^[|>](?:([1-9])[-+]?|[-+]([1-9])?)?$")
-DOUBLED_SQ_DST_LABEL_RE = re.compile(r"^[^',\"]*,\s*''(?:[A-Za-z_][A-Za-z0-9_]*''|$)")
 YAML_LEADING_PROPS_PAT = rf"(?:{YAML_META_ITEM_PAT}[ \t]+)*"
 HOST_KEY_TOKEN_PAT = rf"{YAML_LEADING_PROPS_PAT}['\"`]?{HOST_KEY_NAMES_PAT}['\"`]?"
 HOST_ASSIGN_START_RE = re.compile(
@@ -1825,26 +1827,135 @@ def normalize_regex_escaped_dots_with_offsets(text: str) -> tuple:
     return "".join(chunks), frozenset(dot_offsets)
 
 
+def find_closed_markdown_inline_code_end(text: str, bt_idx: int, limit_end: int) -> int:
+    """If `text[bt_idx]` starts a closed same-line Markdown inline code span ending before
+    `limit_end`, return the index immediately after its closing backtick run; else `-1`."""
+    tick_end = bt_idx
+    while tick_end < limit_end and text[tick_end] == "`":
+        tick_end += 1
+    tick_len = tick_end - bt_idx
+    k = tick_end
+    while k < limit_end:
+        if text[k] == "`":
+            run_end = k
+            while run_end < limit_end and text[run_end] == "`":
+                run_end += 1
+            if run_end - k == tick_len:
+                return run_end
+            k = run_end
+            continue
+        k += 1
+    return -1
+
+
 def is_yaml_quote_open_boundary(text: str, quote_idx: int, min_idx: int = 0) -> bool:
-    """Return True if `'` or `"` at `quote_idx` sits at a YAML 1.2 scalar/token start boundary."""
+    """Return True if `'` or `"` at `quote_idx` sits at a YAML 1.2 scalar start boundary."""
     if quote_idx <= min_idx or quote_idx == 0:
         return True
-    prev = text[quote_idx - 1]
-    if prev.isspace() or prev in "[{,:?=()|!~><&":
-        return True
-    if prev == "-":
-        if quote_idx - 1 <= min_idx or quote_idx - 1 == 0:
-            return True
-        prev2 = text[quote_idx - 2]
-        return prev2.isspace() or prev2 in "[{,:?=-("
-    tok_start = quote_idx - 1
-    while (
-        tok_start > min_idx
-        and not text[tok_start - 1].isspace()
-        and text[tok_start - 1] not in "[{,:?="
+    line_start = text.rfind("\n", min_idx, quote_idx) + 1
+    scan_start = line_start if line_start > min_idx else min_idx
+    seg = text[scan_start:quote_idx]
+    n = len(seg)
+    k = 0
+    if (
+        scan_start == line_start
+        and n >= 4
+        and seg.startswith("---")
+        and seg[3] in (" ", "\t")
     ):
-        tok_start -= 1
-    return YAML_TAG_TOKEN_RE.match(text[tok_start:quote_idx]) is not None
+        k = 4
+    at_boundary = True
+    just_closed_quote = False
+    while k < n:
+        ch = seg[k]
+        if ch in (" ", "\t"):
+            k += 1
+            continue
+        if ch in ("[", "{", ","):
+            at_boundary = True
+            just_closed_quote = False
+            k += 1
+            continue
+        if ch in ("]", "}"):
+            at_boundary = False
+            just_closed_quote = False
+            k += 1
+            continue
+        if ch == ":" and (just_closed_quote or (k + 1 < n and seg[k + 1] in (" ", "\t"))):
+            at_boundary = True
+            just_closed_quote = False
+            k += 1
+            continue
+        if ch == "`":
+            bt_end = find_closed_markdown_inline_code_end(seg, k, n)
+            if bt_end != -1:
+                at_boundary = False
+                just_closed_quote = False
+                k = bt_end
+                continue
+        if at_boundary:
+            if ch == '"':
+                k += 1
+                while k < n:
+                    if seg[k] == "\\":
+                        k += 2
+                        continue
+                    if seg[k] == '"':
+                        k += 1
+                        break
+                    k += 1
+                at_boundary = False
+                just_closed_quote = True
+                continue
+            if ch == "'":
+                k += 1
+                while k < n:
+                    if seg[k : k + 2] == "''":
+                        k += 2
+                        continue
+                    if seg[k] == "'":
+                        k += 1
+                        break
+                    k += 1
+                at_boundary = False
+                just_closed_quote = True
+                continue
+            if ch in ("-", "?") and k + 1 < n and seg[k + 1] in (" ", "\t"):
+                at_boundary = True
+                just_closed_quote = False
+                k += 2
+                continue
+            if ch in ("!", "&"):
+                m_meta = YAML_ANCHOR_OR_TAG_RE.match(seg[k:])
+                if m_meta:
+                    k += m_meta.end()
+                    at_boundary = True
+                    just_closed_quote = False
+                    continue
+            at_boundary = False
+            just_closed_quote = False
+            k += 1
+            continue
+        just_closed_quote = False
+        k += 1
+    return at_boundary
+
+
+def is_outer_quote_open_boundary(text: str, quote_idx: int, min_idx: int = 0) -> bool:
+    """Return True if `'` or `"` at `quote_idx` can open an outer YAML, CLI, or Markdown-code quote."""
+    if is_yaml_quote_open_boundary(text, quote_idx, min_idx):
+        return True
+    prev = text[quote_idx - 1]
+    if prev.isspace() or prev in ("=", "`"):
+        return True
+    # Accept CLI short-option glued quotes such as `curl -G -d'query=...'`.
+    k = quote_idx - 1
+    if text[k].isalnum():
+        while k > min_idx and text[k].isalnum():
+            k -= 1
+        if text[k] == "-" and (k == min_idx or text[k - 1].isspace() or text[k - 1] in "([{`"):
+            return True
+    return False
 
 
 def find_unquoted_comment_offset(
@@ -1882,6 +1993,11 @@ def find_unquoted_comment_offset(
                 if ch == "'":
                     in_sq = False
         else:
+            if ch == "`":
+                bt_end = find_closed_markdown_inline_code_end(text, j, span_end)
+                if bt_end != -1:
+                    j = bt_end
+                    continue
             if ch == '"' and is_yaml_quote_open_boundary(text, j, span_start):
                 in_dq = True
             elif ch == "'" and is_yaml_quote_open_boundary(text, j, span_start):
@@ -1940,7 +2056,85 @@ def find_top_level_yaml_colon(segment: str) -> int:
     return found
 
 
-def line_opens_yaml_block_scalar(code_without_comment: str) -> object:
+def line_pending_yaml_value_parent_col(code_without_comment: str) -> object:
+    """If `code_without_comment` ends with a YAML mapping `key:` (or explicit `:`) or sequence `-`
+    awaiting a value on a subsequent line, return that key/dash's `parent_col`; otherwise `None`."""
+    line_col, stripped = expand_leading_indent(code_without_comment)
+    stripped = stripped.rstrip(" \t\r")
+    if not stripped:
+        return None
+
+    col = line_col
+    rest = stripped
+    parent_col = line_col
+
+    if col == 0 and (rest == "---" or rest.startswith("--- ") or rest.startswith("---\t")):
+        idx = 3
+        col = 3
+        while idx < len(rest) and rest[idx] in (" ", "\t"):
+            if rest[idx] == "\t":
+                col = (col // 8 + 1) * 8
+            else:
+                col += 1
+            idx += 1
+        rest = rest[idx:]
+        if not rest:
+            return None
+
+    saw_dash = False
+    while rest == "-" or rest.startswith("- ") or rest.startswith("-\t"):
+        saw_dash = True
+        parent_col = col
+        idx = 1
+        col += 1
+        while idx < len(rest) and rest[idx] in (" ", "\t"):
+            if rest[idx] == "\t":
+                col = (col // 8 + 1) * 8
+            else:
+                col += 1
+            idx += 1
+        rest = rest[idx:]
+
+    if saw_dash:
+        tmp = rest
+        while tmp:
+            m_meta = YAML_ANCHOR_OR_TAG_RE.match(tmp)
+            if not m_meta:
+                break
+            tmp = tmp[m_meta.end() :].lstrip(" \t")
+        if not tmp:
+            return parent_col
+
+    if rest == "?" or rest.startswith("? ") or rest.startswith("?\t"):
+        parent_col = col
+        idx = 1
+        col += 1
+        while idx < len(rest) and rest[idx] in (" ", "\t"):
+            if rest[idx] == "\t":
+                col = (col // 8 + 1) * 8
+            else:
+                col += 1
+            idx += 1
+        rest = rest[idx:]
+
+    colon_idx = find_top_level_yaml_colon(rest)
+    if colon_idx != -1:
+        parent_col = col
+        after_colon = rest[colon_idx + 1 :].lstrip(" \t")
+        while after_colon:
+            m_meta = YAML_ANCHOR_OR_TAG_RE.match(after_colon)
+            if not m_meta:
+                break
+            after_colon = after_colon[m_meta.end() :].lstrip(" \t")
+        if not after_colon:
+            return parent_col
+    return None
+
+
+def line_opens_yaml_block_scalar(
+    code_without_comment: str,
+    pending_parent_col: object = None,
+) -> object:
     """If `code_without_comment` ends with a YAML 1.2 block-scalar header (`|` / `>`),
     return `(parent_col, content_col_or_None)`; otherwise return `None`."""
     line_col, stripped = expand_leading_indent(code_without_comment)
@@ -1956,7 +2150,15 @@ def line_opens_yaml_block_scalar(code_without_comment: str) -> object:
     if col == 0 and (rest == "---" or rest.startswith("--- ") or rest.startswith("---\t")):
         has_node_intro = True
         parent_col = 0
-        rest = rest[3:].lstrip(" \t")
+        idx = 3
+        col = 3
+        while idx < len(rest) and rest[idx] in (" ", "\t"):
+            if rest[idx] == "\t":
+                col = (col // 8 + 1) * 8
+            else:
+                col += 1
+            idx += 1
+        rest = rest[idx:]
 
     while rest == "-" or rest.startswith("- ") or rest.startswith("-\t"):
         has_node_intro = True
@@ -1973,14 +2175,30 @@ def line_opens_yaml_block_scalar(code_without_comment: str) -> object:
 
     if rest == "?" or rest.startswith("? ") or rest.startswith("?\t"):
         has_node_intro = True
-        rest = rest[1:].lstrip(" \t")
+        parent_col = col
+        idx = 1
+        col += 1
+        while idx < len(rest) and rest[idx] in (" ", "\t"):
+            if rest[idx] == "\t":
+                col = (col // 8 + 1) * 8
+            else:
+                col += 1
+            idx += 1
+        rest = rest[idx:]
 
     colon_idx = find_top_level_yaml_colon(rest)
     if colon_idx != -1:
         has_node_intro = True
+        parent_col = col
         rest = rest[colon_idx + 1 :].lstrip(" \t")
 
-    if not has_node_intro or not rest:
+    if not has_node_intro:
+        if pending_parent_col is None or line_col <= pending_parent_col:
+            return None
+        parent_col = pending_parent_col
+        has_node_intro = True
+
+    if not rest:
         return None
 
     while rest:
@@ -1997,10 +2215,17 @@ def line_opens_yaml_block_scalar(code_without_comment: str) -> object:
     return (parent_col, content_col)
 
 
-def is_single_line_in_outer_sq(text: str, line_start: int, target_pos: int) -> bool:
-    in_sq = in_dq = False
+def scan_outer_quote_line(
+    text: str,
+    line_start: int,
+    scan_end: int,
+    in_sq: bool,
+    in_dq: bool,
+) -> tuple:
+    """Scan `text[line_start:scan_end]` tracking outer single/double quote state across lines.
+    Returns `(in_sq, in_dq, hit_comment)`."""
     j = line_start
-    while j < target_pos:
+    while j < scan_end:
         ch = text[j]
         if in_dq:
             if ch == "\\":
@@ -2018,16 +2243,21 @@ def is_single_line_in_outer_sq(text: str, line_start: int, target_pos: int) -> b
             if ch == "'":
                 in_sq = False
         else:
+            if ch == "`":
+                bt_end = find_closed_markdown_inline_code_end(text, j, scan_end)
+                if bt_end != -1:
+                    j = bt_end
+                    continue
             if ch == "#" and (j == 0 or text[j - 1].isspace()):
-                return False
+                return False, False, True
             if text[j : j + 2] == "//" and (j == 0 or text[j - 1].isspace()):
-                return False
-            if ch == '"' and is_yaml_quote_open_boundary(text, j, line_start):
+                return False, False, True
+            if ch == '"' and is_outer_quote_open_boundary(text, j, line_start):
                 in_dq = True
-            elif ch == "'" and is_yaml_quote_open_boundary(text, j, line_start):
+            elif ch == "'" and is_outer_quote_open_boundary(text, j, line_start):
                 in_sq = True
         j += 1
-    return in_sq
+    return in_sq, in_dq, False
 
 
 def is_offset_in_outer_single_quote(text: str, target_pos: int) -> bool:
@@ -2035,6 +2265,9 @@ def is_offset_in_outer_single_quote(text: str, target_pos: int) -> bool:
     in_block_scalar = False
     block_parent_col = 0
     block_content_col = None
+    block_in_sq = False
+    block_in_dq = False
+    pending_block_parent_col = None
     in_sq = in_dq = False
     flow_brace_depth = 0
     flow_bracket_depth = 0
@@ -2052,9 +2285,11 @@ def is_offset_in_outer_single_quote(text: str, target_pos: int) -> bool:
             if line_col == 0 and YAML_DOC_MARKER_RE.match(stripped):
                 in_block_scalar = False
                 block_content_col = None
+                block_in_sq = block_in_dq = False
+                pending_block_parent_col = None
             elif not stripped:
                 if target_pos <= line_end:
-                    return False
+                    return block_in_sq
                 line_start = line_end + 1
                 continue
             else:
@@ -2064,12 +2299,18 @@ def is_offset_in_outer_single_quote(text: str, target_pos: int) -> bool:
                     else:
                         in_block_scalar = False
                 if in_block_scalar and line_col >= block_content_col:
+                    scan_end = min(line_end, target_pos)
+                    block_in_sq, block_in_dq, hit_comment = scan_outer_quote_line(
+                        text, line_start, scan_end, block_in_sq, block_in_dq
+                    )
                     if target_pos <= line_end:
-                        return is_single_line_in_outer_sq(text, line_start, target_pos)
+                        return False if hit_comment else block_in_sq
                     line_start = line_end + 1
                     continue
                 in_block_scalar = False
                 block_content_col = None
+                block_in_sq = block_in_dq = False
+                pending_block_parent_col = None
 
         scan_end = min(line_end, target_pos)
         comment_idx = -1
@@ -2092,6 +2333,11 @@ def is_offset_in_outer_single_quote(text: str, target_pos: int) -> bool:
                 if ch == "'":
                     in_sq = False
             else:
+                if ch == "`":
+                    bt_end = find_closed_markdown_inline_code_end(text, j, scan_end)
+                    if bt_end != -1:
+                        j = bt_end
+                        continue
                 if ch == "#" and (j == 0 or text[j - 1].isspace()):
                     if target_pos <= line_end:
                         return False
@@ -2102,9 +2348,9 @@ def is_offset_in_outer_single_quote(text: str, target_pos: int) -> bool:
                         return False
                     comment_idx = j
                     break
-                if ch == '"' and is_yaml_quote_open_boundary(text, j, line_start):
+                if ch == '"' and is_outer_quote_open_boundary(text, j, line_start):
                     in_dq = True
-                elif ch == "'" and is_yaml_quote_open_boundary(text, j, line_start):
+                elif ch == "'" and is_outer_quote_open_boundary(text, j, line_start):
                     in_sq = True
                 elif ch == "{":
                     flow_brace_depth += 1
@@ -2121,14 +2367,111 @@ def is_offset_in_outer_single_quote(text: str, target_pos: int) -> bool:
 
         if not in_sq and not in_dq and flow_brace_depth == 0 and flow_bracket_depth == 0:
             code_part = text[line_start:comment_idx] if comment_idx != -1 else raw_line_nocr
-            bs = line_opens_yaml_block_scalar(code_part)
+            bs = line_opens_yaml_block_scalar(code_part, pending_block_parent_col)
             if bs is not None:
                 in_block_scalar = True
                 block_parent_col, block_content_col = bs
+                block_in_sq = block_in_dq = False
+                pending_block_parent_col = None
+            elif code_part.strip():
+                pending_block_parent_col = line_pending_yaml_value_parent_col(code_part)
+        else:
+            pending_block_parent_col = None
 
         line_start = line_end + 1
 
     return in_sq
+
+
+def has_doubled_or_shell_sq_dst_label(after_open_paren: str) -> bool:
+    """Scan past argument 1 of `label_join`/`label_replace` (quote- and bracket-aware across
+    `()`, `[]`, `{}`) to the first top-level `,` and return True if argument 2 (`dst_label`)
+    starts with `''` followed by a non-`[,)\\s]` char or starts with `'\\''`."""
+    n = len(after_open_paren)
+    j = 0
+    paren_depth = bracket_depth = brace_depth = 0
+    in_dq = in_sq = in_bt = in_dsq = in_sh_sq = False
+    comma_idx = -1
+    while j < n:
+        ch = after_open_paren[j]
+        if in_dq:
+            if ch == "\\":
+                j += 2
+                continue
+            if ch == '"':
+                in_dq = False
+        elif in_dsq:
+            if ch == "\\":
+                j += 2
+                continue
+            if after_open_paren[j : j + 2] == "''":
+                in_dsq = False
+                j += 2
+                continue
+            if ch == "'":
+                return False
+        elif in_sh_sq:
+            if after_open_paren[j : j + 4] == "'\\''":
+                in_sh_sq = False
+                j += 4
+                continue
+            if ch == "'":
+                return False
+        elif in_sq:
+            if ch == "\\" and j + 1 < n and after_open_paren[j + 1] in ("'", "\\"):
+                j += 2
+                continue
+            if ch == "'":
+                in_sq = False
+        elif in_bt:
+            if ch == "`":
+                in_bt = False
+        else:
+            if after_open_paren[j : j + 4] == "'\\''":
+                in_sh_sq = True
+                j += 4
+                continue
+            if (
+                after_open_paren[j : j + 2] == "''"
+                and j + 2 < n
+                and after_open_paren[j + 2] not in (",", ")", "}", "]", " ", "\t", "\n", "\r")
+            ):
+                in_dsq = True
+                j += 2
+                continue
+            if ch == '"':
+                in_dq = True
+            elif ch == "'":
+                in_sq = True
+            elif ch == "`":
+                in_bt = True
+            elif ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+                    return False
+                if paren_depth > 0:
+                    paren_depth -= 1
+            elif ch == "[":
+                bracket_depth += 1
+            elif ch == "]" and bracket_depth > 0:
+                bracket_depth -= 1
+            elif ch == "{":
+                brace_depth += 1
+            elif ch == "}" and brace_depth > 0:
+                brace_depth -= 1
+            elif ch == "," and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+                comma_idx = j
+                break
+        j += 1
+    if comma_idx == -1:
+        return False
+    dst = after_open_paren[comma_idx + 1 :].lstrip()
+    if dst.startswith("'\\''"):
+        return True
+    if dst.startswith("''") and len(dst) >= 3 and dst[2] not in (",", ")", " ", "\t", "\n", "\r"):
+        return True
+    return False
 
 
 def is_inside_promql_label_fn(prefix: str) -> bool:
@@ -2136,7 +2479,7 @@ def is_inside_promql_label_fn(prefix: str) -> bool:
     n = len(prefix)
     for m in PROMQL_LABEL_FN_START_RE.finditer(prefix):
         dsq_mode = is_offset_in_outer_single_quote(prefix, m.start()) or (
-            DOUBLED_SQ_DST_LABEL_RE.match(prefix[m.end() :]) is not None
+            has_doubled_or_shell_sq_dst_label(prefix[m.end() :])
         )
         depth = 1
         j = m.end()
@@ -2317,6 +2660,7 @@ def is_pos_in_open_flow_mapping(text: str, pos: int) -> bool:
     in_block_scalar = False
     block_parent_col = 0
     block_content_col = None
+    pending_block_parent_col = None
     in_sq = in_dq = False
     flow_brace_depth = 0
     flow_bracket_depth = 0
@@ -2334,6 +2678,7 @@ def is_pos_in_open_flow_mapping(text: str, pos: int) -> bool:
             if line_col == 0 and YAML_DOC_MARKER_RE.match(stripped):
                 in_block_scalar = False
                 block_content_col = None
+                pending_block_parent_col = None
                 flow_brace_depth = 0
                 flow_bracket_depth = 0
             elif not stripped:
@@ -2354,10 +2699,12 @@ def is_pos_in_open_flow_mapping(text: str, pos: int) -> bool:
                     continue
                 in_block_scalar = False
                 block_content_col = None
+                pending_block_parent_col = None
 
         if not in_sq and not in_dq and line_col == 0 and YAML_DOC_MARKER_RE.match(stripped):
             flow_brace_depth = 0
             flow_bracket_depth = 0
+            pending_block_parent_col = None
 
         scan_end = min(line_end, pos)
         comment_idx = -1
@@ -2377,6 +2724,11 @@ def is_pos_in_open_flow_mapping(text: str, pos: int) -> bool:
                 if ch == "'":
                     in_sq = False
             else:
+                if ch == "`":
+                    bt_end = find_closed_markdown_inline_code_end(text, j, scan_end)
+                    if bt_end != -1:
+                        j = bt_end
+                        continue
                 if ch == "#" and (j == 0 or text[j - 1].isspace()):
                     comment_idx = j
                     if pos <= line_end:
@@ -2403,10 +2755,15 @@ def is_pos_in_open_flow_mapping(text: str, pos: int) -> bool:
 
         if not in_sq and not in_dq and flow_brace_depth == 0 and flow_bracket_depth == 0:
             code_part = text[line_start:comment_idx] if comment_idx != -1 else raw_line_nocr
-            bs = line_opens_yaml_block_scalar(code_part)
+            bs = line_opens_yaml_block_scalar(code_part, pending_block_parent_col)
             if bs is not None:
                 in_block_scalar = True
                 block_parent_col, block_content_col = bs
+                pending_block_parent_col = None
+            elif code_part.strip():
+                pending_block_parent_col = line_pending_yaml_value_parent_col(code_part)
+        else:
+            pending_block_parent_col = None
 
         line_start = line_end + 1
 
@@ -2730,6 +3087,7 @@ def is_yaml_comment_from_ancestor(text: str, after_colon_abs: int, target_start:
     in_block_scalar = False
     block_parent_col = 0
     block_content_col = None
+    pending_block_parent_col = None
     in_sq = in_dq = False
     flow_brace_depth = 0
     flow_bracket_depth = 0
@@ -2752,6 +3110,11 @@ def is_yaml_comment_from_ancestor(text: str, after_colon_abs: int, target_start:
             if ch == "'":
                 in_sq = False
         else:
+            if ch == "`":
+                bt_end = find_closed_markdown_inline_code_end(text, j, scan_end)
+                if bt_end != -1:
+                    j = bt_end
+                    continue
             if ch == "#" and (j == 0 or text[j - 1].isspace()):
                 if target_start <= anc_line_end:
                     return True
@@ -2782,6 +3145,8 @@ def is_yaml_comment_from_ancestor(text: str, after_colon_abs: int, target_start:
         if bs is not None:
             in_block_scalar = True
             block_parent_col, block_content_col = bs
+        elif anc_raw.strip():
+            pending_block_parent_col = line_pending_yaml_value_parent_col(anc_raw)
 
     line_start = anc_line_end + 1
     while line_start <= target_start and line_start < n:
@@ -2795,6 +3160,7 @@ def is_yaml_comment_from_ancestor(text: str, after_colon_abs: int, target_start:
             if line_col == 0 and YAML_DOC_MARKER_RE.match(stripped):
                 in_block_scalar = False
                 block_content_col = None
+                pending_block_parent_col = None
             elif not stripped:
                 if target_start <= line_end:
                     return False
@@ -2813,6 +3179,7 @@ def is_yaml_comment_from_ancestor(text: str, after_colon_abs: int, target_start:
                     continue
                 in_block_scalar = False
                 block_content_col = None
+                pending_block_parent_col = None
 
         scan_end = min(line_end, target_start)
         comment_idx = -1
@@ -2832,6 +3199,11 @@ def is_yaml_comment_from_ancestor(text: str, after_colon_abs: int, target_start:
                 if ch == "'":
                     in_sq = False
             else:
+                if ch == "`":
+                    bt_end = find_closed_markdown_inline_code_end(text, j, scan_end)
+                    if bt_end != -1:
+                        j = bt_end
+                        continue
                 if ch == "#" and (j == 0 or text[j - 1].isspace()):
                     if target_start <= line_end:
                         return True
@@ -2856,10 +3228,15 @@ def is_yaml_comment_from_ancestor(text: str, after_colon_abs: int, target_start:
 
         if not in_sq and not in_dq and flow_brace_depth == 0 and flow_bracket_depth == 0:
             code_part = text[line_start:comment_idx] if comment_idx != -1 else raw_line_nocr
-            bs = line_opens_yaml_block_scalar(code_part)
+            bs = line_opens_yaml_block_scalar(code_part, pending_block_parent_col)
             if bs is not None:
                 in_block_scalar = True
                 block_parent_col, block_content_col = bs
+                pending_block_parent_col = None
+            elif code_part.strip():
+                pending_block_parent_col = line_pending_yaml_value_parent_col(code_part)
+        else:
+            pending_block_parent_col = None
 
         line_start = line_end + 1
 
@@ -3140,12 +3517,19 @@ CHANGELOG_RULE_COUNT_RE = re.compile(
 
 
 def extract_topmost_changelog_section(cl_txt: str) -> str:
-    headings = list(re.finditer(r"^## \[", cl_txt, flags=re.MULTILINE))
+    headings = list(re.finditer(r"^## \[([^\]]+)\]", cl_txt, flags=re.MULTILINE))
     if not headings:
         return ""
-    start = headings[0].start()
-    end = headings[1].start() if len(headings) > 1 else len(cl_txt)
-    return cl_txt[start:end]
+    for idx, heading in enumerate(headings):
+        start = heading.start()
+        end = headings[idx + 1].start() if idx + 1 < len(headings) else len(cl_txt)
+        sec = cl_txt[start:end]
+        if heading.group(1).strip().lower() == "unreleased":
+            if CHANGELOG_RULE_COUNT_RE.search(sec):
+                return sec
+            continue
+        return sec
+    return ""
 
 
 def verify_changelog_rule_count(cl_txt: str, actual_count: int) -> None:
@@ -3604,7 +3988,7 @@ for neg_cctld_case in (
     "static_configs:\n  - targets:\n      - |-\n        # queries.rs",
     "static_configs:\n  - targets:\n      - >-\n        relay\n        # export-node-metrics.sh",
     "static_configs:\n  - targets:\n      - &a !!str |2-\n        # queries.rs",
-    "items:\n  - host: |2-\n      localhost\n    # queries.rs",
+    "items:\n  - host: |2-\n      localhost\n      # queries.rs",
     "targets:\n  - a'b\n  - '127.0.0.1:9100\n    # queries.rs'",
     'targets:\n  - a\'b\n  - "127.0.0.1:9100\'\n    # export-node-metrics.sh"',
     "labels: { note: node's, host: primary\n  queries.rs }",
@@ -3616,6 +4000,25 @@ for neg_cctld_case in (
     "'label_join(sum(up), ''host'', '''', ''queries.rs'')'",
     "'label_join(sum(up), ''foo\\''s'', '')'', ''queries.rs'')'",
     "curl -G -d'query=label_join(sum(up), ''queries.rs'', '')'', ''job'')' http://127.0.0.1:9090/api/v1/query",
+    # T6-P1 negative cases: compact `- key: |-` / `- key: |2-` column accounting and next-line block scalar header
+    "items:\n  - note: |-\n    labels: { host: primary\n      queries.rs }",
+    "rules:\n  - expr: |2-\n      keelscaled_up == 0\n    labels: { host: primary\n      queries.rs }",
+    "server_name:\n  |-\n    # queries.rs",
+    # T6-P2 negative cases: mid-plain-scalar apostrophe and closed Markdown inline code `` ` ' ` ``
+    "targets:\n  - --'b\n  - '127.0.0.1:9100\n    # queries.rs'",
+    "targets:\n  - a:'b\n  - '127.0.0.1:9100\n    # queries.rs'",
+    "targets:\n  - (node)'s\n  - '127.0.0.1:9100\n    # queries.rs'",
+    "targets:\n  - foo 'bar\n  - '127.0.0.1:9100\n    # queries.rs'",
+    "labels: { note: foo 'bar, host: primary\n  queries.rs }",
+    "Note ` ' ` quote in Markdown:\nlabels: { host: primary\n  queries.rs }",
+    "Note ` ' ` quote in Markdown:\nlabel_join(sum(up), 'host', '', 'queries.rs')",
+    # T6-P3 negative cases: quote/bracket-aware arg-1 scan, CLI `-d'...'`, Markdown backtick, block-scalar multiline quote
+    'curl -G -d\'query=label_join(up{job="keel"}, \'\'host\'\', \'\')\'\', \'\'queries.rs\'\')\' http://127.0.0.1:9090/api/v1/query',
+    "curl -G -d'query=label_join(sum by (a, b) (up), ''host'', '')'', ''queries.rs'')' http://127.0.0.1:9090/api/v1/query",
+    "curl -G -d'query=label_join(sum(up), '\\''host'\\'', '\\'')'\\'', '\\''queries.rs'\\'')' http://127.0.0.1:9090/api/v1/query",
+    'Run `\'label_join(up{job="keel"}, \'\'host\'\', \'\')\'\', \'\'queries.rs\'\')\'`',
+    'example: |-\n  curl -G --data-urlencode \'query=\n    label_join(up{job="keel"}, \'\'host\'\', \'\')\'\', \'\'queries.rs\'\')\'',
+    "label_join(max by (job, instance) (up), ''host'', '')'', ''queries.rs'')",
 ):
     try:
         audit_zero_pii_text("neg-cctld", neg_cctld_case)
@@ -3692,6 +4095,17 @@ for pos_filename_case in (
     "description: |-\n  if (bad) {\nhost: localhost\nnote: see README.md",
     "---\ndescription: |-\n  {\n---\nhost: localhost\nnote: see README.md",
     "'label_join(sum(up), ''host'', '')'', ''example.com'') == 0' # see export-node-metrics.sh",
+    # T6-P1 positive cases: terminated compact `- host: |2-` / empty `- host: |-` sibling comment and next-line `|-`
+    "items:\n  - host: |2-\n      localhost\n    # queries.rs",
+    "items:\n  - host: |-\n    # see README.md\n    port: 9091",
+    "description:\n  |-\n    if (bad) {\nhost: localhost\nnote: see README.md",
+    "Note:\n> blockquote line\nhost: localhost\nnote: see README.md",
+    # T6-P2 positive cases: mid-plain-scalar apostrophe before `#` comment and closed Markdown inline `` `{` ``
+    "job_name: foo 'bar # see README.md",
+    "job_name: (node)'s-exporter # see README.md",
+    "In PromQL `{` opens a label selector.\nhost: localhost\nnote: see README.md",
+    # T6-P3 positive case: normal single-quoted `label_join` with empty separator before trailing `#` comment
+    "label_join(sum(up), 'host', '', 'example.com') # see export-node-metrics.sh",
 ):
     audit_zero_pii_text("pos-filename", pos_filename_case)
 
@@ -3908,7 +4322,19 @@ assert rust_brace_fixture[close_b:] == "} // trailing", (
     f"find_rust_brace_block_end desynced on char escapes: got {rust_brace_fixture[close_b:]!r}"
 )
 
-# Self-test `CHANGELOG.md` topmost-section rule-count parity (ignoring historical `## [0.9.11]`).
+# Self-test `parse_host_port` (DM-23): bracketed targets must be bare IPv6 literals without zone ids.
+assert parse_host_port("[::1]:9091", "test") == ("::1", 9091)
+assert parse_host_port("[2001:db8::1]:9093", "test") == ("2001:db8::1", 9093)
+for bad_bracket_target in ("[localhost]:9091", "[127.0.0.1]:9091", "[::1%eth0]:9091", "[fe80::1%25eth0]:9091"):
+    try:
+        parse_host_port(bad_bracket_target, "test")
+    except ValueError:
+        pass
+    else:
+        raise SystemExit(f"parse_host_port failed to reject invalid bracketed target: {bad_bracket_target!r}")
+
+# Self-test `CHANGELOG.md` topmost-section rule-count parity (ignoring historical `## [0.9.11]`
+# and skipping `## [Unreleased]` when it does not cite a rule count).
 sample_changelog_ok = """# Changelog
 
 ## [0.9.12] - 2026-12-31
@@ -3924,6 +4350,42 @@ except ValueError as exc:
     assert "cites `25`" in str(exc), exc
 else:
     raise SystemExit("verify_changelog_rule_count failed to catch topmost-section mismatch!")
+
+sample_changelog_unreleased_no_count = """# Changelog
+
+## [Unreleased]
+
+### Fixed
+- Offline validator and runtime deferred-minor cleanup.
+
+## [0.9.12] - 2026-12-31
+- Upgraded `packaging/prometheus/keelscale-alerts.rules.yml` (`25` zero-PII Prometheus alert rules).
+"""
+verify_changelog_rule_count(sample_changelog_unreleased_no_count, 25)
+try:
+    verify_changelog_rule_count(sample_changelog_unreleased_no_count, 24)
+except ValueError as exc:
+    assert "cites `25`" in str(exc), exc
+else:
+    raise SystemExit("verify_changelog_rule_count failed to fall through past [Unreleased]!")
+
+sample_changelog_unreleased_with_count = """# Changelog
+
+## [Unreleased]
+
+### Added
+- Upgraded `packaging/prometheus/keelscale-alerts.rules.yml` (`26` zero-PII Prometheus alert rules).
+
+## [0.9.12] - 2026-12-31
+- Upgraded `packaging/prometheus/keelscale-alerts.rules.yml` (`25` zero-PII Prometheus alert rules).
+"""
+verify_changelog_rule_count(sample_changelog_unreleased_with_count, 26)
+try:
+    verify_changelog_rule_count(sample_changelog_unreleased_with_count, 25)
+except ValueError as exc:
+    assert "cites `26`" in str(exc), exc
+else:
+    raise SystemExit("verify_changelog_rule_count failed to enforce rule count cited in [Unreleased]!")
 
 # Verify all 4 new `v0.9.12` live peer path-health gauges are extracted from Rust sources.
 LIVE_PATH_HEALTH_GAUGES = (
@@ -4356,6 +4818,32 @@ EOF
 run_exporter_suite "/bin/sh"
 if command -v dash >/dev/null 2>&1; then
   run_exporter_suite "$(command -v dash)"
+fi
+if command -v bash >/dev/null 2>&1; then
+  # DM-21: verify `ls -ldn ... | awk ... || true` does not abort with ls's exit code under `pipefail`.
+  _pf_sub="$TMP_ROOT/pipefail_check"
+  mkdir -p "$_pf_sub/mock_bin"
+  chmod 0755 "$_pf_sub" "$_pf_sub/mock_bin"
+  cat >"$_pf_sub/mock_bin/stat" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+  cat >"$_pf_sub/mock_bin/ls" <<'EOF'
+#!/bin/sh
+exit 42
+EOF
+  chmod 0755 "$_pf_sub/mock_bin/stat" "$_pf_sub/mock_bin/ls"
+  _pf_rc=0
+  PATH="$_pf_sub/mock_bin:$PATH" bash -o pipefail -c '
+    set -eu
+    eval "$(sed -n "/^file_uid()/,/^}/p" "$1")"
+    eval "$(sed -n "/^file_uid_deref()/,/^}/p" "$1")"
+    _u1=0; ( file_uid "/nonexistent/keel_dm21_probe" ) >/dev/null 2>&1 || _u1=$?
+    _u2=0; ( file_uid_deref "/nonexistent/keel_dm21_probe" ) >/dev/null 2>&1 || _u2=$?
+    [ "$_u1" -eq 1 ] && [ "$_u2" -eq 1 ]
+  ' _ "$EXPORT_SCRIPT" || _pf_rc=$?
+  [ "$_pf_rc" -eq 0 ] || fail "(bash -o pipefail) DM-21 file_uid/file_uid_deref aborted with ls rc under pipefail (rc=$_pf_rc)"
+  echo "ok: export-node-metrics.sh file_uid/file_uid_deref safe under bash -o pipefail (DM-21)"
 fi
 
 echo "[test-prometheus-packaging] PASS"
