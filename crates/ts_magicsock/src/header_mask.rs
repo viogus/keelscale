@@ -751,27 +751,34 @@ impl RelayMaskKeyStore {
     /// 1. First tries `peek_masked_disco_sender(datagram, 8)` (covers pre-bind `Bind` frames);
     ///    if that key fails to unmask (e.g. random WireGuard payload bytes >= 70 B), falls through!
     /// 2. Then tries each candidate `DiscoPublicKey` bound to `from` in O(1) via `bound_cands`.
+    ///
+    /// Returns the matched `RxHeaderMaskKeys` on unmask hit so batch callers can cache it per
+    /// source address without re-locking `self.keys` or `RelayServerState` on subsequent packets.
     pub(crate) fn try_unmask_geneve(
         &self,
         datagram: &mut [u8],
         bound_cands: impl FnOnce() -> ([Option<DiscoPublicKey>; 4], usize),
-    ) {
+    ) -> Option<RxHeaderMaskKeys> {
         if !self.has_keys() {
-            return;
+            return None;
         }
         if let Some(disco) = peek_masked_disco_sender(datagram, 8)
-            && self
+            && let Some(rx_keys) = self
                 .keys
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(&disco)
-                .is_some_and(|entry| entry.unmask_geneve_datagram(datagram))
+                .and_then(|entry| {
+                    entry
+                        .unmask_geneve_datagram(datagram)
+                        .then(|| entry.rx_keys())
+                })
         {
-            return;
+            return Some(rx_keys);
         }
         let (cands, len) = bound_cands();
         if len == 0 {
-            return;
+            return None;
         }
         let keys = self
             .keys
@@ -781,10 +788,68 @@ impl RelayMaskKeyStore {
             if let Some(entry) = keys.get(disco)
                 && entry.unmask_geneve_datagram(datagram)
             {
-                return;
+                return Some(entry.rx_keys());
             }
         }
+        None
     }
+
+    /// Unmask an inbound Geneve datagram using an optional batch-local
+    /// `(SocketAddr, Option<RxHeaderMaskKeys>)` cache, falling back to [`Self::try_unmask_geneve`]
+    /// only on source change or unmask miss.
+    pub(crate) fn unmask_geneve_cached(
+        &self,
+        from: core::net::SocketAddr,
+        datagram: &mut [u8],
+        cache: Option<&mut Option<(core::net::SocketAddr, Option<RxHeaderMaskKeys>)>>,
+        bound_cands: impl FnOnce() -> ([Option<DiscoPublicKey>; 4], usize),
+    ) {
+        if !self.has_keys() || crate::disco::geneve_prefix(datagram).is_some() {
+            if let Some(c) = cache
+                && !matches!(c, Some((cached_from, _)) if *cached_from == from)
+            {
+                *c = Some((from, None));
+            }
+            return;
+        }
+        if let Some(c) = cache {
+            if let Some((cached_from, Some(rx_keys))) = c.as_ref()
+                && *cached_from == from
+                && rx_keys.unmask_geneve_datagram(datagram)
+            {
+                return;
+            }
+            let matched = self.try_unmask_geneve(datagram, bound_cands);
+            if matched.is_some()
+                || !matches!(c, Some((cached_from, Some(_))) if *cached_from == from)
+            {
+                *c = Some((from, matched));
+            }
+        } else {
+            drop(self.try_unmask_geneve(datagram, bound_cands));
+        }
+    }
+}
+
+/// Copy and mask a batch of WireGuard packets into recycled `PacketMut` buffers using a single
+/// `ts_packet::pool::acquire_raw_batch` lock instead of locking per packet.
+pub(crate) fn mask_wg_batch_into_pooled<P: AsRef<[u8]>>(
+    key: &HeaderMaskKey,
+    pkts: &[P],
+) -> Vec<ts_packet::PacketMut> {
+    let mut masked = ts_packet::pool::acquire_packet_vec(pkts.len());
+    if pkts.is_empty() {
+        return masked;
+    }
+    let max_len = pkts.iter().map(|p| p.as_ref().len()).max().unwrap_or(0);
+    let mut raw_bufs = Vec::with_capacity(pkts.len());
+    ts_packet::pool::acquire_raw_batch(&mut raw_bufs, pkts.len(), max_len);
+    for (p, mut buf) in pkts.iter().zip(raw_bufs) {
+        buf.extend_from_slice(p.as_ref());
+        let _ = key.mask_wireguard_header_in_place(buf.as_mut());
+        masked.push(ts_packet::PacketMut::from_bytes_mut(buf));
+    }
+    masked
 }
 
 #[cfg(test)]

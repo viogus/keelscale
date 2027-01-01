@@ -3526,3 +3526,113 @@ async fn masked_geneve_and_masked_wireguard_type1_and_type4_forward_end_to_end()
     pump_b.abort();
     srv.shutdown().await;
 }
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[tokio::test]
+async fn relay_server_masked_rx_batch_reuses_cached_key_and_handles_source_switch() {
+    let _guard = crate::sock::tests::counter_test_guard().await;
+    let (srv, sock_a, sock_b, a_pub, b_pub) = establish_loopback_relay_pair().await;
+
+    let (_, vni) = sock_a.relay_path(&b_pub).expect("active relay path");
+    let from_a = sock_a.local_addr().unwrap();
+    let from_b = sock_b.local_addr().unwrap();
+
+    // Enable v2 DH-keyed header masking on the relay server and both clients.
+    srv.set_local_header_mask_version(true, true);
+    srv.set_peer_header_mask_version(a_pub, true, true);
+    srv.set_peer_header_mask_version(b_pub, true, true);
+
+    let srv_pub = srv.inner.our_disco.public_key();
+    sock_a.set_local_header_mask_version(true, true);
+    sock_a.set_peer_header_mask_version(srv_pub, true, true);
+    sock_b.set_local_header_mask_version(true, true);
+    sock_b.set_peer_header_mask_version(srv_pub, true, true);
+
+    let key_a_to_srv = sock_a
+        .peer_header_mask_key(&srv_pub)
+        .expect("v2 key A->srv");
+    let key_b_to_srv = sock_b
+        .peer_header_mask_key(&srv_pub)
+        .expect("v2 key B->srv");
+
+    let make_masked_wg =
+        |key: &crate::header_mask::HeaderMaskKey, seq: u32| -> ts_packet::PacketMut {
+            let mut inner = vec![0u8; 256];
+            inner[0..4].copy_from_slice(&4u32.to_le_bytes());
+            inner[8..12].copy_from_slice(&seq.to_be_bytes());
+            for (i, b) in inner[12..].iter_mut().enumerate() {
+                *b = ((seq as usize).wrapping_mul(31).wrapping_add(i) & 0xFF) as u8;
+            }
+            let mut hdr = ts_packet::geneve::GeneveHeader {
+                control: false,
+                protocol: ts_packet::geneve::GENEVE_PROTOCOL_WIREGUARD,
+                vni,
+            }
+            .encode();
+            key.mask_geneve_in_place(&mut hdr, &inner);
+            let mut wire = Vec::with_capacity(8 + inner.len());
+            wire.extend_from_slice(&hdr);
+            wire.extend_from_slice(&inner);
+            ts_packet::PacketMut::from(wire.as_slice())
+        };
+
+    // Mixed-source batch: A(1,2,3) -> B(10,11) -> A(4,5) -> garbage from A -> A(6).
+    let mut garbage = vec![0xFFu8; 64];
+    garbage[0] = 0xAA;
+    let mut rx_batch = vec![
+        crate::receive_batch::Datagram::new(make_masked_wg(&key_a_to_srv, 1), from_a, None),
+        crate::receive_batch::Datagram::new(make_masked_wg(&key_a_to_srv, 2), from_a, None),
+        crate::receive_batch::Datagram::new(make_masked_wg(&key_a_to_srv, 3), from_a, None),
+        crate::receive_batch::Datagram::new(make_masked_wg(&key_b_to_srv, 10), from_b, None),
+        crate::receive_batch::Datagram::new(make_masked_wg(&key_b_to_srv, 11), from_b, None),
+        crate::receive_batch::Datagram::new(make_masked_wg(&key_a_to_srv, 4), from_a, None),
+        crate::receive_batch::Datagram::new(make_masked_wg(&key_a_to_srv, 5), from_a, None),
+        crate::receive_batch::Datagram::new(ts_packet::PacketMut::from(garbage.as_slice()), from_a, None),
+        crate::receive_batch::Datagram::new(make_masked_wg(&key_a_to_srv, 6), from_a, None),
+    ];
+
+    srv.inner.handle_datagram_batch(&mut rx_batch).await;
+
+    let mut got_b = Vec::new();
+    let mut batch = Vec::new();
+    while got_b.len() < 6 {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            sock_b.recv_data_batch_into(&mut batch),
+        )
+        .await
+        .expect("sock_b must receive all 6 masked frames from Peer A")
+        .unwrap();
+        got_b.append(&mut batch);
+    }
+    let seqs_b: Vec<u32> = got_b
+        .iter()
+        .map(|p| {
+            assert_eq!(p.from_disco, a_pub);
+            u32::from_be_bytes(p.data.as_ref()[8..12].try_into().unwrap())
+        })
+        .collect();
+    assert_eq!(seqs_b, vec![1, 2, 3, 4, 5, 6]);
+
+    let mut got_a = Vec::new();
+    while got_a.len() < 2 {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            sock_a.recv_data_batch_into(&mut batch),
+        )
+        .await
+        .expect("sock_a must receive both masked frames from Peer B")
+        .unwrap();
+        got_a.append(&mut batch);
+    }
+    let seqs_a: Vec<u32> = got_a
+        .iter()
+        .map(|p| {
+            assert_eq!(p.from_disco, b_pub);
+            u32::from_be_bytes(p.data.as_ref()[8..12].try_into().unwrap())
+        })
+        .collect();
+    assert_eq!(seqs_a, vec![10, 11]);
+
+    srv.shutdown().await;
+}

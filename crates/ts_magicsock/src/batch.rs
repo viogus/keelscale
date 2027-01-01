@@ -487,6 +487,197 @@ pub(crate) async fn send_prefixed_to_batch<P: AsRef<[u8]>>(
     (0, false)
 }
 
+/// Core retry loop for [`send_per_pkt_prefixed_batch`]: resumes cleanly from `sent += k` on
+/// partial writes or `WouldBlock` without ever re-mutating or double-XORing `prefixes`.
+async fn send_per_pkt_prefixed_with<P, F>(
+    sock: &UdpSocket,
+    prefixes: &[[u8; 8]],
+    pkts: &[P],
+    abort: &std::sync::atomic::AtomicBool,
+    mut send_chunk: F,
+) -> usize
+where
+    P: AsRef<[u8]>,
+    F: FnMut(&[[u8; 8]], &[P]) -> std::io::Result<usize>,
+{
+    let total = pkts.len().min(prefixes.len());
+    let mut sent = 0usize;
+    while sent < total {
+        if abort.load(Ordering::Acquire) {
+            return sent;
+        }
+        let end = (sent + MAX_BATCH).min(total);
+        let pfx_chunk = &prefixes[sent..end];
+        let pkt_chunk = &pkts[sent..end];
+        match sock
+            .async_io(Interest::WRITABLE, || {
+                if abort.load(Ordering::Acquire) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionAborted,
+                        "only_tcp_443 active",
+                    ));
+                }
+                send_chunk(pfx_chunk, pkt_chunk)
+            })
+            .await
+        {
+            Ok(k) if k > 0 => sent += k.min(pkt_chunk.len()),
+            Ok(_) => return sent,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => return sent,
+            Err(e) => {
+                #[cfg(target_os = "linux")]
+                if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) {
+                    tracing::warn!(error = %e, "magicsock: sendmmsg unusable; batching disabled");
+                    UNCONNECTED_USABLE.store(false, Ordering::Relaxed);
+                } else {
+                    tracing::trace!(error = %e, "magicsock: per-pkt prefixed sendmmsg batch failed");
+                }
+                #[cfg(not(target_os = "linux"))]
+                tracing::trace!(error = %e, "magicsock: per-pkt prefixed send batch failed");
+                return sent;
+            }
+        }
+    }
+    sent
+}
+
+/// Send `pkts` to `dst` with a distinct 8-byte header prefix per packet (`prefixes[i]` + `pkts[i]`)
+/// via zero-copy `iovec[2]` scatter-gather (`sendmmsg` on Linux, `sendmsg` fallback on other Unix
+/// targets). Partial writes resume from `k` without re-masking any prefix.
+pub(crate) async fn send_per_pkt_prefixed_batch<P: AsRef<[u8]>>(
+    sock: &UdpSocket,
+    prefixes: &[[u8; 8]],
+    pkts: &[P],
+    dst: SocketAddr,
+    bound_addr: SocketAddr,
+    abort: &std::sync::atomic::AtomicBool,
+) -> usize {
+    let dst = crate::sock::canonical_socket_addr(dst);
+    let wire_dst = crate::pktinfo::map_dst_for_socket(dst, bound_addr.is_ipv6());
+    #[cfg(target_os = "linux")]
+    {
+        send_per_pkt_prefixed_with(sock, prefixes, pkts, abort, |pfxs, chunk| {
+            sys_linux::send_per_pkt_prefixed_chunk(sock, pfxs, chunk, wire_dst)
+        })
+        .await
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        send_per_pkt_prefixed_with(sock, prefixes, pkts, abort, |pfxs, chunk| {
+            sys_unix_prefixed::send_per_pkt_prefixed_chunk(sock, pfxs, chunk, wire_dst)
+        })
+        .await
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (sock, prefixes, pkts, wire_dst, abort);
+        0
+    }
+}
+
+/// Mask each packet's 8-byte Geneve header into a stack array `[[u8; 8]; MAX_BATCH]` and dispatch
+/// via [`send_per_pkt_prefixed_batch`] without copying payloads or double-XORing on partial sends.
+pub(crate) async fn send_masked_geneve_batch<P: AsRef<[u8]>>(
+    sock: &UdpSocket,
+    geneve_hdr: [u8; 8],
+    relay_key: &crate::header_mask::HeaderMaskKey,
+    wire_pkts: &[P],
+    dst: SocketAddr,
+    bound_addr: SocketAddr,
+    abort: &std::sync::atomic::AtomicBool,
+) -> usize {
+    let mut sent = 0usize;
+    let mut masked_hdrs = [[0u8; 8]; MAX_BATCH];
+    while sent < wire_pkts.len() {
+        let chunk_len = (wire_pkts.len() - sent).min(MAX_BATCH);
+        let chunk = &wire_pkts[sent..sent + chunk_len];
+        for (hdr, p) in masked_hdrs[..chunk_len].iter_mut().zip(chunk) {
+            *hdr = geneve_hdr;
+            relay_key.mask_geneve_in_place(hdr, p.as_ref());
+        }
+        let n = send_per_pkt_prefixed_batch(
+            sock,
+            &masked_hdrs[..chunk_len],
+            chunk,
+            dst,
+            bound_addr,
+            abort,
+        )
+        .await;
+        sent += n;
+        if n < chunk_len {
+            break;
+        }
+    }
+    sent
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+mod sys_unix_prefixed {
+    use core::net::SocketAddr;
+    use std::os::fd::AsRawFd;
+
+    use tokio::net::UdpSocket;
+
+    pub(super) fn send_per_pkt_prefixed_chunk<P: AsRef<[u8]>>(
+        sock: &UdpSocket,
+        prefixes: &[[u8; 8]],
+        pkts: &[P],
+        wire_dst: SocketAddr,
+    ) -> std::io::Result<usize> {
+        let n = pkts.len().min(prefixes.len());
+        if n == 0 {
+            return Ok(0);
+        }
+        let raw_dst: socket2::SockAddr = wire_dst.into();
+        let mut sent = 0usize;
+        for (pfx, p) in prefixes[..n].iter().zip(&pkts[..n]) {
+            let p = p.as_ref();
+            let mut iovs = [
+                libc::iovec {
+                    iov_base: pfx.as_ptr().cast_mut().cast(),
+                    iov_len: pfx.len(),
+                },
+                libc::iovec {
+                    iov_base: p.as_ptr().cast_mut().cast(),
+                    iov_len: p.len(),
+                },
+            ];
+            // SAFETY: zeroed `msghdr` avoids platform private padding fields.
+            let mut hdr: libc::msghdr = unsafe { core::mem::zeroed() };
+            hdr.msg_name = raw_dst.as_ptr().cast_mut().cast();
+            hdr.msg_namelen = raw_dst.len() as _;
+            hdr.msg_iov = iovs.as_mut_ptr();
+            hdr.msg_iovlen = 2 as _;
+
+            let mut ok = false;
+            for _ in 0..3 {
+                // SAFETY: `hdr`, `iovs`, `raw_dst`, `pfx`, and `p` outlive this call.
+                let r =
+                    unsafe { libc::sendmsg(sock.as_raw_fd(), &raw const hdr, libc::MSG_DONTWAIT) };
+                if r >= 0 {
+                    ok = true;
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return if sent > 0 { Ok(sent) } else { Err(err) };
+            }
+            if !ok {
+                return if sent > 0 {
+                    Ok(sent)
+                } else {
+                    Err(std::io::Error::from_raw_os_error(libc::EINTR))
+                };
+            }
+            sent += 1;
+        }
+        Ok(sent)
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod sys_linux {
     use core::net::{IpAddr, SocketAddr};
@@ -731,6 +922,72 @@ mod sys_linux {
         }
         Err(std::io::Error::from_raw_os_error(libc::EINTR))
     }
+
+    pub(super) fn send_per_pkt_prefixed_chunk<P: AsRef<[u8]>>(
+        sock: &UdpSocket,
+        prefixes: &[[u8; 8]],
+        pkts: &[P],
+        wire_dst: SocketAddr,
+    ) -> std::io::Result<usize> {
+        let n = pkts.len().min(prefixes.len()).min(MAX_BATCH);
+        if n == 0 {
+            return Ok(0);
+        }
+
+        let raw_dst: socket2::SockAddr = wire_dst.into();
+        let mut iovs: [[libc::iovec; 2]; MAX_BATCH] = [[
+            libc::iovec {
+                iov_base: core::ptr::null_mut(),
+                iov_len: 0,
+            },
+            libc::iovec {
+                iov_base: core::ptr::null_mut(),
+                iov_len: 0,
+            },
+        ]; MAX_BATCH];
+        for ((pair, pfx), p) in iovs[..n].iter_mut().zip(&prefixes[..n]).zip(&pkts[..n]) {
+            pair[0].iov_base = pfx.as_ptr().cast_mut().cast();
+            pair[0].iov_len = pfx.len();
+            let p = p.as_ref();
+            pair[1].iov_base = p.as_ptr().cast_mut().cast();
+            pair[1].iov_len = p.len();
+        }
+
+        // Derive the outer base pointer once before building `hdrs` so `IndexMut` never reborrows
+        // `iovs` and invalidates pointers stored in earlier `hdrs[0..i].msg_hdr.msg_iov`.
+        let iovs_ptr = iovs.as_mut_ptr();
+        let mut hdrs: [libc::mmsghdr; MAX_BATCH] = core::array::from_fn(|i| {
+            // SAFETY: zeroed `mmsghdr` avoids platform private padding fields in `msghdr`.
+            let mut h: libc::mmsghdr = unsafe { core::mem::zeroed() };
+            h.msg_hdr.msg_name = raw_dst.as_ptr().cast_mut().cast();
+            h.msg_hdr.msg_namelen = raw_dst.len() as _;
+            // SAFETY: `i < MAX_BATCH` (`iovs.len()`), derived from the single outer `iovs_ptr`.
+            h.msg_hdr.msg_iov = unsafe { iovs_ptr.add(i) }.cast::<libc::iovec>();
+            h.msg_hdr.msg_iovlen = 2 as _;
+            h
+        });
+
+        for _ in 0..3 {
+            // SAFETY: `hdrs[..n]`, `iovs[..n]`, `raw_dst`, `prefixes[..n]`, and every packet slice
+            // in `pkts[..n]` outlive this synchronous nonblocking call.
+            let r = unsafe {
+                libc::sendmmsg(
+                    sock.as_raw_fd(),
+                    hdrs.as_mut_ptr(),
+                    n as _,
+                    libc::MSG_DONTWAIT as _,
+                )
+            };
+            if r >= 0 {
+                return Ok((r as usize).min(n));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINTR) {
+                return Err(err);
+            }
+        }
+        Err(std::io::Error::from_raw_os_error(libc::EINTR))
+    }
 }
 
 /// Send every datagram in `pkts` on the connected socket `sock`, in batches of up to
@@ -954,6 +1211,109 @@ mod gso_run_tests {
         assert_eq!(next_gso_run_capped(&pkts, 0), None);
         // Cap smaller than 2 segments disables GSO coalescing.
         assert_eq!(next_gso_run_capped(&pkts, 2000), None);
+    }
+
+    #[tokio::test]
+    async fn send_per_pkt_prefixed_batch_handles_partial_send_without_double_masking() {
+        let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        crate::sock::tune_socket_buffers(&rx);
+        crate::sock::tune_socket_buffers(&tx);
+        let dst = rx.local_addr().unwrap();
+        let bound_addr = tx.local_addr().unwrap();
+
+        let key = crate::header_mask::HeaderMaskKey::derive(&[0x11; 32], &[0x22; 32]);
+        let plain_geneve = ts_packet::geneve::GeneveHeader {
+            control: false,
+            protocol: ts_packet::geneve::GENEVE_PROTOCOL_WIREGUARD,
+            vni: 0x0012_3456,
+        }
+        .encode();
+
+        // 1. Deterministic partial-send + EAGAIN/WouldBlock test:
+        //    send_per_pkt_prefixed_with must resume from k without re-masking any Geneve header.
+        let pkts: Vec<Vec<u8>> = (0..10u32)
+            .map(|i| {
+                let mut v = vec![0x42u8; 128];
+                v[0..4].copy_from_slice(&4u32.to_le_bytes());
+                v[8..12].copy_from_slice(&i.to_be_bytes());
+                v
+            })
+            .collect();
+        let mut prefixes = [[0u8; 8]; 10];
+        for (hdr, p) in prefixes.iter_mut().zip(&pkts) {
+            *hdr = plain_geneve;
+            key.mask_geneve_in_place(hdr, p);
+        }
+
+        let mut step = 0usize;
+        let abort = std::sync::atomic::AtomicBool::new(false);
+        let sent = send_per_pkt_prefixed_with(&tx, &prefixes, &pkts, &abort, |pfxs, chunk| {
+            step += 1;
+            let take = match step {
+                1 => 2,                                                 // partial write k=2
+                2 => return Err(std::io::ErrorKind::WouldBlock.into()), // EAGAIN retry
+                3 => 3,                                                 // partial write k=3
+                _ => chunk.len(),                                       // remaining 5
+            }
+            .min(chunk.len());
+            for (pfx, p) in pfxs[..take].iter().zip(&chunk[..take]) {
+                let mut wire = Vec::with_capacity(8 + p.len());
+                wire.extend_from_slice(pfx);
+                wire.extend_from_slice(p);
+                tx.try_send_to(&wire, dst)?;
+            }
+            Ok(take)
+        })
+        .await;
+        assert_eq!(sent, pkts.len());
+        assert!(step >= 4, "expected partial sends and WouldBlock retry");
+
+        let mut buf = [0u8; 2048];
+        for (i, want) in pkts.iter().enumerate() {
+            let (n, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv_from(&mut buf))
+                    .await
+                    .expect("masked datagram missing")
+                    .unwrap();
+            assert_eq!(n, 8 + want.len());
+            let mut hdr: [u8; 8] = buf[..8].try_into().unwrap();
+            assert!(
+                key.unmask_geneve_in_place(&mut hdr, &buf[8..n]),
+                "packet {i} Geneve header must unmask cleanly (no double-XOR)"
+            );
+            assert_eq!(hdr, plain_geneve);
+            assert_eq!(&buf[8..n], want.as_slice());
+        }
+
+        // 2. End-to-end send_masked_geneve_batch across > MAX_BATCH (70 packets).
+        let burst: Vec<Vec<u8>> = (0..70u32)
+            .map(|i| {
+                let mut v = vec![0x55u8; 160];
+                v[0..4].copy_from_slice(&4u32.to_le_bytes());
+                v[8..12].copy_from_slice(&i.to_be_bytes());
+                v
+            })
+            .collect();
+        let sent_burst =
+            send_masked_geneve_batch(&tx, plain_geneve, &key, &burst, dst, bound_addr, &abort)
+                .await;
+        assert_eq!(sent_burst, burst.len());
+        for (i, want) in burst.iter().enumerate() {
+            let (n, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv_from(&mut buf))
+                    .await
+                    .expect("burst masked datagram missing")
+                    .unwrap();
+            assert_eq!(n, 8 + want.len());
+            let mut hdr: [u8; 8] = buf[..8].try_into().unwrap();
+            assert!(
+                key.unmask_geneve_in_place(&mut hdr, &buf[8..n]),
+                "burst packet {i} Geneve header must unmask cleanly"
+            );
+            assert_eq!(hdr, plain_geneve);
+            assert_eq!(&buf[8..n], want.as_slice());
+        }
     }
 }
 

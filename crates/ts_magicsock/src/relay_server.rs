@@ -1499,6 +1499,8 @@ impl UdpRelayServerInner {
         let bound_ip = self.sockets[rx_socket_idx].bound_addr.ip();
         let mut cached_route: Option<CachedRelayRoute> = None;
         let mut last_addr_allowed: Option<(SocketAddr, bool)> = None;
+        let mut last_mask_key: Option<(SocketAddr, Option<crate::header_mask::RxHeaderMaskKeys>)> =
+            None;
         let mut active_run: Option<(u32, usize, usize, SocketAddr, Option<IpAddr>, bool)> = None;
         let mut fwd_pkts =
             ts_packet::pool::acquire_packet_vec(rx_batch.len().min(crate::batch::MAX_BATCH));
@@ -1530,7 +1532,7 @@ impl UdpRelayServerInner {
                 ts_packet::pool::recycle_packet(dgram.data);
                 continue;
             }
-            self.try_unmask_geneve_rx(from, dgram.data.as_mut());
+            self.try_unmask_geneve_rx(from, dgram.data.as_mut(), Some(&mut last_mask_key));
             let Some((vni, kind, offset)) = disco::geneve_prefix(dgram.data.as_ref()) else {
                 ts_packet::pool::recycle_packet(dgram.data);
                 continue;
@@ -1546,6 +1548,7 @@ impl UdpRelayServerInner {
                     }
                     cached_route = None;
                     last_addr_allowed = None;
+                    last_mask_key = None;
                     now = Instant::now();
                     if self.only_tcp_443.load(Ordering::Acquire)
                         || !self.client_addr_allowed_on(rx_socket_idx, &from)
@@ -1575,6 +1578,7 @@ impl UdpRelayServerInner {
                     }
                     cached_route = None;
                     last_addr_allowed = None;
+                    last_mask_key = None;
                     now = Instant::now();
                     if self.only_tcp_443.load(Ordering::Acquire)
                         || !self.client_addr_allowed_on(rx_socket_idx, &from)
@@ -1611,6 +1615,7 @@ impl UdpRelayServerInner {
                         now = Instant::now();
                         cached_route = None;
                         last_addr_allowed = None;
+                        last_mask_key = None;
                         if self.only_tcp_443.load(Ordering::Acquire) {
                             ts_packet::pool::recycle_packet(dgram.data);
                             continue;
@@ -1668,6 +1673,7 @@ impl UdpRelayServerInner {
                         now = Instant::now();
                         cached_route = None;
                         last_addr_allowed = None;
+                        last_mask_key = None;
                         if self.only_tcp_443.load(Ordering::Acquire) {
                             ts_packet::pool::recycle_packet(dgram.data);
                             continue;
@@ -1727,7 +1733,7 @@ impl UdpRelayServerInner {
         {
             return;
         }
-        self.try_unmask_geneve_rx(canonical_socket_addr(from), datagram);
+        self.try_unmask_geneve_rx(canonical_socket_addr(from), datagram, None);
         let Some((vni, kind, offset)) = disco::geneve_prefix(datagram) else {
             return;
         };
@@ -1795,11 +1801,13 @@ impl UdpRelayServerInner {
         self.mask_keys.tx_key_for(&disco)
     }
 
-    fn try_unmask_geneve_rx(&self, from: SocketAddr, datagram: &mut [u8]) {
-        if !self.mask_keys.has_keys() || disco::geneve_prefix(datagram).is_some() {
-            return;
-        }
-        self.mask_keys.try_unmask_geneve(datagram, || {
+    fn try_unmask_geneve_rx(
+        &self,
+        from: SocketAddr,
+        datagram: &mut [u8],
+        cache: Option<&mut Option<(SocketAddr, Option<crate::header_mask::RxHeaderMaskKeys>)>>,
+    ) {
+        self.mask_keys.unmask_geneve_cached(from, datagram, cache, || {
             let mut cands = [None; 4];
             let mut len = 0usize;
             if let Some(list) = lock_state(&self.state).bound_addrs.get(&from) {

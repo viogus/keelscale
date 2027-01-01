@@ -461,12 +461,7 @@ impl MagicSock {
                     max_gso_payload,
                 )) if pkts.len() > 1 => {
                     let sent = if let Some(key) = peer_mask_key {
-                        let mut masked = ts_packet::pool::acquire_packet_vec(pkts.len());
-                        for p in pkts {
-                            let mut pm = ts_packet::pool::acquire_from_slice(p.as_ref());
-                            let _ = key.mask_wireguard_header_in_place(pm.as_mut());
-                            masked.push(pm);
-                        }
+                        let masked = crate::header_mask::mask_wg_batch_into_pooled(&key, pkts);
                         let res = self
                             .send_direct_batch_slice(
                                 queue_hint,
@@ -517,7 +512,7 @@ impl MagicSock {
                         None
                     };
 
-                    if !test_bypass && relay_key.is_none() {
+                    if !test_bypass {
                         let sock = self.try_sock_for_queue(queue_hint).await?;
                         if self.only_tcp_443() {
                             return Ok(());
@@ -530,25 +525,50 @@ impl MagicSock {
                         }
                         .encode();
                         let (sent, gso_disabled) = if let Some(key) = peer_mask_key {
-                            let mut masked = ts_packet::pool::acquire_packet_vec(pkts.len());
-                            for p in pkts {
-                                let mut pm = ts_packet::pool::acquire_from_slice(p.as_ref());
-                                let _ = key.mask_wireguard_header_in_place(pm.as_mut());
-                                masked.push(pm);
-                            }
-                            let r = crate::batch::send_prefixed_to_batch(
-                                &sock,
-                                &geneve_hdr,
-                                &masked,
-                                addr,
-                                bound_addr,
-                                max_gso_payload > 0,
-                                max_gso_payload,
-                                &self.only_tcp_443,
-                            )
-                            .await;
+                            let masked = crate::header_mask::mask_wg_batch_into_pooled(&key, pkts);
+                            let r = if let Some(ref rkey) = relay_key {
+                                (
+                                    crate::batch::send_masked_geneve_batch(
+                                        &sock,
+                                        geneve_hdr,
+                                        rkey,
+                                        &masked,
+                                        addr,
+                                        bound_addr,
+                                        &self.only_tcp_443,
+                                    )
+                                    .await,
+                                    false,
+                                )
+                            } else {
+                                crate::batch::send_prefixed_to_batch(
+                                    &sock,
+                                    &geneve_hdr,
+                                    &masked,
+                                    addr,
+                                    bound_addr,
+                                    max_gso_payload > 0,
+                                    max_gso_payload,
+                                    &self.only_tcp_443,
+                                )
+                                .await
+                            };
                             ts_packet::pool::recycle_packet_vec(masked);
                             r
+                        } else if let Some(ref rkey) = relay_key {
+                            (
+                                crate::batch::send_masked_geneve_batch(
+                                    &sock,
+                                    geneve_hdr,
+                                    rkey,
+                                    pkts,
+                                    addr,
+                                    bound_addr,
+                                    &self.only_tcp_443,
+                                )
+                                .await,
+                                false,
+                            )
                         } else {
                             crate::batch::send_prefixed_to_batch(
                                 &sock,
