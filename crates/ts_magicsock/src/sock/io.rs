@@ -27,6 +27,69 @@ fn peer_queue_hint(peer: &DiscoPublicKey) -> usize {
 }
 
 impl MagicSock {
+    /// Record authenticated UDP RX (direct or PeerRelay) to immediately clear any active
+    /// TCP-TLS `:443` fast-fallback state and reset bounded UDP recovery backoff.
+    pub(super) fn record_udp_rx_for_tcp443_recovery(
+        &self,
+        peer: &DiscoPublicKey,
+        now: Instant,
+    ) {
+        let mut recovered = false;
+        {
+            let mut paths = lock(&self.paths);
+            if let Some(pp) = paths.get_mut(peer) {
+                recovered = pp.tcp_fallback().is_active();
+                pp.tcp_fallback_mut().record_udp_rx(now);
+            }
+            if recovered
+                && !paths
+                    .iter_mut()
+                    .any(|(_, pp)| pp.tcp_fallback().is_active())
+            {
+                self.has_tcp443_fallback.store(false, Ordering::Release);
+            }
+        }
+        if recovered {
+            self.path_confirmed_notify.notify_one();
+        }
+    }
+
+    /// Whether `peer` is currently latched in `1.5–2.5s` all-UDP blackhole TCP-TLS `:443` (DERP)
+    /// fast fallback.
+    pub fn is_peer_in_tcp443_fallback(&self, peer: &DiscoPublicKey) -> bool {
+        if !self.has_tcp443_fallback.load(Ordering::Acquire) {
+            return false;
+        }
+        lock(&self.paths)
+            .get(peer)
+            .is_some_and(|pp| pp.tcp_fallback().is_active())
+    }
+
+    /// Rotate to the next available DERP region when the active TCP-TLS `:443` stream for `peer`
+    /// stalls during fast fallback.
+    pub fn rotate_peer_tcp443_derp_region(
+        &self,
+        peer: &DiscoPublicKey,
+        available_regions: &[u16],
+    ) -> Option<u16> {
+        let mut paths = lock(&self.paths);
+        paths
+            .get_mut(peer)
+            .and_then(|pp| pp.tcp_fallback_mut().rotate_derp_region(available_regions))
+    }
+
+    /// Poll whether a bounded UDP recovery probe (`15s -> 30s -> 60s` backoff) is due for `peer`
+    /// while in TCP-TLS `:443` fast fallback.
+    pub fn poll_peer_tcp443_recovery_probe(&self, peer: &DiscoPublicKey, now: Instant) -> bool {
+        if !self.has_tcp443_fallback.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut paths = lock(&self.paths);
+        paths
+            .get_mut(peer)
+            .is_some_and(|pp| pp.tcp_fallback_mut().next_recovery_probe_due(now))
+    }
+
     /// Send a WireGuard datagram to a peer over its confirmed direct path, else over a confirmed
     /// **peer-relay** path.
     ///

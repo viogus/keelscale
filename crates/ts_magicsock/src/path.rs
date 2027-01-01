@@ -34,9 +34,11 @@ use crate::{disco::TxId, quality::ProbeQuality};
 mod failover;
 pub(crate) mod gso;
 mod mtu;
+pub(crate) mod tcp_fallback;
 pub use failover::FastFailoverAction;
 use gso::GsoAdaptiveState;
 use mtu::CandidateMtuState;
+use tcp_fallback::Tcp443FallbackState;
 
 /// How long a confirmed best path is trusted before it must be re-validated by a new pong.
 ///
@@ -445,6 +447,8 @@ pub struct PeerPaths {
     /// Last time a degraded-direct edge fired `relay_standby_notify` for this peer, enforcing
     /// `RELAY_ALLOC_COOLDOWN` (`5s`) coalescing against `179 <-> 181 ms` EWMA / loss flapping.
     last_degraded_standby_wake_at: Option<Instant>,
+    /// Per-peer `1.5–2.5s` all-UDP blackhole -> TCP-TLS `:443` (DERP) fast fallback state.
+    tcp_fallback: Tcp443FallbackState,
 }
 
 impl PeerPaths {
@@ -781,6 +785,19 @@ impl PeerPaths {
     pub fn note_direct_rx(&mut self, now: Instant) {
         self.last_direct_rx_at = Some(self.last_direct_rx_at.map_or(now, |t| t.max(now)));
         self.clear_fast_failover_state();
+        self.tcp_fallback.record_udp_rx(now);
+    }
+
+    /// Read-only access to the peer's TCP-TLS `:443` fast-fallback state.
+    #[inline]
+    pub(crate) fn tcp_fallback(&self) -> &Tcp443FallbackState {
+        &self.tcp_fallback
+    }
+
+    /// Mutable access to the peer's TCP-TLS `:443` fast-fallback state.
+    #[inline]
+    pub(crate) fn tcp_fallback_mut(&mut self) -> &mut Tcp443FallbackState {
+        &mut self.tcp_fallback
     }
 
     /// Record an outbound direct-UDP send at `now`. Arms `unanswered_direct_tx_since` and returns

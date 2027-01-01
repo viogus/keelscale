@@ -371,6 +371,8 @@ pub struct MagicSock {
     /// Fast-path flag indicating at least one peer has armed `unanswered_relay_tx_since` on its
     /// active `PeerRelay` leg.
     has_unanswered_relay_tx: AtomicBool,
+    /// Fast-path flag indicating at least one peer is currently in TCP-TLS `:443` fast fallback.
+    has_tcp443_fallback: AtomicBool,
     /// `true` while any peer has a tracked small direct probe in flight or an active bounded
     /// degraded verification episode needing prompt RTT-adaptive timeout/verify wakeups.
     has_probe_maintenance: Arc<AtomicBool>,
@@ -725,6 +727,7 @@ impl MagicSock {
                 ]
             })),
             has_unanswered_relay_tx: AtomicBool::new(false),
+            has_tcp443_fallback: AtomicBool::new(false),
             has_probe_maintenance: Arc::new(AtomicBool::new(false)),
             only_tcp_443: Arc::new(AtomicBool::new(false)),
             ping_waiters: Default::default(),
@@ -1921,9 +1924,14 @@ impl MagicSock {
         }
         let confirmed_src = canonical_socket_addr(confirmed_src);
         let now = Self::clock_now();
+        if self.has_tcp443_fallback.load(Ordering::Acquire) {
+            self.record_udp_rx_for_tcp443_recovery(peer, now);
+        }
         if is_relay {
-            if !self.try_fast_relay_rx_cache(peer, confirmed_src, now) {
-                let _ = self.note_authenticated_relay_rx_slow(peer, confirmed_src, now);
+            if !self.try_fast_relay_rx_cache(peer, confirmed_src, now)
+                && self.note_authenticated_relay_rx_slow(peer, confirmed_src, now)
+            {
+                self.record_udp_rx_for_tcp443_recovery(peer, now);
             }
             return;
         }

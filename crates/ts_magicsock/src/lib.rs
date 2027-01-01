@@ -58,6 +58,7 @@ pub use error::{DiscoError, Error};
 pub use header_mask::HeaderMaskKey;
 pub use metrics::{ensure_metrics_registered, record_derp_recv, record_derp_send};
 pub use path::gso::{gso_adaptive_clamps_total, gso_blackhole_fallbacks_total};
+pub use path::tcp_fallback::tcp443_fast_fallbacks_total;
 pub use path::{
     DirectCandidateDiag, LearnedCandidates, PeerPaths, SESSION_ACTIVE_TIMEOUT, TRUST_DURATION,
 };

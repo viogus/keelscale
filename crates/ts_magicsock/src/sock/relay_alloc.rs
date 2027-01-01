@@ -575,11 +575,19 @@ impl MagicSock {
         }
         let relay_cost_override = self.relay_cost_permille();
 
+        let mut tcp443_active = false;
         let mut needs_tx_arm = false;
         let direct_snap: Option<(SocketAddr, Option<IpAddr>, bool, ProbeQuality, bool)> =
-            if policy.allows_direct() {
+            if policy.allows_direct() || self.has_tcp443_fallback.load(Ordering::Acquire) {
                 let mut paths = lock(&self.paths);
                 paths.get_mut(peer).and_then(|pp| {
+                    if pp.tcp_fallback().is_active() {
+                        tcp443_active = true;
+                        return None;
+                    }
+                    if !policy.allows_direct() {
+                        return None;
+                    }
                     if mark_mtu_data {
                         pp.note_data_tx(now);
                     }
@@ -596,6 +604,13 @@ impl MagicSock {
             } else {
                 None
             };
+        if tcp443_active {
+            if self.has_unanswered_relay_tx.load(Ordering::Acquire) {
+                self.disarm_peer_relay_fast_failover(peer);
+            }
+            lock(&self.udp_legs).active.remove(peer);
+            return None;
+        }
 
         let mut needs_relay_tx_arm = false;
         let silent = self.silent_disco.load(Ordering::Relaxed);
@@ -676,6 +691,23 @@ impl MagicSock {
         let Some(chosen_leg) = chosen else {
             if self.has_unanswered_relay_tx.load(Ordering::Acquire) {
                 self.disarm_peer_relay_fast_failover(peer);
+            }
+            if mark_tx && mark_mtu_data {
+                let entered = {
+                    let mut paths = lock(&self.paths);
+                    paths.get_mut(peer).is_some_and(|pp| {
+                        let rtt = pp.best_quality(now).and_then(|q| q.ewma_rtt());
+                        pp.tcp_fallback_mut().record_udp_tx(now);
+                        matches!(
+                            pp.tcp_fallback_mut().poll_fallback(now, rtt),
+                            crate::path::tcp_fallback::Tcp443Action::EnterFallback
+                        )
+                    })
+                };
+                if entered {
+                    self.has_tcp443_fallback.store(true, Ordering::Release);
+                    self.path_confirmed_notify.notify_one();
+                }
             }
             return None;
         };
@@ -770,6 +802,13 @@ impl MagicSock {
     pub fn peek_udp_leg(&self, peer: &DiscoPublicKey, now: Instant) -> Option<SelectedUdpLeg> {
         let policy = self.path_policy();
         if self.only_tcp_443() {
+            return None;
+        }
+        if self.has_tcp443_fallback.load(Ordering::Acquire)
+            && lock(&self.paths)
+                .get(peer)
+                .is_some_and(|pp| pp.tcp_fallback().is_active())
+        {
             return None;
         }
         let relay_cost_override = self.relay_cost_permille();
