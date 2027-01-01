@@ -229,6 +229,35 @@ struct StartupKeyPrep {
     boot_key_expired: bool,
 }
 
+fn jitter_pm20(base: Duration) -> Duration {
+    jitter_pm20_with_sample(base, rand::random::<u64>())
+}
+
+fn jitter_pm20_with_sample(base: Duration, sample: u64) -> Duration {
+    let base_ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
+    if base_ms == 0 {
+        return base;
+    }
+    // Uniform ±20% jitter in [0.80, 1.20] using integer permille in [800, 1200].
+    let factor_permille = 800 + (sample % 401);
+    Duration::from_millis(base_ms.saturating_mul(factor_permille) / 1000)
+}
+
+fn jitter_rate_limited(retry_after: Duration) -> Duration {
+    jitter_rate_limited_with_sample(retry_after, rand::random::<u64>())
+}
+
+fn jitter_rate_limited_with_sample(retry_after: Duration, sample: u64) -> Duration {
+    let base_ms = u64::try_from(retry_after.as_millis()).unwrap_or(u64::MAX);
+    if base_ms == 0 {
+        return retry_after;
+    }
+    // Add 0..=20% uniform jitter so we never retry earlier than the server's `Retry-After`.
+    let extra_permille = sample % 201;
+    let jittered_ms = base_ms.saturating_add(base_ms.saturating_mul(extra_permille) / 1000);
+    Duration::from_millis(jittered_ms).max(retry_after)
+}
+
 async fn probe_once_with_rate_limit<F, Fut>(
     probe_keys: &ts_keys::NodeState,
     include_tags: bool,
@@ -242,12 +271,14 @@ where
     loop {
         match probe_fn(probe_keys.clone(), include_tags).await {
             Err(ControlError::RateLimited(retry_after)) => {
+                let wait = jitter_rate_limited(retry_after);
                 tracing::warn!(
                     ?retry_after,
+                    wait_ms = wait.as_millis() as u64,
                     context = log_ctx,
                     "control rate-limited startup node-key probe; waiting before retry"
                 );
-                tokio::time::sleep(retry_after).await;
+                tokio::time::sleep(wait).await;
             }
             other => return other,
         }
@@ -735,7 +766,7 @@ impl Actor for ControlRunner {
                                 true
                             }
                         });
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        tokio::time::sleep(jitter_pm20(Duration::from_secs(2))).await;
                     }
                     Err(ControlError::NeedsMachineAuth) => {
                         revoke_cached_netmap(
@@ -760,14 +791,16 @@ impl Actor for ControlRunner {
                         params
                             .state_tx
                             .send_replace(crate::DeviceState::NeedsMachineAuth);
-                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        tokio::time::sleep(jitter_pm20(Duration::from_secs(5))).await;
                     }
                     Err(ControlError::RateLimited(retry_after)) => {
+                        let wait = jitter_rate_limited(retry_after);
                         tracing::warn!(
                             ?retry_after,
+                            wait_ms = wait.as_millis() as u64,
                             "control rate-limited registration; waiting before retry"
                         );
-                        tokio::time::sleep(retry_after).await;
+                        tokio::time::sleep(wait).await;
                     }
                     Err(e) => {
                         if login_url.is_some()
@@ -783,7 +816,7 @@ impl Actor for ControlRunner {
                                 "followup auth path gone (approved or expired); re-registering"
                             );
                             login_url = None;
-                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            tokio::time::sleep(jitter_pm20(Duration::from_secs(1))).await;
                             continue;
                         }
                         if interactive_login_started
@@ -809,7 +842,7 @@ impl Actor for ControlRunner {
                                 error = %e,
                                 "transient error while polling interactive login; retrying"
                             );
-                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            tokio::time::sleep(jitter_pm20(Duration::from_secs(1))).await;
                             continue;
                         }
                         revoke_cached_netmap(
@@ -889,11 +922,13 @@ impl Actor for ControlRunner {
             match bring_up.await {
                 Ok(pair) => break pair,
                 Err(ControlRunnerError::Control(ControlError::RateLimited(retry_after))) => {
+                    let wait = jitter_rate_limited(retry_after);
                     tracing::warn!(
                         ?retry_after,
+                        wait_ms = wait.as_millis() as u64,
                         "control rate-limited the session bring-up; waiting before retry"
                     );
-                    tokio::time::sleep(retry_after).await;
+                    tokio::time::sleep(wait).await;
                 }
                 Err(ControlRunnerError::Control(ControlError::NeedsMachineAuth)) => {
                     revoke_cached_netmap(
@@ -909,7 +944,7 @@ impl Actor for ControlRunner {
                     params
                         .state_tx
                         .send_replace(crate::DeviceState::NeedsMachineAuth);
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    tokio::time::sleep(jitter_pm20(Duration::from_secs(5))).await;
                 }
                 Err(e) => {
                     revoke_cached_netmap(

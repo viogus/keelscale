@@ -274,7 +274,14 @@ pub(crate) fn validate_public_url(pub_url: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn spawn_control_server(mut cfg: ControlConfig) -> Result<RunningControlHandle, String> {
+pub(crate) fn spawn_control_server(cfg: ControlConfig) -> Result<RunningControlHandle, String> {
+    spawn_control_server_with_drain_timeout(cfg, server::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT)
+}
+
+pub(crate) fn spawn_control_server_with_drain_timeout(
+    mut cfg: ControlConfig,
+    drain_timeout: Duration,
+) -> Result<RunningControlHandle, String> {
     cfg.noise_key_path = absolutize_checked_path(&cfg.noise_key_path, "Noise key path")?;
     cfg.manifest_path = absolutize_checked_path(&cfg.manifest_path, "manifest path")?;
     cfg.state_path = cfg
@@ -374,11 +381,13 @@ pub(crate) fn spawn_control_server(mut cfg: ControlConfig) -> Result<RunningCont
     let ha_machine_limiter = Arc::clone(&pools.machine_limiter);
     let reload_machine_limiter = Arc::clone(&pools.machine_limiter);
 
+    let mut bg_tasks = tokio::task::JoinSet::new();
+
     let reload_state = Arc::clone(&state_for_tasks);
     let reload_shutdown = shutdown_rx.clone();
     let reload_cert_resolver = cert_resolver.clone();
     let reload_metrics = Arc::clone(&metrics);
-    let reload_task = tokio::spawn(async move {
+    bg_tasks.spawn(async move {
         watch_control_reloads(
             manifest_path,
             initial_stamp,
@@ -393,91 +402,90 @@ pub(crate) fn spawn_control_server(mut cfg: ControlConfig) -> Result<RunningCont
         .await;
     });
 
-    let auth_sync_state = Arc::clone(&state_for_tasks);
-    let auth_sync_shutdown = shutdown_rx.clone();
-    let auth_sync_task = tokio::spawn(async move {
-        let Some(out_path) = auth_out else {
-            return;
-        };
-        let mut sd = auth_sync_shutdown;
-        let mut retry_delay: Option<Duration> = None;
-        let mut last_sync_at: Option<std::time::Instant> = None;
-        const MIN_AUTH_SYNC_INTERVAL: Duration = Duration::from_millis(200);
-        loop {
-            let should_sync = tokio::select! {
-                _ = sd.changed() => {
-                    if *sd.borrow() {
-                        return;
-                    }
-                    false
-                }
-                () = auth_sync_state.auth_keys_notifier().notified() => true,
-                () = async {
-                    match retry_delay {
-                        Some(d) => tokio::time::sleep(d).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                } => true,
-            };
-            if !should_sync {
-                continue;
-            }
-            if let Some(prev) = last_sync_at {
-                let elapsed = prev.elapsed();
-                if elapsed < MIN_AUTH_SYNC_INTERVAL {
-                    let wait = MIN_AUTH_SYNC_INTERVAL - elapsed;
-                    tokio::select! {
-                        _ = sd.changed() => {
-                            if *sd.borrow() {
-                                return;
-                            }
+    if let Some(out_path) = auth_out {
+        let auth_sync_state = Arc::clone(&state_for_tasks);
+        let auth_sync_shutdown = shutdown_rx.clone();
+        bg_tasks.spawn(async move {
+            let mut sd = auth_sync_shutdown;
+            let mut retry_delay: Option<Duration> = None;
+            let mut last_sync_at: Option<std::time::Instant> = None;
+            const MIN_AUTH_SYNC_INTERVAL: Duration = Duration::from_millis(200);
+            loop {
+                let should_sync = tokio::select! {
+                    _ = sd.changed() => {
+                        if *sd.borrow() {
+                            return;
                         }
-                        () = tokio::time::sleep(wait) => {}
+                        false
+                    }
+                    () = auth_sync_state.auth_keys_notifier().notified() => true,
+                    () = async {
+                        match retry_delay {
+                            Some(d) => tokio::time::sleep(d).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => true,
+                };
+                if !should_sync {
+                    continue;
+                }
+                if let Some(prev) = last_sync_at {
+                    let elapsed = prev.elapsed();
+                    if elapsed < MIN_AUTH_SYNC_INTERVAL {
+                        let wait = MIN_AUTH_SYNC_INTERVAL - elapsed;
+                        tokio::select! {
+                            _ = sd.changed() => {
+                                if *sd.borrow() {
+                                    return;
+                                }
+                            }
+                            () = tokio::time::sleep(wait) => {}
+                        }
+                    }
+                }
+                last_sync_at = Some(std::time::Instant::now());
+                let keys = auth_sync_state.authorized_node_keys();
+                let out_clone = out_path.clone();
+                let pid_clone = pid_file.clone();
+                let sync_res = tokio::task::spawn_blocking(move || {
+                    sync_authorized_keys_file(&out_clone, &keys, pid_clone.as_deref())
+                })
+                .await;
+                match sync_res {
+                    Ok(Ok(())) => {
+                        auth_sync_state.set_auth_keys_healthy(true);
+                        retry_delay = None;
+                    }
+                    Ok(Err(err)) => {
+                        auth_sync_state.set_auth_keys_healthy(false);
+                        let next_d = retry_delay
+                            .map(|d| (d * 2).min(Duration::from_secs(30)))
+                            .unwrap_or(Duration::from_secs(1));
+                        retry_delay = Some(next_d);
+                        tracing::error!(
+                            path = %out_path.display(),
+                            retry_in_secs = next_d.as_secs(),
+                            error = %err,
+                            "failed to refresh --authorized-keys-out; scheduled retry"
+                        );
+                    }
+                    Err(join_err) => {
+                        auth_sync_state.set_auth_keys_healthy(false);
+                        retry_delay = Some(Duration::from_secs(5));
+                        tracing::error!(
+                            path = %out_path.display(),
+                            error = %join_err,
+                            "authorized-keys sync worker panicked; scheduled retry"
+                        );
                     }
                 }
             }
-            last_sync_at = Some(std::time::Instant::now());
-            let keys = auth_sync_state.authorized_node_keys();
-            let out_clone = out_path.clone();
-            let pid_clone = pid_file.clone();
-            let sync_res = tokio::task::spawn_blocking(move || {
-                sync_authorized_keys_file(&out_clone, &keys, pid_clone.as_deref())
-            })
-            .await;
-            match sync_res {
-                Ok(Ok(())) => {
-                    auth_sync_state.set_auth_keys_healthy(true);
-                    retry_delay = None;
-                }
-                Ok(Err(err)) => {
-                    auth_sync_state.set_auth_keys_healthy(false);
-                    let next_d = retry_delay
-                        .map(|d| (d * 2).min(Duration::from_secs(30)))
-                        .unwrap_or(Duration::from_secs(1));
-                    retry_delay = Some(next_d);
-                    tracing::error!(
-                        path = %out_path.display(),
-                        retry_in_secs = next_d.as_secs(),
-                        error = %err,
-                        "failed to refresh --authorized-keys-out; scheduled retry"
-                    );
-                }
-                Err(join_err) => {
-                    auth_sync_state.set_auth_keys_healthy(false);
-                    retry_delay = Some(Duration::from_secs(5));
-                    tracing::error!(
-                        path = %out_path.display(),
-                        error = %join_err,
-                        "authorized-keys sync worker panicked; scheduled retry"
-                    );
-                }
-            }
-        }
-    });
+        });
+    }
 
     let ha_state = Arc::clone(&state_for_tasks);
     let ha_shutdown = shutdown_rx.clone();
-    let ha_task = tokio::spawn(async move {
+    bg_tasks.spawn(async move {
         let mut sd = ha_shutdown;
         let mut ticker = tokio::time::interval(HA_TICK_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -499,17 +507,17 @@ pub(crate) fn spawn_control_server(mut cfg: ControlConfig) -> Result<RunningCont
         }
     });
 
-    let metrics_task = prepared_metrics.map(|prep| {
+    if let Some(prep) = prepared_metrics {
         let m_state = Arc::clone(&state_for_tasks);
         let m_pools = pools.clone();
         let m_cert = cert_resolver;
         let m_metrics = Arc::clone(&metrics);
         let m_shutdown = shutdown_rx.clone();
-        tokio::spawn(async move {
+        bg_tasks.spawn(async move {
             metrics::serve_metrics_listener(prep, m_state, m_pools, m_cert, m_metrics, m_shutdown)
                 .await;
-        })
-    });
+        });
+    }
 
     #[cfg(test)]
     let test_session_sem = Arc::clone(&pools.session_sem);
@@ -519,7 +527,7 @@ pub(crate) fn spawn_control_server(mut cfg: ControlConfig) -> Result<RunningCont
     let accept_metrics = Arc::clone(&metrics);
     let accept_shutdown = shutdown_rx;
     let join = tokio::spawn(async move {
-        let res = server::serve_accept_loop(
+        server::serve_accept_loop(
             listener,
             tls_acceptor,
             noise_keys,
@@ -527,15 +535,10 @@ pub(crate) fn spawn_control_server(mut cfg: ControlConfig) -> Result<RunningCont
             pools,
             accept_metrics,
             accept_shutdown,
+            bg_tasks,
+            drain_timeout,
         )
-        .await;
-        reload_task.abort();
-        auth_sync_task.abort();
-        ha_task.abort();
-        if let Some(t) = metrics_task {
-            t.abort();
-        }
-        res
+        .await
     });
 
     Ok(RunningControlHandle {

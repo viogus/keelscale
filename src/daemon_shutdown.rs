@@ -247,6 +247,24 @@ pub(super) fn read_authkey_env() -> Option<SecretString> {
     None
 }
 
+fn jitter_backoff_pm20(base: Duration) -> Duration {
+    let mut bytes = [0u8; 8];
+    if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).is_err() {
+        return base;
+    }
+    jitter_backoff_pm20_with_sample(base, u64::from_le_bytes(bytes))
+}
+
+fn jitter_backoff_pm20_with_sample(base: Duration, sample: u64) -> Duration {
+    let base_ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
+    if base_ms == 0 {
+        return base;
+    }
+    // Uniform ±20% jitter in [0.80, 1.20] using integer permille in [800, 1200].
+    let factor_permille = 800 + (sample % 401);
+    Duration::from_millis(base_ms.saturating_mul(factor_permille) / 1000)
+}
+
 pub(super) fn spawn_boot_retry_loop(ctx: Arc<DaemonCtx>, auth: Option<SecretString>) {
     tokio::spawn(async move {
         let mut backoff = Duration::from_secs(1);
@@ -295,14 +313,15 @@ pub(super) fn spawn_boot_retry_loop(ctx: Arc<DaemonCtx>, auth: Option<SecretStri
                     if ctx.auto_boot_cancelled.load(Ordering::Acquire) {
                         return;
                     }
+                    let sleep_dur = jitter_backoff_pm20(backoff);
                     tracing::warn!(
                         error = %err,
-                        retry_in_ms = backoff.as_millis() as u64,
+                        retry_in_ms = sleep_dur.as_millis() as u64,
                         "auto-booting tailnet session failed; retrying"
                     );
                     let mut shutdown_rx = ctx.shutdown_rx.clone();
                     tokio::select! {
-                        _ = tokio::time::sleep(backoff) => {}
+                        _ = tokio::time::sleep(sleep_dur) => {}
                         _ = shutdown_rx.changed() => {
                             if *shutdown_rx.borrow() {
                                 return;

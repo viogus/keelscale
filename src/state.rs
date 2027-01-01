@@ -1508,8 +1508,17 @@ pub fn load_state_file(path: &Path) -> Result<KeelState, String> {
             MAX_STATE_FILE_BYTES
         ));
     }
-    serde_json::from_slice::<KeelState>(&raw_bytes)
-        .map_err(|e| format!("parse state file {}: {e}", path.display()))
+    let state = serde_json::from_slice::<KeelState>(&raw_bytes)
+        .map_err(|e| format!("parse state file {}: {e}", path.display()))?;
+    if state.version != STATE_VERSION {
+        return Err(format!(
+            "unsupported state file {} schema version {} (expected {}); refusing to load",
+            path.display(),
+            state.version,
+            STATE_VERSION
+        ));
+    }
+    Ok(state)
 }
 
 /// Atomically write `bytes` as `file_name` inside pinned directory `dir_fd` with final permissions

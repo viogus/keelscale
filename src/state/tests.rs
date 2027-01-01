@@ -581,3 +581,29 @@ fn persisted_prefs_udp_fec_defaults_off_and_roundtrips() {
         assert_eq!(decoded.udp_fec.as_deref(), Some(expected));
     }
 }
+
+#[test]
+fn load_state_file_rejects_future_schema_version() {
+    let dir = temp_dir("future_schema_version");
+    let state_dir = dir.join("keelscale");
+    ensure_private_dir(&state_dir).unwrap();
+    let path = state_file_path(&state_dir);
+
+    let future = KeelState {
+        version: STATE_VERSION + 1,
+        ..KeelState::default()
+    };
+    save_state_atomic(&path, &future).unwrap();
+
+    let err = load_state_file(&path).expect_err("future schema version must be rejected");
+    assert!(
+        err.contains("schema version"),
+        "expected schema version diagnostic, got: {err}"
+    );
+    assert!(
+        err.contains(&(STATE_VERSION + 1).to_string()),
+        "expected future version in error, got: {err}"
+    );
+
+    drop(fs::remove_dir_all(&dir));
+}

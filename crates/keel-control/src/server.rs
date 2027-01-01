@@ -55,6 +55,7 @@ const MAX_H2_STREAMS_PER_CONN: u32 = 4;
 const PREAUTH_TIMEOUT: Duration = Duration::from_secs(5);
 pub const POST_UPGRADE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const MAP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(50);
+pub(crate) const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 type RpcBody = BoxBody<Bytes, Infallible>;
 
@@ -216,7 +217,9 @@ pub(crate) fn sync_parent_dir(target_path: &Path) -> Result<(), String> {
 }
 
 /// Accept loop driving outer TCP (+ optional rustls TLS) connections into TS2021 HTTP/1.1 &
-/// `Noise_IK` HTTP/2 sessions until `shutdown_rx` signals `true`.
+/// `Noise_IK` HTTP/2 sessions until `shutdown_rx` signals `true`, then draining in-flight
+/// connections and background tasks up to `drain_timeout` before aborting any wedged tasks.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_accept_loop(
     listener: TcpListener,
     tls_acceptor: Option<TlsAcceptor>,
@@ -225,13 +228,24 @@ pub(crate) async fn serve_accept_loop(
     pools: ConnectionPools,
     metrics: Arc<ControlMetrics>,
     mut shutdown_rx: watch::Receiver<bool>,
+    mut bg_tasks: tokio::task::JoinSet<()>,
+    drain_timeout: Duration,
 ) -> Result<(), String> {
+    let mut conn_tasks = tokio::task::JoinSet::new();
+
     loop {
+        while conn_tasks.try_join_next().is_some() {}
+        if *shutdown_rx.borrow() {
+            break;
+        }
         let accepted = tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
-                    return Ok(());
+                    break;
                 }
+                continue;
+            }
+            Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {
                 continue;
             }
             res = listener.accept() => res,
@@ -244,7 +258,7 @@ pub(crate) async fn serve_accept_loop(
                 tokio::select! {
                     _ = shutdown_rx.changed() => {
                         if *shutdown_rx.borrow() {
-                            return Ok(());
+                            break;
                         }
                     }
                     _ = tokio::time::sleep(Duration::from_millis(50)) => {}
@@ -269,7 +283,7 @@ pub(crate) async fn serve_accept_loop(
         let conn_metrics = Arc::clone(&metrics);
         let conn_shutdown = shutdown_rx.clone();
 
-        tokio::spawn(async move {
+        conn_tasks.spawn(async move {
             handle_incoming_tcp(
                 tcp,
                 peer_ip,
@@ -285,6 +299,32 @@ pub(crate) async fn serve_accept_loop(
             .await;
         });
     }
+
+    // Stop accepting new TCP connections immediately, then drain in-flight connection handlers
+    // and background reload/auth-sync/HA/metrics tasks within the bounded `drain_timeout`.
+    drop(listener);
+    if !conn_tasks.is_empty() || !bg_tasks.is_empty() {
+        let drain = async {
+            while conn_tasks.join_next().await.is_some() {}
+            while bg_tasks.join_next().await.is_some() {}
+        };
+        if tokio::time::timeout(drain_timeout, drain).await.is_err() {
+            let remaining_conns = conn_tasks.len();
+            let remaining_bg = bg_tasks.len();
+            tracing::warn!(
+                remaining_conns,
+                remaining_bg,
+                timeout_ms = drain_timeout.as_millis() as u64,
+                "keel-control shutdown drain timed out; aborting remaining tasks"
+            );
+            conn_tasks.abort_all();
+            bg_tasks.abort_all();
+            while conn_tasks.join_next().await.is_some() {}
+            while bg_tasks.join_next().await.is_some() {}
+        }
+    }
+
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -377,7 +417,7 @@ async fn handle_outer_stream<S>(
         () = preauth_cancel.cancelled() => None,
         res = tokio::time::timeout(
             PREAUTH_TIMEOUT,
-            serve_outer_http1(stream, peer_ip, &noise_keys, &state, &metrics),
+            serve_outer_http1(stream, peer_ip, &noise_keys, &state, &metrics, &mut shutdown_rx),
         ) => Some(res),
     };
 
@@ -435,52 +475,56 @@ async fn handle_outer_stream<S>(
         .keep_alive_timeout(Duration::from_secs(20));
 
     let conn_fut = builder.serve_connection(TokioIo::new(*transport), service);
-    tokio::select! {
-        _ = conn_fut => {}
-        _ = async {
-            unauth_cancel.cancelled().await;
-            if auth_tracker.is_authed() {
-                std::future::pending::<()>().await;
-            }
-        } => {
-            tracing::debug!(%peer_ip, "evicted unauthenticated post-101 Noise HTTP/2 session under pool pressure");
-        }
-        _ = async {
-            while !*authed_cancel_rx.borrow() {
-                if authed_cancel_rx.changed().await.is_err() {
+    tokio::pin!(conn_fut);
+    let auth_deadline = tokio::time::sleep(POST_UPGRADE_AUTH_TIMEOUT);
+    tokio::pin!(auth_deadline);
+    let mut idle_tick = tokio::time::interval(Duration::from_secs(15));
+    idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut graceful_initiated = false;
+
+    loop {
+        tokio::select! {
+            _ = &mut conn_fut => break,
+            _ = async {
+                unauth_cancel.cancelled().await;
+                if auth_tracker.is_authed() {
                     std::future::pending::<()>().await;
                 }
+            } => {
+                tracing::debug!(%peer_ip, "evicted unauthenticated post-101 Noise HTTP/2 session under pool pressure");
+                break;
             }
-        } => {
-            tracing::debug!(%peer_ip, %client_machine_key, "closed Noise HTTP/2 session on machine eviction or repeated auth failure");
-        }
-        _ = async {
-            tokio::time::sleep(POST_UPGRADE_AUTH_TIMEOUT).await;
-            if auth_tracker.is_authed() {
-                std::future::pending::<()>().await;
+            _ = async {
+                while !*authed_cancel_rx.borrow() {
+                    if authed_cancel_rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => {
+                tracing::debug!(%peer_ip, %client_machine_key, "closed Noise HTTP/2 session on machine eviction or repeated auth failure");
+                break;
             }
-        } => {
-            tracing::debug!(%peer_ip, "closing unauthenticated post-101 Noise HTTP/2 session after deadline");
-        }
-        _ = async {
-            let mut idle_tick = tokio::time::interval(Duration::from_secs(15));
-            idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                idle_tick.tick().await;
+            () = &mut auth_deadline, if !auth_tracker.is_authed() => {
+                tracing::debug!(%peer_ip, "closing unauthenticated post-101 Noise HTTP/2 session after deadline");
+                break;
+            }
+            _ = idle_tick.tick() => {
                 if auth_tracker.is_streamless_idle(Duration::from_secs(60)) {
+                    tracing::debug!(%peer_ip, %client_machine_key, "closing idle streamless authenticated Noise HTTP/2 session");
                     break;
                 }
             }
-        } => {
-            tracing::debug!(%peer_ip, %client_machine_key, "closing idle streamless authenticated Noise HTTP/2 session");
+            _ = async {
+                while !*shutdown_rx.borrow() {
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }, if !graceful_initiated => {
+                graceful_initiated = true;
+                conn_fut.as_mut().graceful_shutdown();
+            }
         }
-        _ = async {
-            while !*shutdown_rx.borrow() {
-                if shutdown_rx.changed().await.is_err() {
-                    break;
-                }
-            }
-        } => {}
     }
 }
 
@@ -590,6 +634,7 @@ async fn serve_outer_http1<S>(
     noise_keys: &MachineKeyPair,
     state: &ControlState,
     metrics: &ControlMetrics,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<OuterOutcome<S>, std::io::Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -604,7 +649,22 @@ where
                 Ok(Some(head)) => break head,
                 Ok(None) => {
                     let cap = (MAX_HTTP_HEADER_BYTES - buf.len()).min(tmp.len());
-                    let n = stream.read(&mut tmp[..cap]).await?;
+                    let n = if served > 0 && buf.is_empty() {
+                        if *shutdown_rx.borrow() {
+                            return Ok(OuterOutcome::Closed);
+                        }
+                        tokio::select! {
+                            _ = shutdown_rx.changed() => {
+                                if *shutdown_rx.borrow() {
+                                    return Ok(OuterOutcome::Closed);
+                                }
+                                continue;
+                            }
+                            res = stream.read(&mut tmp[..cap]) => res?,
+                        }
+                    } else {
+                        stream.read(&mut tmp[..cap]).await?
+                    };
                     if n == 0 {
                         return Ok(OuterOutcome::Closed);
                     }
@@ -762,7 +822,8 @@ where
 
         buf.drain(..header_end);
         served += 1;
-        let force_close = close_requested || served >= MAX_KEEPALIVE_REQUESTS;
+        let force_close =
+            close_requested || served >= MAX_KEEPALIVE_REQUESTS || *shutdown_rx.borrow();
         let head_only = method == "HEAD";
 
         match (method.as_str(), path) {
@@ -1742,4 +1803,100 @@ async fn write_h1_response<W: AsyncWrite + Unpin>(
         writer.write_all(body).await?;
     }
     writer.flush().await
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use std::{
+        fs,
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+        time::{Duration, Instant},
+    };
+
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpStream,
+    };
+
+    use crate::{ControlConfig, spawn_control_server_with_drain_timeout, tests::TempControlDir};
+
+    #[tokio::test]
+    async fn control_server_drains_inflight_request_and_caps_stalled_peer_on_shutdown() {
+        let tmp = TempControlDir::new("shutdown_drain");
+        let manifest_path = tmp.path().join("tailnet.hujson");
+        fs::write(
+            &manifest_path,
+            r#"{ "domain": "drain.example.net", "nodes": [] }"#,
+        )
+        .expect("write manifest");
+
+        let drain_cap = Duration::from_millis(150);
+        let cfg = ControlConfig {
+            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            listen_v4_fallback: false,
+            manifest_path,
+            noise_key_path: tmp.path().join("noise.key"),
+            state_path: None,
+            tls_cert_and_key: None,
+            allow_insecure_http: true,
+            authorized_keys_out: None,
+            derper_pid_file: None,
+            public_url: None,
+            metrics_listen: None,
+            metrics_token_file: None,
+        };
+        let handle =
+            spawn_control_server_with_drain_timeout(cfg, drain_cap).expect("spawn control server");
+
+        // 1. Slowloris/stalled peer sends partial headers and never completes the request.
+        let mut stalled_peer = TcpStream::connect(handle.bound_addr)
+            .await
+            .expect("connect stalled peer");
+        stalled_peer
+            .write_all(b"GET /health HTTP/1.1\r\nHost: loc")
+            .await
+            .expect("write partial stalled request");
+
+        // 2. Fast in-flight peer connects and starts its request before shutdown is signalled.
+        let mut fast_peer = TcpStream::connect(handle.bound_addr)
+            .await
+            .expect("connect fast peer");
+        fast_peer
+            .write_all(b"GET /health HTTP/1.1\r\n")
+            .await
+            .expect("write start of fast request");
+
+        // Give the accept loop a moment to admit both sockets into its JoinSet.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let shutdown_started = Instant::now();
+        handle.shutdown_tx.send(true).expect("send shutdown");
+
+        // Complete the fast in-flight request after shutdown has been initiated.
+        fast_peer
+            .write_all(b"Host: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("finish fast request");
+        let mut resp = Vec::new();
+        fast_peer
+            .read_to_end(&mut resp)
+            .await
+            .expect("read fast response");
+        let resp_text = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_text.starts_with("HTTP/1.1 200 OK\r\n") && resp_text.contains("\"status\":\"pass\""),
+            "expected fast in-flight /health request to complete cleanly, got: {resp_text:?}"
+        );
+
+        // Server shutdown must finish promptly once the bounded drain timeout expires,
+        // without waiting for PREAUTH_TIMEOUT (5s) on `stalled_peer`.
+        let join_res = handle.join.await.expect("control server join");
+        assert!(join_res.is_ok(), "unexpected server error: {join_res:?}");
+        let elapsed = shutdown_started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(100) && elapsed < Duration::from_millis(500),
+            "shutdown drain should cap stalled peer near {drain_cap:?}, took {elapsed:?}"
+        );
+        drop(stalled_peer);
+    }
 }

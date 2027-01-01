@@ -385,7 +385,18 @@ fn fill_and_rename(
     file.write_all(data)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(tmp, path)
+    std::fs::rename(tmp, path)?;
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Ok(dir) = std::fs::File::open(parent) {
+            drop(dir.sync_all());
+        }
+    }
+    Ok(())
 }
 
 /// Create a new, empty temporary file next to `path`, named `<name>.tmp<random>` like Go's
