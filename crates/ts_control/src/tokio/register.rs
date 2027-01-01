@@ -238,6 +238,7 @@ pub(super) fn register_hostinfo<'a>(
         machine: &host.machine,
         package: crate::hostinfo::PACKAGE_TSNET,
         userspace: Some(true),
+        udp_header_mask: host.udp_header_mask,
         routable_ips: {
             let routes = carried.current_routes(config);
             (!routes.is_empty()).then_some(routes)

@@ -18,6 +18,11 @@ pub type Map<'a> = BTreeMap<NodeCap<'a>, Values<'a>>;
 /// the ACL policy file.
 pub type NodeCap<'a> = &'a str;
 
+/// Node capability advertised by `keelscaled` `v0.9.13+` peers supporting negotiated lightweight
+/// UDP header masking (WireGuard Type 1–4 leading 16 bytes + bounded handshake padding,
+/// Geneve 8-byte outer header, and Disco 6-byte `TS💬` magic prefix).
+pub const CAP_UDP_HEADER_MASK: &str = "keelscale.io/cap/udp-header-mask";
+
 // TODO(npry): NodeCapability -> enum covering special caps w/ catchall, associated consts
 //              for well-known URL caps
 

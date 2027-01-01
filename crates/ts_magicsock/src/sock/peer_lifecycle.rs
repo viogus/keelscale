@@ -250,9 +250,114 @@ impl MagicSock {
             let mut drn = lock(&self.recent_derp_disco_nonces);
             drn.retain(|cid, _| keep_cids.contains(cid));
         }
+        {
+            let mut hmp = lock(&self.header_mask_peers);
+            hmp.retain(|k, _| keep_aux(k));
+            self.header_mask_peers_active
+                .store(hmp.len(), Ordering::Relaxed);
+        }
 
         if let Some(srv) = self.relay_server() {
             srv.retain_sessions(|[a, b]| live.contains(&a) && live.contains(&b));
+        }
+    }
+
+    /// Enable or disable local `keelscale.io/cap/udp-header-mask` capability.
+    ///
+    /// Outbound masking is only applied when BOTH local and remote peer advertise the capability.
+    pub fn set_local_header_mask(&self, enabled: bool) {
+        self.local_header_mask.store(enabled, Ordering::Release);
+    }
+
+    /// Report whether this local node currently advertises `keelscale.io/cap/udp-header-mask`.
+    pub fn local_header_mask(&self) -> bool {
+        self.local_header_mask.load(Ordering::Acquire)
+    }
+
+    /// Record whether `peer` advertises `keelscale.io/cap/udp-header-mask`, deriving or clearing
+    /// its symmetric [`HeaderMaskKey`](crate::header_mask::HeaderMaskKey).
+    pub fn set_peer_header_mask(&self, peer: DiscoPublicKey, enabled: bool) {
+        {
+            let mut hmp = lock(&self.header_mask_peers);
+            if enabled {
+                let key = crate::header_mask::HeaderMaskKey::derive(
+                    &self.our_disco_pub.to_bytes(),
+                    &peer.to_bytes(),
+                );
+                hmp.insert(peer, key);
+            } else {
+                hmp.remove(&peer);
+            }
+            self.header_mask_peers_active
+                .store(hmp.len(), Ordering::Relaxed);
+        }
+        if let Some(srv) = self.relay_server() {
+            srv.set_peer_header_mask(peer, enabled);
+        }
+    }
+
+    /// Number of remote peers with an active negotiated UDP header-mask key (observability gauge
+    /// for `keelscaled_peers_header_mask_active`).
+    pub fn header_mask_peers_active(&self) -> usize {
+        if !self.local_header_mask.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.header_mask_peers_active.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(super) fn peer_header_mask_key(
+        &self,
+        peer: &DiscoPublicKey,
+    ) -> Option<crate::header_mask::HeaderMaskKey> {
+        if !self.local_header_mask.load(Ordering::Acquire)
+            || self.header_mask_peers_active.load(Ordering::Relaxed) == 0
+        {
+            return None;
+        }
+        lock(&self.header_mask_peers).get(peer).copied()
+    }
+
+    #[inline]
+    pub(super) fn rx_header_mask_key(
+        &self,
+        peer: &DiscoPublicKey,
+    ) -> Option<crate::header_mask::HeaderMaskKey> {
+        if self.header_mask_peers_active.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        lock(&self.header_mask_peers).get(peer).copied()
+    }
+
+    /// Attempt to unmask an inbound Geneve or Disco datagram in place when at least one peer has
+    /// an active `HeaderMaskKey`. Leaves cleartext or unrecognized frames untouched for hitless
+    /// `v0.9.12` rolling-upgrade fallback.
+    pub(super) fn try_unmask_inbound_frame(&self, from: SocketAddr, datagram: &mut [u8]) {
+        if self.header_mask_peers_active.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        if crate::stun::looks_like_stun_success(datagram)
+            || disco::geneve_prefix(datagram).is_some()
+            || disco::looks_like_disco(datagram)
+        {
+            return;
+        }
+        if let Some(srv_disco) = lock(&self.relay_paths).server_disco_for_addr(from)
+            && let Some(rkey) = self.rx_header_mask_key(&srv_disco)
+            && crate::header_mask::unmask_geneve_datagram(&rkey, datagram)
+        {
+            if datagram.len() >= 8 + 62
+                && let Some(sender) = crate::header_mask::peek_masked_disco_sender(datagram, 8)
+                && let Some(dkey) = self.rx_header_mask_key(&sender)
+            {
+                let _ = dkey.unmask_disco_in_place(&mut datagram[8..]);
+            }
+            return;
+        }
+        if let Some(sender) = crate::header_mask::peek_masked_disco_sender(datagram, 0)
+            && let Some(dkey) = self.rx_header_mask_key(&sender)
+        {
+            let _ = dkey.unmask_disco_in_place(datagram);
         }
     }
 

@@ -62,13 +62,22 @@ impl MagicSock {
             .ok_or(Error::NoPath)?;
         match leg {
             SelectedUdpLeg::Direct { addr, local_ip, .. } => {
+                let mut stack_buf = [0u8; 2048];
+                let wire = if let Some(key) = self.peer_header_mask_key(peer)
+                    && let Some(n) =
+                        crate::header_mask::mask_wireguard_into_stack(&key, data, &mut stack_buf)
+                {
+                    &stack_buf[..n]
+                } else {
+                    data
+                };
                 match self
-                    .send_udp_for_peer_on_queue(queue_hint, peer, data, addr, local_ip)
+                    .send_udp_for_peer_on_queue(queue_hint, peer, wire, addr, local_ip)
                     .await
                 {
                     Ok(true) => {
                         m.send_udp.inc();
-                        m.send_udp_bytes.add(data.len() as i64);
+                        m.send_udp_bytes.add(wire.len() as i64);
                         Ok(())
                     }
                     // Refused by the TCP-443-only gate. Report success-with-nothing-sent, exactly as
@@ -84,11 +93,33 @@ impl MagicSock {
             SelectedUdpLeg::PeerRelay { addr, vni } => {
                 // Relayed data carries the Geneve WireGuard protocol and never the control bit: the
                 // relay server forwards it to the peer rather than terminating it.
-                let wire = disco::geneve_encap_wireguard(vni, data);
-                match self
-                    .send_relay_datagram_on_queue(queue_hint, &wire, addr)
-                    .await
+                let wg_key = self.peer_header_mask_key(peer);
+                let relay_key = if self.local_header_mask()
+                    && self.header_mask_peers_active.load(Ordering::Relaxed) > 0
                 {
+                    lock(&self.relay_paths)
+                        .server_disco_for_addr_vni(addr, vni)
+                        .and_then(|srv| self.peer_header_mask_key(&srv))
+                } else {
+                    None
+                };
+                let mut stack_buf = [0u8; 2048];
+                let send_res = if (wg_key.is_some() || relay_key.is_some())
+                    && let Some(n) = crate::header_mask::mask_geneve_wireguard_into_stack(
+                        wg_key.as_ref(),
+                        relay_key.as_ref(),
+                        vni,
+                        data,
+                        &mut stack_buf,
+                    ) {
+                    self.send_relay_datagram_on_queue(queue_hint, &stack_buf[..n], addr)
+                        .await
+                } else {
+                    let wire = disco::geneve_encap_wireguard(vni, data);
+                    self.send_relay_datagram_on_queue(queue_hint, &wire, addr)
+                        .await
+                };
+                match send_res {
                     Ok(true) => {
                         m.send_peer_relay.inc();
                         m.send_peer_relay_bytes.add(data.len() as i64);
@@ -134,7 +165,9 @@ impl MagicSock {
             .iter()
             .any(|p| is_non_keepalive_wg_transport(p.as_ref()));
         let mut rest = pkts;
-        match self.select_udp_leg_for_send_with_gso(peer, Self::clock_now(), has_data_payload) {
+        let peer_masked = self.peer_header_mask_key(peer).is_some();
+        if !peer_masked {
+            match self.select_udp_leg_for_send_with_gso(peer, Self::clock_now(), has_data_payload) {
             Some((
                 SelectedUdpLeg::Direct {
                     addr,
@@ -302,6 +335,7 @@ impl MagicSock {
             }
             _ => {}
         }
+        }
         for p in rest {
             match self
                 .send_wireguard_on_queue(queue_hint, peer, p.as_ref())
@@ -435,6 +469,7 @@ impl MagicSock {
                     }
                     dgram.data.truncate(RECV_BUF);
                     let from_retiring = dgram.from_retiring;
+                    self.try_unmask_inbound_frame(dgram.from, dgram.data.as_mut());
                     let bytes = dgram.data.as_ref();
                     if crate::stun::looks_like_stun_success(bytes) {
                         if from_retiring {
@@ -487,6 +522,12 @@ impl MagicSock {
                                     continue;
                                 };
                                 dgram.data.truncate_front(offset);
+                                if let Some(key) = self.rx_header_mask_key(&from_disco)
+                                    && let Some(unpadded) =
+                                        key.unmask_wireguard_in_place(dgram.data.as_mut())
+                                {
+                                    dgram.data.truncate(unpadded);
+                                }
                                 if !from_retiring
                                     && looks_like_wireguard_datagram(dgram.data.as_ref())
                                 {
@@ -545,6 +586,12 @@ impl MagicSock {
                         continue;
                     };
 
+                    if let Some(key) = self.rx_header_mask_key(&from_disco)
+                        && let Some(unpadded) = key.unmask_wireguard_in_place(dgram.data.as_mut())
+                    {
+                        dgram.data.truncate(unpadded);
+                    }
+                    let bytes = dgram.data.as_ref();
                     let bytes_len = bytes.len();
                     let is_wg = !from_retiring && looks_like_wireguard_datagram(bytes);
                     if is_wg {
@@ -953,6 +1000,7 @@ impl MagicSock {
             return Ok(None);
         }
         buf.truncate(RECV_BUF);
+        self.try_unmask_inbound_frame(from, buf.as_mut());
         let datagram = &mut buf[..];
         if from_retiring
             && (crate::stun::looks_like_stun_success(datagram)
@@ -1026,6 +1074,11 @@ impl MagicSock {
                     let m = crate::metrics::metrics();
                     m.recv_data_peer_relay.inc();
                     buf.truncate_front(offset);
+                    if let Some(key) = self.rx_header_mask_key(&from_disco)
+                        && let Some(unpadded) = key.unmask_wireguard_in_place(buf.as_mut())
+                    {
+                        buf.truncate(unpadded);
+                    }
                     m.recv_data_peer_relay_bytes.add(buf.len() as i64);
                     if !from_retiring && looks_like_wireguard_datagram(buf.as_ref()) {
                         let canon_from = canonical_socket_addr(from);
@@ -1074,6 +1127,12 @@ impl MagicSock {
                 return Ok(None);
             };
 
+            if let Some(key) = self.rx_header_mask_key(&from_disco)
+                && let Some(unpadded) = key.unmask_wireguard_in_place(buf.as_mut())
+            {
+                buf.truncate(unpadded);
+            }
+            let datagram = &buf[..];
             // Silent disco's compensating half: this datagram is evidence the best path is
             // alive, and with the heartbeat suppressed it is the only such evidence there is.
             // Gate on exact WireGuard packet framing and canonical `local_ip` match so

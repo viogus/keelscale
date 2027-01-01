@@ -189,6 +189,9 @@ pub struct HostInfo<'a> {
     /// endpoints on). This fork is a relay *client* only and never sets this true for itself, but
     /// parses it off peers so it can recognize which peers offer a relay.
     pub peer_relay: bool,
+    /// Whether this node supports Keelscale's negotiated UDP header masking
+    /// (`keelscale.io/cap/udp-header-mask`). Omitted when `false` for wire parity with older nodes.
+    pub udp_header_mask: bool,
     /// Opaque hash of the most recent list of Tailnet services. A change in the hash value
     /// indicates the control server should fetch the new list of services from the Tailscale node
     /// via c2n (control-to-node).

@@ -74,6 +74,8 @@ pub struct HostInfoData {
     /// code like `k8s`/`lm`/`fly` detected from environment variables, or [`EnvType::Unknown`] when
     /// none matches (the common case for a plain host, which omits the wire field).
     pub env: ts_control_serde::EnvType,
+    /// Whether this node advertises support for `keelscale.io/cap/udp-header-mask`.
+    pub udp_header_mask: bool,
 }
 
 impl HostInfoData {
@@ -93,6 +95,7 @@ impl HostInfoData {
             distro_code_name,
             container: in_container(),
             env: env_type(),
+            udp_header_mask: true,
         }
     }
 }

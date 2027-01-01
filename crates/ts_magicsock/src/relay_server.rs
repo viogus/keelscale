@@ -483,6 +483,8 @@ struct UdpRelayServerInner {
     allow_private_addrs: AtomicBool,
     only_tcp_443: AtomicBool,
     has_private_static_endpoints: AtomicBool,
+    peer_mask_keys: Mutex<HashMap<DiscoPublicKey, crate::header_mask::HeaderMaskKey>>,
+    has_mask_keys: AtomicBool,
     state: Arc<Mutex<RelayServerState>>,
 }
 
@@ -722,6 +724,8 @@ impl UdpRelayServer {
             allow_private_addrs: AtomicBool::new(false),
             only_tcp_443: AtomicBool::new(false),
             has_private_static_endpoints: AtomicBool::new(has_private_static),
+            peer_mask_keys: Mutex::default(),
+            has_mask_keys: AtomicBool::new(false),
             state: existing_state
                 .unwrap_or_else(|| Arc::new(Mutex::new(RelayServerState::new(static_endpoints)))),
         });
@@ -878,6 +882,16 @@ impl UdpRelayServer {
     /// satisfies `keep` (e.g. peer removal/expiry or live `tailscale.com/cap/relay` revocation).
     pub fn retain_sessions(&self, keep: impl FnMut([DiscoPublicKey; 2]) -> bool) {
         self.inner.retain_sessions(keep);
+    }
+
+    pub fn set_peer_header_mask(&self, peer: DiscoPublicKey, enabled: bool) {
+        let mut keys = self.inner.peer_mask_keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if enabled {
+            keys.insert(peer, crate::header_mask::HeaderMaskKey::derive(&self.inner.our_disco_pub.to_bytes(), &peer.to_bytes()));
+        } else {
+            keys.remove(&peer);
+        }
+        self.inner.has_mask_keys.store(!keys.is_empty(), Ordering::Relaxed);
     }
 }
 
@@ -1358,6 +1372,11 @@ impl UdpRelayServerInner {
             return;
         }
         let (chosen_idx, egress) = select_egress_socket(&self.sockets, dst_socket_idx, dst);
+        if let Some(key) = self.dst_mask_key_for_slot(vni, peer_idx) {
+            for pkt in pkts.iter_mut() {
+                crate::header_mask::mask_geneve_datagram(&key, pkt.as_mut());
+            }
+        }
         let mut sent = 0usize;
         let mut cur_local_ip = if chosen_idx == dst_socket_idx {
             dst_local_ip
@@ -1464,6 +1483,7 @@ impl UdpRelayServerInner {
             }
             let from = canonical_socket_addr(dgram.from);
             let local_ip = sanitize_rx_local_ip(bound_ip, dgram.local_ip);
+            self.try_unmask_geneve_rx(from, dgram.data.as_mut());
             let Some((vni, kind, offset)) = disco::geneve_prefix(dgram.data.as_ref()) else {
                 ts_packet::pool::recycle_packet(dgram.data);
                 continue;
@@ -1671,6 +1691,7 @@ impl UdpRelayServerInner {
         if self.only_tcp_443.load(Ordering::Acquire) {
             return;
         }
+        self.try_unmask_geneve_rx(canonical_socket_addr(from), datagram);
         let Some((vni, kind, offset)) = disco::geneve_prefix(datagram) else {
             return;
         };
@@ -1730,6 +1751,29 @@ impl UdpRelayServerInner {
             .retain(|_, sess| keep([sess.slots[0].disco, sess.slots[1].disco]));
         if st.sessions_by_vni.len() != before {
             st.prune_aux_tables();
+        }
+    }
+
+    fn dst_mask_key_for_slot(&self, vni: u32, peer_idx: usize) -> Option<crate::header_mask::HeaderMaskKey> {
+        if !self.has_mask_keys.load(Ordering::Relaxed) {
+            return None;
+        }
+        let disco = lock_state(&self.state).sessions_by_vni.get(&vni)?.slots[peer_idx].disco;
+        self.peer_mask_keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&disco).copied()
+    }
+
+    fn try_unmask_geneve_rx(&self, from: SocketAddr, datagram: &mut [u8]) {
+        if !self.has_mask_keys.load(Ordering::Relaxed) || disco::geneve_prefix(datagram).is_some() {
+            return;
+        }
+        let cand = crate::header_mask::peek_masked_disco_sender(datagram, 8).or_else(|| {
+            let st = lock_state(&self.state);
+            st.sessions_by_vni.values().find_map(|s| s.slots.iter().find(|sl| sl.bound_addr() == Some(from)).map(|sl| sl.disco))
+        });
+        if let Some(disco) = cand
+            && let Some(key) = self.peer_mask_keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&disco).copied()
+        {
+            crate::header_mask::unmask_geneve_datagram(&key, datagram);
         }
     }
 
@@ -2217,6 +2261,16 @@ impl UdpRelayServerInner {
             return;
         }
         let (chosen_idx, egress) = select_egress_socket(&self.sockets, dst_socket_idx, dst);
+        let mut masked_stack = [0u8; 2048];
+        let wire_dgram = if datagram.len() <= masked_stack.len()
+            && let Some(key) = self.dst_mask_key_for_slot(vni, peer_idx)
+        {
+            masked_stack[..datagram.len()].copy_from_slice(datagram);
+            crate::header_mask::mask_geneve_datagram(&key, &mut masked_stack[..datagram.len()]);
+            &masked_stack[..datagram.len()]
+        } else {
+            datagram
+        };
         let eff_local_ip = if chosen_idx == dst_socket_idx {
             dst_local_ip
         } else {
@@ -2224,7 +2278,7 @@ impl UdpRelayServerInner {
         };
         if let Ok(true) = crate::pktinfo::send_to_from(
             &egress.sock,
-            datagram,
+            wire_dgram,
             dst,
             eff_local_ip,
             egress.bound_addr,

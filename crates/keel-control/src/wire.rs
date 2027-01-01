@@ -355,6 +355,8 @@ pub struct WireHostInfo {
     pub shields_up: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub peer_relay: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub udp_header_mask: bool,
 }
 
 fn is_false(v: &bool) -> bool {

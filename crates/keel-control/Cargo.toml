@@ -21,6 +21,7 @@ name = "ci_gate"
 harness = false
 
 [dependencies]
+ts_capability.workspace = true
 ts_control.workspace = true
 ts_keys.workspace = true
 ts_packetfilter = { workspace = true, features = ["bart", "serde-state"] }
@@ -47,7 +48,6 @@ zeroize.workspace = true
 zrip.workspace = true
 
 [dev-dependencies]
-ts_capability.workspace = true
 ts_control_serde.workspace = true
 ts_derp.workspace = true
 

@@ -1329,6 +1329,22 @@ impl RelayPaths {
         self.by_addr_vni.get(&(addr, vni)).map(|(peer, _)| *peer)
     }
 
+    pub(crate) fn server_disco_for_addr(&self, addr: SocketAddr) -> Option<DiscoPublicKey> {
+        let addr = crate::sock::canonical_socket_addr(addr);
+        self.by_addr_vni
+            .iter()
+            .find_map(|(&(a, _), &(_, srv))| (a == addr).then_some(srv))
+    }
+
+    pub(crate) fn server_disco_for_addr_vni(
+        &self,
+        addr: SocketAddr,
+        vni: u32,
+    ) -> Option<DiscoPublicKey> {
+        let addr = crate::sock::canonical_socket_addr(addr);
+        self.by_addr_vni.get(&(addr, vni)).map(|(_, srv)| *srv)
+    }
+
     /// Read-only access to all tracked relay slots for `peer`.
     pub(crate) fn slots(&self, peer: &DiscoPublicKey) -> &[RelayPath] {
         self.by_peer.get(peer).map_or(&[], Vec::as_slice)

@@ -478,6 +478,14 @@ pub struct MagicSock {
     disco_box_clock: std::sync::atomic::AtomicU64,
     /// Per-instance randomized SipHash state for striped Disco source buckets (`[H-07]`).
     disco_src_hasher: std::collections::hash_map::RandomState,
+    /// Whether this local node advertises `keelscale.io/cap/udp-header-mask`.
+    local_header_mask: AtomicBool,
+    /// Per-peer/relay symmetric [`HeaderMaskKey`](crate::header_mask::HeaderMaskKey) entries for
+    /// remote peers advertising `keelscale.io/cap/udp-header-mask`.
+    header_mask_peers: Mutex<HashMap<DiscoPublicKey, crate::header_mask::HeaderMaskKey>>,
+    /// Atomic count of remote peers with an active `HeaderMaskKey` (fast-path zero-lock check
+    /// and observability gauge for `keelscaled_peers_header_mask_active`).
+    header_mask_peers_active: std::sync::atomic::AtomicUsize,
     udp_uncached_dh_bucket: Mutex<(u64, Instant)>,
     udp_uncached_dh_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
     udp_pre_aead_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
@@ -742,6 +750,9 @@ impl MagicSock {
             invalid_disco_keys: Mutex::default(),
             disco_box_clock: std::sync::atomic::AtomicU64::new(1),
             disco_src_hasher: std::collections::hash_map::RandomState::new(),
+            local_header_mask: AtomicBool::new(false),
+            header_mask_peers: Mutex::default(),
+            header_mask_peers_active: std::sync::atomic::AtomicUsize::new(0),
             udp_uncached_dh_bucket: Mutex::new((256_000, now_init)),
             udp_uncached_dh_src_buckets: Mutex::new(Box::new([(16_000, now_init); 1024])),
             udp_pre_aead_src_buckets: Mutex::new(Box::new([(256_000, now_init); 1024])),
@@ -957,8 +968,19 @@ impl MagicSock {
         addr: SocketAddr,
         local_ip: Option<IpAddr>,
     ) -> Result<bool, Error> {
+        let mut stack_buf = [0u8; 2048];
+        let wire = if disco::looks_like_disco(buf)
+            && buf.len() <= stack_buf.len()
+            && let Some(key) = self.peer_header_mask_key(peer)
+        {
+            stack_buf[..buf.len()].copy_from_slice(buf);
+            key.mask_disco_in_place(&mut stack_buf[..buf.len()]);
+            &stack_buf[..buf.len()]
+        } else {
+            buf
+        };
         let (sent, invalidated) = self
-            .send_udp_from_on_queue(queue_hint, buf, addr, local_ip)
+            .send_udp_from_on_queue(queue_hint, wire, addr, local_ip)
             .await?;
         if invalidated {
             let mut paths = lock(&self.paths);

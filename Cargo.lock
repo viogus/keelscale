@@ -1456,6 +1456,7 @@ dependencies = [
  "keelscale_transport",
  "libc",
  "rand",
+ "ring",
  "socket2",
  "thiserror",
  "tokio",
