@@ -36,8 +36,12 @@ keel_derper_flags=""
 : "${keel_derper_metrics_listen:=127.0.0.1:9093}"
 : "${keel_derper_metrics_token_file:=}"
 
-pidfile="/var/run/${name}.pid"
-procname="${keel_derper_bin}"
+# Track supervisor PID in `pidfile` so `service keel_derper stop|restart` terminates `daemon(8)`
+# cleanly instead of leaving an orphaned `-r` supervisor respawning duplicates. Keep the child
+# `keel-derper` PID in `child_pidfile` for SIGHUP hot-reloads.
+pidfile="/var/run/${name}.supervisor.pid"
+child_pidfile="/var/run/${name}.pid"
+procname="/usr/sbin/daemon"
 command="/usr/sbin/daemon"
 extra_commands="reload"
 
@@ -130,22 +134,33 @@ keel_derper_prestart()
         _metrics_flags="${_metrics_flags} --metrics-token-file \"${_mtok_clean}\""
     fi
 
-    command_args="-f -r -R 3 -p \"${pidfile}\" -o \"${_log_clean}\" -- \"${_bin_clean}\" --cert-path \"${_crt_clean}\" --key-path \"${_key_clean}\" --server-key-path \"${_skey_clean}\" --authorized-keys-file \"${_ak_clean}\" ${_metrics_flags} ${_derp_extra_flags}"
+    command_args="-f -H -r -R 3 -P \"${pidfile}\" -p \"${child_pidfile}\" -o \"${_log_clean}\" -- \"${_bin_clean}\" --cert-path \"${_crt_clean}\" --key-path \"${_key_clean}\" --server-key-path \"${_skey_clean}\" --authorized-keys-file \"${_ak_clean}\" ${_metrics_flags} ${_derp_extra_flags}"
 }
 
 keel_derper_reload()
 {
-    if [ -z "${rc_pid}" ]; then
-        echo "${name} is not running." >&2
+    if [ ! -r "${child_pidfile}" ]; then
+        echo "${name} is not running (missing ${child_pidfile})." >&2
         return 1
     fi
-    echo "Reloading ${name} TLS certificate and authorized node keys (pid ${rc_pid})."
-    kill -HUP "${rc_pid}"
+    _cpid=$(tr -d '[:space:]' < "${child_pidfile}" 2>/dev/null || true)
+    case "${_cpid}" in
+        ''|*[!0-9]*)
+            echo "${name} has invalid child pidfile ${child_pidfile}." >&2
+            return 1
+            ;;
+    esac
+    if ! kill -0 "${_cpid}" 2>/dev/null; then
+        echo "${name} child pid ${_cpid} is not running." >&2
+        return 1
+    fi
+    echo "Reloading ${name} TLS certificate and authorized node keys (pid ${_cpid})."
+    kill -HUP "${_cpid}"
 }
 
 keel_derper_poststop()
 {
-    rm -f "${pidfile}"
+    rm -f "${pidfile}" "${child_pidfile}"
 }
 
 run_rc_command "$1"
