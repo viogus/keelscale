@@ -48,7 +48,7 @@ pub use policy::{
 /// Maximum number of IP-to-domain/CN classification entries retained in memory.
 pub const MAX_DOMAIN_CACHE_ENTRIES: usize = 16_384;
 
-/// Maximum number of active domain names retained per IP address in [`DomainIpCache`].
+/// Maximum number of active domain names retained per IP address in `DomainIpCache`.
 pub const MAX_DOMAINS_PER_IP: usize = 4;
 
 /// Idle TTL for IP-to-domain cache entries.

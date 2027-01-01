@@ -18,6 +18,11 @@ const REORDER_MASK: usize = REORDER_CAPACITY - 1;
 /// Maximum time an out-of-order packet may be held waiting for a missing predecessor (`12 ms`).
 pub const MAX_REORDER_HOLD: Duration = Duration::from_millis(12);
 
+/// Maximum forward sequence jump accepted on a single packet without two-packet confirmation.
+/// Larger jumps require a second consecutive/nearby packet before advancing `next_expected`,
+/// preventing a single replayed or spoofed far-future sequence number from blackholing the stream.
+const REORDER_MAX_SINGLE_JUMP: usize = 256;
+
 #[derive(Clone)]
 struct ReorderSlot {
     occupied: bool,
@@ -46,6 +51,7 @@ pub struct JitterReorderBuffer {
     initialized: bool,
     next_expected: u32,
     buffered: usize,
+    pending_resync_seq: Option<u32>,
 }
 
 impl Default for JitterReorderBuffer {
@@ -62,6 +68,7 @@ impl JitterReorderBuffer {
             initialized: false,
             next_expected: 0,
             buffered: 0,
+            pending_resync_seq: None,
         }
     }
 
@@ -91,6 +98,7 @@ impl JitterReorderBuffer {
 
         if dist == 0 {
             // Zero-delay in-order fast path: bypass ring buffer completely.
+            self.pending_resync_seq = None;
             emit(seq, payload);
             self.next_expected = self.next_expected.wrapping_add(1);
             self.drain_contiguous(&mut emit);
@@ -98,14 +106,34 @@ impl JitterReorderBuffer {
         }
 
         let ahead = dist as usize;
+        if ahead > REORDER_MAX_SINGLE_JUMP {
+            // Far-future jump: require a second consecutive/nearby packet before advancing
+            // `next_expected` so a single replayed packet cannot blackhole the active stream.
+            if let Some(prev_cand) = self.pending_resync_seq {
+                let cand_dist = seq.wrapping_sub(prev_cand) as i32;
+                if cand_dist > 0 && (cand_dist as usize) <= REORDER_CAPACITY {
+                    self.pending_resync_seq = None;
+                    self.flush_all(&mut emit);
+                    emit(seq, payload);
+                    self.next_expected = seq.wrapping_add(1);
+                    return;
+                }
+            }
+            self.pending_resync_seq = Some(seq);
+            return;
+        }
         if ahead >= REORDER_CAPACITY || payload.len() > MAX_FEC_SHARD_LEN {
-            // Gap exceeds 32-slot ring (or oversized payload): flush buffered packets in sequence
-            // order so we never drop valid data or overflow the ring, then emit `seq` directly.
+            // Moderate gap (<= REORDER_MAX_SINGLE_JUMP) or oversized payload: flush buffered
+            // packets in sequence order so we never drop valid data or overflow the ring, then
+            // emit `seq` directly.
+            self.pending_resync_seq = None;
             self.flush_all(&mut emit);
             emit(seq, payload);
             self.next_expected = seq.wrapping_add(1);
             return;
         }
+
+        self.pending_resync_seq = None;
 
         let idx = (seq as usize) & REORDER_MASK;
         let slot = &mut self.slots[idx];
@@ -364,5 +392,35 @@ mod tests {
         assert_eq!(out, vec![3, 50]);
         assert_eq!(buf.buffered_len(), 0);
         assert_eq!(buf.next_expected(), Some(51));
+    }
+
+    #[test]
+    fn jitter_reorder_buffer_blocks_single_packet_far_jump_and_allows_two_packet_resync() {
+        let t0 = Instant::now();
+        let mut buf = JitterReorderBuffer::new();
+        let mut out: Vec<u32> = Vec::new();
+
+        buf.push(10, b"p10", t0, |s, _| out.push(s));
+        assert_eq!(out, vec![10]);
+        out.clear();
+
+        // A single far-future spoofed/replayed packet must NOT advance `next_expected`.
+        buf.push(50_000, b"spoof", t0, |s, _| out.push(s));
+        assert!(out.is_empty());
+        assert_eq!(buf.next_expected(), Some(11));
+
+        // Legitimate in-order stream continues uninterrupted (and clears pending resync).
+        buf.push(11, b"p11", t0, |s, _| out.push(s));
+        assert_eq!(out, vec![11]);
+        assert_eq!(buf.next_expected(), Some(12));
+        out.clear();
+
+        // A legitimate two-packet consecutive epoch jump resyncs cleanly on the second packet.
+        buf.push(100_000, b"r0", t0, |s, _| out.push(s));
+        assert!(out.is_empty());
+        assert_eq!(buf.next_expected(), Some(12));
+        buf.push(100_001, b"r1", t0, |s, _| out.push(s));
+        assert_eq!(out, vec![100_001]);
+        assert_eq!(buf.next_expected(), Some(100_002));
     }
 }

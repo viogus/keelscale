@@ -323,8 +323,13 @@ pub fn extract_dns_query_name(dns_msg: &[u8]) -> Option<String> {
     Some(name)
 }
 
-/// Safely extract all `IN` class `A` (IPv4) and `AAAA` (IPv6) answer IP
-/// addresses from a DNS response message whose RR `NAME` matches the queried
+/// Maximum number of A/AAAA answer IPs extracted from a single DNS response.
+/// Prevents a hostile TCP DNS upstream from returning thousands of records in one response
+/// and evicting legitimate entries from `DomainIpCache`.
+pub const MAX_DNS_ANSWER_IPS: usize = 32;
+
+/// Safely extract up to [`MAX_DNS_ANSWER_IPS`] `IN` class `A` (IPv4) and `AAAA` (IPv6)
+/// answer IP addresses from a DNS response message whose RR `NAME` matches the queried
 /// `QNAME` (or a valid `CNAME` chain starting at `QNAME`).
 ///
 /// Unrelated / injected / glue `A`/`AAAA` records in the Answer section are
@@ -433,6 +438,7 @@ pub fn extract_dns_answer_ips(dns_resp: &[u8]) -> Vec<IpAddr> {
     addr_records
         .into_iter()
         .filter_map(|(rr_name, ip)| allowed_names.contains(&rr_name).then_some(ip))
+        .take(MAX_DNS_ANSWER_IPS)
         .collect()
 }
 
@@ -670,8 +676,16 @@ impl EcsDomainCache {
     }
 
     /// Load a bounded cache from a regular JSON file on disk with a strict
-    /// [`MAX_ECS_CACHE_FILE_BYTES`] size cap.
+    /// [`MAX_ECS_CACHE_FILE_BYTES`] size cap, rejecting symlinks and non-regular files (such as
+    /// FIFOs) before opening.
     pub fn load_from_file(path: &Path, max_entries: usize) -> Result<Self, EcsCacheIoError> {
+        let lmeta = std::fs::symlink_metadata(path).map_err(EcsCacheIoError::Io)?;
+        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+            return Err(EcsCacheIoError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "ECS cache path must be a regular non-symlink file",
+            )));
+        }
         let file = std::fs::File::open(path).map_err(EcsCacheIoError::Io)?;
         let meta = file.metadata().map_err(EcsCacheIoError::Io)?;
         if !meta.is_file() {

@@ -709,13 +709,14 @@ pub(super) async fn reconcile_peer_db_to_sock(
     sock.retain_peers_with_inactive(&live, &live_inactive);
 
     for u in &updates {
-        sock.set_peer_header_mask(u.disco, u.udp_header_mask);
-        sock.set_peer_udp_fec(u.disco, u.udp_fec);
-        if !u.unchanged
-            && sock.set_netmap_endpoints(u.disco, u.underlay.iter().copied())
-            && !needs_probe.contains(&u.disco)
-        {
-            needs_probe.push(u.disco);
+        if !u.unchanged {
+            sock.set_peer_header_mask(u.disco, u.udp_header_mask);
+            sock.set_peer_udp_fec(u.disco, u.udp_fec);
+            if sock.set_netmap_endpoints(u.disco, u.underlay.iter().copied())
+                && !needs_probe.contains(&u.disco)
+            {
+                needs_probe.push(u.disco);
+            }
         }
     }
 

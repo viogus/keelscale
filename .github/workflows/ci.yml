@@ -60,6 +60,7 @@ jobs:
             scripts/init/keel-control.openrc \
             scripts/init/keel-control-ha.openrc \
             packaging/freebsd/keel_control_ha \
+            packaging/freebsd/keel_derper \
             packaging/freebsd/keelscaled \
             packaging/freebsd/keel_control \
             packaging/openwrt/keelscale/files/99-keelscale.uci-defaults \
@@ -72,6 +73,7 @@ jobs:
           sh scripts/test-apk-validator.sh
           sh scripts/test-keel-control-ha.sh
           sh scripts/test-deploy-fleet-control.sh
+          sh scripts/test-deploy-fleet-derp.sh
           sh scripts/test-deploy-fleet-node-inband.sh
           sh scripts/test-onboard-node-dropbear.sh
           sh scripts/test-tailnet-smoke-metrics.sh
@@ -103,7 +105,7 @@ jobs:
 
       - name: Rustdoc checks
         run: |
-          RUSTDOCFLAGS="-D warnings -D rustdoc::broken-intra-doc-links" cargo doc --no-deps --locked -p keelscale_capability -p keelscale_bitset -p keelscale_router -p keelscale_packetfilter -p keelscale_bart -p keelscale_control_serde -p keelscale_control -p keelscale_packet -p keelscale_tunnel -p keelscale_transport -p keelscale_http_util -p keelscale_derp -p keelscale_keys -p keelscale_metrics -p keelscale_disco_protocol -p keelscale_netstack_smoltcp -p keelscale_dataplane -p keelscale_forwarder -p keelscale_host_net -p keelscale_netcheck -p keelscale_netmon -p keelscale_magicsock -p keelscale_portmapper -p keelscale-engine -p keelscale_runtime -p keel-control
+          RUSTDOCFLAGS="-D warnings -D rustdoc::broken-intra-doc-links" cargo doc --no-deps --locked -p keelscale_capability -p keelscale_bitset -p keelscale_router -p keelscale_split_route -p keelscale_packetfilter -p keelscale_bart -p keelscale_control_serde -p keelscale_control -p keelscale_packet -p keelscale_tunnel -p keelscale_transport -p keelscale_http_util -p keelscale_derp -p keelscale_keys -p keelscale_metrics -p keelscale_disco_protocol -p keelscale_netstack_smoltcp -p keelscale_dataplane -p keelscale_forwarder -p keelscale_host_net -p keelscale_netcheck -p keelscale_netmon -p keelscale_magicsock -p keelscale_portmapper -p keelscale-engine -p keelscale_runtime -p keel-control
           RUSTDOCFLAGS="-D warnings -D rustdoc::broken-intra-doc-links" cargo doc --no-deps --locked -p keelscale_capability -p keelscale_bitset -p keelscale_packetfilter -p keelscale_bart -p keelscale_transport -p keelscale_http_util -p keelscale_netstack_smoltcp --all-features
           RUSTDOCFLAGS="-D warnings -D rustdoc::broken-intra-doc-links" cargo doc --no-deps --locked -p keelscale-engine -p keelscale_runtime --features tun,portmapper,ring-aead,network-monitor
 
@@ -192,7 +194,7 @@ jobs:
           cargo test --locked -p keelscale_transport --all-features --lib --test tun_integration
           cargo test --locked -p keelscale_router -p keelscale_control_serde -p keelscale_netstack_smoltcp -p keelscale_packet -p keelscale_derp -p keelscale_keys -p keelscale_disco_protocol -p keelscale_metrics -p keelscale_forwarder -p keelscale_portmapper
           cargo test --locked -p keelscale_packet --features std
-          cargo test --locked -p keelscale_dataplane -p keelscale_host_net -p keelscale_netmon -p keelscale_netcheck --lib
+          cargo test --locked -p keelscale_dataplane -p keelscale_host_net -p keelscale_netmon -p keelscale_netcheck -p keelscale_split_route --lib
           cargo test --locked -p keelscale_control --lib --test noise_ik_transcript_kat
           cargo test --locked -p keelscale_tunnel --features ring-aead
           cargo test --locked -p keelscale_magicsock --lib -- --test-threads=1

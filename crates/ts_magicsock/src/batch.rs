@@ -37,7 +37,7 @@ pub(crate) fn next_gso_run<P: AsRef<[u8]>>(pkts: &[P]) -> Option<(usize, u16)> {
     next_gso_run_capped(pkts, MAX_UDP_GSO_PAYLOAD)
 }
 
-/// Variant of [`next_gso_run`] capped at `max_payload` aggregate bytes (e.g. `12_288 B` on
+/// Variant of `next_gso_run` capped at `max_payload` aggregate bytes (e.g. `12_288 B` on
 /// degraded paths).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn next_gso_run_capped<P: AsRef<[u8]>>(
@@ -57,7 +57,7 @@ pub(crate) fn next_prefixed_gso_run<P: AsRef<[u8]>>(
     next_prefixed_gso_run_capped(prefix_len, pkts, MAX_UDP_GSO_PAYLOAD)
 }
 
-/// Variant of [`next_prefixed_gso_run`] capped at `max_payload` aggregate bytes.
+/// Variant of `next_prefixed_gso_run` capped at `max_payload` aggregate bytes.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn next_prefixed_gso_run_capped<P: AsRef<[u8]>>(
     prefix_len: usize,

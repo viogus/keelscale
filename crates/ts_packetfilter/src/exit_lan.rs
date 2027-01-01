@@ -36,29 +36,63 @@ fn canonicalize_ip(ip: IpAddr) -> IpAddr {
 /// - `127.0.0.0/8` (IPv4 loopback)
 /// - `224.0.0.0/4` (multicast), `240.0.0.0/4` (reserved & limited broadcast `255.255.255.255`)
 /// - `::/128` (IPv6 unspecified), `::1/128` (IPv6 loopback), `ff00::/8` (IPv6 multicast),
-///   `fc00::/7` (IPv6 ULA), `fe80::/10` (IPv6 link-local)
+///   `fc00::/7` (IPv6 ULA), `fe80::/10` (IPv6 link-local), `fec0::/10` (deprecated site-local),
+///   `100::/64` (RFC 6666 discard-only), `::/96` (IPv4-compatible), `::ffff:0:0:0/96`
+///   (IPv4-translated), `64:ff9b::/96` (RFC 6052 Well-Known NAT64), `64:ff9b:1::/48` (RFC 8215
+///   Local-Use NAT64), and `2002::/16` (6to4) carrying a private/special embedded IPv4 address.
 pub fn is_host_lan_or_special(ip: IpAddr) -> bool {
     match canonicalize_ip(ip) {
-        IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
-            a == 0
-                || a == 10
-                || a == 127
-                || (a == 100 && (b & 0xC0) == 64)
-                || (a == 169 && b == 254)
-                || (a == 172 && (16..=31).contains(&b))
-                || (a == 192 && b == 168)
-                || a >= 224
-        }
+        IpAddr::V4(v4) => is_ipv4_host_lan_or_special(v4),
         IpAddr::V6(v6) => {
             let segs = v6.segments();
+            let is_nat64_wkp = segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+            let is_ipv4_compat =
+                segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0;
+            let is_ipv4_translated =
+                segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0xffff && segs[5] == 0;
+            let is_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+            let is_6to4_special = segs[0] == 0x2002 && {
+                let embedded = core::net::Ipv4Addr::new(
+                    (segs[1] >> 8) as u8,
+                    (segs[1] & 0xff) as u8,
+                    (segs[2] >> 8) as u8,
+                    (segs[2] & 0xff) as u8,
+                );
+                is_ipv4_host_lan_or_special(embedded)
+            };
             v6.is_unspecified()
                 || v6.is_loopback()
                 || v6.is_multicast()
                 || (segs[0] & 0xfe00) == 0xfc00
                 || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] & 0xffc0) == 0xfec0
+                || is_nat64_wkp
+                || is_nat64_local
+                || is_ipv4_compat
+                || is_ipv4_translated
+                || is_discard
+                || is_6to4_special
         }
     }
+}
+
+#[inline]
+fn is_ipv4_host_lan_or_special(v4: core::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    a == 0
+        || a == 10
+        || a == 127
+        || (a == 100 && (b & 0xC0) == 64)
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || a >= 224
 }
 
 /// A [`Filter`] wrapper active on exit nodes when `--exit-node-allow-host-lan` is `false`.
@@ -273,5 +307,35 @@ mod tests {
         };
         assert!(locked.is_lockdown());
         assert!(!locked.shields_up());
+    }
+
+    #[test]
+    fn exit_lan_blocks_nat64_and_ipv6_translation_prefixes() {
+        for addr in [
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::192.168.1.1",
+            "64:ff9b::1.1.1.1",
+            "64:ff9b:1::10.0.0.1",
+            "::ffff:0:192.168.1.1",
+            "::192.168.1.1",
+            "fec0::1",
+            "100::1",
+            "2002:c0a8:0101::1", // 6to4 embedding 192.168.1.1
+            "2002:a9fe:a9fe::1", // 6to4 embedding 169.254.169.254
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(
+                is_host_lan_or_special(ip),
+                "{addr} must be blocked by ExitNodeLanFilter"
+            );
+        }
+        // Global unicast IPv6 and 6to4 embedding a public IPv4 remain permitted.
+        for addr in ["2606:4700:4700::1111", "2002:0101:0101::1"] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(
+                !is_host_lan_or_special(ip),
+                "{addr} must be allowed by ExitNodeLanFilter"
+            );
+        }
     }
 }

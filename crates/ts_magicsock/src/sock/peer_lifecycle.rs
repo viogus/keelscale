@@ -347,17 +347,25 @@ impl MagicSock {
     /// Record whether `peer` advertises `keelscale.io/cap/udp-fec`.
     ///
     /// Peers without `keelscale.io/cap/udp-fec` (such as `v0.9.12` nodes) NEVER receive
-    /// FEC-framed packets regardless of local [`FecMode`].
+    /// FEC-framed packets regardless of local [`crate::fec::FecMode`].
     pub fn set_peer_udp_fec(&self, peer: DiscoPublicKey, capable: bool) {
         let mode = self.fec_mode();
-        let auth_key = capable
-            .then(|| crate::fec::FecAuthKey::derive(&self.our_disco, &peer))
-            .flatten();
         let mut fp = lock(&self.fec_peers);
         if capable {
-            fp.entry(peer)
-                .and_modify(|st| st.set_auth_key(auth_key.clone()))
-                .or_insert_with(|| crate::fec::FecPeerState::new(mode, auth_key));
+            match fp.entry(peer) {
+                std::collections::hash_map::Entry::Occupied(mut occ) => {
+                    if !occ.get().has_auth_keys() {
+                        let auth_keys =
+                            crate::fec::FecAuthKey::derive_directional(&self.our_disco, &peer);
+                        occ.get_mut().set_auth_keys(auth_keys);
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    let auth_keys =
+                        crate::fec::FecAuthKey::derive_directional(&self.our_disco, &peer);
+                    vac.insert(crate::fec::FecPeerState::new(mode, auth_keys));
+                }
+            }
         } else {
             fp.remove(&peer);
         }
@@ -406,7 +414,7 @@ impl MagicSock {
             .is_some_and(|st| st.is_encoding_active())
     }
 
-    /// Feed latest RTT and packet-loss telemetry into `peer`'s [`FecAutoController`].
+    /// Feed latest RTT and packet-loss telemetry into `peer`'s [`crate::fec::FecAutoController`].
     pub fn update_peer_fec_telemetry(
         &self,
         peer: &DiscoPublicKey,
@@ -841,8 +849,9 @@ impl MagicSock {
         {
             let mut fp = lock(&self.fec_peers);
             if let Some(mut st) = fp.remove(previous) {
-                let fresh_auth = crate::fec::FecAuthKey::derive(&self.our_disco, current);
-                st.set_auth_key(fresh_auth);
+                let fresh_auth =
+                    crate::fec::FecAuthKey::derive_directional(&self.our_disco, current);
+                st.set_auth_keys(fresh_auth);
                 fp.entry(*current).or_insert(st);
                 self.sync_fec_counters_locked(&fp);
             }

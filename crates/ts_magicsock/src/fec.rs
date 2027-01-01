@@ -573,15 +573,22 @@ struct DecoderScratch {
     rec_b: [u8; MAX_PROTECTED_LEN],
 }
 
+/// Maximum forward `block_id` jump accepted in a single packet without two-block confirmation.
+const FEC_DECODER_MAX_FORWARD_JUMP: i16 = 256;
+
 /// Bounded active-block-ring (`8` blocks) GF(256) systematic FEC decoder.
 ///
 /// Delivers each received data shard immediately, recovers 1 erasure for `m == 1` and up to 2
-/// simultaneous erasures for `m == 2`, and rejects all malformed/oversized/conflicting packets
-/// cleanly with zero panics and zero steady-state heap allocations.
+/// simultaneous erasures for `m == 2`, enforces a sliding anti-replay window over `block_id`,
+/// and rejects all malformed/oversized/conflicting packets cleanly with zero panics and zero
+/// steady-state heap allocations.
 pub struct FecDecoder {
     slots: Box<[BlockSlot]>,
     scratch: Box<DecoderScratch>,
     clock: u64,
+    replay_initialized: bool,
+    max_block_id: u16,
+    pending_jump_block: Option<u16>,
 }
 
 impl Default for FecDecoder {
@@ -602,6 +609,9 @@ impl FecDecoder {
                 rec_b: [0u8; MAX_PROTECTED_LEN],
             }),
             clock: 0,
+            replay_initialized: false,
+            max_block_id: 0,
+            pending_jump_block: None,
         }
     }
 
@@ -631,6 +641,41 @@ impl FecDecoder {
     {
         self.clock = self.clock.wrapping_add(1);
         let touch = self.clock;
+
+        if !self.replay_initialized {
+            self.replay_initialized = true;
+            self.max_block_id = hdr.block_id;
+            self.pending_jump_block = None;
+        } else {
+            let delta = hdr.block_id.wrapping_sub(self.max_block_id) as i16;
+            if delta > FEC_DECODER_MAX_FORWARD_JUMP {
+                // Single-packet far-future jump: require a second consecutive/nearby block
+                // before resyncing so a single replayed packet cannot evict active slots.
+                let confirmed = self.pending_jump_block.is_some_and(|prev| {
+                    let step = hdr.block_id.wrapping_sub(prev) as i16;
+                    step > 0 && step <= FEC_DECODER_RING_SIZE as i16
+                });
+                if confirmed {
+                    self.pending_jump_block = None;
+                    self.max_block_id = hdr.block_id;
+                    for slot in self.slots.iter_mut() {
+                        slot.active = false;
+                    }
+                } else {
+                    self.pending_jump_block = Some(hdr.block_id);
+                    return Ok(());
+                }
+            } else if delta < -(FEC_DECODER_RING_SIZE as i16) {
+                // Stale/replayed block outside the active 8-block window: ignore without
+                // evicting active blocks or emitting duplicate shards.
+                return Ok(());
+            } else if delta > 0 {
+                self.max_block_id = hdr.block_id;
+                self.pending_jump_block = None;
+            } else {
+                self.pending_jump_block = None;
+            }
+        }
 
         let slot_idx = self.find_or_alloc_slot(hdr.block_id, hdr.k, hdr.m, touch)?;
         let slot = &mut self.slots[slot_idx];
@@ -1005,9 +1050,63 @@ impl fmt::Debug for FecAuthKey {
     }
 }
 
+/// Directional pair of per-peer DH-keyed `HMAC-SHA256` authentication keys (`tx` for outbound
+/// packets we sign, `rx` for inbound packets we verify).
+///
+/// Mixing `sender_disco_pub || receiver_disco_pub` into HKDF `info` ensures `tx != rx` for any
+/// distinct peer pair, preventing an on-path attacker from reflecting our own outbound FEC packets
+/// back into our inbound decoder.
+#[derive(Clone, Debug)]
+pub struct FecAuthKeyPair {
+    pub tx: FecAuthKey,
+    pub rx: FecAuthKey,
+}
+
 impl FecAuthKey {
-    /// Derive a per-peer `FecAuthKey` from the local Disco private key and remote Disco public key.
-    /// Returns `None` if the remote public key is non-contributory (low-order / all-zero).
+    fn derive_with_direction(
+        shared: &[u8; 32],
+        sender_pub: &[u8; 32],
+        receiver_pub: &[u8; 32],
+    ) -> Self {
+        let prk = HkdfSalt::new(HKDF_SHA256, FEC_AUTH_HKDF_SALT).extract(shared);
+        let mut okm_bytes = [0u8; 32];
+        if let Ok(okm) = prk.expand(
+            &[FEC_AUTH_HKDF_INFO, sender_pub, receiver_pub],
+            FecAuthKeyLen32,
+        ) && okm.fill(&mut okm_bytes).is_ok()
+        {
+            return Self(hmac::Key::new(HMAC_SHA256, &okm_bytes));
+        }
+        let mut ctx = Sha256Context::new(&SHA256);
+        ctx.update(FEC_AUTH_HKDF_INFO);
+        ctx.update(sender_pub);
+        ctx.update(receiver_pub);
+        ctx.update(shared);
+        let digest = ctx.finish();
+        okm_bytes.copy_from_slice(digest.as_ref());
+        Self(hmac::Key::new(HMAC_SHA256, &okm_bytes))
+    }
+
+    /// Derive directional `(tx, rx)` per-peer `FecAuthKey`s from the local Disco private key and
+    /// remote Disco public key. Returns `None` if the remote public key is non-contributory
+    /// (low-order / all-zero).
+    pub fn derive_directional(
+        local_disco: &ts_keys::DiscoPrivateKey,
+        remote_disco: &ts_keys::DiscoPublicKey,
+    ) -> Option<FecAuthKeyPair> {
+        let shared =
+            ts_keys::x25519_shared_secret(&local_disco.to_bytes(), &remote_disco.to_bytes())?;
+        let local_pub = local_disco.public_key().to_bytes();
+        let remote_pub = remote_disco.to_bytes();
+        Some(FecAuthKeyPair {
+            tx: Self::derive_with_direction(&shared, &local_pub, &remote_pub),
+            rx: Self::derive_with_direction(&shared, &remote_pub, &local_pub),
+        })
+    }
+
+    /// Derive a symmetric `FecAuthKey` (test helper; production code uses
+    /// [`Self::derive_directional`]).
+    #[cfg(test)]
     pub fn derive(
         local_disco: &ts_keys::DiscoPrivateKey,
         remote_disco: &ts_keys::DiscoPublicKey,
@@ -1176,7 +1275,7 @@ impl FecSeqRing {
 /// memory.
 pub(crate) struct FecPeerState {
     controller: FecAutoController,
-    auth_key: Option<FecAuthKey>,
+    auth_keys: Option<FecAuthKeyPair>,
     encoder: Option<FecEncoder>,
     decoder: Option<FecDecoder>,
     reorder: Option<crate::reorder::JitterReorderBuffer>,
@@ -1185,10 +1284,10 @@ pub(crate) struct FecPeerState {
 }
 
 impl FecPeerState {
-    pub(crate) fn new(mode: FecMode, auth_key: Option<FecAuthKey>) -> Self {
+    pub(crate) fn new(mode: FecMode, auth_keys: Option<FecAuthKeyPair>) -> Self {
         Self {
             controller: FecAutoController::new(mode),
-            auth_key,
+            auth_keys,
             encoder: None,
             decoder: None,
             reorder: None,
@@ -1197,8 +1296,13 @@ impl FecPeerState {
         }
     }
 
-    pub(crate) fn set_auth_key(&mut self, auth_key: Option<FecAuthKey>) {
-        self.auth_key = auth_key;
+    pub(crate) fn set_auth_keys(&mut self, auth_keys: Option<FecAuthKeyPair>) {
+        self.auth_keys = auth_keys;
+    }
+
+    #[inline]
+    pub(crate) fn has_auth_keys(&self) -> bool {
+        self.auth_keys.is_some()
     }
 
     pub(crate) fn set_mode(&mut self, mode: FecMode) {
@@ -1214,7 +1318,7 @@ impl FecPeerState {
 
     #[inline]
     pub(crate) fn is_encoding_active(&self) -> bool {
-        self.controller.active_params().is_some() && self.auth_key.is_some()
+        self.controller.active_params().is_some() && self.auth_keys.is_some()
     }
 
     pub(crate) fn update_telemetry(
@@ -1234,7 +1338,7 @@ impl FecPeerState {
         mask_key: Option<&crate::header_mask::HeaderMaskKey>,
     ) -> Option<([Option<ts_packet::PacketMut>; MAX_SHARDS_PER_ENCODE], usize)> {
         let params = self.controller.active_params()?;
-        let auth_key = self.auth_key.as_ref()?;
+        let tx_key = &self.auth_keys.as_ref()?.tx;
         if inner.is_empty() || inner.len() > MAX_FEC_SHARD_LEN {
             return None;
         }
@@ -1253,7 +1357,6 @@ impl FecPeerState {
 
         let mut out: [Option<ts_packet::PacketMut>; MAX_SHARDS_PER_ENCODE] = [None, None, None];
         let mut count = 0usize;
-        let mut env_buf = [0u8; MAX_ENVELOPE_WIRE_LEN];
         enc.encode(inner, |shard| {
             if count < MAX_SHARDS_PER_ENCODE && shard.len() >= FEC_HEADER_LEN {
                 let mut hdr = [0u8; FEC_HEADER_LEN];
@@ -1261,17 +1364,23 @@ impl FecPeerState {
                 let payload = &shard[FEC_HEADER_LEN..];
                 let wire_len = FEC_ENVELOPE_LEN + payload.len();
                 if wire_len <= MAX_ENVELOPE_WIRE_LEN {
-                    let tag8 = auth_key.compute_tag8(&hdr, payload);
+                    let tag8 = tx_key.compute_tag8(&hdr, payload);
                     if let Some(mk) = mask_key {
                         let mask = mk.fec_header_mask8(&tag8);
                         for i in 0..FEC_HEADER_LEN {
                             hdr[i] ^= mask[i];
                         }
                     }
-                    env_buf[..FEC_HEADER_LEN].copy_from_slice(&hdr);
-                    env_buf[FEC_HEADER_LEN..FEC_ENVELOPE_LEN].copy_from_slice(&tag8);
-                    env_buf[FEC_ENVELOPE_LEN..wire_len].copy_from_slice(payload);
-                    out[count] = Some(ts_packet::pool::acquire_from_slice(&env_buf[..wire_len]));
+                    let mut env_hdr = [0u8; FEC_ENVELOPE_LEN];
+                    env_hdr[..FEC_HEADER_LEN].copy_from_slice(&hdr);
+                    env_hdr[FEC_HEADER_LEN..FEC_ENVELOPE_LEN].copy_from_slice(&tag8);
+                    let mut pkt = ts_packet::pool::acquire_with_headroom_from_slice(
+                        FEC_ENVELOPE_LEN,
+                        payload,
+                        0,
+                    );
+                    pkt.extend_front_from_slice(&env_hdr);
+                    out[count] = Some(pkt);
                     count += 1;
                 }
             }
@@ -1296,10 +1405,10 @@ impl FecPeerState {
     where
         F: FnMut(&[u8]),
     {
-        let Some(auth_key) = self.auth_key.as_ref() else {
+        let Some(rx_key) = self.auth_keys.as_ref().map(|k| &k.rx) else {
             return Ok(false);
         };
-        let Some((hdr, payload)) = verify_and_parse_fec_envelope(auth_key, mask_key, packet) else {
+        let Some((hdr, payload)) = verify_and_parse_fec_envelope(rx_key, mask_key, packet) else {
             return Ok(false);
         };
 
@@ -2130,5 +2239,76 @@ mod tests {
             "flush must occur promptly after 12ms hold, took {:?}",
             t_wait.elapsed()
         );
+    }
+
+    #[test]
+    fn fec_directional_auth_keys_reject_reflected_outbound_packets() {
+        let priv_a = ts_keys::DiscoPrivateKey::random();
+        let pub_a = priv_a.public_key();
+        let priv_b = ts_keys::DiscoPrivateKey::random();
+        let pub_b = priv_b.public_key();
+
+        let keys_a = FecAuthKey::derive_directional(&priv_a, &pub_b).unwrap();
+        let keys_b = FecAuthKey::derive_directional(&priv_b, &pub_a).unwrap();
+
+        let hdr = [b'K', b'F', 0, 42, 0, (4 << 4) | 1, 0, 16];
+        let payload = [0xAAu8; 16];
+        let tag_from_a = keys_a.tx.compute_tag8(&hdr, &payload);
+
+        // Peer B accepts A's outbound packet under B's RX key.
+        assert!(keys_b.rx.verify_tag8(&hdr, &payload, &tag_from_a));
+        // Reflecting A's own outbound packet back to A MUST be rejected by A's RX key.
+        assert!(!keys_a.rx.verify_tag8(&hdr, &payload, &tag_from_a));
+    }
+
+    #[test]
+    fn fec_decoder_rejects_stale_replay_and_single_packet_far_jump() {
+        let mut dec = FecDecoder::new();
+        let mut seen: Vec<u16> = Vec::new();
+        let mk_hdr = |block_id: u16, shard_idx: u8, len: usize| FecHeader {
+            block_id,
+            shard_idx,
+            k: 2,
+            m: 1,
+            orig_len: len as u16,
+        };
+
+        // Advance active window across blocks 0..12.
+        for b in 0..12u16 {
+            let p = b"hello";
+            dec.decode_parsed(mk_hdr(b, 0, p.len()), p, |m, _| seen.push(m.block_id))
+                .unwrap();
+        }
+        assert_eq!(seen.len(), 12);
+        seen.clear();
+
+        // Stale replay (block 0, > 8 blocks behind max_block_id=11) must be ignored.
+        let p = b"stale";
+        dec.decode_parsed(mk_hdr(0, 1, p.len()), p, |m, _| seen.push(m.block_id))
+            .unwrap();
+        assert!(seen.is_empty());
+
+        // Single far-future jump (block 5000) must NOT evict active window or emit.
+        let p = b"spoof";
+        dec.decode_parsed(mk_hdr(5000, 0, p.len()), p, |m, _| seen.push(m.block_id))
+            .unwrap();
+        assert!(seen.is_empty());
+
+        // Active stream continues unaffected (block 12).
+        let p = b"ok";
+        dec.decode_parsed(mk_hdr(12, 0, p.len()), p, |m, _| seen.push(m.block_id))
+            .unwrap();
+        assert_eq!(seen, vec![12]);
+        seen.clear();
+
+        // Legitimate two-block consecutive epoch jump resyncs on the second block.
+        let p0 = b"r0";
+        let p1 = b"r1";
+        dec.decode_parsed(mk_hdr(8000, 0, p0.len()), p0, |m, _| seen.push(m.block_id))
+            .unwrap();
+        assert!(seen.is_empty());
+        dec.decode_parsed(mk_hdr(8001, 0, p1.len()), p1, |m, _| seen.push(m.block_id))
+            .unwrap();
+        assert_eq!(seen, vec![8001]);
     }
 }

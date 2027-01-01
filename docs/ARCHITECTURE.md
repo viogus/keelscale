@@ -189,7 +189,7 @@ Because the public repository was imported from a clean single root commit (see 
 
 ## 13. `v0.9.13` Implemented Defenses & Remaining Roadmap
 
-### Completed in `v0.9.13` Phase-1 (Unreleased)
+### Completed in `v0.9.13` Phase-1
 
 Four orthogonal zero-allocation datapath & security pillars are implemented on top of `v0.9.12` while maintaining 100% hitless rolling-upgrade interoperability with `v0.9.12` nodes:
 
@@ -202,7 +202,7 @@ Four orthogonal zero-allocation datapath & security pillars are implemented on t
 4. **Exit-Node Host-LAN Default Isolation (`--exit-node-allow-host-lan`) & Stateful `--shields-up` Hardening (`crates/ts_packetfilter/src/exit_lan.rs`, `crates/ts_runtime/src/packetfilter.rs`)**:
    - Blocks exit-node transit traffic toward unadvertised host-local RFC1918/ULA/link-local/loopback/cloud-metadata/IPv4-mapped IPv6 addresses by default while auto-exempting `self_addrs` and explicitly advertised `--advertise-routes`, alongside verified stateful `--shields-up` reverse-connect isolation. Exposed via `keelscaled_exit_lan_drops_total`.
 
-### Completed in `v0.9.13` Phase-2 (Unreleased): Multi-Exit Split-Routing Engine
+### Completed in `v0.9.13` Phase-2: Multi-Exit Split-Routing Engine
 
 Implemented as a dedicated clean-room Rust workspace crate (`crates/ts_split_route`, zero new external dependencies) wired into `ts_router`, `ts_dataplane`, `ts_runtime`, `keelscale-engine`, `keelscaled`, and `keel`:
 
@@ -215,7 +215,7 @@ Implemented as a dedicated clean-room Rust workspace crate (`crates/ts_split_rou
 4. **CLI/IPC Tooling & Zero-PII Prometheus Observability (`src/cli/route_cmd.rs`, `src/daemon/route_ops.rs`, `src/daemon/queries.rs`)**:
    - Adds `keel route test` (live IPC or offline `--policy <PATH>` dry-run simulator) and `keel route status [--json]`, alongside three zero-PII `keelscaled` Prometheus metrics: `keelscaled_split_route_flows_active`, `keelscaled_split_route_fail_closed_drops_total`, and `keelscaled_split_route_ecs_cache_entries`.
 
-### Completed in `v0.9.13` Phase-3 (Unreleased): Fast TCP-TLS 443 Fallback & Negotiated `--udp-fec auto`
+### Completed in `v0.9.13` Phase-3: Fast TCP-TLS 443 Fallback & Negotiated `--udp-fec auto`
 
 Implemented across `ts_magicsock` (`path/tcp_fallback.rs`, `fec.rs`, `reorder.rs`, `path.rs`, `sock/`), `ts_capability`, `ts_control`, `keel-control`, `ts_runtime`, `keelscale-engine`, and `keelscaled`/`keel` with zero new external crates and 100% hitless `v0.9.12` rolling-upgrade interoperability:
 
