@@ -566,6 +566,13 @@ pub struct Config {
     #[serde(default)]
     pub exit_node_allow_lan_access: bool,
 
+    /// Whether an exit node (`advertise_exit_node == true`) allows transit traffic to unadvertised
+    /// host-local private/special subnets (`--exit-node-allow-host-lan`). Defaults to `false`
+    /// (fail-closed: `ExitNodeLanFilter` blocks unadvertised RFC1918/ULA/link-local/loopback/
+    /// cloud-metadata destinations unless explicitly advertised via `--advertise-routes`).
+    #[serde(default)]
+    pub exit_node_allow_host_lan: bool,
+
     /// Whether to automatically re-authenticate (rotate the node key + re-register with the stored
     /// auth key, Go `doLogin`) when control reports this node's node key has expired, instead of
     /// going terminally offline.
@@ -983,6 +990,7 @@ impl Default for Config {
             posture_checking: false,
             run_web_client: false,
             exit_node_allow_lan_access: false,
+            exit_node_allow_host_lan: false,
             remote_config: false,
             local_api: None,
             reauth_on_expiry: default_true(),

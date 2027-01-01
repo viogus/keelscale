@@ -14,6 +14,7 @@ use core::net::IpAddr;
 pub mod bart;
 #[cfg(feature = "checking-filter")]
 mod checking_filter;
+pub mod exit_lan;
 pub mod filter;
 mod ip_proto;
 mod l4;
@@ -26,6 +27,8 @@ pub mod wire;
 
 #[cfg(feature = "checking-filter")]
 pub use checking_filter::CheckingFilter;
+#[doc(inline)]
+pub use exit_lan::{ExitNodeLanFilter, exit_lan_drops_total, is_host_lan_or_special};
 #[doc(inline)]
 pub use filter::{Filter, FilterAndStorage, FilterExt, FilterStorage, FilterStorageExt};
 #[doc(inline)]

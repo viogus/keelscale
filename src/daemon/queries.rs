@@ -132,6 +132,7 @@ pub(super) async fn build_status(ctx: &Arc<DaemonCtx>) -> Result<StatusPayload, 
         advertise_exit_node,
         exit_node,
         exit_node_allow_lan_access,
+        exit_node_allow_host_lan,
     ) = {
         let guard = ctx.device.read().await;
         let Some(ref running) = *guard else {
@@ -173,6 +174,7 @@ pub(super) async fn build_status(ctx: &Arc<DaemonCtx>) -> Result<StatusPayload, 
                 exit_node: prefs_snapshot.exit_node,
                 active_exit_node_id: None,
                 exit_node_allow_lan_access: prefs_snapshot.exit_node_allow_lan_access,
+                exit_node_allow_host_lan: prefs_snapshot.exit_node_allow_host_lan,
                 relay_server_port: relay_ports.first().copied(),
                 relay_server_ports: relay_ports,
                 path_policy: prefs_snapshot
@@ -200,6 +202,7 @@ pub(super) async fn build_status(ctx: &Arc<DaemonCtx>) -> Result<StatusPayload, 
             running.advertise_exit_node,
             running.exit_node.clone(),
             running.exit_node_allow_lan_access,
+            running.exit_node_allow_host_lan,
         )
     };
 
@@ -237,6 +240,7 @@ pub(super) async fn build_status(ctx: &Arc<DaemonCtx>) -> Result<StatusPayload, 
         exit_node,
         active_exit_node_id: qh.active_exit_node().map(|id| id.0),
         exit_node_allow_lan_access,
+        exit_node_allow_host_lan,
         relay_server_port: relay_ports.first().copied(),
         relay_server_ports: relay_ports,
         path_policy: prefs_snapshot

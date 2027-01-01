@@ -113,6 +113,7 @@ pub struct Runtime {
     /// Reference to the control actor.
     pub control: ActorRef<ControlRunner>,
     dataplane: ActorRef<DataplaneActor>,
+    packetfilter: ActorRef<packetfilter::PacketfilterUpdater>,
     route_updater: ActorRef<route_updater::RouteUpdater>,
     src_filter: ActorRef<src_filter::SourceFilterUpdater>,
     /// Reference to the direct (disco/UDP underlay) manager, retained so [`Runtime::rebind`] can
@@ -695,6 +696,7 @@ impl Runtime {
         Ok(Self {
             control,
             dataplane,
+            packetfilter,
             route_updater,
             src_filter: source_filter,
             direct,
@@ -1909,6 +1911,9 @@ impl Runtime {
         self.src_filter
             .ask(route_updater::RefreshAdvertisedRoutes)
             .await?;
+        self.packetfilter
+            .ask(packetfilter::RefreshAdvertisedRoutes)
+            .await?;
         self.control
             .ask(control_runner::SetAdvertiseRoutes { routes: composed })
             .await?;
@@ -1952,6 +1957,13 @@ impl Runtime {
             .await
         {
             tracing::warn!(error = %re, "rolling back src_filter advertised routes failed");
+        }
+        if let Err(re) = self
+            .packetfilter
+            .ask(packetfilter::RefreshAdvertisedRoutes)
+            .await
+        {
+            tracing::warn!(error = %re, "rolling back packetfilter advertised routes failed");
         }
         if let Err(re) = self
             .control

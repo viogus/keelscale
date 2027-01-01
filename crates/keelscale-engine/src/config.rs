@@ -412,6 +412,12 @@ pub struct Config {
     /// in this engine) can consume it; until such a layer exists it is inert. Never advertised.
     pub exit_node_allow_lan_access: bool,
 
+    /// Whether an exit node (`advertise_exit_node == true`) allows transit traffic to unadvertised
+    /// host-local private/special subnets (`--exit-node-allow-host-lan`). Defaults to `false`
+    /// (fail-closed: host-local LAN/metadata ranges are blocked unless explicitly advertised via
+    /// `advertise_routes`).
+    pub exit_node_allow_host_lan: bool,
+
     /// Whether the control plane may invoke this node's LocalAPI through the c2n
     /// `/remoteapi/localapi/*` proxy (Go `Prefs.RemoteConfig`, `feature/remoteconfig`). Defaults to
     /// `false`.
@@ -715,6 +721,7 @@ impl From<&Config> for ts_control::Config {
             posture_checking: value.posture_checking,
             run_web_client: value.run_web_client,
             exit_node_allow_lan_access: value.exit_node_allow_lan_access,
+            exit_node_allow_host_lan: value.exit_node_allow_host_lan,
             allow_http_key_fetch: value.allow_http_key_fetch,
             remote_config: value.remote_config,
             local_api: value.c2n_local_api.clone(),
@@ -776,6 +783,7 @@ impl Default for Config {
             posture_checking: false,
             run_web_client: false,
             exit_node_allow_lan_access: false,
+            exit_node_allow_host_lan: false,
             remote_config: false,
             c2n_local_api: None,
             netmap_cache_dir: None,

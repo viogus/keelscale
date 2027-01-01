@@ -75,6 +75,7 @@ struct RunningDevice {
     advertise_exit_node: bool,
     exit_node: Option<String>,
     exit_node_allow_lan_access: bool,
+    exit_node_allow_host_lan: bool,
 }
 
 fn lock_state_recover_prefs(ctx: &DaemonCtx) -> (PersistedPrefs, bool) {
@@ -693,6 +694,7 @@ fn apply_common_pref_patch(
     snat_subnet_routes: Option<bool>,
     exit_node: &ExitNodeUpdate,
     exit_node_allow_lan_access: Option<bool>,
+    exit_node_allow_host_lan: Option<bool>,
     preferred_derp: DerpPinUpdate,
     shields_up: Option<bool>,
     relay_port_patch: (RelayPortUpdate, &[u16]),
@@ -729,6 +731,9 @@ fn apply_common_pref_patch(
     }
     if let Some(allow_lan) = exit_node_allow_lan_access {
         next.exit_node_allow_lan_access = allow_lan;
+    }
+    if let Some(allow_host_lan) = exit_node_allow_host_lan {
+        next.exit_node_allow_host_lan = allow_host_lan;
     }
     match preferred_derp {
         DerpPinUpdate::Keep => {}
@@ -810,6 +815,7 @@ fn prefs_need_rebuild(old: &PersistedPrefs, next: &PersistedPrefs) -> bool {
         || forward_mode(old) != forward_mode(next)
         || old.preferred_derp != next.preferred_derp
         || old.shields_up != next.shields_up
+        || old.exit_node_allow_host_lan != next.exit_node_allow_host_lan
 }
 
 async fn commit_prefs_to_state(
@@ -1070,6 +1076,7 @@ async fn handle_up(
             params.snat_subnet_routes,
             &params.exit_node,
             params.exit_node_allow_lan_access,
+            params.exit_node_allow_host_lan,
             params.preferred_derp,
             None,
             (params.relay_server_port, &params.relay_server_ports),
@@ -1148,6 +1155,7 @@ async fn handle_set(ctx: &Arc<DaemonCtx>, params: &SetParams) -> Result<StatusPa
             params.snat_subnet_routes,
             &params.exit_node,
             params.exit_node_allow_lan_access,
+            params.exit_node_allow_host_lan,
             params.preferred_derp,
             params.shields_up,
             (params.relay_server_port, &params.relay_server_ports),
@@ -2011,6 +2019,7 @@ async fn start_or_replace_device_with_prefs_inner(
         advertise_exit_node: prefs.advertise_exit_node,
         exit_node: prefs.exit_node,
         exit_node_allow_lan_access: prefs.exit_node_allow_lan_access,
+        exit_node_allow_host_lan: prefs.exit_node_allow_host_lan,
     });
     ctx.env_auto_boot_active.store(false, Ordering::Release);
     // `[H-14]` Once a TUN-mode `RunningDevice` is installed, `TunActor` owns `table 5280` and RPDB
@@ -2218,6 +2227,7 @@ fn build_engine_config(
         accept_dns: prefs.accept_dns,
         exit_node,
         exit_node_allow_lan_access: prefs.exit_node_allow_lan_access,
+        exit_node_allow_host_lan: prefs.exit_node_allow_host_lan,
         snat_subnet_routes: prefs.snat_subnet_routes,
         block_incoming: prefs.shields_up,
         advertise_routes: prefs.advertise_routes.clone(),

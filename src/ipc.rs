@@ -168,6 +168,8 @@ pub struct SetParams {
     #[serde(default)]
     pub exit_node_allow_lan_access: Option<bool>,
     #[serde(default)]
+    pub exit_node_allow_host_lan: Option<bool>,
+    #[serde(default)]
     pub preferred_derp: DerpPinUpdate,
     #[serde(default)]
     pub shields_up: Option<bool>,
@@ -208,6 +210,8 @@ struct SetParamsWire {
     #[serde(default)]
     exit_node_allow_lan_access: Option<bool>,
     #[serde(default)]
+    exit_node_allow_host_lan: Option<bool>,
+    #[serde(default)]
     preferred_derp: DerpPinUpdate,
     #[serde(default)]
     shields_up: Option<bool>,
@@ -240,6 +244,7 @@ impl From<SetParamsWire> for SetParams {
             snat_subnet_routes: w.snat_subnet_routes,
             exit_node: w.exit_node,
             exit_node_allow_lan_access: w.exit_node_allow_lan_access,
+            exit_node_allow_host_lan: w.exit_node_allow_host_lan,
             preferred_derp: w.preferred_derp,
             shields_up: w.shields_up,
             relay_server_port: w.relay_server_port,
@@ -265,6 +270,7 @@ impl SetParams {
             && self.snat_subnet_routes.is_none()
             && self.exit_node == ExitNodeUpdate::Keep
             && self.exit_node_allow_lan_access.is_none()
+            && self.exit_node_allow_host_lan.is_none()
             && self.preferred_derp == DerpPinUpdate::Keep
             && self.shields_up.is_none()
             && self.relay_server_port == RelayPortUpdate::Keep
@@ -294,6 +300,8 @@ pub struct UpParams {
     /// Allow direct access to local LAN subnets while routing internet traffic via exit node.
     #[serde(default)]
     pub exit_node_allow_lan_access: Option<bool>,
+    #[serde(default)]
+    pub exit_node_allow_host_lan: Option<bool>,
     /// Unambiguous DERP pin update across JSON (avoids `Option<Option<u16>>` null collapse).
     #[serde(default)]
     pub preferred_derp: DerpPinUpdate,
@@ -343,6 +351,8 @@ struct UpParamsWire {
     #[serde(default)]
     exit_node_allow_lan_access: Option<bool>,
     #[serde(default)]
+    exit_node_allow_host_lan: Option<bool>,
+    #[serde(default)]
     preferred_derp: DerpPinUpdate,
     #[serde(default)]
     relay_server_port: RelayPortUpdate,
@@ -386,6 +396,7 @@ impl From<UpParamsWire> for UpParams {
             snat_subnet_routes: w.snat_subnet_routes,
             exit_node: std::mem::take(&mut w.exit_node),
             exit_node_allow_lan_access: w.exit_node_allow_lan_access,
+            exit_node_allow_host_lan: w.exit_node_allow_host_lan,
             preferred_derp: w.preferred_derp,
             relay_server_port: w.relay_server_port,
             relay_server_ports: std::mem::take(&mut w.relay_server_ports),
@@ -424,6 +435,7 @@ impl fmt::Debug for UpParams {
                 "exit_node_allow_lan_access",
                 &self.exit_node_allow_lan_access,
             )
+            .field("exit_node_allow_host_lan", &self.exit_node_allow_host_lan)
             .field("preferred_derp", &self.preferred_derp)
             .field("relay_server_port", &self.relay_server_port)
             .field("relay_server_ports", &self.relay_server_ports)
@@ -559,6 +571,8 @@ pub struct StatusPayload {
     #[serde(default)]
     pub exit_node_allow_lan_access: bool,
     #[serde(default)]
+    pub exit_node_allow_host_lan: bool,
+    #[serde(default)]
     pub relay_server_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relay_server_ports: Vec<u16>,
@@ -599,6 +613,8 @@ struct StatusPayloadWire {
     #[serde(default)]
     exit_node_allow_lan_access: bool,
     #[serde(default)]
+    exit_node_allow_host_lan: bool,
+    #[serde(default)]
     relay_server_port: Option<u16>,
     #[serde(default)]
     relay_server_ports: Vec<u16>,
@@ -635,6 +651,7 @@ impl From<StatusPayloadWire> for StatusPayload {
             exit_node: w.exit_node,
             active_exit_node_id: w.active_exit_node_id,
             exit_node_allow_lan_access: w.exit_node_allow_lan_access,
+            exit_node_allow_host_lan: w.exit_node_allow_host_lan,
             relay_server_port: w.relay_server_port,
             relay_server_ports: w.relay_server_ports,
             path_policy: w.path_policy,

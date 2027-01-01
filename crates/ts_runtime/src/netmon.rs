@@ -266,6 +266,7 @@ mod tests {
                 forward_all_ports: false,
                 forward_exit_egress: false,
                 block_incoming: false,
+                exit_node_allow_host_lan: false,
                 exit_proxy: None,
                 exit_node_dns: None,
                 peerapi_port: None,

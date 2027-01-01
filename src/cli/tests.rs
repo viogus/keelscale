@@ -19,6 +19,7 @@ fn parses_gate2_up_flags_both_equals_and_bare() {
         "--exit-node",
         "exit-node-1",
         "--exit-node-allow-lan-access",
+        "--exit-node-allow-host-lan",
     ])
     .unwrap();
 
@@ -33,6 +34,7 @@ fn parses_gate2_up_flags_both_equals_and_bare() {
             assert_eq!(up.preferred_derp.as_deref(), Some("901"));
             assert_eq!(up.exit_node.as_deref(), Some("exit-node-1"));
             assert_eq!(up.exit_node_allow_lan_access, Some(true));
+            assert_eq!(up.exit_node_allow_host_lan, Some(true));
         }
         _ => panic!("expected Up subcommand"),
     }
@@ -42,6 +44,7 @@ fn parses_gate2_up_flags_both_equals_and_bare() {
         "up",
         "--exit-node=none",
         "--exit-node-allow-lan-access=false",
+        "--exit-node-allow-host-lan=false",
         "--force-reauth",
     ])
     .unwrap();
@@ -49,6 +52,7 @@ fn parses_gate2_up_flags_both_equals_and_bare() {
         CliCommand::Up(up) => {
             assert_eq!(up.exit_node.as_deref(), Some("none"));
             assert_eq!(up.exit_node_allow_lan_access, Some(false));
+            assert_eq!(up.exit_node_allow_host_lan, Some(false));
             assert_eq!(up.force_reauth, Some(true));
         }
         _ => panic!("expected Up subcommand"),
@@ -431,6 +435,7 @@ async fn run_cli_executes_set_ip_whois_and_debug_drops_over_socket() {
                         exit_node: None,
                         active_exit_node_id: None,
                         exit_node_allow_lan_access: false,
+                        exit_node_allow_host_lan: false,
                         relay_server_port: None,
                         relay_server_ports: vec![],
                         path_policy: "auto".into(),
@@ -487,6 +492,7 @@ async fn run_cli_executes_set_ip_whois_and_debug_drops_over_socket() {
                     exit_node: None,
                     active_exit_node_id: None,
                     exit_node_allow_lan_access: false,
+                    exit_node_allow_host_lan: false,
                     relay_server_port: None,
                     relay_server_ports: vec![],
                     path_policy: "auto".into(),
@@ -1050,6 +1056,7 @@ fn print_status_formats_peer_relay_hub_name_with_raw_vni_and_legacy_fallback() {
         exit_node: None,
         active_exit_node_id: None,
         exit_node_allow_lan_access: false,
+        exit_node_allow_host_lan: false,
         relay_server_port: None,
         relay_server_ports: vec![],
         path_policy: "auto".into(),

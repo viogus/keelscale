@@ -167,7 +167,20 @@ impl Actor for PacketfilterUpdater {
     }
 }
 
+/// Trigger [`PacketfilterUpdater`] to rebuild and republish its filter after locally advertised
+/// routes change (`set_advertise_routes` / `set_advertise_exit_node`).
+pub(crate) struct RefreshAdvertisedRoutes;
+
 impl PacketfilterUpdater {
+    fn exit_lan_isolation_active(&self) -> bool {
+        !self.env.exit_node_allow_host_lan
+            && self
+                .env
+                .advertised_routes()
+                .iter()
+                .any(|net| net.prefix_len() == 0)
+    }
+
     /// The filter to hand the dataplane: the live control-derived one, unless control has been
     /// caught granting an unlocked peer network access (or exceeding size bounds), in which case
     /// none of it is installed and [`LockdownFilter`](ts_packetfilter::LockdownFilter) rejects all
@@ -191,16 +204,43 @@ impl PacketfilterUpdater {
         }
     }
 
-    /// Apply shields-up to whichever filter is being published, when [`Env::block_incoming`] is
-    /// set: inbound packets destined to one of this node's own addresses are dropped (refuse
-    /// inbound peer connections terminating on us), while forwarded transit and replies handled by
-    /// the underlying ACL pass through. A no-op wrapper when shields-up is off, so the non-shielded
-    /// path is byte-for-byte the prior behavior.
+    /// Apply exit-node host-LAN isolation and/or shields-up to whichever filter is being published.
+    ///
+    /// When advertising an exit node with `!exit_node_allow_host_lan`, wraps `inner` in
+    /// [`ts_packetfilter::ExitNodeLanFilter`] with `self_addrs` and non-default advertised routes
+    /// (`prefix_len > 0`) as `exempt_prefixes` — default routes (`0.0.0.0/0`, `::/0`) are excluded
+    /// so advertising an exit node never exempts host-local private/special subnets.
+    ///
+    /// When [`Env::block_incoming`] (shields-up) is also active, [`ts_packetfilter::ShieldsUpFilter`]
+    /// wraps outside [`ts_packetfilter::ExitNodeLanFilter`] so self-destined drops report
+    /// `shields_up() == true` without counting as exit-LAN transit drops.
     fn wrap_for_publication(
         &self,
         inner: impl ts_packetfilter::Filter + Send + Sync + 'static,
     ) -> PacketFilterState {
-        if self.env.block_incoming {
+        let advertised = self.env.advertised_routes();
+        let isolate_exit_lan = !self.env.exit_node_allow_host_lan
+            && advertised.iter().any(|net| net.prefix_len() == 0);
+        if isolate_exit_lan {
+            let exempt_prefixes: Vec<ipnet::IpNet> = advertised
+                .iter()
+                .copied()
+                .filter(|net| net.prefix_len() > 0)
+                .collect();
+            let lan_isolated = ts_packetfilter::ExitNodeLanFilter {
+                inner,
+                self_addrs: self.self_addrs.clone(),
+                exempt_prefixes,
+            };
+            if self.env.block_incoming {
+                PacketFilterState(Arc::new(ts_packetfilter::ShieldsUpFilter {
+                    inner: lan_isolated,
+                    self_addrs: self.self_addrs.clone(),
+                }))
+            } else {
+                PacketFilterState(Arc::new(lan_isolated))
+            }
+        } else if self.env.block_incoming {
             PacketFilterState(Arc::new(ts_packetfilter::ShieldsUpFilter {
                 inner,
                 self_addrs: self.self_addrs.clone(),
@@ -457,18 +497,20 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
         state_update: Arc<ts_control::StateUpdate>,
         _ctx: &mut Context<Self, Self::Reply>,
     ) {
-        // Track this node's own addresses (for the shields-up deny set) whenever the netmap carries a
-        // self node — independent of the packet-filter ruleset, which may update on a different
-        // response. Mirror the self-address set the netstack accepts on.
+        // Track this node's own addresses (for shields-up and exit-node host-LAN isolation)
+        // whenever the netmap carries a self node — independent of the packet-filter ruleset,
+        // which may update on a different response. Mirror the self-address set the netstack
+        // accepts on.
         let mut self_addrs_changed = false;
-        if self.env.block_incoming
+        if (self.env.block_incoming || !self.env.exit_node_allow_host_lan)
             && let Some(self_node) = state_update.node.as_ref()
         {
             let v4_ok = ts_control::is_valid_self_v4_prefix(self_node.tailnet_address.ipv4);
             let v6_ok = ts_control::is_valid_self_v6_prefix(self_node.tailnet_address.ipv6);
             if v4_ok || v6_ok {
-                // Always include IPv6 self addresses and VIPs in `ShieldsUpFilter` even when
-                // `!enable_ipv6`, preventing inbound IPv6 delivery bypasses (`[M-11]`).
+                // Always include IPv6 self addresses and VIPs in `ShieldsUpFilter` /
+                // `ExitNodeLanFilter` even when `!enable_ipv6`, preventing inbound IPv6 delivery
+                // bypasses (`[M-11]`).
                 let mut next_addrs = self_node_addresses(self_node, true);
                 for addr in &self.self_addrs {
                     let keep = match addr {
@@ -491,7 +533,8 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
                 }
                 if next_addrs != self.self_addrs {
                     self.self_addrs = next_addrs;
-                    self_addrs_changed = true;
+                    self_addrs_changed =
+                        self.env.block_incoming || self.exit_lan_isolation_active();
                 }
             }
         }
@@ -794,6 +837,26 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
     }
 }
 
+impl Message<RefreshAdvertisedRoutes> for PacketfilterUpdater {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        _msg: RefreshAdvertisedRoutes,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) {
+        if !self.has_received_filter && !self.unlocked_nodes_permitted && !self.filter_limit_exceeded
+        {
+            return;
+        }
+        let filter = self.published_filter();
+        self.live_filter_tx.send_replace(Some(filter.clone()));
+        if let Err(e) = self.env.publish(filter).await {
+            tracing::error!(error = %e, "republishing packet filter after advertised-route change");
+        }
+    }
+}
+
 /// This node's own host addresses for the shields-up deny set: delegates directly to
 /// [`crate::netstack_actor::overlay_addresses`] so the shields-up deny set and the netstack's
 /// accepted overlay addresses stay byte-for-byte identical.
@@ -835,6 +898,7 @@ mod unlocked_node_tests {
             forward_all_ports: false,
             forward_exit_egress: false,
             block_incoming: false,
+            exit_node_allow_host_lan: false,
             exit_proxy: None,
             exit_node_dns: None,
             peerapi_port: None,
@@ -1809,5 +1873,113 @@ mod unlocked_node_tests {
             .unwrap();
         filter_rx.changed().await.unwrap();
         assert!(!filter_rx.borrow().as_ref().unwrap().0.is_lockdown());
+    }
+
+    #[tokio::test]
+    async fn exit_node_wraps_with_lan_isolation_and_ignores_default_routes_in_exempt_prefixes() {
+        let mut cfg = forwarder_cfg();
+        cfg.forward_routes = vec![
+            "0.0.0.0/0".parse().unwrap(),
+            "::/0".parse().unwrap(),
+            "192.168.10.0/24".parse().unwrap(),
+        ];
+        cfg.exit_node_allow_host_lan = false;
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let env = crate::env::Env::new(ts_keys::NodeState::generate(), shutdown_rx, cfg);
+        let (cap_tx, _cap_rx) = watch::channel(Default::default());
+        let (filter_tx, mut filter_rx) = watch::channel(None);
+        let (health_tx, _health_rx) = watch::channel(false);
+        let updater = PacketfilterUpdater::spawn((env, cap_tx, filter_tx, health_tx));
+
+        // Allow-all ACL rule from 100.64.0.9 to anywhere.
+        let allow_all_rule = ts_packetfilter::Rule {
+            src: ts_packetfilter::SrcMatch {
+                pfxs: vec!["100.64.0.0/10".parse().unwrap()],
+                caps: vec![],
+            },
+            dst: vec![ts_packetfilter::DstMatch {
+                ips: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+                ports: 0..=65535,
+            }],
+            protos: vec![ts_packetfilter::IpProto::TCP],
+        };
+        let mut self_node = peer(1, false);
+        self_node.tailnet_address = TailnetAddress {
+            ipv4: "100.64.0.1/32".parse().unwrap(),
+            ipv6: "fd7a:115c:a1e0::1/128".parse().unwrap(),
+        };
+        updater
+            .tell(Arc::new(ts_control::StateUpdate {
+                node: Some(self_node),
+                packetfilter: Some((Some(vec![allow_all_rule]), Default::default())),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        filter_rx.changed().await.unwrap();
+        let pf = filter_rx.borrow().as_ref().unwrap().clone();
+
+        let pkt = |dst: &str| ts_packetfilter::PacketInfo {
+            src: "100.64.0.9".parse().unwrap(),
+            dst: dst.parse().unwrap(),
+            ip_proto: ts_packetfilter::IpProto::TCP,
+            port: 443,
+            l4: ts_packetfilter::L4Header::Unknown,
+        };
+
+        // Unadvertised RFC1918 & metadata & IPv4-mapped IPv6 are blocked even though 0.0.0.0/0 is
+        // advertised and the ACL allows 0.0.0.0/0.
+        assert!(!pf.0.can_access(&pkt("192.168.1.1"), []));
+        assert!(!pf.0.can_access(&pkt("10.0.0.5"), []));
+        assert!(!pf.0.can_access(&pkt("169.254.169.254"), []));
+        assert!(!pf.0.can_access(&pkt("::ffff:192.168.1.10"), []));
+
+        // Public internet, self address, and explicitly advertised non-default subnet pass.
+        assert!(pf.0.can_access(&pkt("1.1.1.1"), []));
+        assert!(pf.0.can_access(&pkt("100.64.0.1"), []));
+        assert!(pf.0.can_access(&pkt("192.168.10.50"), []));
+    }
+
+    #[tokio::test]
+    async fn exit_node_allow_host_lan_true_bypasses_lan_isolation() {
+        let mut cfg = forwarder_cfg();
+        cfg.forward_routes = vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()];
+        cfg.exit_node_allow_host_lan = true;
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let env = crate::env::Env::new(ts_keys::NodeState::generate(), shutdown_rx, cfg);
+        let (cap_tx, _cap_rx) = watch::channel(Default::default());
+        let (filter_tx, mut filter_rx) = watch::channel(None);
+        let (health_tx, _health_rx) = watch::channel(false);
+        let updater = PacketfilterUpdater::spawn((env, cap_tx, filter_tx, health_tx));
+
+        let allow_all_rule = ts_packetfilter::Rule {
+            src: ts_packetfilter::SrcMatch {
+                pfxs: vec!["100.64.0.0/10".parse().unwrap()],
+                caps: vec![],
+            },
+            dst: vec![ts_packetfilter::DstMatch {
+                ips: vec!["0.0.0.0/0".parse().unwrap()],
+                ports: 0..=65535,
+            }],
+            protos: vec![ts_packetfilter::IpProto::TCP],
+        };
+        updater
+            .tell(Arc::new(ts_control::StateUpdate {
+                packetfilter: Some((Some(vec![allow_all_rule]), Default::default())),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        filter_rx.changed().await.unwrap();
+        let pf = filter_rx.borrow().as_ref().unwrap().clone();
+
+        let pkt = ts_packetfilter::PacketInfo {
+            src: "100.64.0.9".parse().unwrap(),
+            dst: "192.168.1.1".parse().unwrap(),
+            ip_proto: ts_packetfilter::IpProto::TCP,
+            port: 443,
+            l4: ts_packetfilter::L4Header::Unknown,
+        };
+        assert!(pf.0.can_access(&pkt, []));
     }
 }

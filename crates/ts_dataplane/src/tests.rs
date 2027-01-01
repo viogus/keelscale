@@ -2961,6 +2961,112 @@ fn shields_up_is_a_distinct_reject_reason() {
     assert_eq!(reason(false), ts_packet::tsmp::RejectReason::ACLS);
 }
 
+#[test]
+fn shields_up_admits_outbound_replies_and_blocks_unsolicited_reverse_connect() {
+    let peer = PeerId(1);
+    let me = std::net::IpAddr::from([100, 64, 0, 1]);
+    let them = std::net::IpAddr::from([100, 64, 0, 2]);
+    let sa = |ip, port| std::net::SocketAddr::new(ip, port);
+
+    let v4_from_to = |src: std::net::IpAddr, dst: std::net::IpAddr, proto: u8, payload: &[u8]| {
+        let mut pkt = v4_packet(proto, 0, false, payload);
+        if let std::net::IpAddr::V4(s) = src {
+            pkt[12..16].copy_from_slice(&s.octets());
+        }
+        if let std::net::IpAddr::V4(d) = dst {
+            pkt[16..20].copy_from_slice(&d.octets());
+        }
+        pkt
+    };
+
+    let shields = ts_packetfilter::ShieldsUpFilter {
+        inner: AllowAll,
+        self_addrs: vec![me],
+    };
+
+    let mut dp = dataplane_routing_to(peer, &[them]);
+
+    // 1. Outbound-initiated UDP flow -> matching inbound reply is admitted.
+    let udp_query = v4_udp_packet(sa(me, 41234), sa(them, 53), b"query");
+    let udp_reply = v4_udp_packet(sa(them, 53), sa(me, 41234), b"answer");
+    assert!(
+        !dp.process_outbound(vec![PacketMut::from(udp_query)])
+            .to_peers
+            .is_empty()
+    );
+    assert!(
+        admitted(&shields, &mut dp.flows, udp_reply),
+        "shields-up must admit tracked outbound UDP reply"
+    );
+
+    // 2. Outbound-initiated TCP reply (SYN-ACK & ACK) is admitted.
+    let tcp_syn_ack = v4_from_to(them, me, IPPROTO_TCP_BYTE, &tcp_header(443, 49152, TCP_SYN | TCP_ACK));
+    let tcp_ack = v4_from_to(them, me, IPPROTO_TCP_BYTE, &tcp_header(443, 49152, TCP_ACK));
+    assert!(
+        admitted(&shields, &mut dp.flows, tcp_syn_ack),
+        "shields-up must admit TCP SYN-ACK reply to outbound connect"
+    );
+    assert!(
+        admitted(&shields, &mut dp.flows, tcp_ack),
+        "shields-up must admit TCP ACK on established outbound flow"
+    );
+
+    // 3. Outbound-initiated ICMP Echo Reply is admitted.
+    let icmp_reply = v4_from_to(them, me, 1, &icmp_header(0, 0));
+    assert!(
+        admitted(&shields, &mut dp.flows, icmp_reply),
+        "shields-up must admit ICMP echo reply"
+    );
+
+    // 4. Unsolicited inbound TCP SYN is dropped with TSMP RejectedDueToShieldsUp & logged.
+    let unsolicited_syn = v4_from_to(them, me, IPPROTO_TCP_BYTE, &tcp_header(55555, 22, TCP_SYN));
+    let mut packets = vec![PacketMut::from(unsolicited_syn)];
+    let mut harvest = InboundHarvest::default();
+    let drop_counter = AtomicU64::new(0);
+    let drop_log = AclDropLog::new();
+    filter_inbound_from_peer_with_counters(
+        &shields,
+        &mut dp.flows,
+        peer,
+        &mut packets,
+        RejectConfig::default(),
+        &mut harvest,
+        Some(&drop_counter),
+        None,
+        Some(&drop_log),
+    );
+    assert!(packets.is_empty(), "unsolicited TCP SYN must be dropped");
+    assert_eq!(drop_counter.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        harvest.rejects_to_send.len(),
+        1,
+        "dropped unsolicited TCP SYN must emit TSMP reject"
+    );
+    assert_eq!(harvest.rejects_to_send[0].0, peer);
+    let reject = ts_packet::tsmp::TailscaleRejectedHeader::parse(
+        harvest.rejects_to_send[0].1.as_ref(),
+    )
+    .expect("TSMP reject must parse");
+    assert_eq!(reject.reason, ts_packet::tsmp::RejectReason::SHIELDS_UP);
+    let recorded = drop_log.snapshot(false);
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0].shields_up);
+
+    // 5. Unsolicited untracked inbound UDP is dropped.
+    let untracked_udp = v4_udp_packet(sa(them, 9999), sa(me, 8080), b"probe");
+    assert!(
+        !admitted(&shields, &mut dp.flows, untracked_udp),
+        "untracked inbound UDP must be dropped under shields-up"
+    );
+
+    // 6. Unsolicited inbound ICMP echo request is dropped.
+    let icmp_req = v4_from_to(them, me, 1, &icmp_header(8, 0));
+    assert!(
+        !admitted(&shields, &mut dp.flows, icmp_req),
+        "unsolicited ICMP echo request must be dropped under shields-up"
+    );
+}
+
 /// Everything Go stays **silent** about. Each of these is a packet the ACL drops just the same;
 /// the drop is unchanged and only the reply is withheld, which is what makes them the part of
 /// the port worth testing.

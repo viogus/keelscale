@@ -45,6 +45,8 @@ pub struct PersistedPrefs {
     #[serde(default)]
     pub exit_node_allow_lan_access: bool,
     #[serde(default)]
+    pub exit_node_allow_host_lan: bool,
+    #[serde(default)]
     pub accept_routes: bool,
     #[serde(default)]
     pub accept_dns: bool,
@@ -95,6 +97,8 @@ struct PersistedPrefsWire {
     #[serde(default)]
     exit_node_allow_lan_access: bool,
     #[serde(default)]
+    exit_node_allow_host_lan: bool,
+    #[serde(default)]
     accept_routes: bool,
     #[serde(default)]
     accept_dns: bool,
@@ -142,6 +146,7 @@ impl From<PersistedPrefsWire> for PersistedPrefs {
             advertise_exit_node: w.advertise_exit_node,
             exit_node: w.exit_node,
             exit_node_allow_lan_access: w.exit_node_allow_lan_access,
+            exit_node_allow_host_lan: w.exit_node_allow_host_lan,
             accept_routes: w.accept_routes,
             accept_dns: w.accept_dns,
             snat_subnet_routes: w.snat_subnet_routes,
@@ -218,6 +223,7 @@ impl Default for PersistedPrefs {
             advertise_exit_node: false,
             exit_node: None,
             exit_node_allow_lan_access: false,
+            exit_node_allow_host_lan: false,
             accept_routes: false,
             accept_dns: false,
             snat_subnet_routes: true,

@@ -191,6 +191,7 @@ Options:
       --snat-subnet-routes [BOOL]
       --exit-node <IP_OR_NAME_OR_AUTO>
       --exit-node-allow-lan-access [BOOL]
+      --exit-node-allow-host-lan [BOOL]
       --preferred-derp <ID>
       --relay-server-port <PORTS|none>
       --relay-server-ports <PORTS|none>
@@ -220,6 +221,7 @@ Options:
       --snat-subnet-routes [BOOL]
       --exit-node <IP_OR_NAME_OR_AUTO>
       --exit-node-allow-lan-access [BOOL]
+      --exit-node-allow-host-lan [BOOL]
       --preferred-derp <ID>
       --relay-server-port <PORTS|none>
       --relay-server-ports <PORTS|none>
@@ -535,6 +537,8 @@ pub struct UpCliArgs {
     pub exit_node: Option<String>,
     /// Allow direct access to local LAN subnets while using an exit node.
     pub exit_node_allow_lan_access: Option<bool>,
+    /// Allow exit-node transit traffic to unadvertised host-local private/special subnets.
+    pub exit_node_allow_host_lan: Option<bool>,
     /// Pin a preferred DERP region id, or pass `auto` / `0` to clear the pin.
     pub preferred_derp: Option<String>,
     /// UDP port for built-in Geneve Peer Relay server (`none` or `0` to disable).
@@ -574,6 +578,8 @@ pub struct SetCliArgs {
     pub exit_node: Option<String>,
     /// Allow direct access to local LAN subnets while using an exit node.
     pub exit_node_allow_lan_access: Option<bool>,
+    /// Allow exit-node transit traffic to unadvertised host-local private/special subnets.
+    pub exit_node_allow_host_lan: Option<bool>,
     /// Pin a preferred DERP region id, or pass `auto` / `none` / `0` to clear the pin.
     pub preferred_derp: Option<String>,
     /// UDP port for built-in Geneve Peer Relay server (`none` or `0` to disable).
@@ -1095,6 +1101,7 @@ fn parse_up(
             snat_subnet_routes: &mut up.snat_subnet_routes,
             exit_node: &mut up.exit_node,
             exit_node_allow_lan_access: &mut up.exit_node_allow_lan_access,
+            exit_node_allow_host_lan: &mut up.exit_node_allow_host_lan,
             preferred_derp: &mut up.preferred_derp,
             relay_server_port: &mut up.relay_server_port,
             relay_server_static_endpoints: &mut up.relay_server_static_endpoints,
@@ -1156,6 +1163,7 @@ fn parse_set(
             snat_subnet_routes: &mut set.snat_subnet_routes,
             exit_node: &mut set.exit_node,
             exit_node_allow_lan_access: &mut set.exit_node_allow_lan_access,
+            exit_node_allow_host_lan: &mut set.exit_node_allow_host_lan,
             preferred_derp: &mut set.preferred_derp,
             relay_server_port: &mut set.relay_server_port,
             relay_server_static_endpoints: &mut set.relay_server_static_endpoints,
@@ -1622,6 +1630,7 @@ async fn run_up(socket: &Path, up: UpCliArgs) -> Result<(), String> {
         snat_subnet_routes: up.snat_subnet_routes,
         exit_node,
         exit_node_allow_lan_access: up.exit_node_allow_lan_access,
+        exit_node_allow_host_lan: up.exit_node_allow_host_lan,
         preferred_derp,
         relay_server_port,
         relay_server_ports,
@@ -1668,6 +1677,7 @@ async fn run_set(socket: &Path, set: SetCliArgs) -> Result<(), String> {
         snat_subnet_routes: set.snat_subnet_routes,
         exit_node,
         exit_node_allow_lan_access: set.exit_node_allow_lan_access,
+        exit_node_allow_host_lan: set.exit_node_allow_host_lan,
         preferred_derp,
         shields_up: set.shields_up,
         relay_server_port,

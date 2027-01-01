@@ -13,6 +13,7 @@ pub(super) struct CommonPrefFields<'a> {
     pub(super) snat_subnet_routes: &'a mut Option<bool>,
     pub(super) exit_node: &'a mut Option<String>,
     pub(super) exit_node_allow_lan_access: &'a mut Option<bool>,
+    pub(super) exit_node_allow_host_lan: &'a mut Option<bool>,
     pub(super) preferred_derp: &'a mut Option<String>,
     pub(super) relay_server_port: &'a mut Option<String>,
     pub(super) relay_server_static_endpoints: &'a mut Option<Vec<String>>,
@@ -69,6 +70,14 @@ pub(super) fn try_parse_common_pref_flag(
                 args,
                 idx,
                 "--exit-node-allow-lan-access",
+                inline,
+            )?);
+        }
+        "--exit-node-allow-host-lan" => {
+            *fields.exit_node_allow_host_lan = Some(take_opt_bool(
+                args,
+                idx,
+                "--exit-node-allow-host-lan",
                 inline,
             )?);
         }
