@@ -145,7 +145,7 @@ impl PeerHeaderMaskKeys {
         v2: bool,
     ) -> Option<Self> {
         let v2_pair = if v2 {
-            HeaderMaskKey::derive_directional(our_disco, peer)
+            HeaderMaskKey::derive_directional_with_pub(our_disco, our_pub, peer)
         } else {
             None
         };
@@ -161,6 +161,23 @@ impl PeerHeaderMaskKeys {
             v2: v2_pair,
             v1: v1_key,
         })
+    }
+
+    #[inline]
+    pub(crate) fn matches_version(&self, v1: bool, v2: bool) -> bool {
+        self.v1.is_some() == v1 && self.v2.is_some() == v2
+    }
+
+    #[inline]
+    pub(crate) fn unmask_geneve_datagram(&self, datagram: &mut [u8]) -> bool {
+        if let Some(ref pair) = self.v2
+            && unmask_geneve_datagram(&pair.rx, datagram)
+        {
+            return true;
+        }
+        self.v1
+            .as_ref()
+            .is_some_and(|k1| unmask_geneve_datagram(k1, datagram))
     }
 
     #[inline]
@@ -211,12 +228,11 @@ impl HeaderMaskKey {
         Self(*out)
     }
 
-    /// Derive directional `(tx, rx)` DH-keyed header-mask keys from the local Disco private key
-    /// and remote Disco public key (`keelscale.io/cap/udp-header-mask-v2`).
-    ///
-    /// Returns `None` if `remote_disco` is non-contributory (low-order / all-zero).
-    pub fn derive_directional(
+    /// Derive directional `(tx, rx)` DH-keyed header-mask keys using a precomputed `our_pub`
+    /// to avoid repeating the X25519 basepoint scalar multiplication on every peer.
+    pub(crate) fn derive_directional_with_pub(
         local_disco: &ts_keys::DiscoPrivateKey,
+        our_pub: &[u8; 32],
         remote_disco: &ts_keys::DiscoPublicKey,
     ) -> Option<HeaderMaskKeyPair> {
         let local_bytes = zeroize::Zeroizing::new(local_disco.to_bytes());
@@ -225,11 +241,22 @@ impl HeaderMaskKey {
             &local_bytes,
             &remote_pub,
         )?);
-        let local_pub = local_disco.public_key().to_bytes();
         Some(HeaderMaskKeyPair {
-            tx: Self::derive_v2_with_direction(&shared, &local_pub, &remote_pub),
-            rx: Self::derive_v2_with_direction(&shared, &remote_pub, &local_pub),
+            tx: Self::derive_v2_with_direction(&shared, our_pub, &remote_pub),
+            rx: Self::derive_v2_with_direction(&shared, &remote_pub, our_pub),
         })
+    }
+
+    /// Derive directional `(tx, rx)` DH-keyed header-mask keys from the local Disco private key
+    /// and remote Disco public key (`keelscale.io/cap/udp-header-mask-v2`).
+    ///
+    /// Returns `None` if `remote_disco` is non-contributory (low-order / all-zero).
+    pub fn derive_directional(
+        local_disco: &ts_keys::DiscoPrivateKey,
+        remote_disco: &ts_keys::DiscoPublicKey,
+    ) -> Option<HeaderMaskKeyPair> {
+        let local_pub = local_disco.public_key().to_bytes();
+        Self::derive_directional_with_pub(local_disco, &local_pub, remote_disco)
     }
 
     /// Derive a legacy symmetric v1 key from two 32-byte public keys (order-independent).
@@ -630,11 +657,31 @@ impl RelayMaskKeyStore {
         v1: bool,
         v2: bool,
     ) {
+        {
+            let mut keys = self
+                .keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !v1 && !v2 {
+                if keys.remove(&peer).is_some() {
+                    self.has_keys
+                        .store(!keys.is_empty(), std::sync::atomic::Ordering::Relaxed);
+                }
+                return;
+            }
+            if keys
+                .get(&peer)
+                .is_some_and(|entry| entry.matches_version(v1, v2))
+            {
+                return;
+            }
+        }
+        let derived = PeerHeaderMaskKeys::derive(our_disco, our_pub, &peer, v1, v2);
         let mut keys = self
             .keys
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = PeerHeaderMaskKeys::derive(our_disco, our_pub, &peer, v1, v2) {
+        if let Some(entry) = derived {
             keys.insert(peer, entry);
         } else {
             keys.remove(&peer);
@@ -713,13 +760,12 @@ impl RelayMaskKeyStore {
             return;
         }
         if let Some(disco) = peek_masked_disco_sender(datagram, 8)
-            && let Some(rx) = self
+            && self
                 .keys
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(&disco)
-                .map(PeerHeaderMaskKeys::rx_keys)
-            && rx.unmask_geneve_datagram(datagram)
+                .is_some_and(|entry| entry.unmask_geneve_datagram(datagram))
         {
             return;
         }
@@ -733,7 +779,7 @@ impl RelayMaskKeyStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for disco in cands[..len].iter().flatten() {
             if let Some(entry) = keys.get(disco)
-                && entry.rx_keys().unmask_geneve_datagram(datagram)
+                && entry.unmask_geneve_datagram(datagram)
             {
                 return;
             }

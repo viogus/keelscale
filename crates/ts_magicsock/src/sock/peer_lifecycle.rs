@@ -297,15 +297,29 @@ impl MagicSock {
     /// `cap/udp-header-mask-v2` (`v2`), deriving its directional `v2` key pair and/or legacy `v1`
     /// key for hitless rolling-upgrade interoperability.
     pub fn set_peer_header_mask_version(&self, peer: DiscoPublicKey, v1: bool, v2: bool) {
-        {
+        let needs_derive = {
             let mut hmp = lock(&self.header_mask_peers);
-            if let Some(entry) = crate::header_mask::PeerHeaderMaskKeys::derive(
+            if !v1 && !v2 {
+                if hmp.remove(&peer).is_some() {
+                    self.header_mask_peers_active
+                        .store(hmp.len(), Ordering::Relaxed);
+                }
+                false
+            } else {
+                !hmp.get(&peer)
+                    .is_some_and(|entry| entry.matches_version(v1, v2))
+            }
+        };
+        if needs_derive {
+            let derived = crate::header_mask::PeerHeaderMaskKeys::derive(
                 &self.our_disco,
                 &self.our_disco_pub.to_bytes(),
                 &peer,
                 v1,
                 v2,
-            ) {
+            );
+            let mut hmp = lock(&self.header_mask_peers);
+            if let Some(entry) = derived {
                 hmp.insert(peer, entry);
             } else {
                 hmp.remove(&peer);

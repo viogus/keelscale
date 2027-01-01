@@ -1212,17 +1212,46 @@ pub(crate) fn verify_and_parse_fec_envelope_rx<'a>(
     mask_keys: Option<&crate::header_mask::RxHeaderMaskKeys>,
     packet: &'a [u8],
 ) -> Option<(FecHeader, &'a [u8])> {
+    if packet.len() < FEC_ENVELOPE_LEN {
+        return None;
+    }
+    let mut raw_hdr = [0u8; FEC_HEADER_LEN];
+    raw_hdr.copy_from_slice(&packet[..FEC_HEADER_LEN]);
+    let mut tag8 = [0u8; FEC_TAG_LEN];
+    tag8.copy_from_slice(&packet[FEC_HEADER_LEN..FEC_ENVELOPE_LEN]);
+    let payload = &packet[FEC_ENVELOPE_LEN..];
+
+    let try_hdr = |cand: &[u8; FEC_HEADER_LEN]| -> Option<(FecHeader, &'a [u8])> {
+        let parsed = FecHeader::parse_parts(cand, payload)?;
+        if auth_key.verify_tag8(cand, payload, &tag8) {
+            Some((parsed, payload))
+        } else {
+            None
+        }
+    };
+
+    let try_masked = |mk: &crate::header_mask::HeaderMaskKey| -> Option<(FecHeader, &'a [u8])> {
+        let mask = mk.fec_header_mask8(&tag8);
+        let mut unmasked = [0u8; FEC_HEADER_LEN];
+        for i in 0..FEC_HEADER_LEN {
+            unmasked[i] = raw_hdr[i] ^ mask[i];
+        }
+        try_hdr(&unmasked)
+    };
+
     if let Some(rx) = mask_keys {
         if let Some(ref k2) = rx.v2_rx
-            && let Some(ok) = verify_and_parse_fec_envelope(auth_key, Some(k2), packet)
+            && let Some(ok) = try_masked(k2)
         {
             return Some(ok);
         }
-        if let Some(ref k1) = rx.v1 {
-            return verify_and_parse_fec_envelope(auth_key, Some(k1), packet);
+        if let Some(ref k1) = rx.v1
+            && let Some(ok) = try_masked(k1)
+        {
+            return Some(ok);
         }
     }
-    verify_and_parse_fec_envelope(auth_key, None, packet)
+    try_hdr(&raw_hdr)
 }
 
 // ---------------------------------------------------------------------------

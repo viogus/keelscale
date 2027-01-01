@@ -179,11 +179,15 @@ macro_rules! create_x25519_private_key_type {
             }
         }
 
-        // SECURITY: wipe the temporary formatted hex string after serializing a private key.
+        // SECURITY: wipe the temporary formatted hex string after serializing a private key,
+        // pre-allocating exact capacity so no intermediate unzeroized heap reallocations occur.
         #[cfg(feature = "serde")]
         impl ::serde::Serialize for $private_name {
             fn serialize<S>(&self, serializer: S) -> ::core::result::Result<S::Ok, S::Error> where S: ::serde::Serializer {
-                let formatted = ::zeroize::Zeroizing::new(::alloc::format!("{self}"));
+                let mut formatted = ::zeroize::Zeroizing::new(
+                    ::alloc::string::String::with_capacity($private_name::KEY_LEN_FULL_STR),
+                );
+                let _ = ::core::fmt::write(&mut *formatted, ::core::format_args!("{self}"));
                 serializer.serialize_str(formatted.as_str())
             }
         }

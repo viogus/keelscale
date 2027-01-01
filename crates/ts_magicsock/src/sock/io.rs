@@ -783,14 +783,15 @@ impl MagicSock {
                             && !self.only_tcp_443()
                         {
                             let from = dgram.from;
-                            if !matches!(last_peer, Some((f, _, _)) if f == from) {
-                                last_peer =
-                                    lock(&self.addr_to_disco).get(&from).copied().map(|peer| {
-                                        let key = self.rx_header_mask_key(&peer);
-                                        (from, peer, key)
-                                    });
+                            if !matches!(last_peer, Some((f, _, _)) if f == from)
+                                && let Some(peer) = lock(&self.addr_to_disco).get(&from).copied()
+                            {
+                                let key = self.rx_header_mask_key(&peer);
+                                last_peer = Some((from, peer, key));
                             }
-                            if let Some((_, from_disco, ref peer_mask_key)) = last_peer {
+                            if let Some((f, from_disco, ref peer_mask_key)) = last_peer
+                                && f == from
+                            {
                                 let canon_from = canonical_socket_addr(from);
                                 let canonical_rx_ip = self.sanitize_local_ip(dgram.local_ip);
                                 let consumed = self
@@ -856,14 +857,14 @@ impl MagicSock {
                             && !disco::looks_like_disco(bytes0)
                         {
                             let from = dgram.from;
-                            if !matches!(last_peer, Some((f, _, _)) if f == from) {
-                                last_peer =
-                                    lock(&self.addr_to_disco).get(&from).copied().map(|peer| {
-                                        let key = self.rx_header_mask_key(&peer);
-                                        (from, peer, key)
-                                    });
+                            if !matches!(last_peer, Some((f, _, _)) if f == from)
+                                && let Some(peer) = lock(&self.addr_to_disco).get(&from).copied()
+                            {
+                                let key = self.rx_header_mask_key(&peer);
+                                last_peer = Some((from, peer, key));
                             }
-                            if let Some((_, _, Some(ref key))) = last_peer
+                            if let Some((f, _, Some(ref key))) = last_peer
+                                && f == from
                                 && let Some(unpadded) =
                                     key.unmask_wireguard_in_place(dgram.data.as_mut())
                             {
@@ -1019,17 +1020,20 @@ impl MagicSock {
                     }
 
                     let from = dgram.from;
-                    if !matches!(last_peer, Some((f, _, _)) if f == from) {
-                        last_peer = lock(&self.addr_to_disco).get(&from).copied().map(|peer| {
-                            let key = self.rx_header_mask_key(&peer);
-                            (from, peer, key)
-                        });
+                    if !matches!(last_peer, Some((f, _, _)) if f == from)
+                        && let Some(peer) = lock(&self.addr_to_disco).get(&from).copied()
+                    {
+                        let key = self.rx_header_mask_key(&peer);
+                        last_peer = Some((from, peer, key));
                     }
-                    let Some((_, from_disco, ref peer_mask_key)) = last_peer else {
+                    let Some((_, from_disco, peer_mask_key)) =
+                        last_peer.as_ref().filter(|(f, _, _)| *f == from)
+                    else {
                         tracing::trace!(%from, "dropping data from unknown source address");
                         ts_packet::pool::recycle_packet(dgram.data);
                         continue;
                     };
+                    let from_disco = *from_disco;
 
                     if !already_unmasked_wg
                         && let Some(key) = peer_mask_key
