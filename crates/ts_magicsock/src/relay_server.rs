@@ -2062,6 +2062,7 @@ impl UdpRelayServerInner {
         }
     }
 
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
     fn resolve_steady_state_target(
         &self,
         rx_socket_idx: usize,
