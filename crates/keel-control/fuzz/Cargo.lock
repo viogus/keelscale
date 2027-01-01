@@ -877,6 +877,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ipnet",
+ "keelscale_capability",
  "keelscale_control",
  "keelscale_keys",
  "keelscale_packetfilter",

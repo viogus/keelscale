@@ -692,15 +692,14 @@ pub(crate) async fn handle_conn<S: crate::peerapi::PeerStream>(
 /// has any say over.
 const TCP_SYN_FLAG: u8 = 0x02;
 
-/// The destination a `CheckTCP` probe for a `src` of this family names — Go's
-/// `isPeerAPIDNSAllowed`: `0.0.0.0` for an IPv4 peer, `2000::` for an IPv6 one. Both are
-/// off-tailnet (outside `100.64.0.0/10` / `fd7a:115c:a1e0::/48`) and outside any private range, so
-/// a rule matches them only if it grants this peer the *internet* through us — which is exactly the
-/// question being asked. `2000::` is the base of the IANA global-unicast block, chosen upstream for
-/// that reason.
+/// The destination a `CheckTCP` probe for a `src` of this family names: `1.0.0.1` for an IPv4
+/// peer, `2000::` for an IPv6 one. Both are public global-unicast addresses off-tailnet (outside
+/// `100.64.0.0/10` / `fd7a:115c:a1e0::/48`) and outside every host-LAN/special range blocked by
+/// `ExitNodeLanFilter` (including `0.0.0.0/8`), so a rule matches them only if it grants this peer
+/// the *internet* through us — which is exactly the question being asked.
 fn internet_probe_dst(src: std::net::IpAddr) -> std::net::IpAddr {
     match src {
-        std::net::IpAddr::V4(_) => std::net::Ipv4Addr::UNSPECIFIED.into(),
+        std::net::IpAddr::V4(_) => std::net::Ipv4Addr::new(1, 0, 0, 1).into(),
         std::net::IpAddr::V6(_) => std::net::Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0).into(),
     }
 }

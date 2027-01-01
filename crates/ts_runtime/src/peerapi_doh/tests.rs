@@ -727,10 +727,11 @@ fn doh_request_path(
 
 #[test]
 fn probe_destination_is_off_tailnet_per_family() {
-    // Go: `netip.AddrFrom4([4]byte{})` for a v4 peer, `2000::` for a v6 one.
+    // Public global-unicast probe per family (`1.0.0.1` for v4 so `ExitNodeLanFilter`'s
+    // `0.0.0.0/8` block does not deny valid exit-node DoH clients, `2000::` for v6).
     assert_eq!(
         internet_probe_dst("100.64.0.1".parse().unwrap()),
-        "0.0.0.0".parse::<std::net::IpAddr>().unwrap()
+        "1.0.0.1".parse::<std::net::IpAddr>().unwrap()
     );
     assert_eq!(
         internet_probe_dst("fd7a::1".parse().unwrap()),

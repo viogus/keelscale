@@ -32,7 +32,7 @@ static UDP_GSO_USABLE: AtomicBool = AtomicBool::new(true);
 /// Identify a leading run of `>= 2` same-peer packets eligible for `UDP_SEGMENT` coalescing:
 /// segments `0..count - 1` have equal length `gso_size` and the optional final segment has
 /// `0 < last_len <= gso_size`, keeping total payload within `MAX_UDP_GSO_PAYLOAD`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn next_gso_run<P: AsRef<[u8]>>(pkts: &[P]) -> Option<(usize, u16)> {
     next_gso_run_capped(pkts, MAX_UDP_GSO_PAYLOAD)
 }
@@ -49,7 +49,7 @@ pub(crate) fn next_gso_run_capped<P: AsRef<[u8]>>(
 
 /// Variant of [`next_gso_run`] accounting for a fixed `prefix_len` byte header (e.g. 8-byte Geneve
 /// header) prepended via scatter-gather `iovec` onto every UDP segment in the GSO super-packet.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn next_prefixed_gso_run<P: AsRef<[u8]>>(
     prefix_len: usize,
     pkts: &[P],
