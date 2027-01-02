@@ -550,7 +550,7 @@ if stage_enabled "derp"; then
     set +f
     node_selected "$_dr_host" || { set -f; continue; }
     case "$_dr_init" in
-      systemd|openrc)
+      systemd|openrc|dinit)
         case "$_dr_arch" in
           x86_64)  NEED_X86=1 ;;
           aarch64) NEED_ARM_BIN=1 ;;
@@ -564,7 +564,7 @@ if stage_enabled "derp"; then
           *) die "Unsupported arch '$_dr_arch' in FLEET_DERP_RELAYS entry '$_dr_entry'" ;;
         esac
         ;;
-      *) die "Unsupported init system '$_dr_init' in FLEET_DERP_RELAYS entry '$_dr_entry' (expected systemd|openrc|freebsd)" ;;
+      *) die "Unsupported init system '$_dr_init' in FLEET_DERP_RELAYS entry '$_dr_entry' (expected systemd|openrc|dinit|freebsd)" ;;
     esac
     set -f
   done
@@ -995,6 +995,7 @@ validate_binary() {
   printf '%s' "$finfo" | grep -q 'ELF 64-bit' || die "$path is not ELF 64-bit: $finfo"
   case "$os_kind" in
     linux)
+      printf '%s' "$finfo" | grep -q 'FreeBSD' && die "$path is a FreeBSD ELF binary, expected Linux: $finfo"
       printf '%s' "$finfo" | grep -q 'static' || die "$path is not statically linked: $finfo"
       ;;
     freebsd)
@@ -3607,8 +3608,8 @@ deploy_derp_one() {
     *) die "[derp] $host: invalid sudo flag '$use_sudo' (expected 0|1)" ;;
   esac
   case "$init_sys" in
-    systemd|openrc|freebsd) ;;
-    *) die "[derp] $host: unsupported init system '$init_sys' (expected systemd|openrc|freebsd)" ;;
+    systemd|openrc|dinit|freebsd) ;;
+    *) die "[derp] $host: unsupported init system '$init_sys' (expected systemd|openrc|dinit|freebsd)" ;;
   esac
   case "$service" in
     ""|-*|*[!A-Za-z0-9._@-]*) die "[derp] $host: invalid service name '$service'" ;;
@@ -3673,6 +3674,9 @@ deploy_derp_one() {
         ;;
       openrc)
         if rc-service \"$service\" status >/dev/null 2>&1; then ACTIVE=1; fi
+        ;;
+      dinit)
+        if dinitctl is-started \"$service\" >/dev/null 2>&1; then ACTIVE=1; fi
         ;;
       freebsd)
         if service \"$service\" onestatus >/dev/null 2>&1; then ACTIVE=1; fi
@@ -3807,6 +3811,7 @@ EOF_PS
   case "$init_sys" in
     systemd) derp_restart_cmd="systemctl restart $service" ; derp_stop_cmd="systemctl stop $service" ;;
     openrc)  derp_restart_cmd="rc-service $service restart" ; derp_stop_cmd="rc-service $service stop" ;;
+    dinit)   derp_restart_cmd="dinitctl restart $service" ; derp_stop_cmd="dinitctl stop $service" ;;
     freebsd) derp_restart_cmd="service $service restart" ; derp_stop_cmd="service $service stop" ;;
   esac
 

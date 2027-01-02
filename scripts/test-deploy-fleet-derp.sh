@@ -1,6 +1,6 @@
 #!/bin/sh
-# Offline zero-network regression tests for FreeBSD DERP relay deployments in
-# scripts/deploy-fleet.sh (FLEET_DERP_RELAYS with init=freebsd).
+# Offline zero-network regression tests for FreeBSD and dinit DERP relay
+# deployments in scripts/deploy-fleet.sh (FLEET_DERP_RELAYS with init=freebsd|dinit).
 #
 # Covers:
 #   1. validate_binary rejects a Linux ELF when deploying to a FreeBSD DERP target.
@@ -12,6 +12,8 @@
 #   4. Idempotent re-run reports UP-TO-DATE without restarting the service.
 #   5. Failed FreeBSD upgrade rolls back to .prev, restarts, verifies restored PID via
 #      sockstat + health check, and removes rollback residue.
+#   6. dinit DERP target accepts init=dinit, rejects FreeBSD ELF on Linux target,
+#      and probes service liveness via `dinitctl is-started`.
 set -eu
 umask 077
 
@@ -303,4 +305,94 @@ esac
   || fail "expected 2 service restarts (upgrade + rollback)"
 ok "FreeBSD DERP failed upgrade rolls back cleanly to previous binary and verifies health"
 
-printf 'PASS: FreeBSD DERP deploy-fleet tests\n'
+# 6. dinit (Linux) DERP target validation and `dinitctl is-started` probe.
+mkdir -p "$TMP/dinitbin" "$TMP/dinit/root/usr/local/bin" "$TMP/dinit/root/var/run" "$TMP/dinit/state"
+cat > "$TMP/dinitbin/uname" <<'SH'
+#!/bin/sh
+if [ "${1:-}" = "-m" ]; then echo "x86_64"; else echo "Linux"; fi
+SH
+cp -f "$TMP/nodebin/sudo" "$TMP/dinitbin/sudo"
+cat > "$TMP/dinitbin/sha256sum" <<SH
+#!/bin/sh
+case "$HOST_SHA_TOOL" in
+  *shasum) "$HOST_SHA_TOOL" -a 256 "\$1" ;;
+  *) "$HOST_SHA_TOOL" "\$1" ;;
+esac
+SH
+cat > "$TMP/dinitbin/dinitctl" <<'SH'
+#!/bin/sh
+act="$1"
+svc="$2"
+printf '%s %s\n' "$act" "$svc" >> "$MOCK_STATE/dinit.log"
+case "$act" in
+  is-started)
+    [ -f "$MOCK_STATE/started" ]
+    exit $?
+    ;;
+  *) exit 0 ;;
+esac
+SH
+cat > "$TMP/dinitbin/curl" <<'SH'
+#!/bin/sh
+[ -f "$MOCK_STATE/started" ]
+exit $?
+SH
+cat > "$TMP/dinitbin/pidof" <<'SH'
+#!/bin/sh
+exit 1
+SH
+chmod 0755 "$TMP/dinitbin/"*
+
+cat > "$TMP/known_hosts_dinit" <<'KH'
+198.51.100.11 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockDinitHostKeyForOfflineTestOnly00000000
+KH
+chmod 0600 "$TMP/known_hosts_dinit"
+
+cat > "$TMP/fleet_dinit.env" <<'ENV'
+FLEET_CONFIGURED=1
+DERP_PORT="8443"
+FLEET_DERP_RELAYS="dinit-derp:x86_64:dinit:1:keel-derper:derp-dinit.example.test:3478:/etc/derper/authorized_keys"
+FLEET_SSH_OVERRIDES="dinit-derp:ops@198.51.100.11"
+ENV
+chmod 0600 "$TMP/fleet_dinit.env"
+
+run_dinit_deploy() {
+  PATH="$TMP/localbin:$PATH" \
+  KEEL_FLEET_ENV="$TMP/fleet_dinit.env" \
+  FLEET_SSH_KNOWN_HOSTS="$TMP/known_hosts_dinit" \
+  KEEL_DEPLOY_NODE_TEST_ROOT="$TMP/dinit/root" \
+  MOCK_TEST_NODE_ROOT="$TMP/dinit/root" \
+  MOCK_TEST_NODE_STATE="$TMP/dinit/state" \
+  MOCK_TEST_NODEBIN="$TMP/dinitbin" \
+  MOCK_TEST_COREBIN="$TMP/corebin" \
+    sh "$TMP/repo/scripts/deploy-fleet.sh" --no-build --skip-smoke --stage derp "$@"
+}
+
+# 6a. FreeBSD ELF must be rejected when targeting Linux dinit DERP.
+make_fake_elf "$TMP/repo/target/x86_64-unknown-linux-musl/release/keelscaled" 9 "FBSD_NOT_LINUX"
+if run_dinit_deploy --dry-run >/dev/null 2>&1; then
+  fail "expected validate_binary to reject FreeBSD ELF for Linux dinit DERP target"
+fi
+
+# 6b. Linux ELF with dinitctl is-started active/inactive probes cleanly.
+make_fake_elf "$TMP/linux_v1.bin" 0 "LINUX_DERP_V1"
+cp -f "$TMP/linux_v1.bin" "$TMP/repo/target/x86_64-unknown-linux-musl/release/keelscaled"
+cp -f "$TMP/linux_v1.bin" "$TMP/dinit/root/usr/local/bin/keel-derper"
+: > "$TMP/dinit/state/started"
+: > "$TMP/dinit/state/dinit.log"
+out=$(run_dinit_deploy --dry-run 2>&1) || fail "dinit DERP dry-run failed: $out"
+grep -qx "is-started keel-derper" "$TMP/dinit/state/dinit.log" || fail "dinitctl is-started was not called"
+case "$out" in
+  *"dinit-derp (x86_64/dinit)"*"act=1"*"http=1"*) ;;
+  *"dinit-derp (x86_64/dinit)"*"Active"*) ;;
+  *) fail "unexpected dinit DERP dry-run output: $out" ;;
+esac
+rm -f "$TMP/dinit/state/started"
+out=$(run_dinit_deploy --dry-run 2>&1) || fail "dinit DERP stopped dry-run failed: $out"
+case "$out" in
+  *"act=0"*"http=0"*) ;;
+  *) fail "expected act=0,http=0 when dinit service is stopped, got: $out" ;;
+esac
+ok "dinit DERP target validates Linux ELF and probes service via dinitctl is-started"
+
+printf 'PASS: FreeBSD and dinit DERP deploy-fleet tests\n'
