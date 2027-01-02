@@ -220,6 +220,11 @@ impl FlowCache {
     }
 
     #[cfg(test)]
+    pub(crate) fn is_unlocked_for_test(&self) -> bool {
+        self.0.try_lock().is_ok()
+    }
+
+    #[cfg(test)]
     pub(crate) fn record_outbound(&mut self, proto: IpProto, src: SocketAddr, dst: SocketAddr) {
         self.record_outbound_classified(proto, src, dst, true);
     }
@@ -440,9 +445,7 @@ impl LruPool {
         if max_per_remote_ip.is_some() {
             self.track_remote_counts = true;
         }
-        if self.by_tuple.contains_key(&tuple)
-            && let Some(&idx) = self.by_tuple.get(&tuple)
-        {
+        if let Some(&idx) = self.by_tuple.get(&tuple) {
             let needs_touch = match self.nodes[idx] {
                 Some(node) => {
                     now.saturating_duration_since(node.last_seen) >= Duration::from_secs(1)

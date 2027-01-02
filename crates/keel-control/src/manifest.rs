@@ -556,9 +556,14 @@ pub struct TailnetManifest {
     pub unsupported_fields: BTreeMap<String, serde_json::Value>,
 }
 
+static NEXT_MANIFEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Validated, normalized snapshot produced from a [`TailnetManifest`].
 #[derive(Debug, Clone)]
 pub struct ValidatedManifest {
+    /// Monotonic process-unique generation preventing pointer-reuse ABA collisions in per-node
+    /// derived route/wire caches across hot reloads.
+    pub manifest_id: u64,
     pub raw: TailnetManifest,
     pub nodes: Vec<ResolvedStaticNode>,
     pub bootstrap_keys: Vec<ResolvedBootstrapKey>,
@@ -1290,6 +1295,7 @@ impl TailnetManifest {
             .collect();
 
         let validated = ValidatedManifest {
+            manifest_id: NEXT_MANIFEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             raw: manifest,
             nodes: resolved_nodes,
             bootstrap_keys,

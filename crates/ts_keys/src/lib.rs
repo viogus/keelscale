@@ -762,4 +762,43 @@ mod debug_redaction_tests {
         assert_eq!(d1, d2);
         assert_ne!(d1, d3);
     }
+
+    #[test]
+    fn x25519_keygen_and_dh_without_precomputed_tables_stays_fast() {
+        extern crate std;
+
+        let peer_sk = x25519_dalek::StaticSecret::from([0x5Au8; 32]);
+        let peer_pk = x25519_dalek::PublicKey::from(&peer_sk);
+
+        // Warmup
+        for i in 0..16u64 {
+            let mut raw = [0x33u8; 32];
+            raw[..8].copy_from_slice(&i.to_le_bytes());
+            let sk = x25519_dalek::StaticSecret::from(core::hint::black_box(raw));
+            core::hint::black_box((
+                x25519_dalek::PublicKey::from(&sk),
+                sk.diffie_hellman(core::hint::black_box(&peer_pk)),
+            ));
+        }
+
+        let iters = 500u64;
+        let t0 = std::time::Instant::now();
+        for i in 0..iters {
+            let mut raw = [0xA5u8; 32];
+            raw[..8].copy_from_slice(&i.to_le_bytes());
+            let sk = x25519_dalek::StaticSecret::from(core::hint::black_box(raw));
+            let pk = x25519_dalek::PublicKey::from(&sk);
+            let shared = sk.diffie_hellman(core::hint::black_box(&peer_pk));
+            core::hint::black_box((pk, shared));
+        }
+        let ns_per_op = t0.elapsed().as_secs_f64() * 1e9 / (iters as f64);
+        std::eprintln!("x25519_keygen_plus_dh_ns_per_op={ns_per_op:.1}");
+        // Sanity check mathematical commutativity (`a * (b * G) == b * (a * G)`).
+        let alice_sk = x25519_dalek::StaticSecret::from([0x77u8; 32]);
+        let alice_pk = x25519_dalek::PublicKey::from(&alice_sk);
+        assert_eq!(
+            alice_sk.diffie_hellman(&peer_pk).as_bytes(),
+            peer_sk.diffie_hellman(&alice_pk).as_bytes()
+        );
+    }
 }

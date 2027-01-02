@@ -630,6 +630,9 @@ impl Receiver {
                 self.last_gro_recv_at = None;
             }
             if self.kernel && !self.buffers.is_empty() {
+                if gro && self.last_gro_recv_at.is_none() {
+                    self.last_gro_recv_at = Some(std::time::Instant::now());
+                }
                 self.buffers = (0..batch_cap)
                     .map(|_| BytesMut::with_capacity(slot_len))
                     .collect();
@@ -659,6 +662,9 @@ impl Receiver {
             && let Some(budget) = self.gro_budget.take()
         {
             self.gro_max_batch = budget.claim_one_queue();
+        }
+        if self.gro && self.last_gro_recv_at.is_none() {
+            self.last_gro_recv_at = Some(std::time::Instant::now());
         }
         let batch_cap = if self.gro {
             GRO_INITIAL_BATCH.min(self.gro_max_batch)
@@ -2309,5 +2315,29 @@ mod tests {
         r1.grow_on_saturation(4);
         r1.grow_on_saturation(8);
         assert_eq!(r1.allocated_slabs(), 16);
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn set_gro_true_with_preallocated_buffers_anchors_fixed_idle_trim_deadline() {
+        let budget = GroSlotBudget::new(1);
+        let mut rx = Receiver::with_gro_budget(false, 1, Some(budget));
+        rx.ensure_initial_gro_buffers_for_test();
+        assert_eq!(rx.allocated_slabs(), MAX_BATCH);
+
+        rx.set_gro(true);
+        assert_eq!(rx.allocated_slabs(), GRO_INITIAL_BATCH);
+
+        let d1 = rx
+            .next_gro_idle_trim_deadline()
+            .expect("GRO slabs must arm idle trim deadline");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let d2 = rx
+            .next_gro_idle_trim_deadline()
+            .expect("GRO slabs must keep fixed idle trim deadline");
+        assert_eq!(
+            d1, d2,
+            "set_gro(true) with preallocated buffers must set last_gro_recv_at so deadline does not slide"
+        );
     }
 }

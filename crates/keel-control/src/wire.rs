@@ -281,7 +281,7 @@ impl WireRegisterResponse {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct WireService {
     pub proto: String,
@@ -290,7 +290,7 @@ pub struct WireService {
     pub description: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct WireNetInfo {
     #[serde(rename = "PreferredDERP", skip_serializing_if = "Option::is_none")]
@@ -733,12 +733,70 @@ thread_local! {
     )> = const { std::cell::RefCell::new((None, Vec::new())) };
 }
 
-/// Serialize `resp` to JSON, compress with level-1 `zstd` when `compress_zstd` is requested, and
-/// prefix with the 4-byte little-endian frame length per TS2021 `/machine/map` wire framing.
-pub fn encode_map_frame(resp: &WireMapResponse, compress_zstd: bool) -> Result<Bytes, String> {
+pub(crate) fn encode_zstd_json_frame<T: Serialize>(resp: &T) -> Result<Bytes, String> {
     const JSON_SCRATCH_SHRINK_CAP: usize = 512 * 1024;
     const JSON_SCRATCH_RETAIN: usize = 128 * 1024;
 
+    struct TlsScratchGuard<'a> {
+        buf: &'a mut Vec<u8>,
+        succeeded_len: Option<usize>,
+    }
+
+    impl Drop for TlsScratchGuard<'_> {
+        fn drop(&mut self) {
+            self.buf.clear();
+            let should_shrink = match self.succeeded_len {
+                Some(used) => used < JSON_SCRATCH_RETAIN,
+                None => true,
+            };
+            if should_shrink && self.buf.capacity() > JSON_SCRATCH_SHRINK_CAP {
+                self.buf.shrink_to(JSON_SCRATCH_RETAIN);
+            }
+        }
+    }
+
+    ZSTD_ENCODER_TLS.with(|tls| {
+        let mut guard = tls.borrow_mut();
+        let (ctx_slot, json_buf) = &mut *guard;
+        json_buf.clear();
+        let mut scratch = TlsScratchGuard {
+            buf: json_buf,
+            succeeded_len: None,
+        };
+        serde_json::to_writer(&mut *scratch.buf, resp)
+            .map_err(|e| format!("serialize MapResponse JSON: {e}"))?;
+        let zstd_ctx = match ctx_slot {
+            Some(ctx) => ctx,
+            None => ctx_slot.insert(
+                zrip_encode::context::CompressContext::new(1)
+                    .map_err(|e| format!("init zstd CompressContext: {e}"))?,
+            ),
+        };
+        let compressed = zstd_ctx
+            .compress(scratch.buf)
+            .map_err(|e| format!("zstd-compress MapResponse frame: {e}"))?;
+        let len = u32::try_from(compressed.len())
+            .map_err(|_| format!("MapResponse frame too large ({} bytes)", compressed.len()))?;
+        let mut out = Vec::with_capacity(4 + compressed.len());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&compressed);
+        drop(compressed);
+        scratch.succeeded_len = Some(scratch.buf.len());
+        Ok(Bytes::from(out))
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn zstd_tls_scratch_stats_for_test() -> (usize, usize) {
+    ZSTD_ENCODER_TLS.with(|tls| {
+        let guard = tls.borrow();
+        (guard.1.len(), guard.1.capacity())
+    })
+}
+
+/// Serialize `resp` to JSON, compress with level-1 `zstd` when `compress_zstd` is requested, and
+/// prefix with the 4-byte little-endian frame length per TS2021 `/machine/map` wire framing.
+pub fn encode_map_frame(resp: &WireMapResponse, compress_zstd: bool) -> Result<Bytes, String> {
     if !compress_zstd {
         let mut out = Vec::with_capacity(256);
         out.extend_from_slice(&[0u8; 4]);
@@ -751,35 +809,7 @@ pub fn encode_map_frame(resp: &WireMapResponse, compress_zstd: bool) -> Result<B
         return Ok(Bytes::from(out));
     }
 
-    ZSTD_ENCODER_TLS.with(|tls| {
-        let mut guard = tls.borrow_mut();
-        let (ctx_slot, json_buf) = &mut *guard;
-        json_buf.clear();
-        serde_json::to_writer(&mut *json_buf, resp)
-            .map_err(|e| format!("serialize MapResponse JSON: {e}"))?;
-        let zstd_ctx = match ctx_slot {
-            Some(ctx) => ctx,
-            None => ctx_slot.insert(
-                zrip_encode::context::CompressContext::new(1)
-                    .map_err(|e| format!("init zstd CompressContext: {e}"))?,
-            ),
-        };
-        let compressed = zstd_ctx
-            .compress(json_buf)
-            .map_err(|e| format!("zstd-compress MapResponse frame: {e}"))?;
-        let len = u32::try_from(compressed.len())
-            .map_err(|_| format!("MapResponse frame too large ({} bytes)", compressed.len()))?;
-        let mut out = Vec::with_capacity(4 + compressed.len());
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&compressed);
-        drop(compressed);
-        let json_len = json_buf.len();
-        json_buf.clear();
-        if json_buf.capacity() > JSON_SCRATCH_SHRINK_CAP && json_len < JSON_SCRATCH_RETAIN {
-            json_buf.shrink_to(JSON_SCRATCH_RETAIN);
-        }
-        Ok(Bytes::from(out))
-    })
+    encode_zstd_json_frame(resp)
 }
 
 /// Return a pre-encoded, length-prefixed TS2021 `KeepAlive` frame (`raw` or level-1 `zstd`),

@@ -229,6 +229,7 @@ jobs:
       - name: Runtime, engine, control, and CLI tests
         run: |
           cargo test --locked -p keelscale --bins --tests
+          cargo test --locked -p keelscale --no-default-features --test cli_sigpipe
           cargo test --locked -p keelscale --bins --tests --features portmapper
           cargo test --locked -p keel-control --bins --tests
           cargo test --locked -p keelscale-engine --lib

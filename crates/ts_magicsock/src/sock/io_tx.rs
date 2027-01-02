@@ -95,6 +95,7 @@ impl MagicSock {
         if lock(&self.unreachable).contains(&addr) {
             return Err(Error::Io(std::io::ErrorKind::HostUnreachable.into()));
         }
+        let mut retry_connected_in_slow = true;
         if let Some(sock) = self.fast_sock_for_queue(queue_hint) {
             let connected = {
                 let mut c = lock(&self.connected);
@@ -109,6 +110,7 @@ impl MagicSock {
                 if buf.len() > crate::pktinfo::max_udp_payload_for(addr) {
                     let err = crate::pktinfo::emsgsize_error();
                     lock(&self.connected).note_send_result(addr, &c, false);
+                    retry_connected_in_slow = false;
                     tracing::trace!(%addr, error = %err, "connected send failed; using shared socket");
                 } else {
                     match c.try_send(buf) {
@@ -121,10 +123,13 @@ impl MagicSock {
                         }
                         Err(e) => {
                             lock(&self.connected).note_send_result(addr, &c, false);
+                            retry_connected_in_slow = false;
                             tracing::trace!(%addr, error = %e, "connected send failed; using shared socket");
                         }
                     }
                 }
+            } else {
+                retry_connected_in_slow = false;
             }
             if !need_slow {
                 let bound_addr = *lock(&self.bound_addr);
@@ -141,7 +146,14 @@ impl MagicSock {
                 }
             }
         }
-        Box::pin(self.send_udp_from_on_queue_slow(queue_hint, buf, addr, local_ip)).await
+        Box::pin(self.send_udp_from_on_queue_slow(
+            queue_hint,
+            buf,
+            addr,
+            local_ip,
+            retry_connected_in_slow,
+        ))
+        .await
     }
 
     async fn send_udp_from_on_queue_slow(
@@ -150,6 +162,7 @@ impl MagicSock {
         buf: &[u8],
         addr: SocketAddr,
         local_ip: Option<IpAddr>,
+        retry_connected: bool,
     ) -> Result<(bool, bool), Error> {
         let sock = match self.fast_sock_for_queue(queue_hint) {
             Some(s) => s,
@@ -158,13 +171,15 @@ impl MagicSock {
         if self.only_tcp_443() {
             return Ok((false, false));
         }
-        let connected = {
+        let connected = if retry_connected {
             let mut c = lock(&self.connected);
             if c.enabled() {
                 c.socket_for(addr, local_ip)
             } else {
                 None
             }
+        } else {
+            None
         };
         if let Some(c) = connected {
             let sent = if buf.len() > crate::pktinfo::max_udp_payload_for(addr) {
@@ -931,6 +946,61 @@ mod tx_future_size_tests {
         assert!(
             sz < 1024,
             "send_wireguard_on_queue future must be < 1024 B (no [u8; 2048] across .await), got {sz} B"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slow_path_skips_retrying_connected_socket_after_fast_non_wouldblock_error() {
+        let sk = DiscoPrivateKey::random();
+        let ms = MagicSock::bind_with(
+            "127.0.0.1:0".parse().unwrap(),
+            sk,
+            NodePublicKey::from([0x22u8; 32]),
+            crate::connected::Settings {
+                connected_sockets: true,
+                dont_fragment: false,
+                batched_io: false,
+            },
+        )
+        .await
+        .unwrap();
+        let peer_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_sock.local_addr().unwrap();
+        let shared = ms.sock().await;
+        lock(&ms.connected).note_sent(
+            peer_addr,
+            crate::connected::CONNECT_AFTER_BYTES as usize,
+            &shared,
+        );
+        assert_eq!(lock(&ms.connected).ready_count(), 1);
+        // Before any successful connected send, `socket_for_batch` reports `needs_prime = true` (`!warmed`).
+        assert_eq!(
+            lock(&ms.connected)
+                .socket_for_batch(peer_addr, None)
+                .map(|(_, needs_prime)| needs_prime),
+            Some(true)
+        );
+
+        // When entering `send_udp_from_on_queue_slow` after a fast-path non-`WouldBlock` connected
+        // error (`retry_connected = false`), it must send straight over the shared socket without
+        // retrying `connected.send().await` (so `needs_prime` remains `true`).
+        let (sent, invalidated) = ms
+            .send_udp_from_on_queue_slow(0, b"shared-only", peer_addr, None, false)
+            .await
+            .unwrap();
+        assert!(sent);
+        assert!(!invalidated);
+        let mut recv_buf = [0u8; 32];
+        let (n, from) = peer_sock.recv_from(&mut recv_buf).await.unwrap();
+        assert_eq!(&recv_buf[..n], b"shared-only");
+        assert_eq!(from, ms.local_addr().unwrap());
+        assert_eq!(
+            lock(&ms.connected)
+                .socket_for_batch(peer_addr, None)
+                .map(|(_, needs_prime)| needs_prime),
+            Some(true),
+            "slow path must not retry connected.send() when retry_connected is false"
         );
     }
 }
