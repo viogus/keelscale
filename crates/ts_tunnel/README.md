@@ -65,14 +65,17 @@ cryptographic state machines.
 ## Transport AEAD backend
 
 The optional `ring-aead` Cargo feature selects ring 0.17's accelerated
-`CHACHA20_POLY1305` for transport-data sessions. Handshake and cookie AEAD stay
-RustCrypto. Nonces, empty associated data, ciphertext/tag placement, padding,
-and replay/counter rules are identical. Packet bodies are sealed/opened in
-place; ring uses the existing contiguous ciphertext plus tag on receive. Each
-ring key is boxed once at session setup (one allocation per direction) to avoid
-inflating inline peer state; no key allocation happens on the packet path.
-Failed opens never commit replay state or return a packet, and the ring path
-explicitly wipes its failed-open buffer.
+`CHACHA20_POLY1305` for transport-data sessions, Noise handshake AEAD, and
+`CookieReply` XChaCha20-Poly1305 (via standard HChaCha20 subkey derivation +
+`ring::aead::CHACHA20_POLY1305`, verified against the RFC draft KAT and full
+Wycheproof XChaCha20Poly1305 vectors). Nonces, associated data, ciphertext/tag
+placement, padding, and replay/counter rules are identical to the RustCrypto
+backend. Packet bodies are sealed/opened in place; ring uses the existing
+contiguous ciphertext plus tag on receive. Each ring key is boxed once at
+session setup (one allocation per direction) to avoid inflating inline peer
+state; no key allocation happens on the packet path. Failed opens never commit
+replay state or return a packet, and the ring path explicitly wipes its
+failed-open buffer.
 
 This feature is **opt-in** because ring's opaque `LessSafeKey` has no public
 zeroization API or zeroize-on-drop guarantee. Unlike the RustCrypto backend,
