@@ -915,3 +915,180 @@
         );
         assert!(!st_b.has_allocated_buffers());
     }
+
+    #[test]
+    fn syndrome_decoder_clears_dirty_tail_across_slot_eviction_and_matches_reference_proptest() {
+        // 1. Memory footprint assertions: m=1 <= 16 KiB, m=2 lazy `s1_ring` <= 30 KiB.
+        let mut dec = FecDecoder::new();
+        assert!(
+            dec.heap_bytes_for_test() <= 16 * 1024,
+            "m=1 FecDecoder heap footprint must be <= 16 KiB, got {} B",
+            dec.heap_bytes_for_test()
+        );
+
+        // 2. Dirty-tail slot eviction regression (`Review Focus #3`):
+        // Fill all 8 ring slots with 1,350-byte `0xAA` blocks (`m = 2` so both `s0` and `s1` are dirtied).
+        let mut enc_warm = FecEncoder::new(4, 2).unwrap();
+        for blk in 0..8u8 {
+            for s in 0..4u8 {
+                let big = vec![0xAA ^ blk ^ s; 1_350];
+                let mut wire_shards = Vec::new();
+                enc_warm
+                    .encode(&big, |w| wire_shards.push(w.to_vec()))
+                    .unwrap();
+                for (wi, w) in wire_shards.into_iter().enumerate() {
+                    if !(s == 1 && wi == 0) {
+                        dec.decode(&w, |_, _| {}).unwrap();
+                    }
+                }
+            }
+        }
+        assert!(
+            dec.heap_bytes_for_test() <= 30 * 1024,
+            "m=2 FecDecoder heap footprint with lazy s1_ring must be <= 30 KiB, got {} B",
+            dec.heap_bytes_for_test()
+        );
+
+        // Now evict slots with variable-length `m = 1` AND `m = 2` blocks where a short shard
+        // (`64 B`) arrives before a long lost shard (`1,200 B`). Stale `[66..1352]` tail residue
+        // from evicted 1,350B blocks MUST NOT corrupt recovered bytes `[64..1200]`!
+        for &m in &[1u8, 2u8] {
+            let mut enc_var = FecEncoder::new(4, m).unwrap();
+            enc_var.block_id = if m == 1 { 8 } else { 9 };
+            let inputs = [
+                vec![0x11u8; 64],
+                (0..1200usize)
+                    .map(|i| ((i * 7 + 3) & 0xff) as u8)
+                    .collect::<Vec<u8>>(),
+                (0..900usize)
+                    .map(|i| ((i * 13 + 5) & 0xff) as u8)
+                    .collect::<Vec<u8>>(),
+                vec![0x44u8; 120],
+            ];
+            let mut wires: Vec<(u8, Vec<u8>)> = Vec::new();
+            for inp in &inputs {
+                enc_var
+                    .encode(inp, |w| {
+                        let (h, _) = FecHeader::parse(w).unwrap();
+                        wires.push((h.shard_idx, w.to_vec()));
+                    })
+                    .unwrap();
+            }
+            let mut got: std::collections::BTreeMap<u8, (bool, Vec<u8>)> =
+                std::collections::BTreeMap::new();
+            for (sidx, w) in wires {
+                if sidx == 1 || (m == 2 && sidx == 2) {
+                    continue;
+                }
+                dec.decode(&w, |meta, data| {
+                    assert!(
+                        got.insert(meta.shard_idx, (meta.recovered, data.to_vec()))
+                            .is_none()
+                    );
+                })
+                .unwrap();
+            }
+            assert_eq!(got.len(), 4);
+            for (si, expected) in inputs.iter().enumerate() {
+                let (rec, ref data) = got[&(si as u8)];
+                let expected_rec = si == 1 || (m == 2 && si == 2);
+                assert_eq!(rec, expected_rec);
+                assert_eq!(
+                    data, expected,
+                    "variable-length recovery mismatch for m={m}, shard={si}"
+                );
+            }
+        }
+
+        // 3. Differential randomized check (250 trials across k in 2..=8, m in 1..=2, variable
+        //    lengths 1..=1400, random drops 0..=3, permutations, and duplicate deliveries).
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let mut stream_dec = FecDecoder::new();
+        for blk_id in 0..250u16 {
+            let k = 2 + (next_u64() % 7) as u8;
+            let m = 1 + (next_u64() % 2) as u8;
+            let mut enc = FecEncoder::new(k, m).unwrap();
+            enc.block_id = blk_id;
+
+            let mut orig_data: Vec<Vec<u8>> = Vec::with_capacity(usize::from(k));
+            let mut block_wires: Vec<Vec<u8>> = Vec::new();
+            for s in 0..k {
+                let len = 1 + (next_u64() as usize % 1400);
+                let payload: Vec<u8> = (0..len)
+                    .map(|i| ((next_u64() as usize + i + usize::from(s)) & 0xff) as u8)
+                    .collect();
+                enc.encode(&payload, |w| block_wires.push(w.to_vec()))
+                    .unwrap();
+                orig_data.push(payload);
+            }
+            assert_eq!(block_wires.len(), usize::from(k + m));
+
+            let drop_cnt = (next_u64() % 4) as usize;
+            let mut indices: Vec<usize> = (0..block_wires.len()).collect();
+            for i in (1..indices.len()).rev() {
+                let j = (next_u64() as usize) % (i + 1);
+                indices.swap(i, j);
+            }
+            indices.truncate(indices.len().saturating_sub(drop_cnt));
+            let surviving_set: std::collections::BTreeSet<usize> = indices.iter().copied().collect();
+            if !indices.is_empty() && (next_u64() & 1) == 1 {
+                let dup = indices[0];
+                indices.push(dup);
+            }
+            for i in (1..indices.len()).rev() {
+                let j = (next_u64() as usize) % (i + 1);
+                indices.swap(i, j);
+            }
+
+            let missing_data = (0..usize::from(k))
+                .filter(|i| !surviving_set.contains(i))
+                .count();
+            let surviving_parity = (usize::from(k)..usize::from(k + m))
+                .filter(|i| surviving_set.contains(i))
+                .count();
+            let recoverable = missing_data > 0 && missing_data <= surviving_parity;
+
+            let mut delivered: std::collections::BTreeMap<u8, (bool, Vec<u8>)> =
+                std::collections::BTreeMap::new();
+            for wi in indices {
+                stream_dec
+                    .decode(&block_wires[wi], |meta, bytes| {
+                        assert_eq!(meta.block_id, blk_id);
+                        assert!(
+                            delivered
+                                .insert(meta.shard_idx, (meta.recovered, bytes.to_vec()))
+                                .is_none(),
+                            "duplicate emission for block {blk_id} shard {}",
+                            meta.shard_idx
+                        );
+                    })
+                    .unwrap();
+            }
+
+            if missing_data == 0 || recoverable {
+                assert_eq!(delivered.len(), usize::from(k), "block {blk_id} k={k} m={m}");
+                for s in 0..k {
+                    let (was_rec, ref got_bytes) = delivered[&s];
+                    if !surviving_set.contains(&usize::from(s)) {
+                        assert!(was_rec, "dropped shard {s} must report recovered=true");
+                    }
+                    assert_eq!(got_bytes, &orig_data[usize::from(s)]);
+                }
+            } else {
+                for s in 0..k {
+                    if surviving_set.contains(&usize::from(s)) {
+                        assert_eq!(&delivered[&s].1, &orig_data[usize::from(s)]);
+                    } else {
+                        assert!(!delivered.contains_key(&s));
+                    }
+                }
+            }
+        }
+    }

@@ -64,9 +64,6 @@ pub const MIN_FEC_M: u8 = 1;
 /// Maximum parity shards per micro-block.
 pub const MAX_FEC_M: u8 = 2;
 
-/// Maximum total shards (`k + m`) in a single micro-block.
-const MAX_FEC_SHARDS: usize = (MAX_FEC_K + MAX_FEC_M) as usize;
-
 /// Number of active FEC blocks tracked concurrently in [`FecDecoder`].
 pub const FEC_DECODER_RING_SIZE: usize = 8;
 
@@ -533,55 +530,81 @@ impl FecEncoder {
 }
 
 // ---------------------------------------------------------------------------
-// Bounded-Ring GF(256) Micro-Window Decoder (zero steady-state allocations)
+// Bounded-Ring GF(256) Incremental Syndrome Micro-Window Decoder (`RES-03`)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
 struct BlockSlot {
     active: bool,
-    block_id: u16,
     k: u8,
     m: u8,
-    max_data_len: usize,
+    block_id: u16,
+    dirty_len: u16,
+    max_data_len: u16,
+    parity0_len: u16,
+    parity1_len: u16,
     present_mask: u16,
     delivered_mask: u16,
     last_touch: u64,
-    shard_lens: [usize; MAX_FEC_SHARDS],
-    shards: [[u8; MAX_PROTECTED_LEN]; MAX_FEC_SHARDS],
+    /// Incremental XOR accumulator (`\bigoplus D_j \oplus P_0`) over `[orig_len_be(2B) || payload]`.
+    s0: [u8; MAX_PROTECTED_LEN],
 }
 
 impl BlockSlot {
     fn empty() -> Self {
         Self {
             active: false,
-            block_id: 0,
             k: 0,
             m: 0,
+            block_id: 0,
+            dirty_len: 0,
             max_data_len: 0,
+            parity0_len: 0,
+            parity1_len: 0,
             present_mask: 0,
             delivered_mask: 0,
             last_touch: 0,
-            shard_lens: [0usize; MAX_FEC_SHARDS],
-            shards: [[0u8; MAX_PROTECTED_LEN]; MAX_FEC_SHARDS],
+            s0: [0u8; MAX_PROTECTED_LEN],
         }
     }
 
-    fn reset(&mut self, block_id: u16, k: u8, m: u8, touch: u64) {
+    #[inline]
+    fn clear_dirty(&mut self, s1_slot: Option<&mut [u8; MAX_PROTECTED_LEN]>) {
+        let dirty = usize::from(self.dirty_len);
+        if dirty > 0 {
+            self.s0[..dirty].fill(0);
+            if let Some(s1) = s1_slot {
+                s1[..dirty].fill(0);
+            }
+            self.dirty_len = 0;
+        }
+        self.active = false;
+    }
+
+    #[inline]
+    fn reset(
+        &mut self,
+        block_id: u16,
+        k: u8,
+        m: u8,
+        touch: u64,
+        s1_slot: Option<&mut [u8; MAX_PROTECTED_LEN]>,
+    ) {
+        self.clear_dirty(s1_slot);
         self.active = true;
         self.block_id = block_id;
         self.k = k;
         self.m = m;
         self.max_data_len = 0;
+        self.parity0_len = 0;
+        self.parity1_len = 0;
         self.present_mask = 0;
         self.delivered_mask = 0;
         self.last_touch = touch;
-        self.shard_lens = [0usize; MAX_FEC_SHARDS];
     }
 }
 
 struct DecoderScratch {
-    s0: [u8; MAX_PROTECTED_LEN],
-    s1: [u8; MAX_PROTECTED_LEN],
     rec_a: [u8; MAX_PROTECTED_LEN],
     rec_b: [u8; MAX_PROTECTED_LEN],
 }
@@ -589,14 +612,16 @@ struct DecoderScratch {
 /// Maximum forward `block_id` jump accepted in a single packet without two-block confirmation.
 const FEC_DECODER_MAX_FORWARD_JUMP: i16 = 256;
 
-/// Bounded active-block-ring (`8` blocks) GF(256) systematic FEC decoder.
+/// Bounded active-block-ring (`8` blocks) GF(256) systematic incremental-syndrome FEC decoder.
 ///
 /// Delivers each received data shard immediately, recovers 1 erasure for `m == 1` and up to 2
-/// simultaneous erasures for `m == 2`, enforces a sliding anti-replay window over `block_id`,
-/// and rejects all malformed/oversized/conflicting packets cleanly with zero panics and zero
-/// steady-state heap allocations.
+/// simultaneous erasures for `m == 2`, lazily allocates the secondary Vandermonde syndrome ring
+/// `s1_ring` only when an `m == 2` block is observed (`~14.9 KiB` for `m == 1`, `~26.6 KiB` for
+/// `m == 2`), enforces a sliding anti-replay window over `block_id`, and rejects all
+/// malformed/oversized/conflicting packets cleanly with zero panics and zero steady-state allocs.
 pub struct FecDecoder {
     slots: Box<[BlockSlot]>,
+    s1_ring: Option<Box<[[u8; MAX_PROTECTED_LEN]; FEC_DECODER_RING_SIZE]>>,
     scratch: Box<DecoderScratch>,
     clock: u64,
     replay_initialized: bool,
@@ -615,9 +640,8 @@ impl FecDecoder {
     pub fn new() -> Self {
         Self {
             slots: vec![BlockSlot::empty(); FEC_DECODER_RING_SIZE].into_boxed_slice(),
+            s1_ring: None,
             scratch: Box::new(DecoderScratch {
-                s0: [0u8; MAX_PROTECTED_LEN],
-                s1: [0u8; MAX_PROTECTED_LEN],
                 rec_a: [0u8; MAX_PROTECTED_LEN],
                 rec_b: [0u8; MAX_PROTECTED_LEN],
             }),
@@ -626,6 +650,16 @@ impl FecDecoder {
             max_block_id: 0,
             pending_jump_block: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn heap_bytes_for_test(&self) -> usize {
+        core::mem::size_of_val(&*self.slots)
+            + core::mem::size_of_val(&*self.scratch)
+            + self
+                .s1_ring
+                .as_deref()
+                .map_or(0, core::mem::size_of_val)
     }
 
     /// Feed one raw FEC-framed UDP packet into the decoder.
@@ -652,6 +686,22 @@ impl FecDecoder {
     where
         F: FnMut(FecDecodedMeta, &[u8]),
     {
+        if !valid_km(hdr.k, hdr.m) || hdr.shard_idx >= hdr.k + hdr.m {
+            return Err(FecError::MalformedHeader);
+        }
+        let orig_len_usize = usize::from(hdr.orig_len);
+        if orig_len_usize == 0 || orig_len_usize > MAX_FEC_SHARD_LEN {
+            return Err(FecError::MalformedHeader);
+        }
+        let expected_len = if hdr.shard_idx < hdr.k {
+            orig_len_usize
+        } else {
+            2 + orig_len_usize
+        };
+        if payload.len() != expected_len {
+            return Err(FecError::MalformedHeader);
+        }
+
         self.clock = self.clock.wrapping_add(1);
         let touch = self.clock;
 
@@ -671,8 +721,9 @@ impl FecDecoder {
                 if confirmed {
                     self.pending_jump_block = None;
                     self.max_block_id = hdr.block_id;
-                    for slot in self.slots.iter_mut() {
-                        slot.active = false;
+                    for (si, slot) in self.slots.iter_mut().enumerate() {
+                        let s1_slot = self.s1_ring.as_deref_mut().map(|r| &mut r[si]);
+                        slot.clear_dirty(s1_slot);
                     }
                 } else {
                     self.pending_jump_block = Some(hdr.block_id);
@@ -690,19 +741,32 @@ impl FecDecoder {
             }
         }
 
-        let slot_idx = self.find_or_alloc_slot(hdr.block_id, hdr.k, hdr.m, touch)?;
-        let slot = &mut self.slots[slot_idx];
-        slot.last_touch = touch;
+        if hdr.m == 2 && self.s1_ring.is_none() {
+            self.s1_ring = Some(Box::new([[0u8; MAX_PROTECTED_LEN]; FEC_DECODER_RING_SIZE]));
+        }
 
+        let slot_idx = self.find_or_alloc_slot(hdr.block_id, hdr.k, hdr.m, touch)?;
+        let data_mask = (1u16 << hdr.k) - 1;
         let idx = usize::from(hdr.shard_idx);
         let bit = 1u16 << idx;
-        if (slot.present_mask & bit) != 0 {
-            // Duplicate shard — idempotent no-op.
-            return Ok(());
+
+        {
+            let slot = &mut self.slots[slot_idx];
+            slot.last_touch = touch;
+            if (slot.present_mask & bit) != 0 {
+                // Duplicate shard — idempotent no-op.
+                return Ok(());
+            }
+            if (slot.present_mask & data_mask) == data_mask {
+                // 0%-loss fast path: all `k` systematic data shards already delivered; skip parity GF math.
+                slot.present_mask |= bit;
+                return Ok(());
+            }
         }
 
         if hdr.shard_idx < hdr.k {
             // Systematic data shard: deliver immediately if not already recovered/delivered.
+            let slot = &mut self.slots[slot_idx];
             if (slot.delivered_mask & bit) == 0 {
                 slot.delivered_mask |= bit;
                 emit(
@@ -716,20 +780,49 @@ impl FecDecoder {
                     payload,
                 );
             }
-            let len_be = hdr.orig_len.to_be_bytes();
-            slot.shards[idx][0] = len_be[0];
-            slot.shards[idx][1] = len_be[1];
-            slot.shards[idx][2..2 + payload.len()].copy_from_slice(payload);
-            slot.shard_lens[idx] = payload.len();
-            if payload.len() > slot.max_data_len {
-                slot.max_data_len = payload.len();
+            if payload.len() > usize::from(slot.max_data_len) {
+                slot.max_data_len = payload.len() as u16;
             }
+            let new_present = slot.present_mask | bit;
+            if (new_present & data_mask) == data_mask {
+                // Final missing data shard arrived directly: skip accumulating into `s0`/`s1`.
+                slot.present_mask = new_present;
+                return Ok(());
+            }
+
+            let protected_len = 2 + payload.len();
+            let len_be = hdr.orig_len.to_be_bytes();
+            slot.s0[0] ^= len_be[0];
+            slot.s0[1] ^= len_be[1];
+            xor_slice(&mut slot.s0[2..protected_len], payload);
+            if hdr.m == 2
+                && let Some(s1_ring) = self.s1_ring.as_deref_mut()
+            {
+                let coeff = PARITY1_COEFF[idx];
+                let s1 = &mut s1_ring[slot_idx];
+                s1[0] ^= gf_mul(len_be[0], coeff);
+                s1[1] ^= gf_mul(len_be[1], coeff);
+                gf_mul_add_slice(&mut s1[2..protected_len], payload, coeff);
+            }
+            if protected_len > usize::from(slot.dirty_len) {
+                slot.dirty_len = protected_len as u16;
+            }
+            slot.present_mask = new_present;
         } else {
-            // Parity shard: payload is already length-prefixed [2 + orig_len].
-            slot.shards[idx][..payload.len()].copy_from_slice(payload);
-            slot.shard_lens[idx] = usize::from(hdr.orig_len);
+            // Parity shard: payload is already length-prefixed `[2 + orig_len]`.
+            let slot = &mut self.slots[slot_idx];
+            if idx == usize::from(hdr.k) {
+                xor_slice(&mut slot.s0[..payload.len()], payload);
+                slot.parity0_len = hdr.orig_len;
+            } else if let Some(s1_ring) = self.s1_ring.as_deref_mut() {
+                xor_slice(&mut s1_ring[slot_idx][..payload.len()], payload);
+                slot.parity1_len = hdr.orig_len;
+            }
+            if payload.len() > usize::from(slot.dirty_len) {
+                slot.dirty_len = payload.len() as u16;
+            }
+            slot.present_mask |= bit;
         }
-        slot.present_mask |= bit;
 
         self.try_recover(slot_idx, &mut emit);
         Ok(())
@@ -764,7 +857,8 @@ impl FecDecoder {
         }
 
         let target = free_idx.unwrap_or(lru_idx);
-        self.slots[target].reset(block_id, k, m, touch);
+        let s1_slot = self.s1_ring.as_deref_mut().map(|r| &mut r[target]);
+        self.slots[target].reset(block_id, k, m, touch, s1_slot);
         Ok(target)
     }
 
@@ -772,14 +866,22 @@ impl FecDecoder {
     where
         F: FnMut(FecDecodedMeta, &[u8]),
     {
-        let slot = &mut self.slots[slot_idx];
-        let k = usize::from(slot.k);
-        let m = usize::from(slot.m);
+        let (k, m, present_mask, max_data_len, p0_len, p1_len) = {
+            let slot = &self.slots[slot_idx];
+            (
+                usize::from(slot.k),
+                usize::from(slot.m),
+                slot.present_mask,
+                usize::from(slot.max_data_len),
+                usize::from(slot.parity0_len),
+                usize::from(slot.parity1_len),
+            )
+        };
 
         let mut missing = [0usize; 3];
         let mut missing_count = 0usize;
         for i in 0..k {
-            if (slot.present_mask & (1u16 << i)) == 0 {
+            if (present_mask & (1u16 << i)) == 0 {
                 if missing_count < missing.len() {
                     missing[missing_count] = i;
                 }
@@ -791,118 +893,105 @@ impl FecDecoder {
             return;
         }
 
-        let has_p0 = (slot.present_mask & (1u16 << k)) != 0;
-        let has_p1 = m == 2 && (slot.present_mask & (1u16 << (k + 1))) != 0;
+        let has_p0 = (present_mask & (1u16 << k)) != 0;
+        let has_p1 = m == 2 && (present_mask & (1u16 << (k + 1))) != 0;
 
         if missing_count == 1 {
             let a = missing[0];
             if has_p0 {
-                let parity_len = slot.shard_lens[k];
-                if parity_len < slot.max_data_len || parity_len > MAX_FEC_SHARD_LEN {
+                if p0_len < max_data_len || p0_len > MAX_FEC_SHARD_LEN {
                     return;
                 }
-                let total_len = 2 + parity_len;
-                self.scratch.rec_a[..total_len].copy_from_slice(&slot.shards[k][..total_len]);
-                for j in 0..k {
-                    if j == a {
-                        continue;
-                    }
-                    let j_len = 2 + slot.shard_lens[j];
-                    xor_slice(&mut self.scratch.rec_a[..j_len], &slot.shards[j][..j_len]);
-                }
-                Self::commit_recovered_shard(slot, a, parity_len, &self.scratch.rec_a, emit);
+                let total_len = 2 + p0_len;
+                self.scratch.rec_a[..total_len]
+                    .copy_from_slice(&self.slots[slot_idx].s0[..total_len]);
+                self.commit_recovered_shard(slot_idx, a, p0_len, false, emit);
             } else if has_p1 {
-                let parity_len = slot.shard_lens[k + 1];
-                if parity_len < slot.max_data_len || parity_len > MAX_FEC_SHARD_LEN {
+                if p1_len < max_data_len || p1_len > MAX_FEC_SHARD_LEN {
                     return;
                 }
-                let total_len = 2 + parity_len;
-                self.scratch.rec_a[..total_len].copy_from_slice(&slot.shards[k + 1][..total_len]);
-                for j in 0..k {
-                    if j == a {
-                        continue;
-                    }
-                    let j_len = 2 + slot.shard_lens[j];
-                    gf_mul_add_slice(
-                        &mut self.scratch.rec_a[..j_len],
-                        &slot.shards[j][..j_len],
-                        PARITY1_COEFF[j],
-                    );
-                }
+                let Some(s1_ring) = self.s1_ring.as_deref() else {
+                    return;
+                };
+                let total_len = 2 + p1_len;
                 let inv_ca = gf_inv(PARITY1_COEFF[a]);
-                for byte in &mut self.scratch.rec_a[..total_len] {
-                    *byte = gf_mul(*byte, inv_ca);
+                for t in 0..total_len {
+                    self.scratch.rec_a[t] = gf_mul(s1_ring[slot_idx][t], inv_ca);
                 }
-                Self::commit_recovered_shard(slot, a, parity_len, &self.scratch.rec_a, emit);
+                self.commit_recovered_shard(slot_idx, a, p1_len, false, emit);
             }
             return;
         }
 
-        // missing_count == 2 (requires m == 2 and both parity shards present).
+        // `missing_count == 2` (requires `m == 2` and both parity shards `P_0` and `P_1` present).
         if has_p0 && has_p1 {
-            let a = missing[0];
-            let b = missing[1];
-            let parity_len = slot.shard_lens[k];
-            if parity_len != slot.shard_lens[k + 1]
-                || parity_len < slot.max_data_len
-                || parity_len > MAX_FEC_SHARD_LEN
-            {
+            if p0_len != p1_len || p0_len < max_data_len || p0_len > MAX_FEC_SHARD_LEN {
                 return;
             }
-            let total_len = 2 + parity_len;
-            self.scratch.s0[..total_len].copy_from_slice(&slot.shards[k][..total_len]);
-            self.scratch.s1[..total_len].copy_from_slice(&slot.shards[k + 1][..total_len]);
-
-            for j in 0..k {
-                if j == a || j == b {
-                    continue;
-                }
-                let j_len = 2 + slot.shard_lens[j];
-                xor_slice(&mut self.scratch.s0[..j_len], &slot.shards[j][..j_len]);
-                gf_mul_add_slice(
-                    &mut self.scratch.s1[..j_len],
-                    &slot.shards[j][..j_len],
-                    PARITY1_COEFF[j],
-                );
-            }
-
+            let Some(s1_ring) = self.s1_ring.as_deref() else {
+                return;
+            };
+            let a = missing[0];
+            let b = missing[1];
+            let total_len = 2 + p0_len;
             let c_a = PARITY1_COEFF[a];
             let c_b = PARITY1_COEFF[b];
             let inv_det = gf_inv(c_a ^ c_b);
 
+            let s0_buf = &self.slots[slot_idx].s0;
+            let s1_buf = &s1_ring[slot_idx];
             for t in 0..total_len {
-                let s0_t = self.scratch.s0[t];
-                let s1_t = self.scratch.s1[t];
+                let s0_t = s0_buf[t];
+                let s1_t = s1_buf[t];
                 let vb = gf_mul(s1_t ^ gf_mul(c_a, s0_t), inv_det);
                 let va = s0_t ^ vb;
                 self.scratch.rec_a[t] = va;
                 self.scratch.rec_b[t] = vb;
             }
 
-            Self::commit_recovered_shard(slot, a, parity_len, &self.scratch.rec_a, emit);
-            Self::commit_recovered_shard(slot, b, parity_len, &self.scratch.rec_b, emit);
+            self.commit_recovered_shard(slot_idx, a, p0_len, false, emit);
+            self.commit_recovered_shard(slot_idx, b, p0_len, true, emit);
         }
     }
 
     fn commit_recovered_shard<F>(
-        slot: &mut BlockSlot,
+        &mut self,
+        slot_idx: usize,
         shard_idx: usize,
         parity_len: usize,
-        recovered: &[u8; MAX_PROTECTED_LEN],
+        use_rec_b: bool,
         emit: &mut F,
     ) where
         F: FnMut(FecDecodedMeta, &[u8]),
     {
-        let orig_len = usize::from(u16::from_be_bytes([recovered[0], recovered[1]]));
+        let rec = if use_rec_b {
+            &self.scratch.rec_b
+        } else {
+            &self.scratch.rec_a
+        };
+        let orig_len = usize::from(u16::from_be_bytes([rec[0], rec[1]]));
         if orig_len == 0 || orig_len > parity_len || orig_len > MAX_FEC_SHARD_LEN {
             // Corrupted parity bytes — reject cleanly without emitting invalid data.
             return;
         }
+        let protected_len = 2 + orig_len;
         let bit = 1u16 << shard_idx;
-        slot.shards[shard_idx][..2 + orig_len].copy_from_slice(&recovered[..2 + orig_len]);
-        slot.shard_lens[shard_idx] = orig_len;
-        if orig_len > slot.max_data_len {
-            slot.max_data_len = orig_len;
+        let slot = &mut self.slots[slot_idx];
+        xor_slice(&mut slot.s0[..protected_len], &rec[..protected_len]);
+        if slot.m == 2
+            && let Some(s1_ring) = self.s1_ring.as_deref_mut()
+        {
+            gf_mul_add_slice(
+                &mut s1_ring[slot_idx][..protected_len],
+                &rec[..protected_len],
+                PARITY1_COEFF[shard_idx],
+            );
+        }
+        if protected_len > usize::from(slot.dirty_len) {
+            slot.dirty_len = protected_len as u16;
+        }
+        if orig_len > usize::from(slot.max_data_len) {
+            slot.max_data_len = orig_len as u16;
         }
         slot.present_mask |= bit;
         if (slot.delivered_mask & bit) == 0 {
@@ -916,7 +1005,7 @@ impl FecDecoder {
                     m: slot.m,
                     recovered: true,
                 },
-                &recovered[2..2 + orig_len],
+                &rec[2..protected_len],
             );
         }
     }
