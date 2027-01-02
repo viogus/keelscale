@@ -3693,6 +3693,7 @@ EOF
         systemd) systemctl is-active --quiet "$SERVICE" 2>/dev/null || fail_derp "svc_inactive" ;;
         openrc)  rc-service "$SERVICE" status >/dev/null 2>&1 || fail_derp "svc_inactive" ;;
         freebsd) service "$SERVICE" status >/dev/null 2>&1 || fail_derp "svc_inactive" ;;
+        dinit)   dinitctl is-started "$SERVICE" >/dev/null 2>&1 || fail_derp "svc_inactive" ;;
         *)       fail_derp "bad_init:$INIT_SYS" ;;
       esac
       DPID=""
@@ -4598,7 +4599,7 @@ EOF
         ""|-*|*[!a-zA-Z0-9._-]*) echo "ERROR: Invalid host in FLEET_DERP_RELAYS: $_dh" >&2; exit 2 ;;
       esac
       case "$_di" in
-        systemd|openrc|freebsd) ;;
+        systemd|openrc|freebsd|dinit) ;;
         *) echo "ERROR: Invalid init system '$_di' in FLEET_DERP_RELAYS" >&2; exit 2 ;;
       esac
       case "$_dsvc" in

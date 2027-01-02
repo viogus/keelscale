@@ -1,14 +1,14 @@
 #!/bin/sh
 # Atomically validate and install a DERP TLS certificate + private key archive
 # from stdin (`fullchain.pem`, `privkey.pem`, `SHA256SUMS`) and reload/restart the DERP daemon.
-# Usage: derp-recv-cert <dst_crt_path> <dst_key_path> <systemd|openrc|freebsd|none> <service_name>
+# Usage: derp-recv-cert <dst_crt_path> <dst_key_path> <systemd|openrc|freebsd|dinit|none> <service_name>
 set -eu
 umask 077
 CDPATH=''
 unset CDPATH
 
 if [ "$#" -ne 4 ]; then
-    echo "Usage: $0 <dst_crt_path> <dst_key_path> <systemd|openrc|freebsd|none> <service_name>" >&2
+    echo "Usage: $0 <dst_crt_path> <dst_key_path> <systemd|openrc|freebsd|dinit|none> <service_name>" >&2
     exit 2
 fi
 
@@ -118,8 +118,8 @@ if [ "$DST_CRT" = "$DST_KEY" ]; then
 fi
 
 case "$INIT_SYS" in
-    systemd|openrc|freebsd|none) ;;
-    *) echo "Unsupported init system '$INIT_SYS' (expected systemd|openrc|freebsd|none)" >&2; exit 2 ;;
+    systemd|openrc|freebsd|dinit|none) ;;
+    *) echo "Unsupported init system '$INIT_SYS' (expected systemd|openrc|freebsd|dinit|none)" >&2; exit 2 ;;
 esac
 
 case "$SERVICE" in
@@ -130,7 +130,7 @@ case "$SERVICE" in
 esac
 _SVC_BASE=${SERVICE%%@*}
 case "$INIT_SYS" in
-    systemd|openrc|freebsd)
+    systemd|openrc|freebsd|dinit)
         case "$_SVC_BASE" in
             *derp*) ;;
             *) echo "Refusing non-DERP service '$SERVICE' for init system '$INIT_SYS'" >&2; exit 2 ;;
@@ -677,6 +677,7 @@ case "$INIT_SYS" in
     systemd) systemctl is-active --quiet "$SERVICE" 2>/dev/null && SVC_ACTIVE=1 ;;
     openrc)  rc-service "$SERVICE" status >/dev/null 2>&1 && SVC_ACTIVE=1 ;;
     freebsd) service "$SERVICE" status >/dev/null 2>&1 && SVC_ACTIVE=1 ;;
+    dinit)   dinitctl is-started "$SERVICE" >/dev/null 2>&1 && SVC_ACTIVE=1 ;;
     none)    SVC_ACTIVE=1 ;;
 esac
 
@@ -726,6 +727,7 @@ if [ "$HAS_LOCK" -eq 1 ]; then
         systemd) systemctl reload "$SERVICE" 8>&- || systemctl reload-or-restart "$SERVICE" 8>&- ;;
         openrc)  rc-service "$SERVICE" reload 8>&- || rc-service "$SERVICE" restart 8>&- ;;
         freebsd) service "$SERVICE" reload 8>&- || service "$SERVICE" restart 8>&- ;;
+        dinit)   dinitctl signal HUP "$SERVICE" 8>&- || dinitctl restart "$SERVICE" 8>&- ;;
         none)    exec 8>&- ;;
     esac
 else
@@ -733,6 +735,7 @@ else
         systemd) systemctl reload "$SERVICE" || systemctl reload-or-restart "$SERVICE" ;;
         openrc)  rc-service "$SERVICE" reload || rc-service "$SERVICE" restart ;;
         freebsd) service "$SERVICE" reload || service "$SERVICE" restart ;;
+        dinit)   dinitctl signal HUP "$SERVICE" || dinitctl restart "$SERVICE" ;;
         none)    ;;
     esac
 fi

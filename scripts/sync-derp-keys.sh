@@ -1263,10 +1263,10 @@ for _pre_entry in $FLEET_DERP_RELAYS; do
   case "$_ph" in ""|-*|*[!A-Za-z0-9._-]*) die_usage "Invalid DERP relay host '$_ph'" ;; esac
   validate_ssh_target "$(ssh_target_for "$_ph")"
   DERP_RELAY_NAMES="${DERP_RELAY_NAMES:+$DERP_RELAY_NAMES }$_ph"
-  case "$_pi" in systemd|openrc|freebsd|none) ;; *) die_usage "$_ph: invalid init system '$_pi' (expected systemd|openrc|freebsd|none)" ;; esac
+  case "$_pi" in systemd|openrc|freebsd|dinit|none) ;; *) die_usage "$_ph: invalid init system '$_pi' (expected systemd|openrc|freebsd|dinit|none)" ;; esac
   case "$_ps" in 0|1) ;; *) die_usage "$_ph: invalid sudo flag '$_ps' (expected 0 or 1)" ;; esac
   case "$_pv" in ""|-*|*@*@*|*[!A-Za-z0-9._@-]*) die_usage "$_ph: invalid service name '$_pv'" ;; esac
-  if [ "$_pi" = "systemd" ] || [ "$_pi" = "openrc" ] || [ "$_pi" = "freebsd" ]; then
+  if [ "$_pi" = "systemd" ] || [ "$_pi" = "openrc" ] || [ "$_pi" = "freebsd" ] || [ "$_pi" = "dinit" ]; then
     case "${_pv%%@*}" in *derp*) ;; *) die_usage "$_ph: refusing non-DERP service '$_pv' for init '$_pi'" ;; esac
     case "$_pv" in *@*) [ "$_pi" = "systemd" ] || die_usage "$_ph: template '@' service requires systemd" ;; esac
   else

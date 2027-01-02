@@ -1,14 +1,14 @@
 #!/bin/sh
 # Atomically install validated tailnet node public keys for `keel-derper --authorized-keys-file`
 # and SIGHUP-reload the DERP daemon if the file changed.
-# Usage: derp-recv-authorized-keys <dst_path> <systemd|openrc|freebsd|none> <service_name>
+# Usage: derp-recv-authorized-keys <dst_path> <systemd|openrc|freebsd|dinit|none> <service_name>
 set -eu
 umask 077
 CDPATH=''
 unset CDPATH
 
 if [ "$#" -ne 3 ]; then
-    echo "Usage: $0 <dst_path> <systemd|openrc|freebsd|none> <service_name>" >&2
+    echo "Usage: $0 <dst_path> <systemd|openrc|freebsd|dinit|none> <service_name>" >&2
     exit 2
 fi
 
@@ -57,8 +57,8 @@ elif [ -n "${KEEL_DERP_RECV_TEST_UID:-}" ]; then
 fi
 
 case "$INIT_SYS" in
-    systemd|openrc|freebsd|none) ;;
-    *) echo "Unsupported init system '$INIT_SYS' (expected systemd|openrc|freebsd|none)" >&2; exit 2 ;;
+    systemd|openrc|freebsd|dinit|none) ;;
+    *) echo "Unsupported init system '$INIT_SYS' (expected systemd|openrc|freebsd|dinit|none)" >&2; exit 2 ;;
 esac
 
 case "$SERVICE" in
@@ -69,7 +69,7 @@ case "$SERVICE" in
 esac
 _SVC_BASE=${SERVICE%%@*}
 case "$INIT_SYS" in
-    systemd|openrc|freebsd)
+    systemd|openrc|freebsd|dinit)
         case "$_SVC_BASE" in
             *derp*) ;;
             *) echo "Refusing non-DERP service '$SERVICE' for init system '$INIT_SYS'" >&2; exit 2 ;;
@@ -382,6 +382,7 @@ if [ "$HAS_LOCK" -eq 1 ]; then
         systemd) systemctl reload "$SERVICE" 8>&- || systemctl reload-or-restart "$SERVICE" 8>&- ;;
         openrc)  rc-service "$SERVICE" reload 8>&- || rc-service "$SERVICE" restart 8>&- ;;
         freebsd) service "$SERVICE" reload 8>&- || service "$SERVICE" restart 8>&- ;;
+        dinit)   dinitctl signal HUP "$SERVICE" 8>&- || dinitctl restart "$SERVICE" 8>&- ;;
         none)    exec 8>&- || true ;;
     esac
 else
@@ -389,6 +390,7 @@ else
         systemd) systemctl reload "$SERVICE" || systemctl reload-or-restart "$SERVICE" ;;
         openrc)  rc-service "$SERVICE" reload || rc-service "$SERVICE" restart ;;
         freebsd) service "$SERVICE" reload || service "$SERVICE" restart ;;
+        dinit)   dinitctl signal HUP "$SERVICE" || dinitctl restart "$SERVICE" ;;
         none)    ;;
     esac
 fi
