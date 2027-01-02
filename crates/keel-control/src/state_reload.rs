@@ -437,8 +437,11 @@ impl ControlState {
             elect_primary_routes(&mut guard);
         }
         bump_revision(&mut guard, &self.rev_tx);
+        let wake_ha = crate::state_ha::needs_ha_tick_inner(&guard);
         drop(guard);
         self.auth_keys_notify.notify_one();
+        self.revocation_wake.notify_one();
+        self.notify_ha_if_needed(wake_ha);
         Ok(())
     }
 

@@ -1654,6 +1654,9 @@ impl Message<Arc<PeerState>> for DataplaneActor {
     type Reply = ();
 
     async fn handle(&mut self, msg: Arc<PeerState>, _ctx: &mut Context<Self, Self::Reply>) {
+        if msg.liveness_only && msg.upserts.is_empty() && msg.deletions.is_empty() {
+            return;
+        }
         self.disco_advertisement.peers = advertisement_targets(&msg.peers);
 
         {

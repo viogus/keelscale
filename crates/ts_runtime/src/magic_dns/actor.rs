@@ -463,7 +463,7 @@ fn refresh_routing_fields(env: &Env, next: &mut DnsView, active_node_known: Opti
                     .filter(|(pid, p)| {
                         !p.expired && !p.unsigned_peer_api_only && peers.is_tunnel_peer_owner(**pid)
                     })
-                    .map(|(_, p)| p)
+                    .map(|(_, p)| p.as_ref())
             };
             let Some(id) = env.resolve_exit_node_in_tailnet(owned(), peers.local_tailnet()) else {
                 return false;
@@ -519,10 +519,13 @@ impl Message<Arc<PeerState>> for MagicDnsActor {
         let accept_dns = self.env.accept_dns();
         let env = self.env.clone();
         self.view_tx.send_modify(|view| {
+            let had_peers = view.peers.is_some();
             let mut next = (**view).clone();
             next.peers = Some(state.peers.clone());
             next.accept_dns = accept_dns;
-            refresh_routing_fields(&env, &mut next, None);
+            if !(state.liveness_only && had_peers) {
+                refresh_routing_fields(&env, &mut next, None);
+            }
             *view = Arc::new(next);
         });
     }

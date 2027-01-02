@@ -53,7 +53,7 @@ impl PeerTracker {
         }
 
         let Some(next) = self.expiry.next_peer_expiry(
-            self.peer_db.peers().values(),
+            self.peer_db.peers().values().map(Arc::as_ref),
             self.self_node.as_ref(),
             now,
         ) else {
@@ -113,7 +113,7 @@ impl PeerTracker {
     ) -> (HashSet<PeerId>, HashSet<PeerId>) {
         let (mut upserts, deletions) = self.apply_peer_patches(patches, now);
 
-        let netmap: Vec<Node> = self.peer_db.peers().values().cloned().collect();
+        let netmap: Vec<Node> = self.peer_db.peers().values().map(|n| (**n).clone()).collect();
         for mut node in netmap {
             node.disco_key = self.control_disco_key(&node.node_key, &node.stable_id);
             upserts.insert(self.upsert_from_control_inner(&node, now, false));
@@ -208,39 +208,27 @@ impl PeerTracker {
     }
 
     /// Apply the standalone online/last-seen delta maps (`MapResponse.OnlineChange` /
-    /// `PeerSeenChange`, channels C/D) onto the retained netmap.
+    /// `PeerSeenChange`, channels C/D) onto the retained netmap, returning
+    /// `(online_changed, seen_changed)`.
     pub(super) fn apply_liveness_changes(
         &mut self,
         online_change: &std::collections::BTreeMap<ts_control::NodeId, bool>,
         peer_seen_change: &std::collections::BTreeMap<ts_control::NodeId, bool>,
         now: chrono::DateTime<chrono::Utc>,
-    ) -> bool {
-        let mut changed = false;
+    ) -> (bool, bool) {
+        let mut online_changed = false;
+        let mut seen_changed = false;
 
         for (&node_id, &online) in online_change {
-            if let Some((_pid, existing)) = self.peer_db.get(&node_id)
-                && existing.online != Some(online)
-            {
-                let mut node = existing.clone();
-                node.online = Some(online);
-                self.peer_db.upsert(&node);
-                changed = true;
-            }
+            online_changed |= self.peer_db.set_online(node_id, Some(online));
         }
 
         for (&node_id, &seen) in peer_seen_change {
             let new_last_seen = if seen { Some(now) } else { None };
-            if let Some((_pid, existing)) = self.peer_db.get(&node_id)
-                && existing.last_seen != new_last_seen
-            {
-                let mut node = existing.clone();
-                node.last_seen = new_last_seen;
-                self.peer_db.upsert(&node);
-                changed = true;
-            }
+            seen_changed |= self.peer_db.set_last_seen(node_id, new_last_seen);
         }
 
-        changed
+        (online_changed, seen_changed)
     }
 
     /// Scrub disco state from any peer displaced from `nk_idx` / `nk_cofactor_idx` ownership after
@@ -272,7 +260,7 @@ impl PeerTracker {
                     && !n.unsigned_peer_api_only
                     && self.endpoint_disco_owners.get(&n.node_key) != Some(&n.stable_id)
             })
-            .map(|(_, n)| n.clone())
+            .map(|(_, n)| (**n).clone())
             .collect();
         for owner in live_owners {
             if let Some(prev) = self.endpoint_disco.remove(&owner.node_key) {

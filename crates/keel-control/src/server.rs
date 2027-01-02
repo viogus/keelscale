@@ -1359,47 +1359,6 @@ async fn handle_noise_h2_request(
             metrics.record_rpc(map_ep, RpcResult::Ok);
             let active_stream_guard = auth_tracker.enter_map_stream();
 
-            // Zero-window H2 defense (`[M-10]`): if this map stream is cancelled (revocation on
-            // `SIGHUP`, self-expiry, `OldNodeKey` rotation, `MAX_MAP_STREAMS_PER_NODE` eviction,
-            // or saturated HA ping queue) while the client stalls stream flow-control at
-            // `WINDOW_SIZE = 0`, Hyper stops polling `StreamBody` and would never drop
-            // `MapSessionGuard`. Force-close the Noise H2 connection if the guard has not dropped
-            // within 3s of stream cancellation.
-            {
-                let mut cancel_watch = session_guard.cancelled_rx();
-                let dropped_flag = session_guard.dropped_flag();
-                let tracker_for_reap = Arc::clone(&auth_tracker);
-                let mut shutdown_for_reap = shutdown_rx.clone();
-                tokio::spawn(async move {
-                    loop {
-                        if dropped_flag.load(std::sync::atomic::Ordering::Acquire)
-                            || *shutdown_for_reap.borrow()
-                        {
-                            return;
-                        }
-                        if *cancel_watch.borrow() {
-                            break;
-                        }
-                        tokio::select! {
-                            res = cancel_watch.changed() => {
-                                if res.is_err() {
-                                    return;
-                                }
-                            }
-                            res = shutdown_for_reap.changed() => {
-                                if res.is_err() || *shutdown_for_reap.borrow() {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                    if !dropped_flag.load(std::sync::atomic::Ordering::Acquire) {
-                        tracker_for_reap.force_close_conn();
-                    }
-                });
-            }
-
             let stream_body = build_map_stream_body(
                 Arc::clone(&state),
                 session_guard,
@@ -1483,11 +1442,118 @@ struct MapStreamCtx {
     pending_frame: Bytes,
     drain_progress: Arc<std::sync::atomic::AtomicU64>,
     drain_active: Arc<std::sync::atomic::AtomicBool>,
+    drain_notify: Arc<tokio::sync::Notify>,
     _active_stream_guard: ActiveMapStreamGuard,
 }
 
 const H2_FRAME_CHUNK_BYTES: usize = 16 * 1024;
 const H2_DRAIN_STALL_TIMEOUT: Duration = Duration::from_secs(15);
+const MAP_CANCEL_REAP_TIMEOUT: Duration = Duration::from_secs(3);
+const MAP_DRAIN_CHECK_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Merged external guardian for streaming `/machine/map` responses (`RES-05` + `[M-10]`):
+/// - Sleeps at **0 timer wakeups/sec** on `cancel_watch`, `shutdown_rx`, and `drain_notify` while
+///   no yielded chunk is awaiting HTTP/2 flow-control consumption (`!active`).
+/// - Switches to `drain_check_interval` stall checks (`15s` `H2_DRAIN_STALL_TIMEOUT`) only while a
+///   chunk is actively draining (`active == true`).
+/// - Always runs **outside** `StreamBody::poll_frame` so an attacker stalling HTTP/2 stream
+///   `WINDOW_SIZE = 0` after cancellation (`SIGHUP` revocation, expiry, rotation, HA ping overflow)
+///   is still reaped via `force_close_conn()` after `cancel_reap_delay` (`3s`).
+#[allow(clippy::too_many_arguments)]
+fn spawn_map_stream_guardian(
+    tracker: Arc<ConnAuthTracker>,
+    mut cancel_watch: watch::Receiver<bool>,
+    dropped_flag: Arc<std::sync::atomic::AtomicBool>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    progress: Arc<std::sync::atomic::AtomicU64>,
+    active: Arc<std::sync::atomic::AtomicBool>,
+    drain_notify: Arc<tokio::sync::Notify>,
+    done: Arc<std::sync::atomic::AtomicBool>,
+    cancel_reap_delay: Duration,
+    drain_check_interval: Duration,
+    #[cfg(test)] loop_ticks: Option<Arc<std::sync::atomic::AtomicUsize>>,
+) {
+    tokio::spawn(async move {
+        let mut last_seen = progress.load(std::sync::atomic::Ordering::Acquire);
+        let mut stall_since: Option<tokio::time::Instant> = None;
+        loop {
+            #[cfg(test)]
+            if let Some(ref counter) = loop_ticks {
+                counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            if dropped_flag.load(std::sync::atomic::Ordering::Acquire)
+                || done.load(std::sync::atomic::Ordering::Acquire)
+                || *shutdown_rx.borrow()
+            {
+                return;
+            }
+            if *cancel_watch.borrow() {
+                break;
+            }
+
+            let notified = drain_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if !active.load(std::sync::atomic::Ordering::Acquire) {
+                stall_since = None;
+                tokio::select! {
+                    res = cancel_watch.changed() => {
+                        if res.is_err() && !*cancel_watch.borrow() {
+                            return;
+                        }
+                    }
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            return;
+                        }
+                    }
+                    () = &mut notified => {}
+                }
+                continue;
+            }
+
+            if stall_since.is_none() {
+                last_seen = progress.load(std::sync::atomic::Ordering::Acquire);
+                stall_since = Some(tokio::time::Instant::now());
+            }
+            tokio::select! {
+                res = cancel_watch.changed() => {
+                    if res.is_err() && !*cancel_watch.borrow() {
+                        return;
+                    }
+                }
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        return;
+                    }
+                }
+                () = tokio::time::sleep(drain_check_interval) => {
+                    if dropped_flag.load(std::sync::atomic::Ordering::Acquire)
+                        || done.load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        return;
+                    }
+                    let cur = progress.load(std::sync::atomic::Ordering::Acquire);
+                    if !active.load(std::sync::atomic::Ordering::Acquire) {
+                        stall_since = None;
+                    } else if cur != last_seen {
+                        last_seen = cur;
+                        stall_since = Some(tokio::time::Instant::now());
+                    } else if stall_since.is_some_and(|t| t.elapsed() >= H2_DRAIN_STALL_TIMEOUT) {
+                        tracker.force_close_conn();
+                        return;
+                    }
+                }
+            }
+        }
+
+        tokio::time::sleep(cancel_reap_delay).await;
+        if !dropped_flag.load(std::sync::atomic::Ordering::Acquire) {
+            tracker.force_close_conn();
+        }
+    });
+}
 
 fn spawn_drain_watchdog(
     tracker: Arc<ConnAuthTracker>,
@@ -1537,6 +1603,21 @@ fn chunk_frame(
     chunk
 }
 
+fn chunk_map_frame(
+    pending: &mut Bytes,
+    active: &std::sync::atomic::AtomicBool,
+    progress: &std::sync::atomic::AtomicU64,
+    drain_notify: &tokio::sync::Notify,
+) -> Bytes {
+    let take = pending.len().min(H2_FRAME_CHUNK_BYTES);
+    let chunk = pending.split_to(take);
+    progress.fetch_add(1, std::sync::atomic::Ordering::Release);
+    if !active.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        drain_notify.notify_one();
+    }
+    chunk
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_map_stream_body(
     state: Arc<ControlState>,
@@ -1549,20 +1630,94 @@ fn build_map_stream_body(
     tracker: Arc<ConnAuthTracker>,
     active_stream_guard: ActiveMapStreamGuard,
 ) -> RpcBody {
+    build_map_stream_body_inner(
+        state,
+        guard,
+        ping_rx,
+        rev_rx,
+        shutdown_rx,
+        compress_zstd,
+        want_keepalive,
+        tracker,
+        active_stream_guard,
+        MAP_CANCEL_REAP_TIMEOUT,
+        MAP_DRAIN_CHECK_INTERVAL,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_map_stream_body_for_test(
+    state: Arc<ControlState>,
+    guard: MapSessionGuard,
+    ping_rx: mpsc::Receiver<String>,
+    rev_rx: watch::Receiver<u64>,
+    shutdown_rx: watch::Receiver<bool>,
+    compress_zstd: bool,
+    want_keepalive: bool,
+    tracker: Arc<ConnAuthTracker>,
+    active_stream_guard: ActiveMapStreamGuard,
+    cancel_reap_delay: Duration,
+    drain_check_interval: Duration,
+    loop_ticks: Option<Arc<std::sync::atomic::AtomicUsize>>,
+) -> RpcBody {
+    build_map_stream_body_inner(
+        state,
+        guard,
+        ping_rx,
+        rev_rx,
+        shutdown_rx,
+        compress_zstd,
+        want_keepalive,
+        tracker,
+        active_stream_guard,
+        cancel_reap_delay,
+        drain_check_interval,
+        loop_ticks,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_map_stream_body_inner(
+    state: Arc<ControlState>,
+    guard: MapSessionGuard,
+    ping_rx: mpsc::Receiver<String>,
+    rev_rx: watch::Receiver<u64>,
+    shutdown_rx: watch::Receiver<bool>,
+    compress_zstd: bool,
+    want_keepalive: bool,
+    tracker: Arc<ConnAuthTracker>,
+    active_stream_guard: ActiveMapStreamGuard,
+    cancel_reap_delay: Duration,
+    drain_check_interval: Duration,
+    #[cfg(test)] loop_ticks: Option<Arc<std::sync::atomic::AtomicUsize>>,
+) -> RpcBody {
     let mut keepalive = tokio::time::interval_at(
         tokio::time::Instant::now() + MAP_KEEPALIVE_INTERVAL,
         MAP_KEEPALIVE_INTERVAL,
     );
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let cancel_rx = guard.cancelled_rx();
+    let dropped_flag = guard.dropped_flag();
     let drain_progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let drain_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let drain_notify = Arc::new(tokio::sync::Notify::new());
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    spawn_drain_watchdog(
+    spawn_map_stream_guardian(
         tracker,
+        cancel_rx.clone(),
+        dropped_flag,
+        shutdown_rx.clone(),
         Arc::clone(&drain_progress),
         Arc::clone(&drain_active),
+        Arc::clone(&drain_notify),
         Arc::clone(&done),
+        cancel_reap_delay,
+        drain_check_interval,
+        #[cfg(test)]
+        loop_ticks,
     );
     let done_guard = DoneFlagGuard(done);
 
@@ -1581,6 +1736,7 @@ fn build_map_stream_body(
             pending_frame: Bytes::new(),
             drain_progress,
             drain_active,
+            drain_notify,
             _active_stream_guard: active_stream_guard,
         },
         done_guard,
@@ -1588,10 +1744,11 @@ fn build_map_stream_body(
 
     let frame_stream = stream::unfold(ctx, async |(mut ctx, done_guard)| {
         if !ctx.pending_frame.is_empty() {
-            let chunk = chunk_frame(
+            let chunk = chunk_map_frame(
                 &mut ctx.pending_frame,
                 &ctx.drain_active,
                 &ctx.drain_progress,
+                &ctx.drain_notify,
             );
             return Some((Ok::<_, Infallible>(Frame::data(chunk)), (ctx, done_guard)));
         }
@@ -1603,10 +1760,11 @@ fn build_map_stream_body(
                 .build_map_stream_update(&ctx.guard, cur_rev, &mut ctx.cursor)
                 .ok()??;
             ctx.pending_frame = encode_map_frame_async(resp, ctx.compress_zstd).await.ok()?;
-            let chunk = chunk_frame(
+            let chunk = chunk_map_frame(
                 &mut ctx.pending_frame,
                 &ctx.drain_active,
                 &ctx.drain_progress,
+                &ctx.drain_notify,
             );
             return Some((Ok::<_, Infallible>(Frame::data(chunk)), (ctx, done_guard)));
         }
@@ -1651,7 +1809,12 @@ fn build_map_stream_body(
                         continue;
                     };
                     ctx.pending_frame = encode_map_frame_async(resp, ctx.compress_zstd).await.ok()?;
-                    let chunk = chunk_frame(&mut ctx.pending_frame, &ctx.drain_active, &ctx.drain_progress);
+                    let chunk = chunk_map_frame(
+                        &mut ctx.pending_frame,
+                        &ctx.drain_active,
+                        &ctx.drain_progress,
+                        &ctx.drain_notify,
+                    );
                     return Some((Ok(Frame::data(chunk)), (ctx, done_guard)));
                 }
                 maybe_probe = ctx.ping_rx.recv() => {
@@ -1661,7 +1824,12 @@ fn build_map_stream_body(
                         ctx.state.external_base_url(),
                     );
                     ctx.pending_frame = encode_map_frame(&resp, ctx.compress_zstd).ok()?;
-                    let chunk = chunk_frame(&mut ctx.pending_frame, &ctx.drain_active, &ctx.drain_progress);
+                    let chunk = chunk_map_frame(
+                        &mut ctx.pending_frame,
+                        &ctx.drain_active,
+                        &ctx.drain_progress,
+                        &ctx.drain_notify,
+                    );
                     return Some((Ok(Frame::data(chunk)), (ctx, done_guard)));
                 }
                 _ = ctx.keepalive.tick(), if ctx.want_keepalive => {
@@ -1669,7 +1837,12 @@ fn build_map_stream_body(
                     if ctx.pending_frame.is_empty() {
                         return None;
                     }
-                    let chunk = chunk_frame(&mut ctx.pending_frame, &ctx.drain_active, &ctx.drain_progress);
+                    let chunk = chunk_map_frame(
+                        &mut ctx.pending_frame,
+                        &ctx.drain_active,
+                        &ctx.drain_progress,
+                        &ctx.drain_notify,
+                    );
                     return Some((Ok(Frame::data(chunk)), (ctx, done_guard)));
                 }
             }

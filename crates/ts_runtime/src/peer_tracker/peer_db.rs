@@ -3,6 +3,7 @@ use std::{
     fmt::{Debug, Formatter},
     hash::Hash,
     net::IpAddr,
+    sync::Arc,
 };
 
 use ts_bart::{RouteModification, RoutingTable, RoutingTableExt};
@@ -69,7 +70,7 @@ fn canon_name(name: &str) -> String {
 /// - Accepted routes may overlap.
 #[derive(Default, Clone)]
 pub struct PeerDb {
-    peers: HashMap<PeerId, Node>,
+    peers: HashMap<PeerId, Arc<Node>>,
     index_state: IndexState,
     next_id: u32,
     /// Normalized tailnet domain of `self_node`, scoping bare-hostname indexing so external
@@ -347,7 +348,8 @@ impl PeerDb {
         self.index_state.name_idx.clear();
         self.index_state.ip_idx = ts_bart::Table::default();
         self.index_state.route_idx = ts_bart::Table::default();
-        let mut ordered: Vec<(PeerId, &Node)> = self.peers.iter().map(|(&id, n)| (id, n)).collect();
+        let mut ordered: Vec<(PeerId, &Node)> =
+            self.peers.iter().map(|(&id, n)| (id, n.as_ref())).collect();
         ordered.sort_by(|a, b| {
             let ta = if a.1.unsigned_peer_api_only {
                 2
@@ -419,7 +421,7 @@ impl PeerDb {
                         .inactive_disco_idx
                         .get(&dk)
                         .and_then(|oid| self.peers.get(oid))
-                        .is_some_and(is_live))
+                        .is_some_and(|n| is_live(n)))
             {
                 self.index_state.disco_idx.entry(dk).or_insert(id);
             }
@@ -503,7 +505,7 @@ impl PeerDb {
                 PeerId(id)
             });
 
-        let old = self.peers.get(&id);
+        let old = self.peers.get(&id).map(Arc::as_ref);
 
         // no update: same node
         if old.is_some_and(|x| x == new) {
@@ -523,7 +525,7 @@ impl PeerDb {
         };
         let local_tn = self.local_tailnet.as_deref();
         let can_claim_unique =
-            |existing: Option<PeerId>, peers: &HashMap<PeerId, Node>, incoming: &Node| -> bool {
+            |existing: Option<PeerId>, peers: &HashMap<PeerId, Arc<Node>>, incoming: &Node| -> bool {
                 let Some(owner) = existing else {
                     return true;
                 };
@@ -721,7 +723,7 @@ impl PeerDb {
                     .inactive_disco_idx
                     .get(dk)
                     .and_then(|oid| self.peers.get(oid))
-                    .is_some_and(is_live))
+                    .is_some_and(|n| is_live(n)))
         {
             self.index_state.disco_idx.insert(*dk, id);
         }
@@ -899,7 +901,7 @@ impl PeerDb {
             self.set_inactive_disco_key(id, None);
         }
 
-        self.peers.insert(id, new.clone());
+        self.peers.insert(id, Arc::new(new.clone()));
         if need_full_rebuild {
             self.rebuild_unique_indices();
         } else if let Some(old_node) = old_live_snapshot {
@@ -912,7 +914,7 @@ impl PeerDb {
     /// Remove a peer by a given indexed field.
     pub fn remove(&mut self, field: &dyn IndexedField) -> Option<(PeerId, Node)> {
         let id = field.lookup(self)?;
-        let node = self.peers.remove(&id)?;
+        let node = Arc::unwrap_or_clone(self.peers.remove(&id)?);
         let dep_cid = self.cached_node_key_cofactor(&node.node_key);
         let vacated_nk = self.index_state.nk_idx.get(&node.node_key) == Some(&id)
             || dep_cid.is_some_and(|cid| self.index_state.nk_cofactor_idx.get(&cid) == Some(&id));
@@ -937,9 +939,50 @@ impl PeerDb {
     /// Get the node with the given field.
     pub fn get(&self, field: &dyn IndexedField) -> Option<(PeerId, &Node)> {
         let id = field.lookup(self)?;
-        let peer = self.peers.get(&id)?;
+        let peer = self.peers.get(&id)?.as_ref();
 
         Some((id, peer))
+    }
+
+    /// Return the shared [`Arc<Node>`] handle for `id`, enabling O(1) COW inspection and sharing.
+    pub fn node_arc(&self, id: &PeerId) -> Option<&Arc<Node>> {
+        self.peers.get(id)
+    }
+
+    /// Mutate `online` in place via [`Arc::make_mut`] copy-on-write for the peer currently owning
+    /// `control_id` without rebuilding indices or invalidating VIP caches (`online` is unindexed).
+    pub fn set_online(&mut self, control_id: ts_control::NodeId, online: Option<bool>) -> bool {
+        let Some(&pid) = self.index_state.control_idx.get(&control_id) else {
+            return false;
+        };
+        let Some(entry) = self.peers.get_mut(&pid) else {
+            return false;
+        };
+        if entry.online == online {
+            return false;
+        }
+        Arc::make_mut(entry).online = online;
+        true
+    }
+
+    /// Mutate `last_seen` in place via [`Arc::make_mut`] copy-on-write for the peer currently
+    /// owning `control_id` without rebuilding indices or invalidating VIP caches.
+    pub fn set_last_seen(
+        &mut self,
+        control_id: ts_control::NodeId,
+        last_seen: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> bool {
+        let Some(&pid) = self.index_state.control_idx.get(&control_id) else {
+            return false;
+        };
+        let Some(entry) = self.peers.get_mut(&pid) else {
+            return false;
+        };
+        if entry.last_seen == last_seen {
+            return false;
+        }
+        Arc::make_mut(entry).last_seen = last_seen;
+        true
     }
 
     /// Get the nodes with the closest matching route.
@@ -957,7 +1000,7 @@ impl PeerDb {
                     peer.is_some(),
                     "route_idx peer {id:?} missing from PeerDb::peers"
                 );
-                peer.map(|node| (id, node))
+                peer.map(|node| (id, node.as_ref()))
             })
     }
 
@@ -990,7 +1033,11 @@ impl PeerDb {
             .get(key)
             .copied()
             .filter(|&id| self.is_node_owner(id))
-            .and_then(|id| self.peers.get(&id).map(|n| (id, n, DiscoKeyMatch::Active)));
+            .and_then(|id| {
+                self.peers
+                    .get(&id)
+                    .map(|n| (id, n.as_ref(), DiscoKeyMatch::Active))
+            });
         let inactive = self
             .index_state
             .inactive_disco_idx
@@ -1000,7 +1047,7 @@ impl PeerDb {
             .and_then(|id| {
                 self.peers
                     .get(&id)
-                    .map(|n| (id, n, DiscoKeyMatch::Inactive))
+                    .map(|n| (id, n.as_ref(), DiscoKeyMatch::Inactive))
             });
         match (active, inactive) {
             (Some((_, an, _)), Some(inact)) if !is_live(an) && is_live(inact.1) => Some(inact),
@@ -1045,13 +1092,14 @@ impl PeerDb {
         }
 
         if let Some(key) = key
-            && self.peers.get(&id).is_some_and(is_live)
+            && self.peers.get(&id).is_some_and(|n| is_live(n))
             && is_owner
         {
-            let active_conflict =
-                idx.disco_idx.get(&key).copied().is_some_and(|other| {
-                    other != id && self.peers.get(&other).is_some_and(is_live)
-                });
+            let active_conflict = idx
+                .disco_idx
+                .get(&key)
+                .copied()
+                .is_some_and(|other| other != id && self.peers.get(&other).is_some_and(|n| is_live(n)));
             if active_conflict || inactive_local_conflict {
                 return;
             }
@@ -1086,13 +1134,13 @@ impl PeerDb {
     }
 
     /// Get a reference to the peer map.
-    pub const fn peers(&self) -> &HashMap<PeerId, Node> {
+    pub const fn peers(&self) -> &HashMap<PeerId, Arc<Node>> {
         &self.peers
     }
 
     /// Remove the nodes in the db that don't satisfy the predicate function.
     pub fn retain(&mut self, mut predicate: impl FnMut(PeerId, &Node) -> bool) {
-        let mut removed: Vec<(bool, Option<[u8; 32]>, Node)> = Vec::new();
+        let mut removed: Vec<(bool, Option<[u8; 32]>, Arc<Node>)> = Vec::new();
         let idx = &mut self.index_state;
         self.peers.retain(|&id, node| {
             let retain = predicate(id, node);
@@ -1106,7 +1154,7 @@ impl PeerDb {
                 let vacated_nk = idx.nk_idx.get(&node.node_key) == Some(&id)
                     || dep_cid.is_some_and(|c| idx.nk_cofactor_idx.get(&c) == Some(&id));
                 idx.remove(id, node);
-                removed.push((vacated_nk, dep_cid, node.clone()));
+                removed.push((vacated_nk, dep_cid, Arc::clone(node)));
             }
 
             retain
@@ -1164,7 +1212,7 @@ impl PeerDb {
                     .or_else(|| Self::node_cofactor(n))
                     .is_some_and(|cid| nk_cof.get(&cid) == Some(&id))
         };
-        let pick_candidate = |peers: &HashMap<PeerId, Node>,
+        let pick_candidate = |peers: &HashMap<PeerId, Arc<Node>>,
                               nk_idx: &HashMap<NodePublicKey, PeerId>,
                               nk_cof: &HashMap<[u8; 32], PeerId>,
                               nk_cof_by_key: &HashMap<NodePublicKey, [u8; 32]>,
@@ -1189,7 +1237,8 @@ impl PeerDb {
                 })
                 .map(|(&id, _)| id)
         };
-        let needs_rehome = |peers: &HashMap<PeerId, Node>, owner: Option<PeerId>| -> (bool, bool) {
+        let needs_rehome =
+            |peers: &HashMap<PeerId, Arc<Node>>, owner: Option<PeerId>| -> (bool, bool) {
             match owner {
                 None => (true, false),
                 Some(id) => match peers.get(&id) {

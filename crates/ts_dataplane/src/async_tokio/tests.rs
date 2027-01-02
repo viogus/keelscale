@@ -2,75 +2,83 @@ use super::*;
 use crate::FastOverlayIn;
 
 #[test]
-fn no_scheduled_event_still_wakes_within_floor() {
-    let now = std::time::Instant::now();
-    let woke = next_wakeup(None, now, MAX_IDLE_SLEEP);
-    assert_eq!(
-        woke,
-        now + MAX_IDLE_SLEEP,
-        "a None deadline must collapse to the bounded floor, never block forever"
+fn no_scheduled_event_parks_without_spurious_timer_wakeups() {
+    // Build a Tokio runtime WITHOUT `enable_time()`: any attempt by `sleep_until_event(None)`
+    // to arm a `tokio::time::Sleep` entry panics, proving 0 timer wheel registrations on idle.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("no-timer tokio runtime");
+    let _enter = rt.enter();
+    let mut fut = Box::pin(sleep_until_event(None));
+    let waker = core::task::Waker::noop();
+    let mut cx = core::task::Context::from_waker(waker);
+
+    assert!(
+        fut.as_mut().poll(&mut cx).is_pending(),
+        "sleep_until_event(None) must park Pending with 0 timer wheel registrations"
     );
 }
 
-#[test]
-fn near_event_is_honored_exactly() {
-    let now = std::time::Instant::now();
-    let soon = now + core::time::Duration::from_millis(50);
-    assert_eq!(
-        next_wakeup(Some(soon), now, MAX_IDLE_SLEEP),
-        soon,
-        "an event sooner than the floor must wake exactly on its deadline"
-    );
+#[tokio::test]
+async fn near_event_is_honored_exactly() {
+    let now = tokio::time::Instant::now();
+    let soon = now + core::time::Duration::from_millis(25);
+    tokio::time::timeout(
+        core::time::Duration::from_millis(500),
+        sleep_until_event(Some(soon)),
+    )
+    .await
+    .expect("an event deadline must wake on time");
+    assert!(tokio::time::Instant::now() >= soon);
 }
 
-#[test]
-fn far_event_is_honored_not_clamped() {
-    let now = std::time::Instant::now();
+#[tokio::test]
+async fn far_event_is_honored_not_clamped() {
+    let now = tokio::time::Instant::now();
     let far = now + core::time::Duration::from_secs(3600);
-    assert_eq!(
-        next_wakeup(Some(far), now, MAX_IDLE_SLEEP),
-        far,
-        "a far-off scheduled event must be honored exactly, not clamped to the idle floor"
+    let mut fut = Box::pin(sleep_until_event(Some(far)));
+    let waker = core::task::Waker::noop();
+    let mut cx = core::task::Context::from_waker(waker);
+
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    tokio::time::sleep(core::time::Duration::from_millis(15)).await;
+    assert!(
+        fut.as_mut().poll(&mut cx).is_pending(),
+        "a far-off scheduled event must remain Pending until its actual deadline"
     );
 }
 
-#[test]
-fn keepalive_in_25s_sleeps_to_the_deadline_not_the_floor() {
-    let now = std::time::Instant::now();
+#[tokio::test]
+async fn keepalive_in_25s_sleeps_to_the_deadline_not_the_floor() {
+    let now = tokio::time::Instant::now();
     let keepalive_due = now + core::time::Duration::from_secs(25);
-    let woke = next_wakeup(Some(keepalive_due), now, MAX_IDLE_SLEEP);
-    assert_eq!(
-        woke, keepalive_due,
-        "a 25s keepalive deadline must be slept to directly (one wakeup), not capped at the idle floor"
-    );
-    assert!(
-        woke > now + MAX_IDLE_SLEEP,
-        "the wakeup must be well past the idle floor: the floor must not shorten a real deadline"
-    );
+    let mut fut = Box::pin(sleep_until_event(Some(keepalive_due)));
+    let waker = core::task::Waker::noop();
+    let mut cx = core::task::Context::from_waker(waker);
+
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    tokio::time::sleep(core::time::Duration::from_millis(15)).await;
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
 }
 
-#[test]
-fn idle_wakeup_is_coarse_and_never_busy_spins() {
-    assert!(
-        MAX_IDLE_SLEEP > core::time::Duration::ZERO,
-        "the idle floor must be a positive cadence, else step() would busy-spin"
-    );
-
-    let base = std::time::Instant::now();
-    for offset_ms in [0u64, 1, 250, 5_000, 60_000] {
-        let now = base + core::time::Duration::from_millis(offset_ms);
-        let woke = next_wakeup(None, now, MAX_IDLE_SLEEP);
-
-        assert!(
-            woke > now,
-            "idle wakeup must be strictly after now (no busy-spin); got {woke:?} <= {now:?}"
-        );
-        assert_eq!(
-            woke,
-            now + MAX_IDLE_SLEEP,
-            "idle wakeup must land on the bounded coarse floor, never sooner and never never"
-        );
-    }
+#[tokio::test]
+async fn idle_event_loop_wakes_immediately_on_event_wake_notify() {
+    let my_key = NodeKeyPair::new();
+    let dp = DataPlane::new(my_key);
+    let step_task = {
+        let dp_ref = &dp;
+        async move {
+            dp_ref.step().await;
+        }
+    };
+    tokio::pin!(step_task);
+    let waker = core::task::Waker::noop();
+    let mut cx = core::task::Context::from_waker(waker);
+    assert!(step_task.as_mut().poll(&mut cx).is_pending());
+    dp.event_wake.notify_one();
+    tokio::time::timeout(core::time::Duration::from_secs(1), step_task)
+        .await
+        .expect("event_wake.notify_one() must immediately wake an idle DataPlane::step()");
 }
 
 #[tokio::test]

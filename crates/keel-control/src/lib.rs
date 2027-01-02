@@ -489,23 +489,39 @@ pub(crate) fn spawn_control_server_with_drain_timeout(
     let ha_shutdown = shutdown_rx.clone();
     bg_tasks.spawn(async move {
         let mut sd = ha_shutdown;
-        let mut ticker = tokio::time::interval(HA_TICK_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        ticker.tick().await;
         loop {
-            tokio::select! {
-                _ = sd.changed() => {
-                    if *sd.borrow() {
-                        return;
+            let ha_notified = ha_state.ha_wake_notifier().notified();
+            let rev_notified = ha_state.revocation_wake_notifier().notified();
+            tokio::pin!(ha_notified);
+            tokio::pin!(rev_notified);
+            ha_notified.as_mut().enable();
+            rev_notified.as_mut().enable();
+
+            if ha_state.needs_ha_tick() {
+                tokio::select! {
+                    _ = sd.changed() => {
+                        if *sd.borrow() {
+                            return;
+                        }
                     }
+                    () = &mut rev_notified => {}
+                    () = tokio::time::sleep(HA_TICK_INTERVAL) => {}
                 }
-                _ = ticker.tick() => {
-                    ha_state.tick_ha_probes();
-                    ha_machine_limiter.evict_unauthorized(|mk, tier| {
-                        ha_state.has_active_authorized_machine_for_tier(mk, tier)
-                    });
+            } else {
+                tokio::select! {
+                    _ = sd.changed() => {
+                        if *sd.borrow() {
+                            return;
+                        }
+                    }
+                    () = &mut ha_notified => {}
+                    () = &mut rev_notified => {}
                 }
             }
+            ha_state.tick_ha_probes();
+            ha_machine_limiter.evict_unauthorized(|mk, tier| {
+                ha_state.has_active_authorized_machine_for_tier(mk, tier)
+            });
         }
     });
 

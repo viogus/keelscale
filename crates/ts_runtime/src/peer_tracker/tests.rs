@@ -2026,7 +2026,7 @@ async fn liveness_change_maps_apply_online() {
     online_change.insert(1 as ts_control::NodeId, true);
     online_change.insert(999 as ts_control::NodeId, true); // unknown id — ignored
     let changed = tracker.apply_liveness_changes(&online_change, &Default::default(), now);
-    assert!(changed);
+    assert_eq!(changed, (true, false));
     assert_eq!(
         tracker
             .peer_db
@@ -2041,7 +2041,7 @@ async fn liveness_change_maps_apply_online() {
     let mut seen_true = std::collections::BTreeMap::new();
     seen_true.insert(1 as ts_control::NodeId, true);
     let changed = tracker.apply_liveness_changes(&Default::default(), &seen_true, now);
-    assert!(changed);
+    assert_eq!(changed, (false, true));
     {
         let (_id, node) = tracker.peer_db.get(&(1 as ts_control::NodeId)).unwrap();
         assert_eq!(
@@ -2060,7 +2060,7 @@ async fn liveness_change_maps_apply_online() {
     let mut seen_false = std::collections::BTreeMap::new();
     seen_false.insert(1 as ts_control::NodeId, false);
     let changed = tracker.apply_liveness_changes(&Default::default(), &seen_false, now);
-    assert!(changed);
+    assert_eq!(changed, (false, true));
     {
         let (_id, node) = tracker.peer_db.get(&(1 as ts_control::NodeId)).unwrap();
         assert_eq!(
@@ -2076,7 +2076,10 @@ async fn liveness_change_maps_apply_online() {
     );
 
     // No-op when nothing matches / changes.
-    assert!(!tracker.apply_liveness_changes(&Default::default(), &Default::default(), now));
+    assert_eq!(
+        tracker.apply_liveness_changes(&Default::default(), &Default::default(), now),
+        (false, false)
+    );
 }
 
 /// A node's `user_id` joins against the accumulated UserProfiles table to resolve the owning
@@ -3176,4 +3179,141 @@ async fn reconnect_full_500_peers_reuses_cached_cofactors_and_preserves_ownershi
         Some(id42)
     );
     assert_eq!(tracker.peer_db.has(&peers[42].node_key), None);
+}
+
+#[tokio::test]
+async fn peer_db_clone_shares_node_arcs_and_pure_peer_seen_change_skips_publish() {
+    use crate::actor::Spawn as _;
+
+    let nk1 = ts_keys::NodePrivateKey::from([0x31u8; 32])
+        .public_key()
+        .to_bytes();
+    let nk2 = ts_keys::NodePrivateKey::from([0x32u8; 32])
+        .public_key()
+        .to_bytes();
+    let mut n1 = peer_node("cow-alpha", nk1);
+    n1.id = 701;
+    let mut n2 = peer_node("cow-beta", nk2);
+    n2.id = 702;
+
+    let mut db1 = PeerDb::default();
+    let id1 = db1.upsert(&n1);
+    let id2 = db1.upsert(&n2);
+    let mut db2 = db1.clone();
+
+    assert!(
+        Arc::ptr_eq(db1.node_arc(&id1).unwrap(), db2.node_arc(&id1).unwrap()),
+        "PeerDb::clone must share Arc<Node> allocations without deep cloning Node structs"
+    );
+    assert!(
+        Arc::ptr_eq(db1.node_arc(&id2).unwrap(), db2.node_arc(&id2).unwrap()),
+        "PeerDb::clone must share Arc<Node> allocations for all peers"
+    );
+
+    assert!(db2.set_online(n1.id, Some(true)));
+    assert!(db2.set_last_seen(n1.id, Some(local_now())));
+    assert!(
+        !Arc::ptr_eq(db1.node_arc(&id1).unwrap(), db2.node_arc(&id1).unwrap()),
+        "mutating peer 1 via COW must detach only peer 1's Arc<Node>"
+    );
+    assert!(
+        Arc::ptr_eq(db1.node_arc(&id2).unwrap(), db2.node_arc(&id2).unwrap()),
+        "untouched peer 2 must remain pointer-identical across COW mutation of peer 1"
+    );
+    assert_eq!(db1.get(&id1).unwrap().1.online, None);
+    assert_eq!(db2.get(&id1).unwrap().1.online, Some(true));
+
+    // Actor-level liveness filtering: pure `PeerSeenChange` skips `PeerState` broadcast, whereas
+    // `OnlineChange` publishes `PeerState { liveness_only: true, .. }`.
+    struct LogTap(Arc<std::sync::Mutex<Vec<Arc<PeerState>>>>);
+    impl Actor for LogTap {
+        type Args = Arc<std::sync::Mutex<Vec<Arc<PeerState>>>>;
+        type Error = Error;
+        async fn on_start(a: Self::Args, _s: ActorRef<Self>) -> Result<Self, Self::Error> {
+            Ok(Self(a))
+        }
+    }
+    impl Message<Arc<PeerState>> for LogTap {
+        type Reply = ();
+        async fn handle(&mut self, m: Arc<PeerState>, _c: &mut Context<Self, Self::Reply>) {
+            self.0.lock().unwrap().push(m);
+        }
+    }
+
+    let env = test_env();
+    let seen_states = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tap = LogTap::spawn(Arc::clone(&seen_states));
+    let tracker = PeerTracker::spawn(env.clone());
+    env.subscribe::<Arc<PeerState>>(&tap).await.unwrap();
+    drop(tracker.ask(AllPeers).await.unwrap());
+
+    env.publish(Arc::new(ts_control::StateUpdate {
+        from_cache: false,
+        new_map_session: true,
+        peer_update: Some(ts_control::PeerUpdate::Full(vec![n1.clone(), n2.clone()])),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    await_peer_count(&tracker, 2).await;
+    tokio::task::yield_now().await;
+    {
+        let log = seen_states.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(!log[0].liveness_only);
+    }
+
+    // Pure `PeerSeenChange` (channel D): updates `last_seen` & `peer_watch` without broadcasting `PeerState`.
+    let mut watch_rx = tracker.ask(WatchNetmap).await.unwrap();
+    let _ = watch_rx.borrow_and_update();
+    env.publish(Arc::new(ts_control::StateUpdate {
+        from_cache: false,
+        peer_seen_change: std::collections::BTreeMap::from([(n1.id, true)]),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(1), watch_rx.changed())
+        .await
+        .expect("peer_watch should refresh on PeerSeenChange")
+        .unwrap();
+    let p1_after_seen = tracker
+        .ask(PeerByStableId {
+            stable_id: n1.stable_id.clone(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(p1_after_seen.last_seen.is_some());
+    assert_eq!(
+        seen_states.lock().unwrap().len(),
+        1,
+        "pure PeerSeenChange must emit 0 PeerState broadcasts"
+    );
+
+    // `OnlineChange` (channel C): MUST broadcast `PeerState { liveness_only: true, .. }`.
+    env.publish(Arc::new(ts_control::StateUpdate {
+        from_cache: false,
+        online_change: std::collections::BTreeMap::from([(n1.id, true)]),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    for _ in 0..20 {
+        if seen_states.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let log = seen_states.lock().unwrap();
+    assert_eq!(log.len(), 2, "OnlineChange must emit a PeerState broadcast");
+    assert!(
+        log[1].liveness_only,
+        "OnlineChange-only update must set PeerState.liveness_only = true"
+    );
+    assert_eq!(
+        log[1].peers.get(&id1).unwrap().1.online,
+        Some(true),
+        "published snapshot must carry updated online=true state"
+    );
 }

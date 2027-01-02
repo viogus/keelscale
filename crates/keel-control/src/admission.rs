@@ -803,6 +803,11 @@ impl ConnAuthTracker {
         self.authed_cancel_tx.send_replace(true);
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_force_closed(&self) -> bool {
+        *self.authed_cancel_tx.borrow()
+    }
+
     pub(crate) fn touch_activity(&self) {
         *self
             .last_activity

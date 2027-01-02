@@ -314,7 +314,7 @@ fn match_peer_target<'a>(
             return Some((id, node));
         }
         if partial.is_none() && host_low.starts_with(&format!("{q_low}-")) {
-            partial = Some((id, node));
+            partial = Some((id, node.as_ref()));
         }
     }
     partial

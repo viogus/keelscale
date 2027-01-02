@@ -74,6 +74,8 @@ pub struct ControlState {
     inner: Mutex<InnerState>,
     pub(super) rev_tx: watch::Sender<u64>,
     pub(super) auth_keys_notify: Notify,
+    pub(super) ha_wake: Notify,
+    pub(super) revocation_wake: Notify,
     external_base_url: Option<String>,
     pub(super) state_path: Option<PathBuf>,
     persist_healthy: AtomicBool,
@@ -250,6 +252,8 @@ impl ControlState {
             inner: Mutex::new(inner),
             rev_tx,
             auth_keys_notify: Notify::new(),
+            ha_wake: Notify::new(),
+            revocation_wake: Notify::new(),
             external_base_url,
             state_path,
             persist_healthy: AtomicBool::new(true),
@@ -411,6 +415,28 @@ impl ControlState {
         &self.auth_keys_notify
     }
 
+    /// Notifier woken whenever [`Self::needs_ha_tick`] transitions to `true` (`RES-05`).
+    pub fn ha_wake_notifier(&self) -> &Notify {
+        &self.ha_wake
+    }
+
+    /// Notifier woken whenever a node or machine binding is revoked/expired/removed so the parked
+    /// HA maintenance task immediately evicts unauthorized `MachineSessionLimiter` slots.
+    pub fn revocation_wake_notifier(&self) -> &Notify {
+        &self.revocation_wake
+    }
+
+    /// Returns `true` iff periodic 500ms HA probing or unstreamed-ephemeral reaping is required.
+    pub fn needs_ha_tick(&self) -> bool {
+        crate::state_ha::needs_ha_tick_inner(&self.lock_inner())
+    }
+
+    pub(crate) fn notify_ha_if_needed(&self, active: bool) {
+        if active {
+            self.ha_wake.notify_one();
+        }
+    }
+
     /// Sorted, deduplicated list of currently authorized `NodePublicKey`s for `--authorized-keys-out`.
     pub fn authorized_node_keys(&self) -> Vec<NodePublicKey> {
         let guard = self.lock_inner();
@@ -492,6 +518,7 @@ impl ControlState {
         };
         if reaped {
             self.auth_keys_notify.notify_one();
+            self.revocation_wake.notify_one();
         }
     }
 

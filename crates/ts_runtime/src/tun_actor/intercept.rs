@@ -322,7 +322,7 @@ fn build_dns_view_with_self(
                     .filter(|(pid, p)| {
                         !p.expired && !p.unsigned_peer_api_only && peers.is_tunnel_peer_owner(**pid)
                     })
-                    .map(|(_, p)| p)
+                    .map(|(_, p)| p.as_ref())
             };
             let id = env.resolve_exit_node_in_tailnet(owned_iter(), peers.local_tailnet())?;
             owned_iter().find(|peer| {

@@ -165,7 +165,12 @@ impl ControlState {
                 client_machine_key,
                 &req,
             ) {
-                FastMapOutcome::Done(res) => return res,
+                FastMapOutcome::Done(res) => {
+                    let wake_ha = res.is_ok() && crate::state_ha::needs_ha_tick_inner(&guard);
+                    drop(guard);
+                    self.notify_ha_if_needed(wake_ha);
+                    return res;
+                }
                 FastMapOutcome::NeedsPersistPath { rate_prechecked } => rate_prechecked,
             }
         };
@@ -355,6 +360,9 @@ impl ControlState {
         } else if changed {
             bump_revision_for_node(&mut guard, &self.rev_tx, Some(node_id));
         }
+        let wake_ha = crate::state_ha::needs_ha_tick_inner(&guard);
+        drop(guard);
+        self.notify_ha_if_needed(wake_ha);
         Ok(node_id)
     }
 
@@ -387,6 +395,9 @@ impl ControlState {
                 MAX_QUEUED_HA_PINGS_PER_STREAM,
             ) {
                 FastMapOutcome::Done(res) => {
+                    let wake_ha = res.is_ok() && crate::state_ha::needs_ha_tick_inner(&guard);
+                    drop(guard);
+                    self.notify_ha_if_needed(wake_ha);
                     return res.map(|(node_id, node_key, stream_id, ping_rx, cancel_rx)| {
                         let rev_rx = self.rev_tx.subscribe();
                         (
@@ -629,6 +640,9 @@ impl ControlState {
             bump_revision_for_node(&mut guard, &self.rev_tx, Some(node_id));
         }
         let rev_rx = self.rev_tx.subscribe();
+        let wake_ha = crate::state_ha::needs_ha_tick_inner(&guard);
+        drop(guard);
+        self.notify_ha_if_needed(wake_ha);
         Ok((
             MapSessionGuard {
                 state: Arc::clone(self),
@@ -691,10 +705,13 @@ impl ControlState {
                 handle_node_online_transition(&mut guard, &self.rev_tx, node_id, false);
             }
         }
+        let wake_ha = crate::state_ha::needs_ha_tick_inner(&guard);
         drop(guard);
         if removed_ephemeral {
             self.auth_keys_notify.notify_one();
+            self.revocation_wake.notify_one();
         }
+        self.notify_ha_if_needed(wake_ha);
     }
 
     /// Fast visibility check: returns `true` if the transition `prev_rev -> cur_rev` was a single

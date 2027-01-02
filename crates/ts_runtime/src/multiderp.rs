@@ -1443,6 +1443,7 @@ async fn run_derp_once(
                         Some(node_key) => {
                             if record_observed_route_checked(observed_routes, peer_db, peer_id, id) {
                                 tracing::trace!(parent: &span, %peer_id, region_id = %id, "learned observed derp route for peer");
+                                env.direct_path_changed.notify_one();
                             }
                             let src = DerpSource { node_key, region_id: id.0.get() };
                             demux_relayed_disco(pkts, sock.as_deref(), src).await
@@ -1864,6 +1865,7 @@ impl Message<Arc<ts_control::StateUpdate>> for Multiderp {
             .collect();
         ids.sort_unstable();
         *poisoned_write(&self.available_regions) = ids;
+        self.env.direct_path_changed.notify_one();
     }
 }
 
@@ -1873,11 +1875,15 @@ impl Message<Arc<PeerState>> for Multiderp {
     async fn handle(&mut self, msg: Arc<PeerState>, _ctx: &mut Context<Self, Self::Reply>) {
         // Swap `peer_db` before retaining `observed_routes` so concurrent region readers cannot
         // validate a departed peer against the stale db and re-insert it after `retain`.
-        {
+        let had_previous = {
             let mut db = poisoned_write(&self.peer_db);
-            *db = Some(msg.peers.clone());
+            let had = db.replace(msg.peers.clone()).is_some();
             self.peer_db_epoch
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
+            had
+        };
+        if msg.liveness_only && had_previous {
+            return;
         }
         poisoned_write(&self.observed_routes).retain(|peer_id, _| {
             msg.peers.get(peer_id).is_some_and(|(id, node)| {
@@ -1961,6 +1967,7 @@ impl Message<SetHomeRegion> for Multiderp {
                 }
 
                 tracing::info!(region_id = %id, "new home derp region selected (from control runner)");
+                self.env.direct_path_changed.notify_one();
             }
         }
     }

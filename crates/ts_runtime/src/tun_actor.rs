@@ -1167,7 +1167,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                     .filter(|(pid, p)| {
                         !p.expired && !p.unsigned_peer_api_only && peers.is_tunnel_peer_owner(**pid)
                     })
-                    .map(|(_, p)| p);
+                    .map(|(_, p)| p.as_ref());
                 self.env
                     .resolve_exit_node_in_tailnet(owned, peers.local_tailnet())
             });
@@ -1254,7 +1254,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
                     .filter(|(pid, p)| {
                         !p.expired && !p.unsigned_peer_api_only && peers.is_tunnel_peer_owner(**pid)
                     })
-                    .map(|(_, p)| p);
+                    .map(|(_, p)| p.as_ref());
                 self.env
                     .resolve_exit_node_in_tailnet(owned, peers.local_tailnet())
             })
@@ -2208,7 +2208,7 @@ impl TunActor {
                     .filter(|(pid, p)| {
                         !p.expired && !p.unsigned_peer_api_only && peers.is_tunnel_peer_owner(**pid)
                     })
-                    .map(|(_, p)| p);
+                    .map(|(_, p)| p.as_ref());
                 self.env
                     .resolve_exit_node_in_tailnet(owned, peers.local_tailnet())
             })
@@ -2285,7 +2285,7 @@ impl TunActor {
                 .filter(|(pid, p)| {
                     !p.expired && !p.unsigned_peer_api_only && peers.is_tunnel_peer_owner(**pid)
                 })
-                .map(|(_, p)| p);
+                .map(|(_, p)| p.as_ref());
             self.env
                 .resolve_exit_node_in_tailnet(owned, peers.local_tailnet())
         });
@@ -2332,8 +2332,11 @@ impl Message<Arc<PeerState>> for TunActor {
     async fn handle(&mut self, state: Arc<PeerState>, _ctx: &mut Context<Self, Self::Reply>) {
         // Store the latest peer db so the host-FIB peer-route fold can be (re)computed: on the next
         // device build (if the device isn't up yet) and on this re-apply path (if it is).
+        let had_peers = self.peers.is_some();
         self.peers = Some(state.peers.clone());
-        drop(self.refresh_peer_dns_and_apply_routes());
+        if !(state.liveness_only && had_peers) {
+            drop(self.refresh_peer_dns_and_apply_routes());
+        }
     }
 }
 

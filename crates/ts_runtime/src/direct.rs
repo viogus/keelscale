@@ -1374,11 +1374,13 @@ impl Message<Arc<PeerState>> for DirectManager {
             // the old snapshot or the new generation with the new snapshot; bumping before taking
             // the write lock let a reader cache the old snapshot under the new generation (3A/3B/RT3).
             let mut db = poisoned_write(&self.peer_db);
-            let previous = db.clone();
-            *db = Some(msg.peers.clone());
+            let previous = db.replace(msg.peers.clone());
             self.peer_db_gen.fetch_add(1, Ordering::Release);
             previous
         };
+        if msg.liveness_only && previous.is_some() {
+            return;
+        }
         if let Some(ref sock) = self.sock {
             // Revalidate DERP relay sessions against the freshly swapped netmap, before the
             // awaited reconcile to the sock: the revalidation must never observe a generation

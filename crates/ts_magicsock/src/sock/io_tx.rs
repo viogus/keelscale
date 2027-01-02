@@ -296,10 +296,16 @@ impl MagicSock {
         peer: &DiscoPublicKey,
         available_regions: &[u16],
     ) -> Option<u16> {
-        let mut paths = lock(&self.paths);
-        paths
-            .get_mut(peer)
-            .and_then(|pp| pp.tcp_fallback_mut().rotate_derp_region(available_regions))
+        let rotated = {
+            let mut paths = lock(&self.paths);
+            paths
+                .get_mut(peer)
+                .and_then(|pp| pp.tcp_fallback_mut().rotate_derp_region(available_regions))
+        };
+        if rotated.is_some() {
+            self.path_confirmed_notify.notify_one();
+        }
+        rotated
     }
 
     /// Poll whether a bounded UDP recovery probe (`15s -> 30s -> 60s` backoff) is due for `peer`

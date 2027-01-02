@@ -1477,22 +1477,10 @@ impl DataPlane {
     }
 }
 
-/// The longest the dataplane will sleep waiting for a timer when *no* event is scheduled.
-const MAX_IDLE_SLEEP: core::time::Duration = core::time::Duration::from_secs(5);
-
 async fn sleep_until_event(deadline: Option<tokio::time::Instant>) {
-    let until = next_wakeup(deadline, tokio::time::Instant::now(), MAX_IDLE_SLEEP);
-    tokio::time::sleep_until(until).await;
-}
-
-fn next_wakeup<I: core::ops::Add<core::time::Duration, Output = I> + Copy>(
-    deadline: Option<I>,
-    now: I,
-    max_idle_sleep: core::time::Duration,
-) -> I {
     match deadline {
-        Some(deadline) => deadline,
-        None => now + max_idle_sleep,
+        Some(until) => tokio::time::sleep_until(until).await,
+        None => core::future::pending::<()>().await,
     }
 }
 

@@ -286,7 +286,7 @@ impl PeerTracker {
         self.peer_db
             .peers()
             .values()
-            .map(StatusNode::from_node)
+            .map(|n| StatusNode::from_node(n))
             .collect()
     }
 
@@ -600,7 +600,11 @@ mod msg_impl {
         /// the natural "not connected yet" analog (an immediate answer, no queueing needed: callers
         /// that need a populated list await `Running` first).
         pub fn all_peers(&self) -> Vec<Node> {
-            self.peer_db.peers().values().cloned().collect()
+            self.peer_db
+                .peers()
+                .values()
+                .map(|n| (**n).clone())
+                .collect()
         }
 
         pub fn tunnel_owner_peers(&self) -> Vec<Node> {
@@ -608,7 +612,7 @@ mod msg_impl {
                 .peers()
                 .iter()
                 .filter(|(id, _)| self.peer_db.is_tunnel_peer_owner(**id))
-                .map(|(_, n)| n.clone())
+                .map(|(_, n)| (**n).clone())
                 .collect()
         }
 
@@ -878,6 +882,9 @@ pub(crate) struct PeerState {
     /// Whether this snapshot originates from an unvalidated disk-cached netmap replay (`[H-10]`).
     pub from_cache: bool,
     pub silent_disco: bool,
+    /// `true` iff this snapshot only reflects peer `online` liveness transitions (`OnlineChange`)
+    /// with zero key, endpoint, route, tailnet, or expiry modifications (`RES-10`).
+    pub liveness_only: bool,
 }
 
 /// Persisted monotonic `ControlTime` watermark delivered to `PeerTracker` on boot (`[H-02]`).
@@ -971,7 +978,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
         // *before* the no-peer-update early return — otherwise online status freezes at the last
         // full-node/patch value. Each entry only ever *sets* a value (never back to unknown).
         // `now` (above) is also the wall clock for a `PeerSeenChange: true` (Go uses `clock.Now()`).
-        let liveness_changed =
+        let (online_changed, seen_changed) =
             self.apply_liveness_changes(&msg.online_change, &msg.peer_seen_change, now);
 
         if msg.peer_update.is_none() && msg.peer_patches.is_empty() {
@@ -993,16 +1000,16 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
             if became_live_peers {
                 self.prune_user_profiles(&msg.user_profiles);
             }
-            if liveness_changed
-                || tailnet_changed
+            let structural_change = tailnet_changed
                 || !clock_expired_upserts.is_empty()
                 || !cleared_cached_deletions.is_empty()
-                || became_live_peers
-            {
+                || became_live_peers;
+            if online_changed || structural_change {
                 let mut publish_upserts = clock_expired_upserts;
                 if tailnet_changed {
                     publish_upserts.extend(self.peer_db.peers().keys().copied());
                 }
+                let liveness_only = online_changed && !structural_change;
                 self.service_pending_requests();
                 self.peer_watch.send_replace(self.status_peers());
                 if let Err(e) = self
@@ -1013,11 +1020,17 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
                         peers: Arc::new(self.peer_db.clone()),
                         from_cache: !self.has_live_peers,
                         silent_disco: self.silent_disco(),
+                        liveness_only,
                     }))
                     .await
                 {
                     tracing::error!(error = %e, "publishing liveness-only peer state update");
                 }
+            } else if seen_changed {
+                // Pure `PeerSeenChange`: refresh local `watch_netmap` status subscribers without
+                // broadcasting a full `PeerState` across dataplane/route/BART actors (`RES-10`).
+                self.service_pending_requests();
+                self.peer_watch.send_replace(self.status_peers());
             }
             return;
         }
@@ -1101,6 +1114,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
                 peers: Arc::new(self.peer_db.clone()),
                 from_cache: !self.has_live_peers,
                 silent_disco: self.silent_disco(),
+                liveness_only: false,
             }))
             .await
         {
@@ -1136,6 +1150,7 @@ impl Message<PeerDiscoKeyAdvertisement> for PeerTracker {
                 peers: Arc::new(self.peer_db.clone()),
                 from_cache: !self.has_live_peers,
                 silent_disco: self.silent_disco(),
+                liveness_only: false,
             }))
             .await
         {
@@ -1169,6 +1184,7 @@ impl Message<DiscoKeyObserved> for PeerTracker {
                 peers: Arc::new(self.peer_db.clone()),
                 from_cache: !self.has_live_peers,
                 silent_disco: self.silent_disco(),
+                liveness_only: false,
             }))
             .await
         {
@@ -1221,6 +1237,7 @@ impl Message<ExpiryTimerFired> for PeerTracker {
                 peers: Arc::new(self.peer_db.clone()),
                 from_cache: !self.has_live_peers,
                 silent_disco: self.silent_disco(),
+                liveness_only: false,
             }))
             .await
         {
@@ -1252,6 +1269,7 @@ impl Message<RepublishState> for PeerTracker {
                 peers: Arc::new(self.peer_db.clone()),
                 from_cache: !self.has_live_peers,
                 silent_disco: self.silent_disco(),
+                liveness_only: false,
             }))
             .await
         {

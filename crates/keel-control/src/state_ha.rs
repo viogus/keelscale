@@ -659,3 +659,15 @@ pub(crate) fn can_accept_ha_pong_inner(
         crate::state::PreflightAuth::Dynamic
     })
 }
+
+/// Whether the 500ms HA probe / ephemeral GC loop has active work requiring periodic wakeups
+/// (`RES-05`): multi-owner HA subnet routers, in-flight HA probes, unhealthy HA routers awaiting
+/// recovery, or unstreamed dynamic `ephemeral` registrations awaiting 60s GC.
+pub(crate) fn needs_ha_tick_inner(inner: &InnerState) -> bool {
+    !inner.ha_multi_owner_routers.is_empty()
+        || !inner.pending_ha_probes.is_empty()
+        || !inner.unhealthy_routers.is_empty()
+        || inner.nodes.values().any(|n| {
+            !n.is_static && n.ephemeral && n.active_stream_ids.is_empty() && !n.persist_in_flight
+        })
+}

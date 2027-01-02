@@ -5258,3 +5258,208 @@ fn encode_zstd_json_frame_clears_and_shrinks_oversized_tls_scratch_on_serialize_
         "oversized TLS scratch buffer must shrink on error path (got {cap_after_err} B)"
     );
 }
+
+#[tokio::test]
+async fn merged_map_stream_guardian_sleeps_idle_and_reaps_cancelled_zero_window_stream_plus_idle_ha_park() {
+    use std::sync::Arc;
+
+    let n1 = NodeState::generate();
+    let n2 = NodeState::generate();
+    let ephem_secret = "res05-ephem-bootstrap-secret";
+    let ephem_sha = {
+        let d = digest(&SHA256, ephem_secret.as_bytes());
+        let mut s = String::with_capacity(64);
+        for b in d.as_ref() {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    };
+
+    let idle_manifest_raw = format!(
+        r#"{{
+          "domain": "idle.keel.test",
+          "users": [{{ "id": 1, "login_name": "ops@keel.test" }}],
+          "nodes": [
+            {{
+              "id": 1,
+              "name": "r1",
+              "user": "ops@keel.test",
+              "node_key": "{}",
+              "machine_key": "{}",
+              "ipv4": "100.64.0.1",
+              "tags": ["tag:router"]
+            }},
+            {{
+              "id": 2,
+              "name": "r2",
+              "user": "ops@keel.test",
+              "node_key": "{}",
+              "machine_key": "{}",
+              "ipv4": "100.64.0.2",
+              "tags": ["tag:router"]
+            }}
+          ],
+          "bootstrap_keys": [
+            {{ "name": "eph", "key_sha256": "{ephem_sha}", "tags": ["tag:router"], "ephemeral": true, "reusable": true }}
+          ],
+          "acls": [{{ "src": ["*"], "dst": ["*:*"] }}]
+        }}"#,
+        n1.node_keys.public, n1.machine_keys.public, n2.node_keys.public, n2.machine_keys.public,
+    );
+    let m_idle = TailnetManifest::parse_and_validate(&idle_manifest_raw).unwrap();
+    let state = crate::state::ControlState::new(m_idle, None).unwrap();
+
+    // 1. Idle static tailnet with no multi-owner HA routers and no unstreamed ephemerals:
+    assert!(
+        !state.needs_ha_tick(),
+        "idle static tailnet without multi-owner HA routers or unstreamed ephemerals must park HA tick"
+    );
+
+    // Register an unstreamed dynamic ephemeral node: `needs_ha_tick()` must flip `true` and wake `ha_wake`.
+    let ha_waiter = state.ha_wake_notifier().notified();
+    tokio::pin!(ha_waiter);
+    ha_waiter.as_mut().enable();
+    let dyn_eph = NodeState::generate();
+    let reg_req = crate::wire::WireRegisterRequest {
+        version: 109,
+        node_key: Some(dyn_eph.node_keys.public),
+        auth: Some(crate::wire::WireRegisterAuth {
+            auth_key: ephem_secret.to_string(),
+        }),
+        ephemeral: true,
+        ..Default::default()
+    };
+    let (reg_resp, _) = state
+        .handle_register_async(dyn_eph.machine_keys.public, reg_req)
+        .await;
+    assert!(reg_resp.machine_authorized);
+    assert!(
+        state.needs_ha_tick(),
+        "unstreamed dynamic ephemeral must flip needs_ha_tick() to true"
+    );
+    tokio::time::timeout(Duration::from_millis(100), ha_waiter)
+        .await
+        .expect("registering unstreamed ephemeral must notify ha_wake");
+
+    // Age the unstreamed ephemeral past 60s and reap via `tick_ha_probes()`: must return to `false`!
+    {
+        let mut inner = state.lock_inner();
+        let eid = *inner.key_to_id.get(&dyn_eph.node_keys.public).unwrap();
+        let rec = inner.nodes.get_mut(&eid).unwrap();
+        rec.created -= chrono::Duration::seconds(120);
+        rec.last_seen = None;
+    }
+    state.tick_ha_probes();
+    assert!(
+        !state.needs_ha_tick(),
+        "reaping the last unstreamed ephemeral must return needs_ha_tick() to false"
+    );
+
+    // Reload manifest where `r1` and `r2` share approved subnet `10.99.0.0/24`: `needs_ha_tick()` flips `true`!
+    let ha_manifest_raw = idle_manifest_raw
+        .replace(
+            r#""ipv4": "100.64.0.1","#,
+            r#""ipv4": "100.64.0.1", "approved_routes": ["10.99.0.0/24"],"#,
+        )
+        .replace(
+            r#""ipv4": "100.64.0.2","#,
+            r#""ipv4": "100.64.0.2", "approved_routes": ["10.99.0.0/24"],"#,
+        );
+    let m_ha = TailnetManifest::parse_and_validate(&ha_manifest_raw).unwrap();
+    state.reload_manifest_async(m_ha).await.unwrap();
+    assert!(
+        state.needs_ha_tick(),
+        "two routers sharing a subnet must flip needs_ha_tick() to true"
+    );
+
+    // 2. Merged zero-idle-wakeup map stream guardian (`[M-10]` HTTP/2 `WINDOW_SIZE = 0` defense):
+    let map_req = crate::wire::WireMapRequest {
+        version: 109,
+        node_key: Some(n1.node_keys.public),
+        disco_key: Some(n1.disco_keys.public),
+        stream: true,
+        ..Default::default()
+    };
+    let (guard, ping_rx, rev_rx) = state
+        .open_map_session_async(n1.machine_keys.public, map_req)
+        .await
+        .expect("open map session for r1");
+    let pools = crate::server::ConnectionPools::new();
+    let (unauth_slot, _unauth_cancel) = pools
+        .preauth_pool
+        .try_acquire(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &pools.preauth_ip_limiter,
+        )
+        .unwrap();
+    let (authed_cancel_tx, _authed_cancel_rx) = watch::channel(false);
+    let tracker = crate::admission::ConnAuthTracker::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        n1.machine_keys.public,
+        unauth_slot,
+        authed_cancel_tx,
+        &pools,
+    );
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let active_guard = tracker.enter_map_stream();
+    let idle_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let unpolled_body = crate::server::build_map_stream_body_for_test(
+        Arc::clone(&state),
+        guard,
+        ping_rx,
+        rev_rx,
+        shutdown_rx,
+        false,
+        false,
+        Arc::clone(&tracker),
+        active_guard,
+        Duration::from_millis(60),
+        Duration::from_millis(20),
+        Some(Arc::clone(&idle_polls)),
+    );
+
+    // Let the guardian enter its initial idle park, then sleep 70ms (>3x the 20ms drain poll interval)
+    // without polling `unpolled_body`: guardian MUST sleep with 0 timer wakeups while `!drain_active`.
+    tokio::task::yield_now().await;
+    let polls_at_park = idle_polls.load(std::sync::atomic::Ordering::Acquire);
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    assert_eq!(
+        idle_polls.load(std::sync::atomic::Ordering::Acquire),
+        polls_at_park,
+        "merged map stream guardian must incur 0 timer wakeups while idle"
+    );
+    assert!(!tracker.is_force_closed());
+
+    // Now revoke `r1` via manifest reload while `unpolled_body` remains HELD UNPOLLED (simulating
+    // an attacker holding HTTP/2 stream flow-control at `WINDOW_SIZE = 0`): guardian MUST wake on
+    // `cancel_watch` and call `force_close_conn()` after `cancel_reap_delay` (`60ms`)!
+    let revoked_raw = idle_manifest_raw.replace(
+        &format!(
+            r#"{{
+              "id": 1,
+              "name": "r1",
+              "user": "ops@keel.test",
+              "node_key": "{}",
+              "machine_key": "{}",
+              "ipv4": "100.64.0.1",
+              "tags": ["tag:router"]
+            }},"#,
+            n1.node_keys.public, n1.machine_keys.public
+        ),
+        "",
+    );
+    let m_revoked = TailnetManifest::parse_and_validate(&revoked_raw).unwrap();
+    state.reload_manifest_async(m_revoked).await.unwrap();
+    tokio::task::yield_now().await;
+    assert!(
+        !tracker.is_force_closed(),
+        "guardian must allow graceful drain window before force_close_conn"
+    );
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    assert!(
+        tracker.is_force_closed(),
+        "merged guardian must force-close connection when cancelled stream is held unpolled at H2 WINDOW_SIZE=0"
+    );
+    drop(unpolled_body);
+}

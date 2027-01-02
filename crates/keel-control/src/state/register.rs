@@ -343,7 +343,19 @@ impl ControlState {
                 client_machine_key,
                 &req,
             ) {
-                FastRegisterOutcome::Done(fast) => return fast,
+                FastRegisterOutcome::Done(fast) => {
+                    let wake_ha = crate::state_ha::needs_ha_tick_inner(&guard);
+                    let wake_rev = fast.0.node_key_expired && fast.1;
+                    drop(guard);
+                    if fast.1 {
+                        self.auth_keys_notify.notify_one();
+                    }
+                    if wake_rev {
+                        self.revocation_wake.notify_one();
+                    }
+                    self.notify_ha_if_needed(wake_ha);
+                    return fast;
+                }
                 FastRegisterOutcome::NeedsSlowPath { durable_prechecked } => durable_prechecked,
             }
         };
@@ -597,10 +609,13 @@ impl ControlState {
                 if let Some(digest) = consumed_digest.as_deref() {
                     guard.consumed_bootstrap_digests.insert(digest.to_string());
                 }
+                let wake_ha = crate::state_ha::needs_ha_tick_inner(&guard);
                 drop(guard);
                 if !was_expired {
                     self.auth_keys_notify.notify_one();
+                    self.revocation_wake.notify_one();
                 }
+                self.notify_ha_if_needed(wake_ha);
                 return (WireRegisterResponse::expired(uid, &login), !was_expired);
             }
 
@@ -845,10 +860,16 @@ impl ControlState {
                     bump_revision_for_node(&mut guard, &self.rev_tx, Some(existing_id));
                 }
             }
+            let wake_ha = crate::state_ha::needs_ha_tick_inner(&guard);
+            let did_evict = cross_key_evict.is_some();
             drop(guard);
             if unexpired {
                 self.auth_keys_notify.notify_one();
             }
+            if did_evict {
+                self.revocation_wake.notify_one();
+            }
+            self.notify_ha_if_needed(wake_ha);
             return (
                 WireRegisterResponse::authorized(uid, &login, display.as_deref()),
                 unexpired,
@@ -1110,8 +1131,14 @@ impl ControlState {
             if let Some(digest) = consumed_digest.as_deref() {
                 guard.consumed_bootstrap_digests.insert(digest.to_string());
             }
+            let wake_ha = crate::state_ha::needs_ha_tick_inner(&guard);
+            let did_evict = cross_key_evict.is_some();
             drop(guard);
             self.auth_keys_notify.notify_one();
+            if did_evict {
+                self.revocation_wake.notify_one();
+            }
+            self.notify_ha_if_needed(wake_ha);
             return (
                 WireRegisterResponse::authorized(uid, &login, display.as_deref()),
                 true,
@@ -1340,8 +1367,14 @@ impl ControlState {
         if let Some(digest) = consumed_digest.as_deref() {
             guard.consumed_bootstrap_digests.insert(digest.to_string());
         }
+        let wake_ha = crate::state_ha::needs_ha_tick_inner(&guard);
+        let did_evict = evict_expired.is_some();
         drop(guard);
         self.auth_keys_notify.notify_one();
+        if did_evict {
+            self.revocation_wake.notify_one();
+        }
+        self.notify_ha_if_needed(wake_ha);
         (
             WireRegisterResponse::authorized(uid, &login, display.as_deref()),
             true,

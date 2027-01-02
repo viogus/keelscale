@@ -152,18 +152,30 @@ impl Actor for RouteUpdater {
         };
         let direct_sock = direct.ask(direct::SockHandle).await.ok().flatten();
 
-        // Periodically poke ourselves to re-evaluate direct-path availability, and wake
-        // immediately whenever disco confirms a new direct path. Holds a weak ref so the loop exits
-        // once the actor is gone.
+        // Wake immediately whenever disco/DERP path state changes (`direct_path_changed`), and
+        // only arm periodic RTT polling (`RECOMPUTE_INTERVAL`) while `SplitRouteRuntime` or
+        // `ExitNodeSelector::Auto` actively consumes smoothed UDP RTT telemetry (`RES-05`).
         let weak = actor_ref.downgrade();
         let direct_path_changed = env.direct_path_changed.clone();
+        let env_for_loop = env.clone();
+        let split_rx_for_loop = split_route_rx.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(RECOMPUTE_INTERVAL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                tokio::select! {
-                    _ = interval.tick() => {}
-                    _ = direct_path_changed.notified() => {}
+                let notified = direct_path_changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let needs_periodic_rtt = split_rx_for_loop.borrow().is_some()
+                    || matches!(
+                        env_for_loop.exit_node(),
+                        Some(ts_control::ExitNodeSelector::Auto)
+                    );
+                if needs_periodic_rtt {
+                    tokio::select! {
+                        _ = tokio::time::sleep(RECOMPUTE_INTERVAL) => {}
+                        _ = &mut notified => {}
+                    }
+                } else {
+                    notified.await;
                 }
                 let Some(aref) = weak.upgrade() else {
                     break;
@@ -264,7 +276,7 @@ pub(crate) fn compute_vip_owners_uncached(
             }
         }
         if !p.expired && !p.unsigned_peer_api_only && peers.is_tunnel_peer_owner(id) {
-            live.push((id, p));
+            live.push((id, p.as_ref()));
         }
     }
     live.sort_by_key(|(_, p)| (!p.in_local_tailnet(local_tn), p.stable_id.0.as_str()));
@@ -438,6 +450,7 @@ impl RouteUpdater {
                         && !p.unsigned_peer_api_only
                         && state.peers.is_tunnel_peer_owner(**id)
                 })
+                .map(|(id, p)| (id, p.as_ref()))
                 .collect();
             v.sort_by_key(|(_, p)| (p.in_local_tailnet(local_tn), p.stable_id.0.as_str()));
             v

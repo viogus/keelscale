@@ -73,6 +73,7 @@ impl SourceFilterUpdater {
                     && !n.unsigned_peer_api_only
                     && state_update.peers.is_tunnel_peer_owner(**id)
             })
+            .map(|(id, n)| (id, n.as_ref()))
             .collect();
         ordered_peers.sort_by_key(|(_, n)| (n.in_local_tailnet(local_tn), n.stable_id.0.as_str()));
 
@@ -250,6 +251,10 @@ impl Message<Arc<PeerState>> for SourceFilterUpdater {
         state_update: Arc<PeerState>,
         _ctx: &mut Context<Self, Self::Reply>,
     ) {
+        if state_update.liveness_only && self.last_peer_state.is_some() {
+            self.last_peer_state = Some(state_update);
+            return;
+        }
         self.rebuild_and_publish(&state_update).await;
         self.last_peer_state = Some(state_update);
     }
