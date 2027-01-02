@@ -222,43 +222,7 @@ pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, E
     }
 }
 
-/// Validate a `DERPMap` server hostname as a bare RFC 1123 domain name or IP literal, rejecting
-/// URL path/query/fragment/authority delimiters and control characters (`[H-08]`).
-#[must_use]
-pub fn is_valid_derp_hostname(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 253 {
-        return false;
-    }
-    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        return inner.parse::<core::net::Ipv6Addr>().is_ok();
-    }
-    if trimmed.parse::<IpAddr>().is_ok() {
-        return true;
-    }
-    let no_dot = trimmed.strip_suffix('.').unwrap_or(trimmed);
-    if no_dot.is_empty() {
-        return false;
-    }
-    if trimmed.bytes().any(|b| {
-        matches!(
-            b,
-            b'/' | b'?' | b'#' | b'@' | b':' | b'\\' | b' ' | b'\t' | b'\r' | b'\n'
-        ) || b <= 0x20
-            || b >= 0x7f
-    }) {
-        return false;
-    }
-    no_dot.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    })
-}
+pub use crate::is_valid_derp_hostname;
 
 /// Check whether `ip` is a permissible underlay dial target for a DERP/STUN server named
 /// `hostname`:

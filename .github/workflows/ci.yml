@@ -148,7 +148,9 @@ jobs:
           cargo check --locked -p keelscale-engine --no-default-features --features portmapper --tests
           cargo check --locked -p keelscale-engine --no-default-features --features network-monitor --tests
           cargo check --locked -p keelscale --features portmapper --tests
+          cargo check --locked -p keel-control --bin keel-control
           cargo check --locked -p keel-control --bins --tests
+          cargo check --locked -p keelscale_control -p keelscale_derp --no-default-features
           cargo check --locked -p keelscale_packet -p keelscale_transport -p keelscale_netstack_smoltcp --no-default-features
           cargo check --locked -p keelscale_transport --no-default-features --features serde
 

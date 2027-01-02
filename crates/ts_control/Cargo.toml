@@ -18,14 +18,14 @@ rust-version.workspace = true
 name = "ts_control"
 [dependencies]
 # Our crates.
-ts_bitset = { workspace = true, features = ["dynbitset"] }
+ts_bitset = { workspace = true, features = ["dynbitset"], optional = true }
 ts_capability = { workspace = true, features = ["node", "serde"] }
 ts_control_serde.workspace = true
-ts_http_util.workspace = true
+ts_http_util = { workspace = true, optional = true }
 ts_keys.workspace = true
 ts_packet.workspace = true
 ts_packetfilter = { workspace = true, features = ["serde-state"] }
-ts_derp.workspace = true
+ts_derp = { workspace = true, default-features = false }
 
 # Unconditionally required dependencies.
 base64.workspace = true
@@ -33,6 +33,7 @@ blake2.workspace = true
 bytes.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
 noise-protocol = "0.2"
+rustls-pki-types.workspace = true
 x25519-dalek.workspace = true
 # SHA-256 over the canonical VIP-services JSON for `HostInfo.ServicesHash` (the c2n
 # `/vip-services` advertise signal). Already in the dep tree via `ts_http_util::tls` +
@@ -44,8 +45,8 @@ ring = "0.17"
 # before deserializing. Pure-Rust (no C zstd-sys / aws-lc / openssl / SIMD), preserving the
 # ring-only, musl-static posture. Decode-only: a reusable `DecompressContext` and frame header
 # parser from `zrip-decode` + `zrip-core` (with compression kept dev-only in `zrip`).
-zrip-core.workspace = true
-zrip-decode.workspace = true
+zrip-core = { workspace = true, optional = true }
+zrip-decode = { workspace = true, optional = true }
 chrono = { workspace = true, features = ["serde"] }
 ipnet = { workspace = true, features = ["serde"] }
 pin-project-lite.workspace = true
@@ -54,7 +55,7 @@ serde_json.workspace = true
 static_assertions.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
-tokio-util = { workspace = true, features = ["codec", "time"] }
+tokio-util = { workspace = true, features = ["codec"] }
 tracing.workspace = true
 url = { workspace = true, features = ["serde", "std"] }
 zerocopy.workspace = true
@@ -104,7 +105,18 @@ required-features = ["async_tokio"]
 
 [features]
 default = ["async_tokio"]
-async_tokio = ["tokio/fs", "tokio/time", "dep:tokio-stream", "dep:rand"]
+async_tokio = [
+    "tokio/fs",
+    "tokio/time",
+    "tokio-util/time",
+    "ts_derp/client",
+    "dep:tokio-stream",
+    "dep:rand",
+    "dep:ts_bitset",
+    "dep:ts_http_util",
+    "dep:zrip-core",
+    "dep:zrip-decode",
+]
 
 # Allow derp connections to be made without verifying TLS certs. Only for use in tests.
 insecure-derp = ["ts_derp/insecure-for-tests"]

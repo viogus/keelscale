@@ -647,7 +647,7 @@ pub fn encode_map_frame(resp: &WireMapResponse, compress_zstd: bool) -> Result<B
     let raw_json =
         serde_json::to_vec(resp).map_err(|e| format!("serialize MapResponse JSON: {e}"))?;
     let payload = if compress_zstd {
-        zrip::compress(&raw_json[..], 1)
+        zrip_encode::compress(&raw_json[..], 1)
             .map_err(|e| format!("zstd-compress MapResponse frame: {e}"))?
     } else {
         raw_json

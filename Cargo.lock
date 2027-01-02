@@ -1155,7 +1155,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "zeroize",
- "zrip",
+ "zrip-encode",
 ]
 
 [[package]]
@@ -1286,6 +1286,7 @@ dependencies = [
  "proptest",
  "rand",
  "ring",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "static_assertions",

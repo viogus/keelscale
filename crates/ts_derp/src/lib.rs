@@ -4,42 +4,91 @@
 
 use core::{
     fmt::Formatter,
-    net::{Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     num::NonZeroU32,
 };
 
+#[cfg(feature = "client")]
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
+#[cfg(feature = "client")]
 mod client;
+#[cfg(feature = "client")]
 pub mod dial;
+#[cfg(feature = "client")]
 mod error;
+#[cfg(feature = "client")]
 pub mod frame;
+#[cfg(feature = "client")]
 pub mod rate_limit;
 
+#[cfg(feature = "client")]
 pub use client::{
     Client, DefaultClient, DerpStream, MAX_READ_BATCH_FRAMES, MAX_WRITE_COALESCE_BYTES,
     MAX_WRITE_COALESCE_FRAMES, RESTARTING_DELAY_MAX, RESTARTING_DELAY_MIN, ReceivedMessage,
     connect,
 };
+#[cfg(feature = "client")]
 pub use error::Error;
 
 /// A 24-byte nonce for the NaCl `crypto_box` (`SalsaBox` = X25519 + XSalsa20-Poly1305) used to
 /// authenticate the DERP client/server handshake framing. The 24-byte width is XSalsa20's extended
 /// nonce, which makes random per-message nonces safe.
+#[cfg(feature = "client")]
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq, KnownLayout, Immutable, IntoBytes, FromBytes)]
 pub struct Nonce(pub [u8; 24]);
 
+#[cfg(feature = "client")]
 impl From<crypto_box::aead::Nonce<crypto_box::SalsaBox>> for Nonce {
     fn from(value: crypto_box::aead::Nonce<crypto_box::SalsaBox>) -> Self {
         Nonce(value.into())
     }
 }
 
+#[cfg(feature = "client")]
 impl From<Nonce> for crypto_box::aead::Nonce<crypto_box::SalsaBox> {
     fn from(value: Nonce) -> Self {
         value.0.into()
     }
+}
+
+/// Validate a `DERPMap` server hostname as a bare RFC 1123 domain name or IP literal, rejecting
+/// URL path/query/fragment/authority delimiters and control characters (`[H-08]`).
+#[must_use]
+pub fn is_valid_derp_hostname(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return false;
+    }
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner.parse::<Ipv6Addr>().is_ok();
+    }
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    let no_dot = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if no_dot.is_empty() {
+        return false;
+    }
+    if trimmed.bytes().any(|b| {
+        matches!(
+            b,
+            b'/' | b'?' | b'#' | b'@' | b':' | b'\\' | b' ' | b'\t' | b'\r' | b'\n'
+        ) || b <= 0x20
+            || b >= 0x7f
+    }) {
+        return false;
+    }
+    no_dot.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 /// Unique identifier for a derp region.
@@ -155,7 +204,7 @@ impl ServerConnInfo {
             }
             IpUsage::UseDns => {
                 let host = self.hostname.trim();
-                if !crate::dial::is_valid_derp_hostname(host) {
+                if !is_valid_derp_hostname(host) {
                     return Err(url::ParseError::InvalidDomainCharacter);
                 }
                 url::Url::parse(&format!("https://{host}:{}", self.https_port)).map(Some)
@@ -175,7 +224,7 @@ impl ServerConnInfo {
             }
             IpUsage::UseDns => {
                 let raw = self.hostname.trim();
-                if !crate::dial::is_valid_derp_hostname(raw) {
+                if !is_valid_derp_hostname(raw) {
                     return Err(url::ParseError::InvalidDomainCharacter);
                 }
                 let host = if raw.contains(':') && !raw.starts_with('[') {

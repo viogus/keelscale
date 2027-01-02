@@ -7,6 +7,7 @@ extern crate alloc;
 /// Package version of `ts_control` as reported by cargo.
 // TODO(npry): this is used to populate Hostinfo.ipn_version, which requests "long format":
 //  attach build info and whatever else that entails
+#[cfg(feature = "async_tokio")]
 const PKG_VERSION: &str = if let Some(version) = option_env!("CARGO_PKG_VERSION") {
     version
 } else {
@@ -21,17 +22,20 @@ const PKG_VERSION: &str = if let Some(version) = option_env!("CARGO_PKG_VERSION"
 /// JSON payload, so 1 MiB is comfortably generous; reads use
 /// [`ResponseExt::collect_bytes_limited`](ts_http_util::ResponseExt::collect_bytes_limited) with this
 /// cap so the allocation is bounded *during* the read.
+#[cfg(feature = "async_tokio")]
 pub(crate) const MAX_CONTROL_RESPONSE: usize = 1024 * 1024;
 
 mod config;
+#[cfg(feature = "async_tokio")]
 mod control_dialer;
 mod derp;
 mod dial_plan;
 mod dns;
 mod expiry;
 mod health;
+#[cfg(feature = "async_tokio")]
 mod hostinfo;
-#[cfg_attr(not(feature = "async_tokio"), expect(dead_code))]
+#[cfg(feature = "async_tokio")]
 mod map_request_builder;
 mod net_facets;
 mod node;
@@ -49,6 +53,7 @@ pub use config::{
     LocalApi, PortMapperOptions, TransportMode, TunConfig, exit_node_routes, services_hash,
     system_hostname,
 };
+#[cfg(feature = "async_tokio")]
 pub use control_dialer::{ControlDialer, TcpDialer, complete_connection};
 pub use derp::{Map as DerpMap, Region as DerpRegion, convert_derp_map};
 pub use dial_plan::{DialCandidate, DialMode, DialPlan};
@@ -208,6 +213,7 @@ impl fmt::Display for Operation {
     }
 }
 
+#[cfg(feature = "async_tokio")]
 impl From<ts_http_util::Error> for Error {
     fn from(error: ts_http_util::Error) -> Self {
         tracing::error!(%error, "http error");
@@ -258,6 +264,7 @@ fn is_network_error(err: &std::io::Error) -> bool {
 }
 
 /// Returns true if the error is likely to be a transient network error.
+#[cfg(feature = "async_tokio")]
 fn http_error_is_recoverable(error: ts_http_util::Error) -> bool {
     match error {
         ts_http_util::Error::Io => true,
