@@ -1440,12 +1440,20 @@ fn compression_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
     })
 }
 
+pub(crate) fn should_offload_map_frame_compression(
+    resp: &WireMapResponse,
+    compress_zstd: bool,
+) -> bool {
+    compress_zstd
+        && (resp.peers.as_ref().is_some_and(|p| p.len() >= 16)
+            || resp.peers_changed.as_ref().is_some_and(|p| p.len() >= 16))
+}
+
 async fn encode_map_frame_async(
     resp: WireMapResponse,
     compress_zstd: bool,
 ) -> Result<Bytes, String> {
-    let large_peer_list = resp.peers.as_ref().is_some_and(|p| p.len() >= 16);
-    if compress_zstd && large_peer_list {
+    if should_offload_map_frame_compression(&resp, compress_zstd) {
         let permit = Arc::clone(compression_semaphore())
             .acquire_owned()
             .await

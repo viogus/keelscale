@@ -4988,3 +4988,87 @@ fn peer_wire_cache_isolates_is_self_fields_and_invalidates_on_ha_failover() {
         "promoted router-2 cached peer JSON must include 10.99.0.0/24 in AllowedIPs"
     );
 }
+
+#[test]
+fn shared_filter_rules_clone_before_serialize_and_large_peers_changed_offload() {
+    use super::wire::{
+        SharedFilterRules, WireDstPort, WireFilterRule, WireHostInfo, WireMapResponse, WireNode,
+        WirePeerNode, WirePortRange,
+    };
+
+    let rule_a = WireFilterRule::Network {
+        src_ips: vec!["100.64.0.1".to_string()],
+        ip_proto: Some(vec![6]),
+        dst_ports: vec![WireDstPort {
+            ip: "100.64.0.2".to_string(),
+            ports: WirePortRange {
+                first: 443,
+                last: 443,
+            },
+        }],
+    };
+    let rule_b = WireFilterRule::Network {
+        src_ips: vec!["100.64.0.9".to_string()],
+        ip_proto: Some(vec![17]),
+        dst_ports: vec![WireDstPort {
+            ip: "100.64.0.10".to_string(),
+            ports: WirePortRange {
+                first: 53,
+                last: 53,
+            },
+        }],
+    };
+
+    let mut base = SharedFilterRules::default();
+    base.push(rule_a);
+    // Clone BEFORE either instance has ever been serialized, then mutate the clone.
+    let mut diverged = base.clone();
+    diverged.push(rule_b);
+
+    // Serialize `diverged` first: must NOT poison `base`'s OnceLock JSON cache.
+    let div_json = serde_json::to_string(&diverged).expect("serialize diverged");
+    let base_json = serde_json::to_string(&base).expect("serialize base");
+    let div_arr: serde_json::Value = serde_json::from_str(&div_json).unwrap();
+    let base_arr: serde_json::Value = serde_json::from_str(&base_json).unwrap();
+    assert_eq!(div_arr.as_array().unwrap().len(), 2);
+    assert_eq!(
+        base_arr.as_array().unwrap().len(),
+        1,
+        "cloning SharedFilterRules before first serialization must not alias cached JSON across diverged rulesets"
+    );
+
+    // Also verify large incremental `peers_changed` (>= 16 peers) offloads zstd compression.
+    let dummy_peer = WirePeerNode::from_wire_node(WireNode {
+        id: 1,
+        stable_id: "keel-node-1".to_string(),
+        name: "n1.example.net.".to_string(),
+        user: 1,
+        key: NodeState::generate().node_keys.public,
+        key_expiry: None,
+        machine: None,
+        disco_key: None,
+        addresses: Vec::new(),
+        allowed_ips: Vec::new(),
+        endpoints: Vec::new(),
+        legacy_derp: None,
+        home_derp: None,
+        hostinfo: WireHostInfo::default(),
+        created: chrono::Utc::now(),
+        cap: 125,
+        tags: Vec::new(),
+        primary_routes: Vec::new(),
+        last_seen: None,
+        online: Some(true),
+        machine_authorized: true,
+        cap_map: Default::default(),
+        expired: false,
+    });
+    let delta_resp = WireMapResponse {
+        peers_changed: Some(vec![dummy_peer; 16]),
+        ..Default::default()
+    };
+    assert!(
+        super::server::should_offload_map_frame_compression(&delta_resp, true),
+        "16+ peers_changed delta frame must offload zstd compression behind COMPRESSION_SEM"
+    );
+}

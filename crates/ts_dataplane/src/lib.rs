@@ -260,7 +260,12 @@ fn outbound_udp_or_sctp_flow(
                 && b[7] == 0
             {
                 let total_len = usize::from(u16::from_be_bytes([b[2], b[3]]));
-                if total_len >= 28 && total_len <= b.len() {
+                let udp_len = usize::from(u16::from_be_bytes([b[24], b[25]]));
+                if total_len >= 28
+                    && total_len <= b.len()
+                    && udp_len >= 8
+                    && udp_len <= total_len - IP4_HEADER_LEN
+                {
                     let src_ip =
                         std::net::IpAddr::V4(std::net::Ipv4Addr::new(b[12], b[13], b[14], b[15]));
                     let dst_ip =
@@ -284,8 +289,11 @@ fn outbound_udp_or_sctp_flow(
             // Fast path for unfragmented base-header IPv6 UDP (`Next Header = 17`).
             if b.len() >= 48 && b[6] == IPPROTO_UDP_BYTE {
                 let payload_len = usize::from(u16::from_be_bytes([b[4], b[5]]));
+                let udp_len = usize::from(u16::from_be_bytes([b[44], b[45]]));
                 if payload_len >= 8
                     && IP6_HEADER_LEN + payload_len <= b.len()
+                    && udp_len >= 8
+                    && udp_len <= payload_len
                     && let (Some(src_b), Some(dst_b)) = (
                         b.get(8..24).and_then(|s| s.first_chunk::<16>()),
                         b.get(24..40).and_then(|s| s.first_chunk::<16>()),

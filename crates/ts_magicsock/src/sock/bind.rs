@@ -1192,8 +1192,11 @@ fn detect_linux_mem_limits() -> (Option<u64>, Option<u64>) {
 }
 
 #[inline]
-fn effective_per_socket_buffer_size(queue_count: usize) -> usize {
-    let (mem_total, cgroup_max) = detect_linux_mem_limits();
+fn per_socket_buffer_size_for_limits(
+    queue_count: usize,
+    mem_total: Option<u64>,
+    cgroup_max: Option<u64>,
+) -> usize {
     if queue_count <= 1 {
         return effective_socket_buffer_cap_bytes(mem_total, cgroup_max, SOCKET_BUFFER_SIZE);
     }
@@ -1206,9 +1209,15 @@ fn effective_per_socket_buffer_size(queue_count: usize) -> usize {
     let floor = if agg >= queue_count.saturating_mul(1 << 20) {
         1 << 20
     } else {
-        MIN_SOCKET_BUFFER_FLOOR.min(agg)
+        (agg / queue_count).min(MIN_SOCKET_BUFFER_FLOOR)
     };
-    per_q.max(floor)
+    per_q.max(floor).max(16 << 10)
+}
+
+#[inline]
+fn effective_per_socket_buffer_size(queue_count: usize) -> usize {
+    let (mem_total, cgroup_max) = detect_linux_mem_limits();
+    per_socket_buffer_size_for_limits(queue_count, mem_total, cgroup_max)
 }
 
 /// How long a default-mode [`MagicSock::rebind`] waits for the old socket's last clone to be
@@ -1297,6 +1306,22 @@ mod bind_cap_tests {
         assert_eq!(
             effective_socket_buffer_cap_bytes(Some(2 << 30), None, SOCKET_BUFFER_SIZE),
             SOCKET_BUFFER_SIZE
+        );
+    }
+
+    #[test]
+    fn per_socket_buffer_size_respects_aggregate_ram_cap_across_queues() {
+        // 16 MiB cgroup -> aggregate cap = 512 KiB; across 8 queues, total must stay <= 512 KiB.
+        let per_16m = per_socket_buffer_size_for_limits(8, Some(1 << 30), Some(16 << 20));
+        assert!(
+            per_16m * 8 <= (512 << 10),
+            "8 queues in 16 MiB cgroup must not exceed 512 KiB aggregate cap (got {per_16m} B/sock)"
+        );
+        // 64 MiB router -> aggregate cap = 2 MiB; across 8 queues/ports, total must stay <= 2 MiB.
+        let per_64m = per_socket_buffer_size_for_limits(8, Some(64 << 20), None);
+        assert!(
+            per_64m * 8 <= (2 << 20),
+            "8 queues on 64 MiB router must not exceed 2 MiB aggregate cap (got {per_64m} B/sock)"
         );
     }
 }

@@ -112,14 +112,15 @@ fn decode_with_policy(
         tracing::trace!(header_len, post_header_len, full_packet_len, ?header);
 
         src.advance(header_len);
-        let raw_body =
-            if compact_oversized_small_frames && src.capacity() > 16 * 1024 && body_len < 2048 {
-                let compact = bytes::Bytes::copy_from_slice(&src[..body_len]);
-                src.advance(body_len);
-                compact
-            } else {
-                src.split_to(body_len).freeze()
-            };
+        let raw_body = if compact_oversized_small_frames
+            && ((src.capacity() > 16 * 1024 && body_len < 2048) || body_len < 1024)
+        {
+            let compact = bytes::Bytes::copy_from_slice(&src[..body_len]);
+            src.advance(body_len);
+            compact
+        } else {
+            src.split_to(body_len).freeze()
+        };
         *consecutive_unknown = 0;
         if matches!(header.typ, FrameType::RecvPacket | FrameType::SendPacket) {
             *unknown_frame_debt = unknown_frame_debt.saturating_sub(1);
@@ -650,6 +651,31 @@ mod tests {
         assert!(
             (norm_start..norm_end).contains(&mtu_ptr),
             "1400 B MTU frame in 8 KiB buffer must remain zero-copy"
+        );
+    }
+
+    #[test]
+    fn server_codec_compacts_1b_send_packet_even_in_8kib_buffer() {
+        use tokio_util::codec::Decoder as _;
+
+        let mut sc = super::ServerCodec::pre_auth(4152);
+        sc.enter_established();
+
+        let mut buf_8k = BytesMut::with_capacity(8 * 1024);
+        let slab_start = buf_8k.as_ptr() as usize;
+        let slab_end = slab_start + buf_8k.capacity();
+        // 32 B destination key + 1 B payload = 33 B SendPacket body inside an 8 KiB slab.
+        put_frame(&mut buf_8k, FrameType::SendPacket as u8, &[0x7b; 33]);
+
+        let tiny_frame = sc
+            .decode(&mut buf_8k)
+            .expect("decode ok")
+            .expect("1 B SendPacket");
+        let tiny_ptr = tiny_frame.raw_body.as_ptr() as usize;
+        assert_eq!(tiny_frame.raw_body.as_ref(), &[0x7b; 33]);
+        assert!(
+            !(slab_start..slab_end).contains(&tiny_ptr),
+            "33 B SendPacket in 8 KiB/16 KiB slab must copy so slow queues cannot pin 8-16 KiB slabs"
         );
     }
 }

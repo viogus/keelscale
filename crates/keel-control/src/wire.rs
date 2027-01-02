@@ -609,7 +609,7 @@ impl std::ops::Deref for SharedFilterRules {
 
 impl std::ops::DerefMut for SharedFilterRules {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        if self.1.get().is_some() {
+        if self.1.get().is_some() || std::sync::Arc::strong_count(&self.1) > 1 {
             self.1 = std::sync::Arc::new(std::sync::OnceLock::new());
         }
         std::sync::Arc::make_mut(&mut self.0)

@@ -1029,6 +1029,10 @@ pub(super) fn fast_inbound_udp_endpoints(
             if total_len < IP4_HEADER_LEN + UDP_MIN_HDR_LEN || total_len > bytes.len() {
                 return None;
             }
+            let udp_len = usize::from(u16::from_be_bytes([bytes[24], bytes[25]]));
+            if udp_len < UDP_MIN_HDR_LEN || udp_len > total_len - IP4_HEADER_LEN {
+                return None;
+            }
             let dst_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(
                 bytes[16], bytes[17], bytes[18], bytes[19],
             ));
@@ -1051,6 +1055,10 @@ pub(super) fn fast_inbound_udp_endpoints(
             }
             let payload_len = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
             if payload_len < UDP_MIN_HDR_LEN || IP6_HEADER_LEN + payload_len > bytes.len() {
+                return None;
+            }
+            let udp_len = usize::from(u16::from_be_bytes([bytes[44], bytes[45]]));
+            if udp_len < UDP_MIN_HDR_LEN || udp_len > payload_len {
                 return None;
             }
             let dst_bytes = bytes.get(24..40).and_then(|s| s.first_chunk::<16>())?;
@@ -1958,5 +1966,40 @@ mod fast_udp_tests {
             "ExitNodeLanFilter must block transit UDP to 169.254.169.254 even on FlowCache hit"
         );
         assert_eq!(drops_exit.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn udp_fast_paths_reject_malformed_udp_header_lengths() {
+        for bad_udp_len in [4u16, 100u16] {
+            let mut v4 = build_ipv4_udp([100, 64, 0, 1], [100, 64, 0, 2], 12345, 80, b"abcd", 0, None, 0);
+            v4[24..26].copy_from_slice(&bad_udp_len.to_be_bytes());
+            assert!(
+                fast_inbound_udp_endpoints(&v4).is_none(),
+                "IPv4 fast_inbound_udp_endpoints must reject bogus udp_len={bad_udp_len}"
+            );
+            assert!(
+                crate::outbound_udp_or_sctp_flow(&v4).is_none(),
+                "IPv4 outbound_udp_or_sctp_flow must reject bogus udp_len={bad_udp_len}"
+            );
+
+            let mut v6 = vec![0u8; 40 + 12];
+            v6[0] = 0x60;
+            v6[4..6].copy_from_slice(&12u16.to_be_bytes());
+            v6[6] = 17;
+            v6[7] = 64;
+            v6[8..24].copy_from_slice(&[0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+            v6[24..40].copy_from_slice(&[0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+            v6[40..42].copy_from_slice(&12345u16.to_be_bytes());
+            v6[42..44].copy_from_slice(&80u16.to_be_bytes());
+            v6[44..46].copy_from_slice(&bad_udp_len.to_be_bytes());
+            assert!(
+                fast_inbound_udp_endpoints(&v6).is_none(),
+                "IPv6 fast_inbound_udp_endpoints must reject bogus udp_len={bad_udp_len}"
+            );
+            assert!(
+                crate::outbound_udp_or_sctp_flow(&v6).is_none(),
+                "IPv6 outbound_udp_or_sctp_flow must reject bogus udp_len={bad_udp_len}"
+            );
+        }
     }
 }
