@@ -15,7 +15,9 @@ use rand::Rng as _;
 use ts_disco_protocol::BIND_UDP_RELAY_CHALLENGE_LEN;
 use ts_keys::DiscoPublicKey;
 
-use crate::{disco, relay::RelayServerEndpoint, sock::canonical_socket_addr};
+use crate::{
+    disco, rate_bucket::PackedTokenBucket, relay::RelayServerEndpoint, sock::canonical_socket_addr,
+};
 
 use super::{UdpRelayServerInner, compute_advertised_addrs_multi};
 
@@ -346,6 +348,7 @@ pub(super) fn is_private_or_ula(ip: IpAddr) -> bool {
 }
 
 pub(super) struct RelayServerState {
+    pub(super) epoch: Instant,
     pub(super) next_lamport_id: u64,
     pub(super) static_endpoints: Vec<SocketAddr>,
     pub(super) static_endpoint_ips: Vec<IpAddr>,
@@ -353,8 +356,8 @@ pub(super) struct RelayServerState {
     pub(super) bound_addrs: HashMap<SocketAddr, Vec<DiscoPublicKey>>,
     pub(super) client_ctrl_buckets: HashMap<DiscoPublicKey, TokenBucket>,
     pub(super) disco_boxes: HashMap<DiscoPublicKey, Arc<ts_disco_protocol::SalsaBox>>,
-    pub(super) src_pre_aead_buckets: Vec<TokenBucket>,
-    pub(super) bound_src_pre_aead_buckets: Vec<TokenBucket>,
+    pub(super) src_pre_aead_buckets: Box<[PackedTokenBucket; SRC_PRE_AEAD_SLOTS]>,
+    pub(super) bound_src_pre_aead_buckets: Box<[PackedTokenBucket; SRC_PRE_AEAD_SLOTS]>,
     pub(super) aggregate_soft_unbound_bucket: TokenBucket,
     pub(super) global_pre_aead_bucket: TokenBucket,
     pub(super) global_ctrl_bucket: TokenBucket,
@@ -368,6 +371,7 @@ impl RelayServerState {
             .map(|ep| ep.ip().to_canonical())
             .collect();
         Self {
+            epoch: now,
             next_lamport_id: 1,
             static_endpoints,
             static_endpoint_ips,
@@ -375,22 +379,16 @@ impl RelayServerState {
             bound_addrs: HashMap::new(),
             client_ctrl_buckets: HashMap::new(),
             disco_boxes: HashMap::new(),
-            src_pre_aead_buckets: vec![
-                TokenBucket::new(
-                    SRC_PRE_AEAD_BURST,
-                    SRC_PRE_AEAD_REFILL_PER_SEC,
-                    now
-                );
-                SRC_PRE_AEAD_SLOTS
-            ],
-            bound_src_pre_aead_buckets: vec![
-                TokenBucket::new(
-                    BOUND_SRC_PRE_AEAD_BURST,
-                    BOUND_SRC_PRE_AEAD_REFILL_PER_SEC,
-                    now
-                );
-                SRC_PRE_AEAD_SLOTS
-            ],
+            src_pre_aead_buckets: PackedTokenBucket::new_boxed_1024(
+                SRC_PRE_AEAD_BURST * 1000,
+                now,
+                now,
+            ),
+            bound_src_pre_aead_buckets: PackedTokenBucket::new_boxed_1024(
+                BOUND_SRC_PRE_AEAD_BURST * 1000,
+                now,
+                now,
+            ),
             aggregate_soft_unbound_bucket: TokenBucket::new(
                 AGGREGATE_SOFT_UNBOUND_PRE_AEAD_BURST,
                 AGGREGATE_SOFT_UNBOUND_PRE_AEAD_REFILL_PER_SEC,

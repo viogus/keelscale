@@ -641,6 +641,23 @@ pub(crate) fn map_dst_for_socket(dst: SocketAddr, v6_socket: bool) -> SocketAddr
 
 /// Send `buf` to `dst` using a socket bound at `bound_addr`, mapping IPv4 destinations for Apple
 /// dual-stack `[::]` sockets when needed.
+pub(crate) fn try_send_to_dual_stack(
+    sock: &UdpSocket,
+    buf: &[u8],
+    dst: SocketAddr,
+    bound_addr: SocketAddr,
+) -> io::Result<usize> {
+    let dst = crate::sock::canonical_socket_addr(dst);
+    if buf.len() > max_udp_payload_for(dst) {
+        return Err(emsgsize_error());
+    }
+    if !bound_addr.is_ipv6() && dst.is_ipv6() {
+        return Err(eafnosupport_error());
+    }
+    let wire_dst = map_dst_for_socket(dst, bound_addr.is_ipv6());
+    sock.try_send_to(buf, wire_dst)
+}
+
 pub(crate) async fn send_to_dual_stack(
     sock: &UdpSocket,
     buf: &[u8],
@@ -872,6 +889,49 @@ pub(crate) fn should_fallback_from_pktinfo_error(err: &io::Error) -> bool {
 /// Returns `Ok(local_ip_invalidated)` where `true` means `sendmsg` with `local_ip` failed due to a
 /// stale or unusable source IP (e.g., PPPoE reconnect) and succeeded via plain `send_to` fallback so
 /// callers should clear the cached `local_ip` on that candidate.
+pub(crate) fn try_send_to_from(
+    sock: &UdpSocket,
+    buf: &[u8],
+    dst: SocketAddr,
+    local_ip: Option<IpAddr>,
+    bound_addr: SocketAddr,
+) -> io::Result<bool> {
+    let dst = crate::sock::canonical_socket_addr(dst);
+    if buf.len() > max_udp_payload_for(dst) {
+        return Err(emsgsize_error());
+    }
+
+    let mut invalidated = false;
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
+    {
+        if let Some(src_ip) = can_use_pktinfo(dst, local_ip, bound_addr) {
+            let wire_dst = map_dst_for_socket(dst, bound_addr.is_ipv6());
+            match sock.try_io(tokio::io::Interest::WRITABLE, || {
+                try_sendmsg_with_pktinfo(sock, buf, wire_dst, src_ip)
+            }) {
+                Ok(_) => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
+                Err(e) if should_fallback_from_pktinfo_error(&e) => {
+                    tracing::debug!(
+                        %dst,
+                        %src_ip,
+                        error = %e,
+                        "magicsock: sendmsg with PKTINFO failed; falling back to plain send_to"
+                    );
+                    invalidated = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd")))]
+    let _ = local_ip;
+
+    try_send_to_dual_stack(sock, buf, dst, bound_addr)?;
+    Ok(invalidated)
+}
+
 pub(crate) async fn send_to_from(
     sock: &UdpSocket,
     buf: &[u8],
@@ -884,6 +944,7 @@ pub(crate) async fn send_to_from(
         return Err(emsgsize_error());
     }
 
+    let mut invalidated = false;
     #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "freebsd"))]
     {
         if let Some(src_ip) = can_use_pktinfo(dst, local_ip, bound_addr) {
@@ -902,8 +963,7 @@ pub(crate) async fn send_to_from(
                         error = %e,
                         "magicsock: sendmsg with PKTINFO failed; falling back to plain send_to"
                     );
-                    send_to_dual_stack(sock, buf, dst, bound_addr).await?;
-                    return Ok(true);
+                    invalidated = true;
                 }
                 Err(e) => return Err(e),
             }
@@ -914,7 +974,7 @@ pub(crate) async fn send_to_from(
     let _ = local_ip;
 
     send_to_dual_stack(sock, buf, dst, bound_addr).await?;
-    Ok(false)
+    Ok(invalidated)
 }
 
 #[cfg(all(

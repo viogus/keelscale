@@ -289,11 +289,13 @@ impl HeaderMaskKey {
 
     #[inline]
     fn stream_mask_16(&self, domain: u8, sample: &[u8]) -> [u8; 16] {
-        let mut ctx = Context::new(&SHA256);
-        ctx.update(&self.0);
-        ctx.update(&[domain]);
-        ctx.update(sample);
-        let digest = ctx.finish();
+        let s = &sample[..sample.len().min(32)];
+        let mut buf = [0u8; 65];
+        buf[..32].copy_from_slice(&self.0);
+        buf[32] = domain;
+        buf[33..33 + s.len()].copy_from_slice(s);
+        let digest = ring::digest::digest(&SHA256, &buf[..33 + s.len()]);
+        zeroize::Zeroize::zeroize(&mut buf[..32]);
         let mut out = [0u8; 16];
         out.copy_from_slice(&digest.as_ref()[..16]);
         out
@@ -493,16 +495,16 @@ pub(crate) fn is_batch_maskable_wg(pkt: &[u8]) -> bool {
         )
 }
 
-/// Zero-allocation stack-buffer WireGuard masking for direct UDP TX.
+/// Pooled-buffer WireGuard masking for direct UDP TX (`PERF-09`).
 ///
-/// Copies `data` into `out`, appends bounded `0..=64 B` random padding for Type 1 (`148 B`) /
-/// Type 2 (`92 B`) handshakes, and masks the leading 16 bytes in place. Returns `Some(total_len)`
-/// on success, or `None` if `data` does not fit in `out` with padding.
-pub(crate) fn mask_wireguard_into_stack(
+/// Acquires a recycled [`ts_packet::PacketMut`] from `ts_packet::pool` (zero heap allocation in
+/// steady state, zero `[u8; 2048]` embedded in async `Future` frames), appends bounded
+/// `0..=64 B` random padding for Type 1 (`148 B`) / Type 2 (`92 B`) handshakes, and masks the
+/// leading 16 bytes in place.
+pub(crate) fn mask_wireguard_into_pooled(
     key: &HeaderMaskKey,
     data: &[u8],
-    out: &mut [u8; 2048],
-) -> Option<usize> {
+) -> Option<ts_packet::PacketMut> {
     if data.len() < WG_MIN_DATA_LEN || data[1] != 0 || data[2] != 0 || data[3] != 0 {
         return None;
     }
@@ -514,63 +516,85 @@ pub(crate) fn mask_wireguard_into_stack(
         _ => return None,
     };
     let total = data.len().checked_add(pad_len)?;
-    if total > out.len() {
+    if total > 2048 {
         return None;
     }
-    out[..data.len()].copy_from_slice(data);
+    let mut pkt = ts_packet::pool::acquire_with_headroom_from_slice(0, data, pad_len);
     if pad_len > 0 {
-        rand::rng().fill_bytes(&mut out[data.len()..total]);
+        let mut pad = [0u8; MAX_HANDSHAKE_PAD_LEN];
+        rand::rng().fill_bytes(&mut pad[..pad_len]);
+        pkt.extend_from_slice(&pad[..pad_len]);
     }
-    if key.mask_wireguard_header_in_place(&mut out[..total]) {
-        Some(total)
+    if key.mask_wireguard_header_in_place(pkt.as_mut()) {
+        Some(pkt)
     } else {
+        ts_packet::pool::recycle_packet(pkt);
         None
     }
 }
 
-/// Zero-allocation stack-buffer Geneve + WireGuard encapsulation and optional masking for
-/// PeerRelay TX.
-pub(crate) fn mask_geneve_wireguard_into_stack(
+/// Pooled-buffer Geneve + WireGuard encapsulation and optional masking for PeerRelay TX
+/// (`PERF-09`). Replaces both `[u8; 2048]` stack buffers across `.await` and `Vec<u8>` heap
+/// allocations in `disco::geneve_encap_wireguard`.
+pub(crate) fn encap_geneve_wireguard_into_pooled(
     wg_key: Option<&HeaderMaskKey>,
     relay_key: Option<&HeaderMaskKey>,
     vni: u32,
     data: &[u8],
-    out: &mut [u8; 2048],
-) -> Option<usize> {
+) -> ts_packet::PacketMut {
     let hdr = GeneveHeader {
         control: false,
         protocol: GENEVE_PROTOCOL_WIREGUARD,
         vni,
     }
     .encode();
-    let pad_len = if wg_key.is_some()
+    let can_mask_inner = wg_key.is_some()
         && data.len() >= WG_MIN_DATA_LEN
         && data[1] == 0
         && data[2] == 0
         && data[3] == 0
-        && matches!((data[0], data.len()), (WG_TYPE_INIT, WG_INIT_LEN) | (WG_TYPE_RESP, WG_RESP_LEN))
-    {
+        && matches!(
+            (data[0], data.len()),
+            (WG_TYPE_INIT, WG_INIT_LEN)
+                | (WG_TYPE_RESP, WG_RESP_LEN)
+                | (WG_TYPE_COOKIE, WG_COOKIE_LEN)
+                | (WG_TYPE_DATA, WG_MIN_DATA_LEN..)
+        );
+    let pad_len = if can_mask_inner
+        && matches!(
+            (data[0], data.len()),
+            (WG_TYPE_INIT, WG_INIT_LEN) | (WG_TYPE_RESP, WG_RESP_LEN)
+        ) {
         rand::rng().random_range(0..=MAX_HANDSHAKE_PAD_LEN)
     } else {
         0
     };
-    let inner_len = data.len().checked_add(pad_len)?;
-    let total = GENEVE_FIXED_HEADER_LEN.checked_add(inner_len)?;
-    if total > out.len() {
-        return None;
+    let fits_mask_cap = GENEVE_FIXED_HEADER_LEN
+        .saturating_add(data.len())
+        .saturating_add(pad_len)
+        <= 2048;
+    let eff_pad = if fits_mask_cap { pad_len } else { 0 };
+    let mut pkt =
+        ts_packet::pool::acquire_with_headroom_from_slice(GENEVE_FIXED_HEADER_LEN, data, eff_pad);
+    if fits_mask_cap {
+        if eff_pad > 0 {
+            let mut pad = [0u8; MAX_HANDSHAKE_PAD_LEN];
+            rand::rng().fill_bytes(&mut pad[..eff_pad]);
+            pkt.extend_from_slice(&pad[..eff_pad]);
+        }
+        if let Some(k) = wg_key
+            && can_mask_inner
+        {
+            let _ = k.mask_wireguard_header_in_place(pkt.as_mut());
+        }
     }
-    out[..GENEVE_FIXED_HEADER_LEN].copy_from_slice(&hdr);
-    out[GENEVE_FIXED_HEADER_LEN..GENEVE_FIXED_HEADER_LEN + data.len()].copy_from_slice(data);
-    if pad_len > 0 {
-        rand::rng().fill_bytes(&mut out[GENEVE_FIXED_HEADER_LEN + data.len()..total]);
+    pkt.extend_front_from_slice(&hdr);
+    if fits_mask_cap
+        && let Some(rk) = relay_key
+    {
+        mask_geneve_datagram(rk, pkt.as_mut());
     }
-    if let Some(k) = wg_key {
-        let _ = k.mask_wireguard_header_in_place(&mut out[GENEVE_FIXED_HEADER_LEN..total]);
-    }
-    if let Some(rk) = relay_key {
-        mask_geneve_datagram(rk, &mut out[..total]);
-    }
-    Some(total)
+    pkt
 }
 
 /// Mask the 8-byte Geneve header of `datagram` in place using the inner payload as entropy.

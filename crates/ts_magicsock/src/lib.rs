@@ -41,6 +41,7 @@ mod metrics;
 mod path;
 mod pktinfo;
 pub mod quality;
+mod rate_bucket;
 mod receive_batch;
 mod reflexive;
 mod relay;

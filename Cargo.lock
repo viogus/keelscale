@@ -1442,6 +1442,7 @@ dependencies = [
  "keelscale_packet",
  "keelscale_transport",
  "libc",
+ "portable-atomic",
  "rand",
  "ring",
  "socket2",

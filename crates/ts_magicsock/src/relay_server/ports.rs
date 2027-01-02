@@ -8,7 +8,7 @@ use tokio::net::UdpSocket;
 
 use crate::{
     relay::MAX_RELAY_ADDR_PORTS,
-    sock::{canonical_socket_addr, tune_socket_buffers},
+    sock::{canonical_socket_addr, tune_socket_buffers_for_queues},
 };
 
 /// Parse a compact relay server port specification into a deduplicated, order-preserving list of
@@ -209,7 +209,7 @@ pub(super) fn finish_overlapping_port_binds(
 }
 
 /// Configure kernel socket buffers, `IP_PKTINFO`/`IPV6_RECVPKTINFO`, and optional `UDP_GRO` on
-/// every socket in `socks`.
+/// every socket in `socks`, dividing the aggregate kernel buffer budget across `socks.len()`.
 pub(super) fn prepare_socket_slots(
     socks: Vec<UdpSocket>,
     should_enable_gro: bool,
@@ -220,9 +220,14 @@ pub(super) fn prepare_socket_slots(
             "at least one bound UDP socket is required",
         ));
     }
-    let mut slots = Vec::with_capacity(socks.len());
+    let total_ports = socks.len();
+    let mut slots = Vec::with_capacity(total_ports);
     for sock in socks {
-        slots.push(prepare_one_socket_slot(sock, should_enable_gro)?);
+        slots.push(prepare_one_socket_slot(
+            sock,
+            should_enable_gro,
+            total_ports,
+        )?);
     }
     Ok(slots)
 }
@@ -230,8 +235,9 @@ pub(super) fn prepare_socket_slots(
 fn prepare_one_socket_slot(
     sock: UdpSocket,
     should_enable_gro: bool,
+    total_port_sockets: usize,
 ) -> std::io::Result<RelaySocketSlot> {
-    tune_socket_buffers(&sock);
+    tune_socket_buffers_for_queues(&sock, total_port_sockets.max(1));
     let bound_addr = sock.local_addr()?;
     crate::pktinfo::enable_pktinfo(&sock, bound_addr.is_ipv6());
     let udp_gro = should_enable_gro && crate::pktinfo::enable_udp_gro(&sock);
@@ -246,10 +252,14 @@ fn prepare_one_socket_slot(
 pub(super) fn prepare_added_socket_slots(
     prebound: Vec<(u16, UdpSocket)>,
     should_enable_gro: bool,
+    total_port_sockets: usize,
 ) -> std::io::Result<Vec<(u16, RelaySocketSlot)>> {
     let mut out = Vec::with_capacity(prebound.len());
     for (port, sock) in prebound {
-        out.push((port, prepare_one_socket_slot(sock, should_enable_gro)?));
+        out.push((
+            port,
+            prepare_one_socket_slot(sock, should_enable_gro, total_port_sockets)?,
+        ));
     }
     Ok(out)
 }

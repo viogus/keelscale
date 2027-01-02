@@ -1111,7 +1111,10 @@ pub(super) const SOCKET_BUFFER_SIZE: usize = 7 << 20;
 /// direction instead of `56 MiB` uncapped, while preserving `3.5 MiB` per socket on 4-queue nodes
 /// so single-peer high-BDP bursts never suffer UDP `sk_rcvbuf` tail-drops).
 pub(super) const MULTI_QUEUE_AGGREGATE_BUFFER_CAP: usize = 2 * SOCKET_BUFFER_SIZE;
+/// Minimum adaptive kernel socket buffer floor (`512 KiB`) on memory-constrained routers/cgroups.
+pub(super) const MIN_SOCKET_BUFFER_FLOOR: usize = 512 << 10;
 
+#[cfg(test)]
 #[inline]
 pub(super) const fn per_socket_buffer_size(queue_count: usize) -> usize {
     if queue_count <= 1 {
@@ -1127,17 +1130,109 @@ pub(super) const fn per_socket_buffer_size(queue_count: usize) -> usize {
     }
 }
 
+/// Scale `base_cap` to `min(mem_total, cgroup_max) / 32`, clamped into
+/// `[MIN_SOCKET_BUFFER_FLOOR, base_cap]`.
+#[inline]
+pub(super) fn effective_socket_buffer_cap_bytes(
+    mem_total_opt: Option<u64>,
+    cgroup_max_opt: Option<u64>,
+    base_cap: usize,
+) -> usize {
+    let eff_ram = match (mem_total_opt, cgroup_max_opt) {
+        (Some(m), Some(c)) => Some(m.min(c)),
+        (Some(m), None) => Some(m),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    };
+    let Some(ram) = eff_ram else {
+        return base_cap;
+    };
+    let scaled = usize::try_from(ram / 32).unwrap_or(usize::MAX);
+    scaled.max(MIN_SOCKET_BUFFER_FLOOR).min(base_cap)
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_mem_limits() -> (Option<u64>, Option<u64>) {
+    static CACHE: std::sync::OnceLock<(Option<u64>, Option<u64>)> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let mem_total = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| {
+                s.lines().find_map(|line| {
+                    let rest = line.strip_prefix("MemTotal:")?;
+                    let kb_str = rest.split_whitespace().next()?;
+                    kb_str.parse::<u64>().ok()?.checked_mul(1024)
+                })
+            });
+        let parse_cgroup_limit = |raw: &str| -> Option<u64> {
+            let t = raw.trim();
+            if t.is_empty() || t == "max" {
+                return None;
+            }
+            let val = t.parse::<u64>().ok()?;
+            // Linux cgroup v1 uses `PAGE_COUNTER_MAX * PAGE_SIZE` (~`0x7FFF_FFFF_FFFF_F000`) when unlimited.
+            (val > 0 && val < (1u64 << 60)).then_some(val)
+        };
+        let cgroup_max = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+            .ok()
+            .and_then(|s| parse_cgroup_limit(&s))
+            .or_else(|| {
+                std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+                    .ok()
+                    .and_then(|s| parse_cgroup_limit(&s))
+            });
+        (mem_total, cgroup_max)
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+#[inline]
+fn detect_linux_mem_limits() -> (Option<u64>, Option<u64>) {
+    (None, None)
+}
+
+#[inline]
+fn effective_per_socket_buffer_size(queue_count: usize) -> usize {
+    let (mem_total, cgroup_max) = detect_linux_mem_limits();
+    if queue_count <= 1 {
+        return effective_socket_buffer_cap_bytes(mem_total, cgroup_max, SOCKET_BUFFER_SIZE);
+    }
+    let agg = effective_socket_buffer_cap_bytes(
+        mem_total,
+        cgroup_max,
+        MULTI_QUEUE_AGGREGATE_BUFFER_CAP,
+    );
+    let per_q = (agg / queue_count).min(SOCKET_BUFFER_SIZE);
+    let floor = if agg >= queue_count.saturating_mul(1 << 20) {
+        1 << 20
+    } else {
+        MIN_SOCKET_BUFFER_FLOOR.min(agg)
+    };
+    per_q.max(floor)
+}
+
 /// How long a default-mode [`MagicSock::rebind`] waits for the old socket's last clone to be
 /// released before it gives up on keeping the port (see [`MagicSock::wait_for_release_all`]).
 pub(super) const REBIND_RELEASE_WAIT: Duration = Duration::from_millis(500);
 
-/// Raise a single underlay socket's send and receive buffers to [`SOCKET_BUFFER_SIZE`].
+/// Raise a single underlay socket's send and receive buffers to [`SOCKET_BUFFER_SIZE`] (scaled by
+/// host RAM / cgroup memory ceiling on Linux).
+#[cfg(test)]
 pub(crate) fn tune_socket_buffers(sock: &UdpSocket) {
     tune_socket_buffers_for_queues(sock, 1);
 }
 
+/// Tune a per-peer connected UDP socket using standard non-force `SO_SNDBUF`/`SO_RCVBUF` capped at
+/// [`MIN_SOCKET_BUFFER_FLOOR`] (`512 KiB`) so N connected sockets never bypass `rmem_max` via
+/// `SO_*BUFFORCE` to pin `N * 14 MiB` of unswappable kernel `sk_buff` memory.
+pub(crate) fn tune_connected_socket_buffers(sock: &UdpSocket) {
+    let s = socket2::SockRef::from(sock);
+    drop(s.set_send_buffer_size(MIN_SOCKET_BUFFER_FLOOR));
+    drop(s.set_recv_buffer_size(MIN_SOCKET_BUFFER_FLOOR));
+}
+
 pub(crate) fn tune_socket_buffers_for_queues(sock: &UdpSocket, queue_count: usize) {
-    let target_bytes = per_socket_buffer_size(queue_count);
+    let target_bytes = effective_per_socket_buffer_size(queue_count);
     let s = socket2::SockRef::from(sock);
     #[cfg(target_os = "linux")]
     let (send_forced, recv_forced) = (
@@ -1171,4 +1266,37 @@ fn force_buffer_size(sock: &UdpSocket, option: libc::c_int, bytes: usize) -> boo
         )
     };
     r == 0
+}
+
+#[cfg(test)]
+mod bind_cap_tests {
+    use super::*;
+
+    #[test]
+    fn socket_buffer_cap_scales_with_ram_and_cgroup() {
+        // 128 MiB OpenWrt router -> aggregate cap 128 MiB / 32 = 4 MiB (>= 512 KiB floor).
+        assert_eq!(
+            effective_socket_buffer_cap_bytes(Some(128 << 20), None, SOCKET_BUFFER_SIZE),
+            4 << 20
+        );
+        // 64 GiB host running a 256 MiB cgroup v2 container -> capped by cgroup 256 MiB / 32 = 8 MiB.
+        assert_eq!(
+            effective_socket_buffer_cap_bytes(
+                Some(64 << 30),
+                Some(256 << 20),
+                MULTI_QUEUE_AGGREGATE_BUFFER_CAP
+            ),
+            8 << 20
+        );
+        // Very small 8 MiB cgroup -> clamped to 512 KiB floor.
+        assert_eq!(
+            effective_socket_buffer_cap_bytes(Some(1 << 30), Some(8 << 20), SOCKET_BUFFER_SIZE),
+            512 << 10
+        );
+        // >= 1 GiB server -> keeps full 7 MiB / 14 MiB base cap.
+        assert_eq!(
+            effective_socket_buffer_cap_bytes(Some(2 << 30), None, SOCKET_BUFFER_SIZE),
+            SOCKET_BUFFER_SIZE
+        );
+    }
 }

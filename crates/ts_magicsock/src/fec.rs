@@ -361,7 +361,6 @@ impl FecHeader {
 struct EncoderBufs {
     p0: [u8; MAX_PROTECTED_LEN],
     p1: [u8; MAX_PROTECTED_LEN],
-    tx_buf: [u8; MAX_WIRE_LEN],
 }
 
 /// Systematic GF(256) micro-window FEC encoder (`k in 2..=8, m in 1..=2`).
@@ -395,7 +394,6 @@ impl FecEncoder {
             bufs: Box::new(EncoderBufs {
                 p0: [0u8; MAX_PROTECTED_LEN],
                 p1: [0u8; MAX_PROTECTED_LEN],
-                tx_buf: [0u8; MAX_WIRE_LEN],
             }),
         })
     }
@@ -432,6 +430,25 @@ impl FecEncoder {
     where
         F: FnMut(&[u8]),
     {
+        self.encode_parts(payload, |hdr_bytes, shard_payload| {
+            let mut wire = [0u8; MAX_WIRE_LEN];
+            let wire_len = FEC_HEADER_LEN + shard_payload.len();
+            wire[..FEC_HEADER_LEN].copy_from_slice(hdr_bytes);
+            wire[FEC_HEADER_LEN..wire_len].copy_from_slice(shard_payload);
+            emit(&wire[..wire_len]);
+        })
+    }
+
+    /// Encode one outbound payload directly as `(fec_header_8b, shard_payload)` pairs without
+    /// staging through an intermediate `tx_buf` copy (`PERF-09`).
+    pub(crate) fn encode_parts<F>(
+        &mut self,
+        payload: &[u8],
+        mut emit_parts: F,
+    ) -> Result<(), FecError>
+    where
+        F: FnMut(&[u8; FEC_HEADER_LEN], &[u8]),
+    {
         if payload.is_empty() || payload.len() > MAX_FEC_SHARD_LEN {
             return Err(FecError::InvalidPayloadLen);
         }
@@ -445,12 +462,10 @@ impl FecEncoder {
             orig_len,
         };
 
-        // 1) Emit systematic data shard immediately.
+        // 1) Emit systematic data shard immediately without intermediate scratch copying.
         let mut hdr_bytes = [0u8; FEC_HEADER_LEN];
         hdr.write_to(&mut hdr_bytes);
-        self.bufs.tx_buf[..FEC_HEADER_LEN].copy_from_slice(&hdr_bytes);
-        self.bufs.tx_buf[FEC_HEADER_LEN..FEC_HEADER_LEN + payload.len()].copy_from_slice(payload);
-        emit(&self.bufs.tx_buf[..FEC_HEADER_LEN + payload.len()]);
+        emit_parts(&hdr_bytes, payload);
 
         // 2) Accumulate [orig_len_be(2B) || payload] into parity buffers.
         let len_be = orig_len.to_be_bytes();
@@ -470,7 +485,7 @@ impl FecEncoder {
         }
         self.shard_pos += 1;
 
-        // 3) If block is complete, emit parity shards and reset block state.
+        // 3) If block is complete, emit parity shards directly from `p0`/`p1` and reset block state.
         if self.shard_pos == self.k {
             let protected_len = 2 + self.max_len;
             let parity_orig_len = self.max_len as u16;
@@ -483,10 +498,7 @@ impl FecEncoder {
                 orig_len: parity_orig_len,
             };
             p0_hdr.write_to(&mut hdr_bytes);
-            self.bufs.tx_buf[..FEC_HEADER_LEN].copy_from_slice(&hdr_bytes);
-            self.bufs.tx_buf[FEC_HEADER_LEN..FEC_HEADER_LEN + protected_len]
-                .copy_from_slice(&self.bufs.p0[..protected_len]);
-            emit(&self.bufs.tx_buf[..FEC_HEADER_LEN + protected_len]);
+            emit_parts(&hdr_bytes, &self.bufs.p0[..protected_len]);
 
             if self.m == 2 {
                 let p1_hdr = FecHeader {
@@ -497,10 +509,7 @@ impl FecEncoder {
                     orig_len: parity_orig_len,
                 };
                 p1_hdr.write_to(&mut hdr_bytes);
-                self.bufs.tx_buf[..FEC_HEADER_LEN].copy_from_slice(&hdr_bytes);
-                self.bufs.tx_buf[FEC_HEADER_LEN..FEC_HEADER_LEN + protected_len]
-                    .copy_from_slice(&self.bufs.p1[..protected_len]);
-                emit(&self.bufs.tx_buf[..FEC_HEADER_LEN + protected_len]);
+                emit_parts(&hdr_bytes, &self.bufs.p1[..protected_len]);
             }
 
             FEC_PARITY_TX_TOTAL.fetch_add(u64::from(self.m), Ordering::Relaxed);
@@ -1444,13 +1453,11 @@ impl FecPeerState {
 
         let mut out: [Option<ts_packet::PacketMut>; MAX_SHARDS_PER_ENCODE] = [None, None, None];
         let mut count = 0usize;
-        enc.encode(inner, |shard| {
-            if count < MAX_SHARDS_PER_ENCODE && shard.len() >= FEC_HEADER_LEN {
-                let mut hdr = [0u8; FEC_HEADER_LEN];
-                hdr.copy_from_slice(&shard[..FEC_HEADER_LEN]);
-                let payload = &shard[FEC_HEADER_LEN..];
+        enc.encode_parts(inner, |raw_hdr, payload| {
+            if count < MAX_SHARDS_PER_ENCODE {
                 let wire_len = FEC_ENVELOPE_LEN + payload.len();
                 if wire_len <= MAX_ENVELOPE_WIRE_LEN {
+                    let mut hdr = *raw_hdr;
                     let tag8 = tx_key.compute_tag8(&hdr, payload);
                     if let Some(mk) = mask_key {
                         let mask = mk.fec_header_mask8(&tag8);
@@ -1461,8 +1468,9 @@ impl FecPeerState {
                     let mut env_hdr = [0u8; FEC_ENVELOPE_LEN];
                     env_hdr[..FEC_HEADER_LEN].copy_from_slice(&hdr);
                     env_hdr[FEC_HEADER_LEN..FEC_ENVELOPE_LEN].copy_from_slice(&tag8);
+                    // Reserve extra 8 B leading headroom for zero-copy PeerRelay Geneve framing.
                     let mut pkt = ts_packet::pool::acquire_with_headroom_from_slice(
-                        FEC_ENVELOPE_LEN,
+                        ts_packet::geneve::GENEVE_FIXED_HEADER_LEN + FEC_ENVELOPE_LEN,
                         payload,
                         0,
                     );

@@ -36,11 +36,13 @@ pub use alloc::{
     MAX_RELAY_SESSIONS, MAX_RELAY_SESSIONS_PER_CLIENT, MAX_RELAY_SESSIONS_PER_PAIR,
 };
 use alloc::{
-    CLIENT_CTRL_BURST, CLIENT_CTRL_REFILL_PER_SEC, GLOBAL_BOUND_PRE_AEAD_RESERVE,
-    GLOBAL_UNCONTESTED_PRE_AEAD_RESERVE, MAX_ALT_DISCO_DATAGRAM_LEN, MAX_ALT_DISCO_MIRRORS,
-    MAX_PENDING_CHALLENGES_PER_SLOT, MAX_RECENT_BIND_NONCES_PER_SLOT, MAX_VNI, PendingChallenge,
-    RECENT_ALT_DISCO_TTL, RELAY_RECV_BUF, RelayServerState, TokenBucket, ct_eq_32,
-    is_newer_generation, is_private_or_ula, lock_state, sanitize_rx_local_ip, src_pre_aead_slot,
+    BOUND_SRC_PRE_AEAD_BURST, BOUND_SRC_PRE_AEAD_REFILL_PER_SEC, CLIENT_CTRL_BURST,
+    CLIENT_CTRL_REFILL_PER_SEC, GLOBAL_BOUND_PRE_AEAD_RESERVE, GLOBAL_UNCONTESTED_PRE_AEAD_RESERVE,
+    MAX_ALT_DISCO_DATAGRAM_LEN, MAX_ALT_DISCO_MIRRORS, MAX_PENDING_CHALLENGES_PER_SLOT,
+    MAX_RECENT_BIND_NONCES_PER_SLOT, MAX_VNI, PendingChallenge, RECENT_ALT_DISCO_TTL,
+    RELAY_RECV_BUF, RelayServerState, SRC_PRE_AEAD_BURST, SRC_PRE_AEAD_REFILL_PER_SEC, TokenBucket,
+    ct_eq_32, is_newer_generation, is_private_or_ula, lock_state, sanitize_rx_local_ip,
+    src_pre_aead_slot,
 };
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -57,6 +59,7 @@ use ports::{
 /// last outer `Arc<UdpRelayServer>` always runs `Drop` and releases all UDP ports immediately.
 struct UdpRelayServerInner {
     sockets: Vec<RelaySocketSlot>,
+    gro_budget: Arc<crate::receive_batch::GroSlotBudget>,
     enable_ipv6: bool,
     our_disco: DiscoPrivateKey,
     our_disco_pub: DiscoPublicKey,
@@ -149,7 +152,8 @@ impl UdpRelayServer {
         let (local_header_mask, preserved_mask_keys) = prev.inner.mask_keys.snapshot();
 
         let ordered_slots = if prev.inner.enable_ipv6 == enable_ipv6 {
-            let added_slots = prepare_added_socket_slots(prebound, should_gro)?;
+            let added_slots =
+                prepare_added_socket_slots(prebound, should_gro, target_ports.len())?;
             prev.shutdown().await;
             let slots = assemble_reused_socket_slots(
                 &target_ports,
@@ -298,8 +302,10 @@ impl UdpRelayServer {
         let our_disco_pub = our_disco.public_key();
         let our_disco_cofactor_id = ts_keys::x25519_cofactor_id(&our_disco_pub.to_bytes());
         let num_sockets = sockets.len();
+        let gro_budget = crate::receive_batch::GroSlotBudget::new(num_sockets);
         let inner = Arc::new(UdpRelayServerInner {
             sockets,
+            gro_budget,
             enable_ipv6,
             our_disco,
             our_disco_pub,
@@ -575,8 +581,12 @@ impl UdpRelayServerInner {
         const MAX_BATCH_PKTS: usize = 128;
 
         let slot = &self.sockets[rx_socket_idx];
-        let mut receiver =
-            crate::receive_batch::Receiver::with_gro_and_max_datagram(slot.udp_gro, RELAY_RECV_BUF);
+        let mut receiver = crate::receive_batch::Receiver::with_gro_budget_and_max_datagram(
+            slot.udp_gro,
+            self.sockets.len(),
+            Some(Arc::clone(&self.gro_budget)),
+            RELAY_RECV_BUF,
+        );
         let mut rx_batch: Vec<crate::receive_batch::Datagram> = Vec::with_capacity(MAX_BATCH_PKTS);
         let mut errors: u32 = 0;
         let mut turns: u8 = 0;
@@ -658,6 +668,7 @@ impl UdpRelayServerInner {
                 continue;
             }
             turns = 0;
+            let gro_trim_deadline = receiver.next_gro_idle_trim_deadline();
             tokio::select! {
                 biased;
                 r = slot.sock.readable() => {
@@ -671,6 +682,13 @@ impl UdpRelayServerInner {
                     if *shutdown_rx.borrow() {
                         break;
                     }
+                }
+                () = async {
+                    if let Some(d) = gro_trim_deadline {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await;
+                    }
+                }, if gro_trim_deadline.is_some() => {
+                    receiver.trim_idle_gro_buffers();
                 }
             }
         }
@@ -1170,13 +1188,26 @@ impl UdpRelayServerInner {
             });
             let src_idx = src_pre_aead_slot(&self.src_bucket_hasher, from_canon.ip());
             if exact_bound {
-                if !st.bound_src_pre_aead_buckets[src_idx].try_take(now)
-                    || !st.global_pre_aead_bucket.try_take(now)
+                if !st.bound_src_pre_aead_buckets[src_idx].try_take(
+                    now,
+                    st.epoch,
+                    BOUND_SRC_PRE_AEAD_BURST * 1000,
+                    BOUND_SRC_PRE_AEAD_REFILL_PER_SEC,
+                    1_000,
+                    0,
+                ) || !st.global_pre_aead_bucket.try_take(now)
                 {
                     return;
                 }
             } else {
-                if !st.src_pre_aead_buckets[src_idx].try_take(now) {
+                if !st.src_pre_aead_buckets[src_idx].try_take(
+                    now,
+                    st.epoch,
+                    SRC_PRE_AEAD_BURST * 1000,
+                    SRC_PRE_AEAD_REFILL_PER_SEC,
+                    1_000,
+                    0,
+                ) {
                     return;
                 }
                 if st

@@ -653,7 +653,12 @@ impl MagicSock {
                     return Ok(());
                 }
                 // Both shared socket and connected queue are empty: park cleanly with fair
-                // selection between connected sockets and shared socket readability.
+                // selection between connected sockets, shared socket readability, and one-shot
+                // 60 s idle GRO slab reclamation (disabled with zero timers once trimmed).
+                let gro_trim_deadline = state
+                    .receiver
+                    .as_ref()
+                    .and_then(|r| r.next_gro_idle_trim_deadline());
                 tokio::select! {
                     _ = state.rebound.changed() => return Ok(()),
                     Some(batch) = recv_opt_connected(&mut state.connected) => {
@@ -664,6 +669,15 @@ impl MagicSock {
                     r = sock.readable() => {
                         state.connected_streak = 0;
                         r?;
+                    }
+                    () = async {
+                        if let Some(d) = gro_trim_deadline {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await;
+                        }
+                    }, if gro_trim_deadline.is_some() => {
+                        if let Some(r) = state.receiver.as_mut() {
+                            r.trim_idle_gro_buffers();
+                        }
                     }
                 }
             }
@@ -691,10 +705,20 @@ impl MagicSock {
             receiver.set_gro(want_gro);
         }
         if let Some(receiver) = &mut state.receiver {
-            let (batch, shared) = tokio::select! {
-                r = receiver.recv(&sock, None) => (crate::receive_batch::Received::Batch(r?), true),
-                Some(batch) = recv_opt_connected(&mut state.connected) => (batch, false),
-                _ = state.rebound.changed() => return Ok(()),
+            let (batch, shared) = loop {
+                let gro_trim_deadline = receiver.next_gro_idle_trim_deadline();
+                tokio::select! {
+                    r = receiver.recv(&sock, None) => break (crate::receive_batch::Received::Batch(r?), true),
+                    Some(batch) = recv_opt_connected(&mut state.connected) => break (batch, false),
+                    _ = state.rebound.changed() => return Ok(()),
+                    () = async {
+                        if let Some(d) = gro_trim_deadline {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await;
+                        }
+                    }, if gro_trim_deadline.is_some() => {
+                        receiver.trim_idle_gro_buffers();
+                    }
+                }
             };
             if shared {
                 self.note_shared_recv(&batch);

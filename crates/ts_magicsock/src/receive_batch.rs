@@ -16,6 +16,16 @@ pub(crate) const BUFFER_LEN: usize = 1600;
 )]
 pub(crate) const GRO_MAX_BATCH: usize = 16;
 pub(crate) const GRO_BUFFER_LEN: usize = 65536;
+#[cfg_attr(
+    not(any(target_vendor = "apple", target_os = "linux")),
+    allow(dead_code)
+)]
+pub(crate) const GRO_INITIAL_BATCH: usize = 2;
+#[cfg_attr(
+    not(any(target_vendor = "apple", target_os = "linux")),
+    allow(dead_code)
+)]
+pub(crate) const GRO_IDLE_TRIM_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Partition [`GRO_MAX_BATCH`] across `queue_count` (`1..=MAX_UDP_QUEUES`) so multi-queue
 /// `SO_REUSEPORT` sockets never multiply aggregate 64 KiB `UDP_GRO` buffer memory past `1.0 MiB`.
@@ -46,7 +56,7 @@ pub(crate) struct GroSlotBudget {
 
 impl GroSlotBudget {
     pub(crate) fn new(queue_count: usize) -> std::sync::Arc<Self> {
-        let q = queue_count.clamp(1, crate::MAX_UDP_QUEUES);
+        let q = queue_count.clamp(1, GRO_MAX_BATCH / 2);
         std::sync::Arc::new(Self {
             state: std::sync::Mutex::new((GRO_MAX_BATCH, q)),
         })
@@ -458,6 +468,8 @@ pub(crate) struct Receiver {
         allow(dead_code)
     )]
     gro_budget: Option<std::sync::Arc<GroSlotBudget>>,
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    last_gro_recv_at: Option<std::time::Instant>,
     max_dgram_len: usize,
     fallback_buf: Vec<u8>,
     /// Whether the kernel batch syscall is still worth trying; cleared on the first unsupported
@@ -484,9 +496,8 @@ impl Receiver {
     }
 
     /// Construct a `Receiver` whose `UDP_GRO` slot ceiling is governed by `gro_budget` across
-    /// `queue_count` sockets and whose 64 KiB slot buffers allocate lazily on first readable data,
-    /// dropping oversized non-GRO datagrams (`> BUFFER_LEN`) and `MSG_TRUNC` frames prior to
-    /// `PacketMut` heap allocation.
+    /// `queue_count` sockets and whose 64 KiB slot buffers allocate lazily (`2 -> 4 -> 8 -> max`)
+    /// on first readable data and trim back to 0 after 60 s idle.
     pub(crate) fn with_gro_budget(
         gro: bool,
         queue_count: usize,
@@ -494,7 +505,7 @@ impl Receiver {
     ) -> Self {
         let slot_len = Self::slot_len_for(gro, BUFFER_LEN);
         let gro_cap = per_queue_gro_max_batch(queue_count);
-        let lazy = queue_count > 1;
+        let lazy = gro || queue_count > 1;
         Self::with_gro_slot_and_max_inner(
             gro,
             gro_cap,
@@ -507,14 +518,36 @@ impl Receiver {
 
     /// Construct a `Receiver` (optionally `UDP_GRO`-capable) that drops individual datagrams (or
     /// GRO segments) exceeding `max_dgram_len` — and any `MSG_TRUNC`-flagged datagrams — strictly
-    /// before allocating or copying `PacketMut` buffers.
+    /// before allocating or copying `PacketMut` buffers. Starts lazy (`0 B`) when `gro == true`.
     #[cfg_attr(
         not(any(target_vendor = "apple", target_os = "linux")),
         allow(dead_code)
     )]
     pub(crate) fn with_gro_and_max_datagram(gro: bool, max_dgram_len: usize) -> Self {
+        Self::with_gro_budget_and_max_datagram(gro, 1, None, max_dgram_len)
+    }
+
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "linux")),
+        allow(dead_code)
+    )]
+    pub(crate) fn with_gro_budget_and_max_datagram(
+        gro: bool,
+        socket_count: usize,
+        gro_budget: Option<std::sync::Arc<GroSlotBudget>>,
+        max_dgram_len: usize,
+    ) -> Self {
         let slot_len = Self::slot_len_for(gro, max_dgram_len);
-        Self::with_gro_slot_and_max_inner(gro, GRO_MAX_BATCH, None, false, slot_len, max_dgram_len)
+        let gro_cap = (GRO_MAX_BATCH / socket_count.clamp(1, GRO_MAX_BATCH / 2)).max(2);
+        let lazy = gro || socket_count > 1;
+        Self::with_gro_slot_and_max_inner(
+            gro,
+            gro_cap,
+            if lazy { gro_budget } else { None },
+            lazy,
+            slot_len,
+            max_dgram_len,
+        )
     }
 
     #[inline]
@@ -562,6 +595,8 @@ impl Receiver {
             gro,
             gro_max_batch,
             gro_budget,
+            #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+            last_gro_recv_at: None,
             max_dgram_len,
             // Allocated lazily only if the batch syscall falls back to single recvmsg.
             fallback_buf: Vec::new(),
@@ -585,8 +620,15 @@ impl Receiver {
             if gro && let Some(budget) = self.gro_budget.take() {
                 self.gro_max_batch = budget.claim_one_queue();
             }
-            let batch_cap = if gro { self.gro_max_batch } else { MAX_BATCH };
+            let batch_cap = if gro {
+                GRO_INITIAL_BATCH.min(self.gro_max_batch)
+            } else {
+                MAX_BATCH
+            };
             self.slot_len = slot_len;
+            if !gro {
+                self.last_gro_recv_at = None;
+            }
             if self.kernel && !self.buffers.is_empty() {
                 self.buffers = (0..batch_cap)
                     .map(|_| BytesMut::with_capacity(slot_len))
@@ -595,6 +637,105 @@ impl Receiver {
         }
         if !self.fallback_buf.is_empty() && self.fallback_buf.len() < slot_len {
             self.fallback_buf.resize(slot_len, 0);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocated_slabs(&self) -> usize {
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+        {
+            self.buffers.len()
+        }
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+        {
+            0
+        }
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[inline]
+    fn allocate_initial_batch_buffers(&mut self) {
+        if self.gro
+            && let Some(budget) = self.gro_budget.take()
+        {
+            self.gro_max_batch = budget.claim_one_queue();
+        }
+        let batch_cap = if self.gro {
+            GRO_INITIAL_BATCH.min(self.gro_max_batch)
+        } else {
+            MAX_BATCH
+        };
+        self.buffers = (0..batch_cap)
+            .map(|_| BytesMut::with_capacity(self.slot_len))
+            .collect();
+    }
+
+    #[cfg(all(test, any(target_vendor = "apple", target_os = "linux")))]
+    pub(crate) fn ensure_initial_gro_buffers_for_test(&mut self) {
+        if self.buffers.is_empty() {
+            self.allocate_initial_batch_buffers();
+        }
+    }
+
+    #[cfg(all(test, any(target_vendor = "apple", target_os = "linux")))]
+    pub(crate) fn ensure_gro_slabs_for_test(&mut self, min_slabs: usize) {
+        self.ensure_initial_gro_buffers_for_test();
+        while self.buffers.len() < min_slabs {
+            self.buffers.push(BytesMut::with_capacity(self.slot_len));
+        }
+    }
+
+    /// Double allocated 64 KiB `UDP_GRO` slots (`2 -> 4 -> 8 -> gro_max_batch`) when a batch read
+    /// saturates all currently allocated slots.
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[inline]
+    pub(crate) fn grow_on_saturation(&mut self, filled_slots: usize) {
+        if self.gro
+            && !self.buffers.is_empty()
+            && filled_slots >= self.buffers.len()
+            && self.buffers.len() < self.gro_max_batch
+        {
+            let target = self.buffers.len().saturating_mul(2).min(self.gro_max_batch);
+            self.buffers.reserve(target - self.buffers.len());
+            while self.buffers.len() < target {
+                self.buffers.push(BytesMut::with_capacity(self.slot_len));
+            }
+        }
+    }
+
+    /// Drop all retained 64 KiB `UDP_GRO` slabs back to 0 B while preserving `self.gro_max_batch`
+    /// so subsequent traffic can ramp back up without re-claiming `GroSlotBudget`.
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "linux")),
+        allow(dead_code)
+    )]
+    pub(crate) fn trim_idle_gro_buffers(&mut self) {
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+        if self.gro && !self.buffers.is_empty() {
+            self.buffers = Vec::new();
+            self.last_gro_recv_at = None;
+        }
+    }
+
+    /// One-shot deadline at which allocated 64 KiB `UDP_GRO` slabs should be trimmed back to 0 B,
+    /// or `None` when no GRO slabs are currently allocated (`0` idle timers once trimmed).
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "linux")),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) fn next_gro_idle_trim_deadline(&self) -> Option<std::time::Instant> {
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+        {
+            if self.gro && !self.buffers.is_empty() {
+                let base = self.last_gro_recv_at.unwrap_or_else(std::time::Instant::now);
+                return Some(base + GRO_IDLE_TRIM_TTL);
+            }
+            None
+        }
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+        {
+            None
         }
     }
 
@@ -693,19 +834,7 @@ impl Receiver {
                         return Err(err);
                     }
                 }
-                if self.gro
-                    && let Some(budget) = self.gro_budget.take()
-                {
-                    self.gro_max_batch = budget.claim_one_queue();
-                }
-                let batch_cap = if self.gro {
-                    self.gro_max_batch
-                } else {
-                    MAX_BATCH
-                };
-                self.buffers = (0..batch_cap)
-                    .map(|_| BytesMut::with_capacity(self.slot_len))
-                    .collect();
+                self.allocate_initial_batch_buffers();
             }
             #[cfg(target_os = "linux")]
             let res = sys::batch_into_linux(
@@ -737,12 +866,19 @@ impl Receiver {
                 {
                     self.kernel = false;
                     self.buffers = Vec::new();
+                    self.last_gro_recv_at = None;
                     if metrics_enabled() {
                         FALLBACKS.fetch_add(1, Ordering::Relaxed);
                     }
                     tracing::debug!(error = %e, "magicsock: receive batching unavailable; using recvfrom");
                 }
-                Ok(()) => return Ok(out.len() - before),
+                Ok(filled_slots) => {
+                    if self.gro && filled_slots > 0 {
+                        self.last_gro_recv_at = Some(std::time::Instant::now());
+                        self.grow_on_saturation(filled_slots);
+                    }
+                    return Ok(out.len() - before);
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -785,6 +921,9 @@ impl Receiver {
         ) -> io::Result<Vec<Datagram>>,
     ) -> io::Result<Vec<Datagram>> {
         if self.kernel {
+            if self.buffers.is_empty() {
+                self.allocate_initial_batch_buffers();
+            }
             match kernel(socket, &mut self.buffers, &mut self.scratch_bufs, remote) {
                 Err(e)
                     if matches!(
@@ -1099,7 +1238,7 @@ mod sys {
         max_dgram_len: usize,
         remote: Option<SocketAddr>,
         out: &mut Vec<Datagram>,
-    ) -> io::Result<()> {
+    ) -> io::Result<usize> {
         let batch_cap = buffers.len().min(MAX_BATCH);
         let namelen_init = core::mem::size_of::<libc::sockaddr_storage>() as _;
         let controllen_init = crate::pktinfo::CMSG_BUF_LEN as _;
@@ -1227,7 +1366,7 @@ mod sys {
             scratch_bufs,
             out,
         );
-        Ok(())
+        Ok(count)
     }
 
     #[cfg(target_vendor = "apple")]
@@ -1239,7 +1378,7 @@ mod sys {
         max_dgram_len: usize,
         remote: Option<SocketAddr>,
         out: &mut Vec<Datagram>,
-    ) -> io::Result<()> {
+    ) -> io::Result<usize> {
         if buffers.len() <= GRO_MAX_BATCH {
             batch_apple_with::<GRO_MAX_BATCH>(
                 socket,
@@ -1272,7 +1411,7 @@ mod sys {
         max_dgram_len: usize,
         remote: Option<SocketAddr>,
         out: &mut Vec<Datagram>,
-    ) -> io::Result<()> {
+    ) -> io::Result<usize> {
         let batch_cap = buffers.len().min(CAP);
         // SAFETY: all-zero sockaddr_storage is valid output storage; the syscall fills each source.
         let mut addresses: [libc::sockaddr_storage; CAP] = unsafe { core::mem::zeroed() };
@@ -1380,7 +1519,7 @@ mod sys {
             scratch_bufs,
             out,
         );
-        Ok(())
+        Ok(count)
     }
 }
 
@@ -1871,6 +2010,7 @@ mod tests {
     #[test]
     fn materialize_batch_drops_oversized_non_gro_oversized_stride_and_payload_truncated() {
         let mut receiver = Receiver::with_gro_and_max_datagram(true, 4096);
+        receiver.ensure_gro_slabs_for_test(5);
         let peer_ok: SocketAddr = "198.51.100.30:41641".parse().unwrap();
         let peer_bad: SocketAddr = "198.51.100.31:41641".parse().unwrap();
 
@@ -1960,6 +2100,7 @@ mod tests {
     #[test]
     fn materialize_batch_caps_max_gro_segments_and_avoids_257b_pool_amplification() {
         let mut receiver = Receiver::with_gro_and_max_datagram(true, 4096);
+        receiver.ensure_gro_slabs_for_test(4);
         let peer_bad: SocketAddr = "198.51.100.50:41641".parse().unwrap();
         let peer_ok: SocketAddr = "198.51.100.51:41641".parse().unwrap();
 
@@ -2137,5 +2278,36 @@ mod tests {
             total_gro_slots, GRO_MAX_BATCH,
             "aggregate 64 KiB GRO slots across 4 queues must stay capped at {GRO_MAX_BATCH}, got {total_gro_slots}"
         );
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn single_queue_gro_starts_lazy_ramps_and_trims_idle() {
+        let budget = GroSlotBudget::new(1);
+        let mut r1 = Receiver::with_gro_budget(true, 1, Some(budget));
+        assert_eq!(r1.allocated_slabs(), 0, "single-queue GRO must start lazy");
+        let r2 = Receiver::with_gro_and_max_datagram(true, 2048);
+        assert_eq!(r2.allocated_slabs(), 0, "relay/connected GRO must start lazy");
+
+        r1.ensure_initial_gro_buffers_for_test();
+        assert_eq!(r1.allocated_slabs(), 2);
+        r1.grow_on_saturation(2);
+        assert_eq!(r1.allocated_slabs(), 4);
+        r1.grow_on_saturation(4);
+        assert_eq!(r1.allocated_slabs(), 8);
+        r1.grow_on_saturation(8);
+        assert_eq!(r1.allocated_slabs(), 16);
+        r1.grow_on_saturation(16);
+        assert_eq!(r1.allocated_slabs(), 16);
+
+        r1.trim_idle_gro_buffers();
+        assert_eq!(r1.allocated_slabs(), 0);
+        // Re-warming after idle trim must still be able to ramp back to 16 without re-claiming GroSlotBudget.
+        r1.ensure_initial_gro_buffers_for_test();
+        assert_eq!(r1.allocated_slabs(), 2);
+        r1.grow_on_saturation(2);
+        r1.grow_on_saturation(4);
+        r1.grow_on_saturation(8);
+        assert_eq!(r1.allocated_slabs(), 16);
     }
 }
