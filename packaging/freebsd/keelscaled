@@ -33,7 +33,8 @@ keelscaled_flags=""
 : "${keelscaled_state_dir:=/var/db/keelscale}"
 : "${keelscaled_socket:=/var/run/keelscale/keelscaled.sock}"
 : "${keelscaled_tun:=keel0}"
-: "${keelscaled_port:=41641}"
+# Empty by default so keelscaled binds 41641 initially while keeping make-before-break port hopping enabled; set e.g. keelscaled_port="41641" in /etc/rc.conf to pin.
+: "${keelscaled_port:=}"
 : "${keelscaled_logfile:=/var/log/keelscaled.log}"
 # Optional isolated Prometheus /metrics listener (e.g. "127.0.0.1:9092" or "[::1]:9092"; non-loopback requires a mode 0600 keelscaled_metrics_token_file plus --allow-insecure-metrics-http in keelscaled_flags when bound to an encrypted overlay IP):
 : "${keelscaled_metrics_listen:=}"
@@ -42,10 +43,12 @@ keelscaled_flags=""
 pidfile="/var/run/${name}.pid"
 procname="${keelscaled_bin}"
 command="/usr/sbin/daemon"
+_keel_port_boot=""
+[ -n "${keelscaled_port}" ] && _keel_port_boot="--port \"${keelscaled_port}\""
 _keel_metrics_boot=""
 [ -n "${keelscaled_metrics_listen}" ] && _keel_metrics_boot="--metrics-listen \"${keelscaled_metrics_listen}\""
 [ -n "${keelscaled_metrics_token_file}" ] && _keel_metrics_boot="${_keel_metrics_boot} --metrics-token-file \"${keelscaled_metrics_token_file}\""
-command_args="-f -p \"${pidfile}\" -o \"${keelscaled_logfile}\" -- \"${keelscaled_bin}\" --state-dir \"${keelscaled_state_dir}\" --socket \"${keelscaled_socket}\" --tun \"${keelscaled_tun}\" --port \"${keelscaled_port}\" ${_keel_metrics_boot} ${_keel_extra_flags}"
+command_args="-f -p \"${pidfile}\" -o \"${keelscaled_logfile}\" -- \"${keelscaled_bin}\" --state-dir \"${keelscaled_state_dir}\" --socket \"${keelscaled_socket}\" --tun \"${keelscaled_tun}\" ${_keel_port_boot} ${_keel_metrics_boot} ${_keel_extra_flags}"
 
 start_precmd="keelscaled_prestart"
 stop_postcmd="keelscaled_poststop"
@@ -125,7 +128,11 @@ keelscaled_prestart()
 {
     rc_flags=""
     _bin_clean=$(keelscaled_clean_abs_path "${keelscaled_bin}") || err 1 "refusing unsafe keelscaled_bin '${keelscaled_bin}'"
-    keelscaled_valid_port "${keelscaled_port}" || err 1 "refusing unsafe keelscaled_port '${keelscaled_port}'"
+    _port_flags=""
+    if [ -n "${keelscaled_port}" ]; then
+        keelscaled_valid_port "${keelscaled_port}" || err 1 "refusing unsafe keelscaled_port '${keelscaled_port}'"
+        _port_flags="--port \"${keelscaled_port}\""
+    fi
     _metrics_flags=""
     if [ -n "${keelscaled_metrics_listen}" ]; then
         keelscaled_valid_listen "${keelscaled_metrics_listen}" || err 1 "refusing unsafe keelscaled_metrics_listen '${keelscaled_metrics_listen}'"
@@ -201,7 +208,7 @@ keelscaled_prestart()
         fi
     fi
 
-    command_args="-f -p \"${pidfile}\" -o \"${_log_clean}\" -- \"${_bin_clean}\" --state-dir \"${_state_clean}\" --socket \"${_sock_clean}\" --tun \"${keelscaled_tun}\" --port \"${keelscaled_port}\" ${_metrics_flags} ${_keel_extra_flags}"
+    command_args="-f -p \"${pidfile}\" -o \"${_log_clean}\" -- \"${_bin_clean}\" --state-dir \"${_state_clean}\" --socket \"${_sock_clean}\" --tun \"${keelscaled_tun}\" ${_port_flags} ${_metrics_flags} ${_keel_extra_flags}"
 }
 
 keelscaled_poststop()

@@ -6,12 +6,11 @@
 keelscaled \
   --state-dir /var/lib/keelscale \
   --socket /var/run/keelscale/keelscaled.sock \
-  --tun keel0 \
-  --port 41641
+  --tun keel0
 ```
 
 Key flags:
-- `--port <0|port>`: Omit or pass `0` to enable make-before-break ephemeral UDP source-port hopping.
+- `--port <0|port>`: Omitted by default (binds `41641` initially while allowing make-before-break ephemeral UDP source-port hopping on link degradation); pass `--port 0` to start on a random ephemeral port immediately, or `--port <N>` to pin a fixed port.
 - `--mtu <1280..=1408>`: TUN MTU (default `1280`).
 - `--userspace-networking`: Run without kernel TUN (uses lazy sharded `smoltcp`).
 - `--preferred-derp <region_id>`: Pin home DERP region (`>= 900` private regions are prioritized automatically).

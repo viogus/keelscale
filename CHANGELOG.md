@@ -16,6 +16,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Switched `ts_keys` private-key `PartialEq` to `subtle::ConstantTimeEq`, wrapped private-key `Serialize` hex strings in pre-allocated `Zeroizing`, and zeroized `FecAuthKey::derive_directional` and `keel-control` preauth key intermediates.
 
 ### Performance & Memory
+- **Default-on congestion-safe `--udp-fec auto` with `60s` idle buffer reclamation & unpinned default UDP service port (`crates/ts_magicsock`, `src/`, `scripts/init/`, `packaging/freebsd/keelscaled`)**:
+  - Switched `--udp-fec` default from `off` to `auto` (`0` packet overhead and `0` allocated buffers when `ewma_rtt < 60 ms` or `loss < 2%`; automatically engages `8+1`/`4+1` on `2–8%` high-RTT loss, disengages on `> 15%` congestion, and reclaims the `~175 KiB/peer` encoder/decoder/reorder buffers after `60s` idle; explicit `--udp-fec off` persists cleanly in `state.json`).
+  - Omitted hardcoded `--port 41641` in shipped `systemd`, `OpenRC`, OpenWrt `procd`, and FreeBSD `rc.d` service definitions so `keelscaled` still binds `41641` initially while keeping make-before-break degradation-triggered UDP source-port hopping unlocked by default.
 - **Masked `PeerRelay` batching & `ts_packet::pool` zero-heap batching (`crates/ts_magicsock`, `crates/ts_packet`)**:
   - Added batch-local `last_mask_key` caching in `UdpRelayServer::handle_datagram_batch_on` (reducing masked RX mutex locks from 384/batch to 1/batch), restored scatter-gather `sendmmsg` batching on masked `PeerRelay` TX (`send_per_pkt_prefixed_batch`), and switched masked WG TX batching to single-lock `acquire_raw_batch`.
   - Eliminated temporary per-batch heap `Vec` allocations in `ts_packet::pool::{acquire_batch_with_space, recycle_batch}` and throttled `PoolTier::Reject` idle trims (`5s`).

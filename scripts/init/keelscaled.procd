@@ -196,11 +196,12 @@ start_service() {
   done
   keelscaled_align_openwrt_wan_rps || true
   procd_open_instance
+  # Omit `--port` by default so keelscaled binds 41641 initially while keeping make-before-break
+  # ephemeral source-port hopping unlocked on ISP UDP QoS degradation.
   procd_set_param command /usr/local/bin/keelscaled \
     --state-dir /etc/keelscale \
     --socket /var/run/keelscale/keelscaled.sock \
-    --tun tailscale0 \
-    --port 41641
+    --tun tailscale0
   procd_set_param term_timeout 10
   procd_set_param respawn
   procd_set_param stdout 1
