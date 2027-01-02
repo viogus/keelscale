@@ -436,8 +436,8 @@ impl MagicSock {
                 mut shards,
                 count,
             } => {
-                for idx in 0..count {
-                    if let Some(pkt) = shards.0[idx].take() {
+                for slot in &mut shards.0[..count] {
+                    if let Some(pkt) = slot.take() {
                         let pkt_guard = PooledPktGuard::new(pkt);
                         let wire_slice = pkt_guard.as_slice();
                         let len = wire_slice.len() as i64;

@@ -105,7 +105,7 @@ fn init_tracing(default_level: &str) {
     let rust_log = std::env::var("RUST_LOG").ok();
     let filter = resolve_log_filter(rust_log.as_deref(), default_level);
     let requested = max_targets_level(&filter);
-    let static_max = LevelFilter::from(tracing::level_filters::STATIC_MAX_LEVEL);
+    let static_max = tracing::level_filters::STATIC_MAX_LEVEL;
     if requested > static_max {
         eprintln!(
             "keel-control: note: requested log level '{requested}' exceeds compile-time max '{static_max}'; rebuild with '--features debug-logs' to enable debug/trace events"

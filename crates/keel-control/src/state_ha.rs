@@ -24,15 +24,16 @@ use super::{
 type RoutesCacheKey = (usize, u64);
 type PeerWireCacheKey = (usize, u64, u64, u64, u64);
 
+#[derive(Debug, Default)]
+struct NodeDerivedCacheInner {
+    routes: Option<(RoutesCacheKey, Arc<[IpNet]>)>,
+    peer_wire: Option<(PeerWireCacheKey, WirePeerNode)>,
+}
+
 /// Interior per-node cache storing computed `approved_routes` and peer-only (`is_self == false`)
 /// pre-serialized [`WirePeerNode`]. Clones start empty so candidate records never alias live caches.
 #[derive(Debug, Default)]
-pub(crate) struct NodeDerivedCache(
-    Mutex<(
-        Option<(RoutesCacheKey, Arc<[IpNet]>)>,
-        Option<(PeerWireCacheKey, WirePeerNode)>,
-    )>,
-);
+pub(crate) struct NodeDerivedCache(Mutex<NodeDerivedCacheInner>);
 
 impl Clone for NodeDerivedCache {
     fn clone(&self) -> Self {
@@ -46,7 +47,7 @@ impl NodeDerivedCache {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *g = (None, None);
+        *g = NodeDerivedCacheInner::default();
     }
 
     pub(crate) fn get_or_compute_routes(
@@ -59,7 +60,7 @@ impl NodeDerivedCache {
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((k, ref routes)) = g.0
+            if let Some((k, ref routes)) = g.routes
                 && k == key
             {
                 return Arc::clone(routes);
@@ -70,7 +71,7 @@ impl NodeDerivedCache {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.0 = Some((key, Arc::clone(&computed)));
+        g.routes = Some((key, Arc::clone(&computed)));
         computed
     }
 
@@ -84,7 +85,7 @@ impl NodeDerivedCache {
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((k, ref cached)) = g.1
+            if let Some((k, ref cached)) = g.peer_wire
                 && k == key
             {
                 return cached.clone();
@@ -95,7 +96,7 @@ impl NodeDerivedCache {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.1 = Some((key, built.clone()));
+        g.peer_wire = Some((key, built.clone()));
         built
     }
 }

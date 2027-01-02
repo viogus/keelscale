@@ -88,7 +88,7 @@ const fn set_bit_range(words: &mut [u64; 4], start: usize, end: usize) {
         let word_lo = w * 64;
         let word_hi = word_lo + 64;
         if end > word_lo && start < word_hi {
-            let lo = if start > word_lo { start - word_lo } else { 0 };
+            let lo = start.saturating_sub(word_lo);
             let hi = if end < word_hi { end - word_lo } else { 64 };
             let width = hi - lo;
             let ones = if width == 64 {

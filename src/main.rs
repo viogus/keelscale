@@ -655,7 +655,7 @@ fn init_tracing(default_level: &str) {
     let rust_log = std::env::var("RUST_LOG").ok();
     let filter = resolve_log_filter_inner(rust_log.as_deref(), default_level, true);
     let requested = max_targets_level(&filter);
-    let static_max = LevelFilter::from(tracing::level_filters::STATIC_MAX_LEVEL);
+    let static_max = tracing::level_filters::STATIC_MAX_LEVEL;
     if let Some(note) = warn_if_static_log_level_clamped(requested, static_max) {
         eprintln!("{note}");
     }
