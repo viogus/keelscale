@@ -34,6 +34,7 @@ type DerpSignalBuckets = HashMap<([u8; 32], u8), (u32, Instant)>;
 mod bind;
 mod disco_crypto;
 mod io;
+mod io_tx;
 mod path_diag;
 mod peer_lifecycle;
 mod ping_ops;

@@ -69,7 +69,7 @@ jobs:
             sh -n "$f"
           done
           sh scripts/pre-commit-privacy.sh --all
-          sh scripts/check-rs-line-limit.sh
+          sh scripts/check-rs-line-limit.sh --max 2400
           sh scripts/test-apk-validator.sh
           sh scripts/test-keel-control-ha.sh
           sh scripts/test-deploy-fleet-control.sh

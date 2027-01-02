@@ -29,6 +29,8 @@ pub mod admin;
 #[forbid(unsafe_code)]
 mod admission;
 #[forbid(unsafe_code)]
+mod admission_limits;
+#[forbid(unsafe_code)]
 pub mod cli;
 #[forbid(unsafe_code)]
 pub mod manifest;
