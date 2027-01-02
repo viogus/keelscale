@@ -50,7 +50,7 @@ chacha20poly1305 = "0.10"
 chrono = { version = "0.4", default-features = false }
 crypto_box = "0.9"
 divan = "0.1"
-flume = "0.12"
+flume = { version = "0.12", default-features = false, features = ["async"] }
 futures = { version = "0.3", default-features = false }
 futures-util = { version = "0.3", default-features = false }
 hashbrown = "0.17"
@@ -69,6 +69,7 @@ proptest = "1"
 ring = "0.17"
 itertools = "0.14"
 rand = "0.10"
+rustls-pki-types = { version = "1.14", default-features = false, features = ["alloc"] }
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -79,16 +80,17 @@ smoltcp = { version = "0.14", default-features = false }
 thiserror = { version = "2", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros"] }
 tokio-util = { version = "0.7", default-features = false }
-tracing = { version = "0.1", default-features = false, features = ["attributes", "release_max_level_debug"] }
+tracing = { version = "0.1", default-features = false, features = ["attributes", "release_max_level_info"] }
 tracing-test = "0.2"
 url = { version = "2", default-features = false }
-x25519-dalek = { version = "2.0.1", default-features = false, features = ["alloc", "precomputed-tables", "getrandom", "reusable_secrets", "static_secrets", "zeroize"] }
+x25519-dalek = { version = "2.0.1", default-features = false, features = ["alloc", "getrandom", "reusable_secrets", "static_secrets", "zeroize"] }
 wycheproof = "0.6"
 zerocopy = { version = "0.8", features = ["derive"] }
 zeroize = { version = "1.8", default-features = false, features = ["derive", "alloc"] }
 zrip = { version = "0.8.24", default-features = false, features = ["std"] }
 zrip-core = { version = "0.14.0", default-features = false, features = ["std"] }
 zrip-decode = { version = "0.8.18", default-features = false, features = ["std"] }
+zrip-encode = { version = "0.10.1", default-features = false, features = ["std"] }
 
 # Local workspace crates
 keelscale-engine = { path = "crates/keelscale-engine", package = "keelscale-engine", default-features = false }
@@ -172,7 +174,7 @@ opt-level = "s"
 [profile.release.package.bytes]
 opt-level = 3
 [profile.release.package.smallvec]
-opt-level = 3
+opt-level = "s"
 [profile.release.package.zerocopy]
 opt-level = 3
 [profile.release.package.memchr]
@@ -187,6 +189,11 @@ opt-level = 3
 opt-level = "s"
 [profile.release.package.socket2]
 opt-level = "s"
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 2
+[profile.dev.package.x25519-dalek]
+opt-level = 2
 
 [package]
 name = "keelscale"
@@ -206,15 +213,15 @@ path = "src/main.rs"
 [dependencies]
 keelscale-engine = { workspace = true, default-features = false, features = ["tun", "ring-aead", "network-monitor"] }
 ts_control.workspace = true
-ts_derp.workspace = true
-ts_disco_protocol.workspace = true
+ts_derp = { workspace = true, optional = true }
+ts_disco_protocol = { workspace = true, optional = true }
 ts_host_net.workspace = true
 ts_keys.workspace = true
 ts_magicsock.workspace = true
 ts_split_route.workspace = true
 base64.workspace = true
 bytes.workspace = true
-crypto_box.workspace = true
+crypto_box = { workspace = true, optional = true }
 futures.workspace = true
 http.workspace = true
 httparse.workspace = true
@@ -226,7 +233,7 @@ serde_json.workspace = true
 socket2 = { version = "0.6", features = ["all"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"], optional = true }
 tokio-util = { workspace = true, features = ["codec", "io"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt"] }
@@ -241,14 +248,21 @@ ring.workspace = true
 libc = "0.2"
 
 [features]
-default = []
+default = ["derper"]
+derper = [
+    "dep:crypto_box",
+    "dep:tokio-rustls",
+    "dep:ts_derp",
+    "dep:ts_disco_protocol",
+]
+debug-logs = ["tracing/release_max_level_debug"]
 portmapper = ["keelscale-engine/portmapper"]
 # TEST BUILDS ONLY. Lets the daemon fetch the control key over plain HTTP so the offline end-to-end
 # harness (`scripts/e2e/`) can run against a throwaway Headscale on a private network (DERP TLS
 # uses a runtime-pinned self-signed cert via `certname: "sha256-raw:..."`). Off by default and
 # never enabled by the release build (`build-musl`), so shipped binaries contain none of this
 # relaxed-trust code. Do not enable in any build that is deployed.
-e2e-insecure = ["ts_control/insecure-keyfetch"]
+e2e-insecure = ["ts_control/insecure-keyfetch", "debug-logs"]
 
 [lints]
 workspace = true

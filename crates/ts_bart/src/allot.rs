@@ -82,7 +82,65 @@ mod lut {
 #[cfg(feature = "lut")]
 pub use lut::SIZE as LUT_SIZE;
 
+const fn set_bit_range(words: &mut [u64; 4], start: usize, end: usize) {
+    let mut w = 0usize;
+    while w < 4 {
+        let word_lo = w * 64;
+        let word_hi = word_lo + 64;
+        if end > word_lo && start < word_hi {
+            let lo = start.saturating_sub(word_lo);
+            let hi = if end < word_hi { end - word_lo } else { 64 };
+            let width = hi - lo;
+            let ones = if width == 64 {
+                u64::MAX
+            } else {
+                (1u64 << width) - 1
+            };
+            words[w] |= ones << lo;
+        }
+        w += 1;
+    }
+}
+
+/// Closed-form zero-stack computation of descendant prefix and `/8` fringe bitsets for `1..=255`.
+const fn closed_form_entry(idx: u8) -> (Bitset256, Bitset256) {
+    if idx == 0 {
+        return (Bitset256::EMPTY, Bitset256::EMPTY);
+    }
+    let level = (7 - idx.leading_zeros()) as usize;
+    let base = idx as usize;
+    let mut pfx_words = [0u64; 4];
+    let mut sh = 0usize;
+    let max_pfx_shift = 7 - level;
+    while sh <= max_pfx_shift {
+        let start = base << sh;
+        let len = 1usize << sh;
+        set_bit_range(&mut pfx_words, start, start + len);
+        sh += 1;
+    }
+
+    let fringe_shift = 8 - level;
+    let f_start = (base << fringe_shift) - 256;
+    let f_len = 1usize << fringe_shift;
+    let mut fringe_words = [0u64; 4];
+    set_bit_range(&mut fringe_words, f_start, f_start + f_len);
+
+    (
+        Bitset256::from_words(pfx_words),
+        Bitset256::from_words(fringe_words),
+    )
+}
+
+#[inline]
 const fn entry(idx: usize) -> (Bitset256, Bitset256) {
+    if idx == 0 || idx > 255 {
+        return (Bitset256::EMPTY, Bitset256::EMPTY);
+    }
+    closed_form_entry(idx as u8)
+}
+
+#[cfg(test)]
+const fn bfs_reference_entry(idx: usize) -> (Bitset256, Bitset256) {
     let mut stack = [0usize; 512];
     let mut len = 0;
 
@@ -143,6 +201,16 @@ mod test {
 
             assert_eq!(pfx, calc_pfx);
             assert_eq!(fringe, calc_fringe);
+        }
+    }
+
+    #[test]
+    fn closed_form_entry_matches_bfs_for_all_255_base_indices() {
+        for idx in 1..=255usize {
+            let expected = bfs_reference_entry(idx);
+            let actual = closed_form_entry(idx as u8);
+            assert_eq!(expected.0, actual.0, "pfx mismatch at idx={idx}");
+            assert_eq!(expected.1, actual.1, "fringe mismatch at idx={idx}");
         }
     }
 }

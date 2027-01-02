@@ -91,9 +91,26 @@ fn resolve_log_filter(rust_log: Option<&str>, default_level: &str) -> Targets {
     Targets::new().with_default(LevelFilter::INFO)
 }
 
+fn max_targets_level(filter: &Targets) -> LevelFilter {
+    let mut max_lvl = filter.default_level().unwrap_or(LevelFilter::OFF);
+    for (_, lvl) in filter {
+        if lvl > max_lvl {
+            max_lvl = lvl;
+        }
+    }
+    max_lvl
+}
+
 fn init_tracing(default_level: &str) {
     let rust_log = std::env::var("RUST_LOG").ok();
     let filter = resolve_log_filter(rust_log.as_deref(), default_level);
+    let requested = max_targets_level(&filter);
+    let static_max = tracing::level_filters::STATIC_MAX_LEVEL;
+    if requested > static_max {
+        eprintln!(
+            "keel-control: note: requested log level '{requested}' exceeds compile-time max '{static_max}'; rebuild with '--features debug-logs' to enable debug/trace events"
+        );
+    }
     drop(
         tracing_subscriber::registry()
             .with(filter)
@@ -123,8 +140,12 @@ where
 }
 
 fn build_server_runtime() -> tokio::runtime::Runtime {
+    let hw_threads = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4);
     tokio::runtime::Builder::new_multi_thread()
         .thread_stack_size(SERVER_WORKER_STACK_BYTES)
+        .max_blocking_threads(hw_threads.clamp(4, 32) + 8)
         .enable_all()
         .build()
         .unwrap_or_else(|err| {

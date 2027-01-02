@@ -252,12 +252,63 @@ fn outbound_udp_or_sctp_flow(
             if b.len() < IP4_HEADER_LEN || !matches!(b[9], IPPROTO_UDP_BYTE | IPPROTO_SCTP_BYTE) {
                 return None;
             }
+            // Fast path for standard unfragmented IPv4 UDP (`IHL = 5`, `MF = 0`, `offset = 0`).
+            if b.len() >= 28
+                && b[0] == 0x45
+                && b[9] == IPPROTO_UDP_BYTE
+                && (b[6] & 0x3f) == 0
+                && b[7] == 0
+            {
+                let total_len = usize::from(u16::from_be_bytes([b[2], b[3]]));
+                let udp_len = usize::from(u16::from_be_bytes([b[24], b[25]]));
+                if total_len >= 28
+                    && total_len <= b.len()
+                    && udp_len >= 8
+                    && udp_len <= total_len - IP4_HEADER_LEN
+                {
+                    let src_ip =
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::new(b[12], b[13], b[14], b[15]));
+                    let dst_ip =
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::new(b[16], b[17], b[18], b[19]));
+                    let sport = u16::from_be_bytes([b[20], b[21]]);
+                    let dport = u16::from_be_bytes([b[22], b[23]]);
+                    return Some((
+                        IpProto::UDP,
+                        std::net::SocketAddr::new(src_ip, sport),
+                        std::net::SocketAddr::new(dst_ip, dport),
+                    ));
+                }
+            }
         }
         Some(6) => {
             if b.len() < IP6_HEADER_LEN
                 || !matches!(b[6], IPPROTO_UDP_BYTE | IPPROTO_SCTP_BYTE | IP6_FRAG_HEADER)
             {
                 return None;
+            }
+            // Fast path for unfragmented base-header IPv6 UDP (`Next Header = 17`).
+            if b.len() >= 48 && b[6] == IPPROTO_UDP_BYTE {
+                let payload_len = usize::from(u16::from_be_bytes([b[4], b[5]]));
+                let udp_len = usize::from(u16::from_be_bytes([b[44], b[45]]));
+                if payload_len >= 8
+                    && IP6_HEADER_LEN + payload_len <= b.len()
+                    && udp_len >= 8
+                    && udp_len <= payload_len
+                    && let (Some(src_b), Some(dst_b)) = (
+                        b.get(8..24).and_then(|s| s.first_chunk::<16>()),
+                        b.get(24..40).and_then(|s| s.first_chunk::<16>()),
+                    )
+                {
+                    let src_ip = std::net::IpAddr::V6(std::net::Ipv6Addr::from(*src_b));
+                    let dst_ip = std::net::IpAddr::V6(std::net::Ipv6Addr::from(*dst_b));
+                    let sport = u16::from_be_bytes([b[40], b[41]]);
+                    let dport = u16::from_be_bytes([b[42], b[43]]);
+                    return Some((
+                        IpProto::UDP,
+                        std::net::SocketAddr::new(src_ip, sport),
+                        std::net::SocketAddr::new(dst_ip, dport),
+                    ));
+                }
             }
         }
         _ => return None,
@@ -584,6 +635,8 @@ impl DataPlane {
             self.flows.clear();
         }
         let filter_gen = self.flows.current_generation();
+        let filter_is_lockdown = self.packet_filter.is_lockdown();
+        let filter_has_transit_dst = self.packet_filter.has_transit_dst_filter();
         DataplaneSnap {
             or_out: self.or_out.clone(),
             ur_out: Arc::new(self.ur_out.clone()),
@@ -592,6 +645,8 @@ impl DataPlane {
             src_filter_out: self.src_filter_out.clone(),
             or_in: self.or_in.clone(),
             packet_filter: Arc::clone(&self.packet_filter),
+            filter_is_lockdown,
+            filter_has_transit_dst,
             filter_gen,
             capture: self.capture.clone(),
             flows: self.flows.clone(),
@@ -656,11 +711,18 @@ impl DataPlane {
             ts_packet::pool::zeroize_and_recycle_tail(packets, write);
         }
 
-        // Lazily sample `Instant::now()` only when an outbound UDP/SCTP packet actually needs
-        // reverse-flow tracking; pure TCP/ICMP batches skip the clock call completely.
+        // Lazily sample `Instant::now()` and lock `FlowCache` at most once per batch when an
+        // outbound UDP/SCTP packet actually needs reverse-flow tracking; deduplicate consecutive
+        // identical 5-tuples within the batch.
         let mut flow_now: Option<Instant> = None;
+        let mut flow_guard: Option<flowtrack::FlowGenGuard<'_>> = None;
+        let mut last_tuple: Option<(IpProto, std::net::SocketAddr, std::net::SocketAddr)> = None;
         for p in packets.iter() {
             if let Some((proto, src, dst)) = outbound_udp_or_sctp_flow(p.as_ref()) {
+                if last_tuple == Some((proto, src, dst)) {
+                    continue;
+                }
+                last_tuple = Some((proto, src, dst));
                 let ts = *flow_now.get_or_insert_with(Instant::now);
                 let is_self_origin = if !self.local_flow_self_addrs.is_empty() {
                     self.local_flow_self_addrs.contains(&src.ip())
@@ -669,7 +731,8 @@ impl DataPlane {
                         .as_ref()
                         .is_some_and(|adv| adv.self_addrs.contains(&src.ip()))
                 };
-                self.flows
+                flow_guard
+                    .get_or_insert_with(|| self.flows.lock_unconditional())
                     .record_outbound_classified_at(proto, src, dst, is_self_origin, ts);
             }
         }
@@ -1408,6 +1471,8 @@ pub(crate) struct DataplaneSnap {
     pub(crate) src_filter_out: Option<Arc<ts_bart::Table<()>>>,
     pub(crate) or_in: or::inbound::Router,
     pub(crate) packet_filter: Arc<dyn ts_packetfilter::Filter + Send + Sync>,
+    pub(crate) filter_is_lockdown: bool,
+    pub(crate) filter_has_transit_dst: bool,
     pub(crate) filter_gen: u64,
     pub(crate) capture: Option<CaptureHook>,
     pub(crate) flows: flowtrack::FlowCache,
@@ -1429,6 +1494,8 @@ pub(crate) type PendingOutboundFlow = (
     std::net::SocketAddr,
     bool,
 );
+
+pub(crate) type RawPeerPackets = smallvec::SmallVec<[(ts_tunnel::PeerId, Vec<PacketMut>); 2]>;
 
 pub(crate) struct DeferredInboundTsmp {
     pub(crate) shields_up: bool,
@@ -1499,8 +1566,13 @@ impl DataplaneSnap {
         packets: &[PacketMut],
         pending_flows: &mut Vec<PendingOutboundFlow>,
     ) {
+        let mut last_tuple: Option<(IpProto, std::net::SocketAddr, std::net::SocketAddr)> = None;
         for p in packets.iter() {
             if let Some((proto, src, dst)) = outbound_udp_or_sctp_flow(p.as_ref()) {
+                if last_tuple == Some((proto, src, dst)) {
+                    continue;
+                }
+                last_tuple = Some((proto, src, dst));
                 let is_self_origin = if !self.local_flow_self_addrs.is_empty() {
                     self.local_flow_self_addrs.contains(&src.ip())
                 } else {
@@ -1553,7 +1625,7 @@ impl DataplaneSnap {
         }: ts_tunnel::FastRecvResult,
     ) -> (
         FastInboundResult,
-        HashMap<ts_tunnel::PeerId, Vec<PacketMut>>,
+        RawPeerPackets,
         Option<DeferredInboundTsmp>,
     ) {
         let authenticated_udp_peers = if authenticated_origin {
@@ -1653,8 +1725,10 @@ impl DataplaneSnap {
                 });
 
                 let peer_id = PeerId(peer_id.0);
-                filter_inbound_from_peer_with_caps_at_gen(
+                filter_inbound_from_peer_with_caps_at_gen_flags(
                     self.packet_filter.as_ref(),
+                    self.filter_is_lockdown,
+                    self.filter_has_transit_dst,
                     &self.flows,
                     Some(self.filter_gen),
                     Some(&self.peer_caps),
@@ -1687,7 +1761,7 @@ impl DataplaneSnap {
         }
 
         let want_disco_advert = !sessions_established.is_empty()
-            && !self.packet_filter.is_lockdown()
+            && !self.filter_is_lockdown
             && self.disco_advertisement.is_some();
 
         let deferred = if harvest.rejects_to_send.is_empty() && !want_disco_advert {
@@ -1722,6 +1796,12 @@ impl DataplaneSnap {
             FastOverlayIn::Empty
         };
 
+        let raw_to_peers: RawPeerPackets = if to_peers.is_empty() {
+            RawPeerPackets::new()
+        } else {
+            to_peers.into_iter().collect()
+        };
+
         (
             FastInboundResult {
                 to_local,
@@ -1731,21 +1811,21 @@ impl DataplaneSnap {
                 handshake_responded_peers,
                 authenticated_udp_peers,
             },
-            to_peers,
+            raw_to_peers,
             deferred,
         )
     }
 
     pub(crate) fn route_inbound_underlay_replies(
         &self,
-        to_peers: HashMap<ts_tunnel::PeerId, Vec<PacketMut>>,
+        to_peers: RawPeerPackets,
     ) -> FastUnderlayOut {
         if to_peers.is_empty() {
             return FastUnderlayOut::Empty;
         }
         let mut fb_responses: Vec<((UnderlayTransportId, PeerId), PacketMut)> = Vec::new();
         if !self.fallback_ur_out.is_empty() {
-            for (&peer_id, pkts) in &to_peers {
+            for (peer_id, pkts) in &to_peers {
                 let tp = ts_transport::PeerId(peer_id.0);
                 if let Some(&fb_tid) = self.fallback_ur_out.get(&tp)
                     && self.ur_out.table.get(&tp) != Some(&fb_tid)
@@ -1776,7 +1856,7 @@ impl DataPlane {
     pub(crate) fn seal_deferred_inbound_tsmp(
         &mut self,
         deferred: DeferredInboundTsmp,
-        to_peers: &mut HashMap<ts_tunnel::PeerId, Vec<PacketMut>>,
+        to_peers: &mut RawPeerPackets,
     ) {
         if self.packet_filter.is_lockdown() {
             for (_, pkt) in deferred.rejects_to_send {
@@ -1797,8 +1877,13 @@ impl DataPlane {
                         .push(packet);
                 }
                 let ts_tunnel::SendResult { to_peers: sealed } = self.wireguard.send(by_peer);
-                for (peer, packets) in sealed {
-                    to_peers.entry(peer).or_default().extend(packets);
+                for (peer, mut packets) in sealed {
+                    if let Some((_, existing)) = to_peers.iter_mut().find(|(p, _)| *p == peer) {
+                        existing.append(&mut packets);
+                        ts_packet::pool::recycle_packet_vec(packets);
+                    } else {
+                        to_peers.push((peer, packets));
+                    }
                 }
             } else {
                 for (_, pkt) in deferred.rejects_to_send {
@@ -1820,9 +1905,12 @@ impl DataPlane {
                 }
             }
             for (peer, mut packets) in priority {
-                let queued = to_peers.entry(peer).or_default();
-                packets.append(queued);
-                *queued = packets;
+                if let Some((_, queued)) = to_peers.iter_mut().find(|(p, _)| *p == peer) {
+                    packets.append(queued);
+                    *queued = packets;
+                } else {
+                    to_peers.push((peer, packets));
+                }
             }
         }
     }

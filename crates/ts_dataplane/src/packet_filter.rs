@@ -997,6 +997,147 @@ pub(super) fn fast_accept_inbound_tcp_non_syn(bytes: &[u8]) -> bool {
     fast_inbound_tcp_non_syn_dst(bytes).is_some()
 }
 
+/// Fixed-offset source/destination `(src, dst)` extraction for standard unfragmented IPv4 (`IHL=5`)
+/// and base-header IPv6 UDP datagrams (`PERF-02`).
+///
+/// Enforces:
+/// - IPv4: `bytes.len() >= 28`, `bytes[0] == 0x45`, `bytes[9] == 17`, `(bytes[6] & 0x3f) == 0 && bytes[7] == 0`
+///   (full `0x3fff` mask including `MF = 0x2000`), and `total_len >= 28 && total_len <= bytes.len()`
+///   (rejecting WireGuard trailing AEAD zero-padding past `total_len`, `[H-05]`).
+/// - IPv6: `bytes.len() >= 48`, `(bytes[0] >> 4) == 6`, `bytes[6] == 17`, and
+///   `payload_len >= 8 && IP6_HEADER_LEN + payload_len <= bytes.len()`.
+/// - Pre-rule multicast / link-local drop check (`!drop_before_rules(dst)`).
+#[inline]
+pub(super) fn fast_inbound_udp_endpoints(
+    bytes: &[u8],
+) -> Option<(std::net::SocketAddr, std::net::SocketAddr)> {
+    const IPPROTO_UDP_BYTE: u8 = 17;
+    const UDP_MIN_HDR_LEN: usize = 8;
+
+    match bytes.first().map(|b| b >> 4) {
+        Some(4) => {
+            if bytes.len() < IP4_HEADER_LEN + UDP_MIN_HDR_LEN
+                || bytes[0] != 0x45
+                || bytes[9] != IPPROTO_UDP_BYTE
+            {
+                return None;
+            }
+            if (bytes[6] & 0x3f) != 0 || bytes[7] != 0 {
+                return None;
+            }
+            let total_len = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
+            if total_len < IP4_HEADER_LEN + UDP_MIN_HDR_LEN || total_len > bytes.len() {
+                return None;
+            }
+            let udp_len = usize::from(u16::from_be_bytes([bytes[24], bytes[25]]));
+            if udp_len < UDP_MIN_HDR_LEN || udp_len > total_len - IP4_HEADER_LEN {
+                return None;
+            }
+            let dst_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                bytes[16], bytes[17], bytes[18], bytes[19],
+            ));
+            if drop_before_rules(dst_ip) {
+                return None;
+            }
+            let src_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                bytes[12], bytes[13], bytes[14], bytes[15],
+            ));
+            let sport = u16::from_be_bytes([bytes[20], bytes[21]]);
+            let dport = u16::from_be_bytes([bytes[22], bytes[23]]);
+            Some((
+                std::net::SocketAddr::new(src_ip, sport),
+                std::net::SocketAddr::new(dst_ip, dport),
+            ))
+        }
+        Some(6) => {
+            if bytes.len() < IP6_HEADER_LEN + UDP_MIN_HDR_LEN || bytes[6] != IPPROTO_UDP_BYTE {
+                return None;
+            }
+            let payload_len = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
+            if payload_len < UDP_MIN_HDR_LEN || IP6_HEADER_LEN + payload_len > bytes.len() {
+                return None;
+            }
+            let udp_len = usize::from(u16::from_be_bytes([bytes[44], bytes[45]]));
+            if udp_len < UDP_MIN_HDR_LEN || udp_len > payload_len {
+                return None;
+            }
+            let dst_bytes = bytes.get(24..40).and_then(|s| s.first_chunk::<16>())?;
+            let dst_ip = std::net::IpAddr::V6(std::net::Ipv6Addr::from(*dst_bytes));
+            if drop_before_rules(dst_ip) {
+                return None;
+            }
+            let src_bytes = bytes.get(8..24).and_then(|s| s.first_chunk::<16>())?;
+            let src_ip = std::net::IpAddr::V6(std::net::Ipv6Addr::from(*src_bytes));
+            let sport = u16::from_be_bytes([bytes[40], bytes[41]]);
+            let dport = u16::from_be_bytes([bytes[42], bytes[43]]);
+            Some((
+                std::net::SocketAddr::new(src_ip, sport),
+                std::net::SocketAddr::new(dst_ip, dport),
+            ))
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_inbound_acl_drop(
+    filter: &(dyn ts_packetfilter::Filter + Send + Sync),
+    peer_id: PeerId,
+    proto: IpProto,
+    src: std::net::SocketAddr,
+    dst: std::net::SocketAddr,
+    l4: ts_packetfilter::L4Header,
+    reject_cfg: RejectConfig,
+    harvest: &mut InboundHarvest,
+    acl_drops: Option<&AtomicU64>,
+    last_acl_drop_log_ms: Option<&AtomicU64>,
+    acl_drop_log: Option<&AclDropLog>,
+    snap_is_lockdown: bool,
+) {
+    let total = acl_drops.map_or(0, |counter| counter.fetch_add(1, Ordering::Relaxed) + 1);
+    let now_ms = (acl_drop_log.is_some() || last_acl_drop_log_ms.is_some()).then(|| {
+        u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis()),
+        )
+        .unwrap_or(u64::MAX)
+    });
+    if let (Some(log), Some(ts_ms)) = (acl_drop_log, now_ms) {
+        let proto_u8 = u8::try_from(i64::from(proto)).unwrap_or(255);
+        log.record(ts_ms, peer_id, src, dst, proto_u8, filter.shields_up());
+    }
+    if let (Some(last_log), Some(ts_ms)) = (last_acl_drop_log_ms, now_ms) {
+        let prev = last_log.load(Ordering::Relaxed);
+        if ts_ms.saturating_sub(prev) >= 1000
+            && last_log
+                .compare_exchange(prev, ts_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::info!(
+                ?peer_id,
+                %src,
+                %dst,
+                ?proto,
+                total_acl_drops = total,
+                "acl_drop: inbound packet blocked by ACL"
+            );
+        }
+    }
+    if !snap_is_lockdown
+        && let Some(reject) =
+            tsmp_reject_for_drop(proto, src, dst, l4, filter.shields_up(), reject_cfg)
+    {
+        tracing::debug!(
+            ?peer_id,
+            ?src,
+            ?dst,
+            "sending a TSMP reject for a dropped SYN"
+        );
+        harvest.rejects_to_send.push((peer_id, reject.into()));
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn filter_inbound_from_peer_with_counters(
@@ -1087,20 +1228,134 @@ pub(super) fn filter_inbound_from_peer_with_caps_at_gen(
     acl_drop_log: Option<&AclDropLog>,
     now: Instant,
 ) {
+    filter_inbound_from_peer_with_caps_at_gen_flags(
+        filter,
+        filter.is_lockdown(),
+        filter.has_transit_dst_filter(),
+        flows,
+        flow_gen,
+        peer_caps,
+        peer_id,
+        packets,
+        reject_cfg,
+        harvest,
+        acl_drops,
+        last_acl_drop_log_ms,
+        acl_drop_log,
+        now,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn filter_inbound_from_peer_with_caps_at_gen_flags(
+    filter: &(dyn ts_packetfilter::Filter + Send + Sync),
+    snap_is_lockdown: bool,
+    snap_has_transit_dst: bool,
+    flows: &flowtrack::FlowCache,
+    flow_gen: Option<u64>,
+    peer_caps: Option<&PeerCapsMap>,
+    peer_id: PeerId,
+    packets: &mut Vec<PacketMut>,
+    reject_cfg: RejectConfig,
+    harvest: &mut InboundHarvest,
+    acl_drops: Option<&AtomicU64>,
+    last_acl_drop_log_ms: Option<&AtomicU64>,
+    acl_drop_log: Option<&AclDropLog>,
+    now: Instant,
+) {
     let mut flow_gen_stale = false;
+    let mut batch_flow_guard: Option<flowtrack::FlowGenGuard<'_>> = None;
+    let mut last_admitted_udp: Option<(std::net::SocketAddr, std::net::SocketAddr)> = None;
     zeroize_retain_packets(packets, |packet| {
         let bytes = packet.as_ref();
-        if !filter.is_lockdown()
-            && let Some(dst) = fast_inbound_tcp_non_syn_dst(bytes)
-        {
-            if filter.blocks_transit_dst(dst) {
-                if let Some(c) = acl_drops {
-                    c.fetch_add(1, Ordering::Relaxed);
+        if !snap_is_lockdown {
+            if let Some(dst) = fast_inbound_tcp_non_syn_dst(bytes) {
+                if snap_has_transit_dst && filter.blocks_transit_dst(dst) {
+                    if let Some(c) = acl_drops {
+                        c.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return false;
                 }
+                return true;
+            }
+            if let Some((src_ep, dst_ep)) = fast_inbound_udp_endpoints(bytes) {
+                if snap_has_transit_dst && filter.blocks_transit_dst(dst_ep.ip()) {
+                    batch_flow_guard = None;
+                    record_inbound_acl_drop(
+                        filter,
+                        peer_id,
+                        IpProto::UDP,
+                        src_ep,
+                        dst_ep,
+                        ts_packetfilter::L4Header::Unknown,
+                        reject_cfg,
+                        harvest,
+                        acl_drops,
+                        last_acl_drop_log_ms,
+                        acl_drop_log,
+                        snap_is_lockdown,
+                    );
+                    return false;
+                }
+                if last_admitted_udp == Some((src_ep, dst_ep)) {
+                    return true;
+                }
+                if !flow_gen_stale {
+                    if batch_flow_guard.is_none() {
+                        batch_flow_guard = match flow_gen {
+                            Some(g) => match flows.lock_for_gen(g) {
+                                Some(guard) => Some(guard),
+                                None => {
+                                    flow_gen_stale = true;
+                                    None
+                                }
+                            },
+                            None => Some(flows.lock_unconditional()),
+                        };
+                    }
+                    if batch_flow_guard
+                        .as_mut()
+                        .is_some_and(|g| g.admits_inbound_at(IpProto::UDP, src_ep, dst_ep, now))
+                    {
+                        last_admitted_udp = Some((src_ep, dst_ep));
+                        return true;
+                    }
+                }
+                // Leaf-lock discipline: release `FlowCache` lock before ACL evaluation or drop logging.
+                batch_flow_guard = None;
+                let info = ts_packetfilter::PacketInfo {
+                    ip_proto: IpProto::UDP,
+                    port: dst_ep.port(),
+                    src: src_ep.ip(),
+                    dst: dst_ep.ip(),
+                    l4: ts_packetfilter::L4Header::Unknown,
+                };
+                let cap_slice: &[String] = peer_caps
+                    .and_then(|m| m.get(&(peer_id, info.src)))
+                    .map_or(&[], |c| c.as_ref());
+                let verdict = filter.can_access(&info, cap_slice.iter().map(String::as_str));
+                if verdict {
+                    last_admitted_udp = Some((src_ep, dst_ep));
+                    return true;
+                }
+                record_inbound_acl_drop(
+                    filter,
+                    peer_id,
+                    IpProto::UDP,
+                    src_ep,
+                    dst_ep,
+                    ts_packetfilter::L4Header::Unknown,
+                    reject_cfg,
+                    harvest,
+                    acl_drops,
+                    last_acl_drop_log_ms,
+                    acl_drop_log,
+                    snap_is_lockdown,
+                );
                 return false;
             }
-            return true;
         }
+        batch_flow_guard = None;
         let Ok(pkt) = etherparse::SlicedPacket::from_ip(bytes) else {
             tracing::trace!("does not look like ip packet");
             return false;
@@ -1234,6 +1489,20 @@ pub(super) fn filter_inbound_from_peer_with_caps_at_gen(
                     tracing::trace!(
                         ?dst,
                         "dropping first IPv4 fragment Go decodes as unknown (fragment confusion)"
+                    );
+                    record_inbound_acl_drop(
+                        filter,
+                        peer_id,
+                        IPPROTO_UNKNOWN,
+                        std::net::SocketAddr::new(src, 0),
+                        std::net::SocketAddr::new(dst, 0),
+                        ts_packetfilter::L4Header::Unknown,
+                        reject_cfg,
+                        harvest,
+                        acl_drops,
+                        last_acl_drop_log_ms,
+                        acl_drop_log,
+                        snap_is_lockdown,
                     );
                     return false;
                 };
@@ -1491,50 +1760,246 @@ pub(super) fn filter_inbound_from_peer_with_caps_at_gen(
         // Almost every drop stays silent — see `tsmp_reject_for_drop` for the guard, and for the
         // one shape (a peerAPI SYN) upstream silences by admitting rather than by suppressing.
         if !verdict {
-            let total = acl_drops.map_or(0, |counter| counter.fetch_add(1, Ordering::Relaxed) + 1);
-            let now_ms = (acl_drop_log.is_some() || last_acl_drop_log_ms.is_some()).then(|| {
-                u64::try_from(
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_or(0, |d| d.as_millis()),
-                )
-                .unwrap_or(u64::MAX)
-            });
-            if let (Some(log), Some(ts_ms)) = (acl_drop_log, now_ms) {
-                let proto_u8 = u8::try_from(i64::from(proto)).unwrap_or(255);
-                log.record(ts_ms, peer_id, src, dst, proto_u8, filter.shields_up());
-            }
-            if let (Some(last_log), Some(ts_ms)) = (last_acl_drop_log_ms, now_ms) {
-                let prev = last_log.load(Ordering::Relaxed);
-                if ts_ms.saturating_sub(prev) >= 1000
-                    && last_log
-                        .compare_exchange(prev, ts_ms, Ordering::Relaxed, Ordering::Relaxed)
-                        .is_ok()
-                {
-                    tracing::info!(
-                        ?peer_id,
-                        %src,
-                        %dst,
-                        ?proto,
-                        total_acl_drops = total,
-                        "acl_drop: inbound packet blocked by ACL"
-                    );
-                }
-            }
-            if !filter.is_lockdown()
-                && let Some(reject) =
-                    tsmp_reject_for_drop(proto, src, dst, l4, filter.shields_up(), reject_cfg)
-            {
-                tracing::debug!(
-                    ?peer_id,
-                    ?src,
-                    ?dst,
-                    "sending a TSMP reject for a dropped SYN"
-                );
-                harvest.rejects_to_send.push((peer_id, reject.into()));
-            }
+            record_inbound_acl_drop(
+                filter,
+                peer_id,
+                proto,
+                src,
+                dst,
+                l4,
+                reject_cfg,
+                harvest,
+                acl_drops,
+                last_acl_drop_log_ms,
+                acl_drop_log,
+                snap_is_lockdown,
+            );
         }
 
         verdict
     });
+}
+
+#[cfg(test)]
+mod fast_udp_tests {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use std::net::SocketAddr;
+
+    use ts_packetfilter::{DropAllFilter, ExitNodeLanFilter, LockdownFilter};
+
+    use super::*;
+
+    fn build_ipv4_udp(
+        src: [u8; 4],
+        dst: [u8; 4],
+        sport: u16,
+        dport: u16,
+        payload: &[u8],
+        flags_frag_word: u16,
+        override_total_len: Option<u16>,
+        wg_trailing_pad: usize,
+    ) -> Vec<u8> {
+        let udp_len = (8 + payload.len()) as u16;
+        let total_len = override_total_len.unwrap_or(20 + udp_len);
+        let mut buf = Vec::with_capacity(20 + 8 + payload.len() + wg_trailing_pad);
+        buf.push(0x45);
+        buf.push(0x00);
+        buf.extend_from_slice(&total_len.to_be_bytes());
+        buf.extend_from_slice(&0x1234u16.to_be_bytes());
+        buf.extend_from_slice(&flags_frag_word.to_be_bytes());
+        buf.push(64);
+        buf.push(17); // UDP
+        buf.extend_from_slice(&[0, 0]); // checksum ignored by ACL parser
+        buf.extend_from_slice(&src);
+        buf.extend_from_slice(&dst);
+        buf.extend_from_slice(&sport.to_be_bytes());
+        buf.extend_from_slice(&dport.to_be_bytes());
+        buf.extend_from_slice(&udp_len.to_be_bytes());
+        buf.extend_from_slice(&[0, 0]);
+        buf.extend_from_slice(payload);
+        buf.resize(buf.len() + wg_trailing_pad, 0);
+        buf
+    }
+
+    #[test]
+    fn udp_fast_path_rejects_ipv4_fragment0_with_wg_padding_and_enforces_exit_lan() {
+        // 1. Review Focus #1 ([H-05]): IPv4 first fragment with `total_len = 20, MF = 1 (0x2000),
+        //    offset = 0, proto = 17` + 12 B WireGuard trailing zero padding (`bytes.len() == 32`).
+        let mut frag0_padded = vec![0u8; 20 + 12];
+        frag0_padded[0] = 0x45;
+        frag0_padded[2..4].copy_from_slice(&20u16.to_be_bytes()); // total_len = 20 (0 B L4!)
+        frag0_padded[6..8].copy_from_slice(&0x2000u16.to_be_bytes()); // MF = 1, offset = 0
+        frag0_padded[8] = 64;
+        frag0_padded[9] = 17; // UDP
+        frag0_padded[12..16].copy_from_slice(&[100, 64, 0, 2]);
+        frag0_padded[16..20].copy_from_slice(&[100, 64, 0, 1]);
+
+        assert_eq!(
+            fast_inbound_udp_endpoints(&frag0_padded),
+            None,
+            "MF=1, offset=0, total_len=20 + 12B WG zero padding must NEVER enter UDP fast path"
+        );
+
+        let mut flows = flowtrack::FlowCache::default();
+        // Seed reverse flow for `(0, 0)` ports so if the fast path wrongly read WG zero-padding as
+        // `sport = 0, dport = 0`, it would falsely admit the fragment!
+        flows.record_outbound(
+            IpProto::UDP,
+            "100.64.0.1:0".parse().unwrap(),
+            "100.64.0.2:0".parse().unwrap(),
+        );
+        let drops = AtomicU64::new(0);
+        let mut harvest = InboundHarvest::default();
+        let mut batch = vec![PacketMut::from(frag0_padded.as_slice())];
+        filter_inbound_from_peer_with_counters(
+            &DropAllFilter,
+            &mut flows,
+            PeerId(1),
+            &mut batch,
+            RejectConfig::default(),
+            &mut harvest,
+            Some(&drops),
+            None,
+            None,
+        );
+        assert!(
+            batch.is_empty(),
+            "truncated first IPv4 UDP fragment with WG padding must be dropped"
+        );
+        assert_eq!(
+            drops.load(Ordering::Relaxed),
+            1,
+            "dropped truncated first IPv4 fragment must increment acl_drops"
+        );
+
+        // 2. Tracked reverse UDP flow admits normal unfragmented reply, but MUST be blocked when
+        //    switched to `LockdownFilter` or targeting `ExitNodeLanFilter` forbidden destination
+        //    (`169.254.169.254:53`).
+        let self_ep: SocketAddr = "100.64.0.1:51234".parse().unwrap();
+        let meta_ep: SocketAddr = "169.254.169.254:53".parse().unwrap();
+        let pub_ep: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        flows.record_outbound(IpProto::UDP, self_ep, pub_ep);
+        flows.record_outbound(IpProto::UDP, pub_ep, meta_ep);
+
+        // Valid reply `1.1.1.1:443 -> 100.64.0.1:51234` passes under `DropAllFilter` via FlowCache,
+        // wait: `DropAllFilter.is_lockdown() == true`, so use an empty `BTreeFilter` (non-lockdown,
+        // 0 rules) to prove FlowCache admits, while `LockdownFilter` blocks!
+        let empty_acl = ts_packetfilter::BTreeFilter::new();
+        let valid_reply = build_ipv4_udp(
+            [1, 1, 1, 1],
+            [100, 64, 0, 1],
+            443,
+            51234,
+            b"quic",
+            0,
+            None,
+            12,
+        );
+        assert_eq!(
+            fast_inbound_udp_endpoints(&valid_reply),
+            Some((pub_ep, self_ep))
+        );
+        let mut ok_batch = vec![PacketMut::from(valid_reply.as_slice())];
+        filter_inbound_from_peer_with_counters(
+            &empty_acl,
+            &mut flows,
+            PeerId(1),
+            &mut ok_batch,
+            RejectConfig::default(),
+            &mut harvest,
+            Some(&drops),
+            None,
+            None,
+        );
+        assert_eq!(ok_batch.len(), 1, "tracked UDP reply must be admitted under non-lockdown filter");
+
+        // Under `LockdownFilter`, the exact same tracked UDP reply MUST be dropped!
+        let mut lockdown_batch = vec![PacketMut::from(valid_reply.as_slice())];
+        let drops_lockdown = AtomicU64::new(0);
+        filter_inbound_from_peer_with_counters(
+            &LockdownFilter,
+            &mut flows,
+            PeerId(1),
+            &mut lockdown_batch,
+            RejectConfig::default(),
+            &mut harvest,
+            Some(&drops_lockdown),
+            None,
+            None,
+        );
+        assert!(lockdown_batch.is_empty(), "LockdownFilter must block tracked UDP flows");
+        assert_eq!(drops_lockdown.load(Ordering::Relaxed), 1);
+
+        // Under `ExitNodeLanFilter`, transit packet to `169.254.169.254:53` MUST be dropped even
+        // when present in `flows`!
+        let exit_filter = ExitNodeLanFilter {
+            inner: empty_acl,
+            self_addrs: vec!["100.64.0.1".parse().unwrap()],
+            exempt_prefixes: vec![],
+        };
+        let transit_to_meta = build_ipv4_udp(
+            [1, 1, 1, 1],
+            [169, 254, 169, 254],
+            443,
+            53,
+            b"meta",
+            0,
+            None,
+            0,
+        );
+        flows.record_outbound(IpProto::UDP, meta_ep, pub_ep);
+        let mut exit_batch = vec![PacketMut::from(transit_to_meta.as_slice())];
+        let drops_exit = AtomicU64::new(0);
+        filter_inbound_from_peer_with_counters(
+            &exit_filter,
+            &mut flows,
+            PeerId(1),
+            &mut exit_batch,
+            RejectConfig::default(),
+            &mut harvest,
+            Some(&drops_exit),
+            None,
+            None,
+        );
+        assert!(
+            exit_batch.is_empty(),
+            "ExitNodeLanFilter must block transit UDP to 169.254.169.254 even on FlowCache hit"
+        );
+        assert_eq!(drops_exit.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn udp_fast_paths_reject_malformed_udp_header_lengths() {
+        for bad_udp_len in [4u16, 100u16] {
+            let mut v4 = build_ipv4_udp([100, 64, 0, 1], [100, 64, 0, 2], 12345, 80, b"abcd", 0, None, 0);
+            v4[24..26].copy_from_slice(&bad_udp_len.to_be_bytes());
+            assert!(
+                fast_inbound_udp_endpoints(&v4).is_none(),
+                "IPv4 fast_inbound_udp_endpoints must reject bogus udp_len={bad_udp_len}"
+            );
+            assert!(
+                crate::outbound_udp_or_sctp_flow(&v4).is_none(),
+                "IPv4 outbound_udp_or_sctp_flow must reject bogus udp_len={bad_udp_len}"
+            );
+
+            let mut v6 = vec![0u8; 40 + 12];
+            v6[0] = 0x60;
+            v6[4..6].copy_from_slice(&12u16.to_be_bytes());
+            v6[6] = 17;
+            v6[7] = 64;
+            v6[8..24].copy_from_slice(&[0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+            v6[24..40].copy_from_slice(&[0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+            v6[40..42].copy_from_slice(&12345u16.to_be_bytes());
+            v6[42..44].copy_from_slice(&80u16.to_be_bytes());
+            v6[44..46].copy_from_slice(&bad_udp_len.to_be_bytes());
+            assert!(
+                fast_inbound_udp_endpoints(&v6).is_none(),
+                "IPv6 fast_inbound_udp_endpoints must reject bogus udp_len={bad_udp_len}"
+            );
+            assert!(
+                crate::outbound_udp_or_sctp_flow(&v6).is_none(),
+                "IPv6 outbound_udp_or_sctp_flow must reject bogus udp_len={bad_udp_len}"
+            );
+        }
+    }
 }

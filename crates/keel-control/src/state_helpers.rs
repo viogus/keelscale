@@ -9,7 +9,7 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use ipnet::IpNet;
 use ring::digest::{SHA256, digest};
 use tokio::sync::{mpsc, watch};
 use ts_keys::{DiscoPublicKey, MachinePublicKey, NodePublicKey};
@@ -25,7 +25,8 @@ use super::{
     policy::{
         CompiledTailnetPolicy, PolicyNode, compile_policy, compute_approved_routes, user_logins_for,
     },
-    wire::{WireHostInfo, WireMapRequest, WireNode},
+    state_ha::NodeDerivedCache,
+    wire::{WireHostInfo, WireMapRequest},
 };
 
 pub(crate) const MAX_ENDPOINTS_PER_NODE: usize = 32;
@@ -198,9 +199,16 @@ pub(crate) struct NodeRecord {
     pub(crate) persist_in_flight: bool,
     pub(crate) expired: bool,
     pub(crate) node_rev: u64,
+    pub(crate) node_cache_gen: u64,
+    pub(crate) derived_cache: NodeDerivedCache,
 }
 
 impl NodeRecord {
+    pub(crate) fn bump_cache_gen(&mut self) {
+        self.node_cache_gen = self.node_cache_gen.wrapping_add(1);
+        self.derived_cache.clear();
+    }
+
     pub(crate) fn is_online(&self) -> bool {
         !self.active_stream_ids.is_empty() && !self.expired
     }
@@ -219,38 +227,67 @@ impl NodeRecord {
         routes
     }
 
-    pub(crate) fn candidate_approved_routes(&self, manifest: &ValidatedManifest) -> Vec<IpNet> {
-        let static_approved = self.effective_static_approved_routes(manifest);
-        let base_pn = PolicyNode {
-            id: self.id,
-            is_static: self.is_static,
-            name: self.name.clone(),
-            user_id: self.user_id,
-            user_logins: user_logins_for(manifest, self.user_id),
-            ipv4: self.ipv4,
-            ipv6: self.ipv6,
-            tags: self.tags.clone(),
-            approved_routes: static_approved.clone(),
-        };
-        let approved = compute_approved_routes(
-            manifest,
-            &base_pn,
-            &static_approved,
-            &self.advertised_routes,
-        );
-        if self.has_reported_hostinfo || !self.is_static {
-            approved
-                .into_iter()
-                .filter(|r| self.advertised_routes.contains(r))
-                .collect()
-        } else {
-            // Before a static router's first Hostinfo arrives, advertise only its non-default
-            // static subnet routes so offline exit nodes do not attract default traffic.
-            approved
-                .into_iter()
-                .filter(|r| r.prefix_len() > 0)
-                .collect()
+    fn routes_cache_key(&self, manifest: &ValidatedManifest) -> (usize, u64) {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.node_cache_gen.hash(&mut h);
+        self.id.hash(&mut h);
+        self.is_static.hash(&mut h);
+        self.user_id.hash(&mut h);
+        self.ipv4.hash(&mut h);
+        self.ipv6.hash(&mut h);
+        self.has_reported_hostinfo.hash(&mut h);
+        self.tags.hash(&mut h);
+        self.static_approved_routes.hash(&mut h);
+        self.advertised_routes.hash(&mut h);
+        for r in manifest.raw.route_approvals_for_owner(&self.node_key) {
+            r.hash(&mut h);
         }
+        (std::ptr::from_ref(manifest) as usize, h.finish())
+    }
+
+    pub(crate) fn candidate_approved_routes_arc(
+        &self,
+        manifest: &ValidatedManifest,
+    ) -> Arc<[IpNet]> {
+        let key = self.routes_cache_key(manifest);
+        self.derived_cache.get_or_compute_routes(key, || {
+            let static_approved = self.effective_static_approved_routes(manifest);
+            let base_pn = PolicyNode {
+                id: self.id,
+                is_static: self.is_static,
+                name: self.name.clone(),
+                user_id: self.user_id,
+                user_logins: user_logins_for(manifest, self.user_id),
+                ipv4: self.ipv4,
+                ipv6: self.ipv6,
+                tags: self.tags.clone(),
+                approved_routes: static_approved.clone(),
+            };
+            let approved = compute_approved_routes(
+                manifest,
+                &base_pn,
+                &static_approved,
+                &self.advertised_routes,
+            );
+            if self.has_reported_hostinfo || !self.is_static {
+                approved
+                    .into_iter()
+                    .filter(|r| self.advertised_routes.contains(r))
+                    .collect()
+            } else {
+                // Before a static router's first Hostinfo arrives, advertise only its non-default
+                // static subnet routes so offline exit nodes do not attract default traffic.
+                approved
+                    .into_iter()
+                    .filter(|r| r.prefix_len() > 0)
+                    .collect()
+            }
+        })
+    }
+
+    pub(crate) fn candidate_approved_routes(&self, manifest: &ValidatedManifest) -> Vec<IpNet> {
+        self.candidate_approved_routes_arc(manifest).to_vec()
     }
 
     pub(crate) fn to_policy_node(&self, manifest: &ValidatedManifest) -> PolicyNode {
@@ -280,6 +317,8 @@ pub(crate) struct InnerState {
     pub(crate) key_to_id: HashMap<NodePublicKey, i64>,
     pub(crate) compiled_policy: CompiledTailnetPolicy,
     pub(crate) primary_owners: BTreeMap<IpNet, i64>,
+    pub(crate) ha_multi_owner_routers: Vec<i64>,
+    pub(crate) topology_route_gen: u64,
     pub(crate) unhealthy_routers: HashSet<i64>,
     pub(crate) pending_ha_probes: HashMap<String, PendingHaProbe>,
     pub(crate) last_ha_probe_sent: HashMap<i64, Instant>,
@@ -639,6 +678,7 @@ pub(crate) fn cancel_stream_id(inner: &mut InnerState, sid: u64) -> Option<i64> 
         && rec.active_stream_ids.remove(&sid)
         && rec.active_stream_ids.is_empty()
     {
+        rec.bump_cache_gen();
         return Some(nid);
     }
     None
@@ -647,7 +687,9 @@ pub(crate) fn cancel_stream_id(inner: &mut InnerState, sid: u64) -> Option<i64> 
 /// Purge all HA probe state (`unhealthy_routers`, `last_ha_probe_sent`, `pending_ha_probes`) for
 /// `node_id` (`[H-09]`), and optionally detach & cancel all open `/machine/map` streams.
 pub(crate) fn clear_ha_probe_state(inner: &mut InnerState, node_id: i64, clear_streams: bool) {
-    inner.unhealthy_routers.remove(&node_id);
+    if inner.unhealthy_routers.remove(&node_id) {
+        inner.topology_route_gen = inner.topology_route_gen.wrapping_add(1);
+    }
     inner.last_ha_probe_sent.remove(&node_id);
     inner.pending_ha_probes.retain(|_, p| p.node_id != node_id);
     if clear_streams {
@@ -664,8 +706,11 @@ pub(crate) fn clear_ha_probe_state(inner: &mut InnerState, node_id: i64, clear_s
                 tx.send_replace(true);
             }
         }
-        if let Some(rec) = inner.nodes.get_mut(&node_id) {
+        if let Some(rec) = inner.nodes.get_mut(&node_id)
+            && !rec.active_stream_ids.is_empty()
+        {
             rec.active_stream_ids.clear();
+            rec.bump_cache_gen();
         }
     }
 }
@@ -1076,6 +1121,7 @@ pub(crate) fn commit_cand_onto_live(live: &mut NodeRecord, cand: NodeRecord) {
         live.last_seen = cand.last_seen;
     }
     live.persist_in_flight = false;
+    live.bump_cache_gen();
 }
 
 pub(crate) fn commit_map_fields_onto_live(live: &mut NodeRecord, cand: NodeRecord) {
@@ -1087,6 +1133,7 @@ pub(crate) fn commit_map_fields_onto_live(live: &mut NodeRecord, cand: NodeRecor
     live.hostinfo = cand.hostinfo;
     live.has_reported_hostinfo = cand.has_reported_hostinfo;
     live.persist_in_flight = false;
+    live.bump_cache_gen();
 }
 
 pub(crate) fn apply_hostinfo_to_record(
@@ -1136,6 +1183,7 @@ pub(crate) fn apply_hostinfo_to_record(
         rec.hostinfo = hi;
         changed = true;
     }
+    rec.bump_cache_gen();
     changed
 }
 
@@ -1293,6 +1341,9 @@ pub(crate) fn update_record_from_map_req(
             }
         }
     }
+    if changed {
+        rec.bump_cache_gen();
+    }
     changed
 }
 
@@ -1304,22 +1355,31 @@ pub(crate) fn recompute_derived(inner: &mut InnerState) -> Result<(), String> {
         .map(|n| n.to_policy_node(&inner.manifest))
         .collect();
     inner.compiled_policy = compile_policy(&inner.manifest, &policy_nodes)?;
+    inner.topology_route_gen = inner.topology_route_gen.wrapping_add(1);
     elect_primary_routes(inner);
     inner.policy_dirty = true;
     Ok(())
 }
 
-/// Elect sticky single-primary owners for every active non-default subnet prefix (`prefix_len > 0`).
+/// Elect sticky single-primary owners for every active non-default subnet prefix (`prefix_len > 0`)
+/// and refresh `ha_multi_owner_routers` so `tick_ha_probes` avoids `O(M * N)` full-table scans.
 /// Returns `true` if `primary_owners` changed.
 pub(crate) fn elect_primary_routes(inner: &mut InnerState) -> bool {
     let mut candidates_by_prefix: BTreeMap<IpNet, Vec<i64>> = BTreeMap::new();
+    let mut all_route_owners: BTreeMap<IpNet, Vec<i64>> = BTreeMap::new();
     for rec in inner.nodes.values().filter(|n| !n.expired) {
-        for route in rec.candidate_approved_routes(&inner.manifest) {
+        for &route in rec.candidate_approved_routes_arc(&inner.manifest).iter() {
+            all_route_owners.entry(route).or_default().push(rec.id);
             if route.prefix_len() > 0 {
                 candidates_by_prefix.entry(route).or_default().push(rec.id);
             }
         }
     }
+    let mut ha_routers_set = BTreeSet::new();
+    for owners in all_route_owners.values().filter(|o| o.len() >= 2) {
+        ha_routers_set.extend(owners.iter().copied());
+    }
+    inner.ha_multi_owner_routers = ha_routers_set.into_iter().collect();
 
     let mut next_owners = BTreeMap::new();
     for (prefix, cands) in candidates_by_prefix {
@@ -1358,72 +1418,10 @@ pub(crate) fn elect_primary_routes(inner: &mut InnerState) -> bool {
 
     let changed = inner.primary_owners != next_owners;
     inner.primary_owners = next_owners;
+    if changed {
+        inner.topology_route_gen = inner.topology_route_gen.wrapping_add(1);
+    }
     changed
-}
-
-pub(crate) fn build_wire_node(inner: &InnerState, rec: &NodeRecord, is_self: bool) -> WireNode {
-    let mut addresses = vec![IpNet::V4(Ipv4Net::from(rec.ipv4))];
-    if let Some(v6) = rec.ipv6 {
-        addresses.push(IpNet::V6(Ipv6Net::from(v6)));
-    }
-
-    let mut allowed_ips = addresses.clone();
-    let mut primary_routes = Vec::new();
-    for route in rec.candidate_approved_routes(&inner.manifest) {
-        if route.prefix_len() == 0 {
-            if !inner.unhealthy_routers.contains(&rec.id) && !allowed_ips.contains(&route) {
-                allowed_ips.push(route);
-            }
-        } else if inner.primary_owners.get(&route) == Some(&rec.id) {
-            if !allowed_ips.contains(&route) {
-                allowed_ips.push(route);
-            }
-            if !primary_routes.contains(&route) {
-                primary_routes.push(route);
-            }
-        }
-    }
-
-    let online = if is_self { None } else { Some(rec.is_online()) };
-    let last_seen = if rec.is_online() { None } else { rec.last_seen };
-
-    let mut wire_hostinfo = rec.hostinfo.clone();
-    if !is_self {
-        wire_hostinfo.request_tags.clear();
-        wire_hostinfo
-            .routable_ips
-            .retain(|r| allowed_ips.contains(r));
-    }
-
-    WireNode {
-        id: rec.id,
-        stable_id: format!("keel-node-{}", rec.id),
-        name: format!("{}.{}.", rec.name, inner.manifest.raw.domain),
-        user: rec.user_id,
-        key: rec.node_key,
-        key_expiry: None,
-        machine: rec.effective_machine_key(),
-        disco_key: rec.disco_key,
-        addresses,
-        allowed_ips,
-        endpoints: rec.endpoints.clone(),
-        legacy_derp: rec.home_derp.map(|rid| format!("127.3.3.40:{rid}")),
-        home_derp: rec.home_derp,
-        hostinfo: wire_hostinfo,
-        created: rec.created,
-        cap: rec.cap,
-        tags: rec.tags.clone(),
-        primary_routes,
-        last_seen,
-        online,
-        machine_authorized: !rec.expired,
-        cap_map: crate::policy::node_cap_map_for_hostinfo(
-            rec.hostinfo.udp_header_mask,
-            rec.hostinfo.udp_header_mask_v2,
-            rec.hostinfo.udp_fec,
-        ),
-        expired: rec.expired,
-    }
 }
 
 fn ct_eq_32(a: &[u8], b: &[u8; 32]) -> bool {
@@ -1721,6 +1719,7 @@ pub(crate) fn try_open_map_session_fast(
         commit_map_fields_onto_live(live, cand);
         live.last_seen = Some(Utc::now());
         live.active_stream_ids.insert(stream_id);
+        live.bump_cache_gen();
         prev_online
     };
     let (ping_tx, ping_rx) = mpsc::channel(ping_queue_cap);

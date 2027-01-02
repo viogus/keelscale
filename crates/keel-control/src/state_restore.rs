@@ -165,6 +165,8 @@ pub(crate) fn restore_persisted_dynamic_nodes(
             persist_in_flight: false,
             expired: pd.expired,
             node_rev: 1,
+            node_cache_gen: 1,
+            derived_cache: Default::default(),
         };
         if rec.expired {
             rec.has_reported_hostinfo = false;

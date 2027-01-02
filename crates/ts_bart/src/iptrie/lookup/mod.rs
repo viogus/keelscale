@@ -1,7 +1,7 @@
 use core::net::IpAddr;
 
 use crate::{
-    BaseIndex, PrefixReadOps, iptrie,
+    BaseIndex, iptrie,
     iptrie::util,
     node::{Child, StrideOps},
 };
@@ -60,8 +60,7 @@ where
     // compared to setting the child field on the iterator and having to check it on the first call
     // to `next`.
 
-    let mut stack =
-        heapless::Vec::<(&dyn PrefixReadOps<T = N::T>, u8), { iptrie::MAX_DEPTH }>::new();
+    let mut stack = heapless::Vec::<(&N, u8), { iptrie::MAX_DEPTH }>::new();
     let mut exhausted_path = true;
 
     for &octet in util::ip_octets(&addr) {
@@ -95,8 +94,13 @@ where
         return Some(val);
     }
 
-    let mut pfx_iter_state = None;
-    iter::walk_stack(&mut stack, &mut pfx_iter_state)
+    while let Some((node, octet)) = stack.pop() {
+        if let Some((_top, val)) = node.lookup_index(BaseIndex::from_pfx_7(octet)) {
+            return Some(val);
+        }
+    }
+
+    None
 }
 
 /// Lookup all route entries (if any) that cover `addr`.

@@ -19,6 +19,7 @@ pub(crate) fn current_euid() -> u32 {
 }
 
 /// Effective GID of the current process.
+#[cfg_attr(not(feature = "derper"), allow(dead_code))]
 pub(crate) fn current_egid() -> u32 {
     // SAFETY: `libc::getegid()` takes no arguments, has no pointer preconditions,
     // and reads the calling process's effective GID from the kernel.

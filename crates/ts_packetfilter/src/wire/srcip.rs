@@ -4,15 +4,8 @@ use core::{
 };
 
 use ipnet::IpNet;
-use nom::{
-    Finish, IResult, Parser,
-    branch::alt,
-    bytes::tag,
-    combinator::{all_consuming, rest},
-    sequence::preceded,
-};
 
-use crate::wire::IpRange;
+use crate::wire::{IpRange, WireParseError};
 
 /// A traffic source for a [`FilterRule`][crate::wire::FilterRule].
 ///
@@ -29,13 +22,6 @@ pub enum SrcIp<'a> {
 }
 
 impl<'a> SrcIp<'a> {
-    /// Return a [`nom::Parser`] that can parse a `SrcIp` from a string, as it would appear
-    /// in the netmap.
-    #[inline]
-    pub fn parser() -> impl Parser<&'a str, Output = Self, Error = nom::error::Error<&'a str>> {
-        alt((IpRange::parser().map(Self::from), parse_cap))
-    }
-
     /// Construct a new `SrcIp` from the given capability string.
     #[inline]
     pub const fn from_cap(cap: &'a str) -> Self {
@@ -74,25 +60,25 @@ impl From<IpNet> for SrcIp<'_> {
     }
 }
 
-impl<'a> TryFrom<&'a str> for SrcIp<'a> {
-    type Error = nom::error::Error<&'a str>;
-
-    #[inline]
-    fn try_from(s: &'a str) -> Result<Self, Self::Error> {
-        let (_, val) = all_consuming(Self::parser()).parse_complete(s).finish()?;
-        Ok(val)
-    }
-}
-
 /// Maximum permitted length in bytes for a `cap:<name>` node-capability source selector.
 pub const MAX_NODE_CAP_LEN: usize = 256;
 
-#[inline]
-fn parse_cap(s: &str) -> IResult<&str, SrcIp<'_>> {
-    preceded(tag("cap:"), rest)
-        .map_opt(|cap: &str| (!cap.is_empty() && cap.len() <= MAX_NODE_CAP_LEN).then_some(cap))
-        .map(SrcIp::NodeCap)
-        .parse_complete(s)
+impl<'a> TryFrom<&'a str> for SrcIp<'a> {
+    type Error = WireParseError;
+
+    #[inline]
+    fn try_from(s: &'a str) -> Result<Self, Self::Error> {
+        if let Ok(range) = IpRange::try_from(s) {
+            return Ok(Self::IpRange(range));
+        }
+        if let Some(cap) = s.strip_prefix("cap:")
+            && !cap.is_empty()
+            && cap.len() <= MAX_NODE_CAP_LEN
+        {
+            return Ok(Self::NodeCap(cap));
+        }
+        Err(WireParseError)
+    }
 }
 
 impl serde::Serialize for SrcIp<'_> {
@@ -113,12 +99,10 @@ where
     where
         D: serde::Deserializer<'de>,
     {
-        use alloc::string::ToString;
-
         use serde::de::Error;
 
         <&'de str>::deserialize(deserializer)
-            .and_then(|s| SrcIp::try_from(s).map_err(|e| Error::custom(e.to_string())))
+            .and_then(|s| SrcIp::try_from(s).map_err(Error::custom))
     }
 }
 
@@ -141,5 +125,18 @@ mod test {
     fn wildcard_with_trailing_chars_is_rejected() {
         assert!(SrcIp::try_from("*apGrant").is_err());
         assert!(SrcIp::try_from("*:443").is_err());
+    }
+
+    #[test]
+    fn cap_enforces_non_empty_and_max_len_without_nom() {
+        let _: Option<crate::wire::ip_range::WireParseError> = None;
+        assert!(SrcIp::try_from("cap:").is_err());
+        let max_cap = alloc::format!("cap:{}", "a".repeat(MAX_NODE_CAP_LEN));
+        assert_eq!(
+            SrcIp::try_from(max_cap.as_str()).unwrap(),
+            SrcIp::NodeCap(&max_cap[4..])
+        );
+        let over_cap = alloc::format!("cap:{}", "a".repeat(MAX_NODE_CAP_LEN + 1));
+        assert!(SrcIp::try_from(over_cap.as_str()).is_err());
     }
 }

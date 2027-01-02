@@ -25,6 +25,7 @@ use crate::{
     endpoint::{SelfEndpoint, SelfEndpointType},
     error::Error,
     path::PeerPaths,
+    rate_bucket::PackedTokenBucket,
     reflexive::{ReflexiveSet, ReflexiveSource},
     relay::{HandshakeState, RelayBinding, RelayPaths, RelayServerEndpoint},
 };
@@ -44,8 +45,13 @@ mod relay_disco;
 mod replay;
 mod stun_ops;
 
+#[cfg(test)]
+pub(crate) use self::bind::tune_socket_buffers;
 pub(crate) use self::{
-    bind::{canonical_socket_addr, try_set_so_mark, tune_socket_buffers},
+    bind::{
+        canonical_socket_addr, try_set_so_mark, tune_connected_socket_buffers,
+        tune_socket_buffers_for_queues,
+    },
     relay_alloc::RELAY_ALLOC_COOLDOWN,
 };
 pub use self::{
@@ -505,20 +511,20 @@ pub struct MagicSock {
     /// Total out-of-order packets currently buffered across all peers' `JitterReorderBuffer`s
     /// (zero-lock fast path for the `<= 12 ms` flush timer).
     fec_reorder_buffered: std::sync::atomic::AtomicUsize,
-    udp_uncached_dh_bucket: Mutex<(u64, Instant)>,
-    udp_uncached_dh_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
-    udp_pre_aead_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
-    udp_pre_aead_confirmed_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
-    udp_pre_aead_known_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
-    udp_pre_aead_soft_agg_bucket: Mutex<(u64, Instant)>,
-    udp_pre_aead_soft_sender_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
-    udp_pre_verifier_src_buckets: Mutex<Box<[(u64, Instant); 1024]>>,
+    udp_uncached_dh_bucket: PackedTokenBucket,
+    udp_uncached_dh_src_buckets: Box<[PackedTokenBucket; 1024]>,
+    udp_pre_aead_src_buckets: Box<[PackedTokenBucket; 1024]>,
+    udp_pre_aead_confirmed_buckets: Box<[PackedTokenBucket; 1024]>,
+    udp_pre_aead_known_buckets: Box<[PackedTokenBucket; 1024]>,
+    udp_pre_aead_soft_agg_bucket: PackedTokenBucket,
+    udp_pre_aead_soft_sender_buckets: Box<[PackedTokenBucket; 1024]>,
+    udp_pre_verifier_src_buckets: Box<[PackedTokenBucket; 1024]>,
     /// Global aggregate cap for pre-verifier UDP disco frames (M3): bounds total AEAD work
     /// even when the attacker rotates spoofed source IPs across the per-source stripes.
-    udp_pre_verifier_global_bucket: Mutex<(u64, Instant)>,
-    udp_pre_aead_disco_bucket: Mutex<(u64, Instant)>,
-    /// Global post-AEAD UDP/Geneve disco token bucket (`(millitokens, last_refill)`).
-    udp_disco_bucket: Mutex<(u64, Instant)>,
+    udp_pre_verifier_global_bucket: PackedTokenBucket,
+    udp_pre_aead_disco_bucket: PackedTokenBucket,
+    /// Global post-AEAD UDP/Geneve disco token bucket.
+    udp_disco_bucket: PackedTokenBucket,
     /// Per-sender (cofactor-keyed) post-AEAD UDP/Geneve disco token buckets (`[D-H01]`).
     udp_disco_sender_buckets: Mutex<HashMap<[u8; 32], (u64, Instant)>>,
     /// Per-DERP-source uncached X25519 DH token buckets throttling bogus `claimed_sender` frames (`[D-L02]`).
@@ -647,8 +653,7 @@ impl MagicSock {
         let rebound = sock_tx.subscribe();
         let udp_gro_active = Arc::new(AtomicBool::new(udp_gro));
 
-        let gro_budget = (total_queues > 1)
-            .then(|| crate::receive_batch::GroSlotBudget::new(total_queues));
+        let gro_budget = Some(crate::receive_batch::GroSlotBudget::new(total_queues));
         let mut extra_socks = Vec::with_capacity(group.len());
         let mut extra_gro_active = Vec::with_capacity(group.len());
         let mut extra_rx = Vec::with_capacity(group.len());
@@ -782,19 +787,31 @@ impl MagicSock {
             fec_peers_capable: std::sync::atomic::AtomicUsize::new(0),
             fec_peers_actively_encoding: std::sync::atomic::AtomicUsize::new(0),
             fec_reorder_buffered: std::sync::atomic::AtomicUsize::new(0),
-            udp_uncached_dh_bucket: Mutex::new((256_000, now_init)),
-            udp_uncached_dh_src_buckets: Mutex::new(Box::new([(16_000, now_init); 1024])),
-            udp_pre_aead_src_buckets: Mutex::new(Box::new([(256_000, now_init); 1024])),
-            udp_pre_aead_confirmed_buckets: Mutex::new(Box::new([(1_024_000, now_init); 1024])),
-            udp_pre_aead_known_buckets: Mutex::new(Box::new([(1_024_000, now_init); 1024])),
-            udp_pre_aead_soft_agg_bucket: Mutex::new((8_192_000, now_init)),
-            udp_pre_aead_soft_sender_buckets: Mutex::new(Box::new(
-                [(disco_crypto::SOFT_SENDER_BURST_MT, now_init); 1024],
-            )),
-            udp_pre_verifier_src_buckets: Mutex::new(Box::new([(128_000, now_init); 1024])),
-            udp_pre_verifier_global_bucket: Mutex::new((1_024_000, now_init)),
-            udp_pre_aead_disco_bucket: Mutex::new((65_536_000, now_init)),
-            udp_disco_bucket: Mutex::new((2_048_000, now_init)),
+            udp_uncached_dh_bucket: PackedTokenBucket::new(256_000, now_init, now_init),
+            udp_uncached_dh_src_buckets: PackedTokenBucket::new_boxed_1024(
+                16_000, now_init, now_init,
+            ),
+            udp_pre_aead_src_buckets: PackedTokenBucket::new_boxed_1024(
+                256_000, now_init, now_init,
+            ),
+            udp_pre_aead_confirmed_buckets: PackedTokenBucket::new_boxed_1024(
+                1_024_000, now_init, now_init,
+            ),
+            udp_pre_aead_known_buckets: PackedTokenBucket::new_boxed_1024(
+                1_024_000, now_init, now_init,
+            ),
+            udp_pre_aead_soft_agg_bucket: PackedTokenBucket::new(8_192_000, now_init, now_init),
+            udp_pre_aead_soft_sender_buckets: PackedTokenBucket::new_boxed_1024(
+                disco_crypto::SOFT_SENDER_BURST_MT,
+                now_init,
+                now_init,
+            ),
+            udp_pre_verifier_src_buckets: PackedTokenBucket::new_boxed_1024(
+                128_000, now_init, now_init,
+            ),
+            udp_pre_verifier_global_bucket: PackedTokenBucket::new(1_024_000, now_init, now_init),
+            udp_pre_aead_disco_bucket: PackedTokenBucket::new(65_536_000, now_init, now_init),
+            udp_disco_bucket: PackedTokenBucket::new(2_048_000, now_init, now_init),
             udp_disco_sender_buckets: Mutex::default(),
             derp_uncached_dh_buckets: Mutex::default(),
             derp_pre_aead_src_buckets: Mutex::default(),
@@ -858,22 +875,30 @@ impl MagicSock {
         1 + self.extra_socks.len()
     }
 
-    /// Return the currently bound underlay socket for outbound sends on `queue_hint`, falling back
-    /// seamlessly to primary socket `0` (`try_sock`) during a rebind gap or partial sibling bind.
-    pub(super) async fn try_sock_for_queue(
-        &self,
-        queue_hint: usize,
-    ) -> Result<Arc<UdpSocket>, Error> {
+    #[inline]
+    pub(super) fn fast_sock_for_queue(&self, queue_hint: usize) -> Option<Arc<UdpSocket>> {
         let total = self.udp_queue_count();
         if total > 1 && !*self.rebind_gap.borrow() {
             let idx = queue_hint % total;
             if idx > 0
                 && let Some(s) = self.extra_socks[idx - 1].borrow().clone()
             {
-                return Ok(s);
+                return Some(s);
             }
         }
-        self.try_sock().await
+        self.sock.borrow().clone()
+    }
+
+    /// Return the currently bound underlay socket for outbound sends on `queue_hint`, falling back
+    /// seamlessly to primary socket `0` (`try_sock`) during a rebind gap or partial sibling bind.
+    pub(super) async fn try_sock_for_queue(
+        &self,
+        queue_hint: usize,
+    ) -> Result<Arc<UdpSocket>, Error> {
+        if let Some(s) = self.fast_sock_for_queue(queue_hint) {
+            return Ok(s);
+        }
+        Box::pin(self.wait_sock_rebind()).await
     }
 
     /// Return the currently bound underlay socket for outbound sends: waits across an active
@@ -883,6 +908,10 @@ impl MagicSock {
         if let Some(s) = self.sock.borrow().clone() {
             return Ok(s);
         }
+        Box::pin(self.wait_sock_rebind()).await
+    }
+
+    pub(super) async fn wait_sock_rebind(&self) -> Result<Arc<UdpSocket>, Error> {
         let mut rx = self.sock.subscribe();
         let mut gap_rx = self.rebind_gap.subscribe();
         loop {
@@ -923,119 +952,6 @@ impl MagicSock {
         self.send_udp_from_on_queue(0, buf, addr, None)
             .await
             .map(|(sent, _)| sent)
-    }
-
-    /// The netcheck-shaped send ([`send_stun_request`](Self::send_stun_request)) does **not** come
-    /// through here: it carries Go's *other* refusal kind, an explicit [`Error::OnlyTcp443`], for
-    /// the same reason Go splits `sendUDPStd` from `sendUDPNetcheck`. Collapsing the two would
-    /// either mark every peer unreachable or fabricate a netcheck result.
-    ///
-    /// Pins `local_ip` via `IP_PKTINFO` / `IPV6_PKTINFO` on wildcard-bound sockets, returning
-    /// `(sent, local_ip_invalidated)`.
-    async fn send_udp_from_on_queue(
-        &self,
-        queue_hint: usize,
-        buf: &[u8],
-        addr: SocketAddr,
-        local_ip: Option<IpAddr>,
-    ) -> Result<(bool, bool), Error> {
-        if self.only_tcp_443() {
-            return Ok((false, false));
-        }
-        #[cfg(test)]
-        if lock(&self.unreachable).contains(&addr) {
-            return Err(Error::Io(std::io::ErrorKind::HostUnreachable.into()));
-        }
-        let sock = self.try_sock_for_queue(queue_hint).await?;
-        if self.only_tcp_443() {
-            return Ok((false, false));
-        }
-        let connected = {
-            let mut c = lock(&self.connected);
-            if c.enabled() {
-                c.socket_for(addr, local_ip)
-            } else {
-                None
-            }
-        };
-        if let Some(c) = connected {
-            let sent = if buf.len() > crate::pktinfo::max_udp_payload_for(addr) {
-                Err(crate::pktinfo::emsgsize_error())
-            } else {
-                c.send(buf).await
-            };
-            lock(&self.connected).note_send_result(addr, &c, sent.is_ok());
-            match sent {
-                Ok(_) => return Ok((true, false)),
-                // E.g. a pending ICMP error reported on the connected socket; this datagram
-                // still goes out of the shared socket.
-                Err(e) => {
-                    tracing::trace!(%addr, error = %e, "connected send failed; using shared socket")
-                }
-            }
-        }
-        let bound_addr = *lock(&self.bound_addr);
-        let invalidated =
-            crate::pktinfo::send_to_from(&sock, buf, addr, local_ip, bound_addr).await?;
-        if invalidated {
-            // The kernel refused the pinned `local_ip` for this destination: drop the cached
-            // connected socket so the next send re-selects a working interface instead of
-            // reusing the stale pin (`Dual 2A-5`).
-            lock(&self.connected).remove(addr);
-        }
-        self.note_shared_sent(addr, buf.len(), &sock, local_ip);
-        Ok((true, invalidated))
-    }
-
-    /// Send to `addr` for `peer` with optional sticky `local_ip`, clearing `addr`'s cached
-    /// `local_ip` if `sendmsg` reported it unusable and fell back to plain `send_to`.
-    ///
-    /// Sends `buf` verbatim without sniffing `looks_like_disco` (WireGuard payloads are already
-    /// masked by `send_wireguard_on_queue`); Disco callers use [`send_udp_for_peer`](Self::send_udp_for_peer)
-    /// which explicitly applies Disco header masking.
-    pub(super) async fn send_udp_for_peer_on_queue(
-        &self,
-        queue_hint: usize,
-        peer: &DiscoPublicKey,
-        buf: &[u8],
-        addr: SocketAddr,
-        local_ip: Option<IpAddr>,
-    ) -> Result<bool, Error> {
-        let (sent, invalidated) = self
-            .send_udp_from_on_queue(queue_hint, buf, addr, local_ip)
-            .await?;
-        if invalidated {
-            let mut paths = lock(&self.paths);
-            if let Some(pp) = paths.get_mut(peer) {
-                pp.set_candidate_local_ip(addr, None);
-            }
-            if let Some((_, pp)) = paths.inactive_owner_mut_with_key(peer) {
-                pp.set_candidate_local_ip(addr, None);
-            }
-        }
-        Ok(sent)
-    }
-
-    #[allow(dead_code)]
-    async fn send_udp_for_peer(
-        &self,
-        peer: &DiscoPublicKey,
-        buf: &[u8],
-        addr: SocketAddr,
-        local_ip: Option<IpAddr>,
-    ) -> Result<bool, Error> {
-        let mut stack_buf = [0u8; 2048];
-        let wire = if buf.len() <= stack_buf.len()
-            && let Some(key) = self.peer_header_mask_key(peer)
-        {
-            stack_buf[..buf.len()].copy_from_slice(buf);
-            key.mask_disco_in_place(&mut stack_buf[..buf.len()]);
-            &stack_buf[..buf.len()]
-        } else {
-            buf
-        };
-        self.send_udp_for_peer_on_queue(0, peer, wire, addr, local_ip)
-            .await
     }
 
     /// Whether the currently bound underlay socket is on loopback (unit-test localhost harnesses).

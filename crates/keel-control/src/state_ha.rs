@@ -3,19 +3,218 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use chrono::{DateTime, Utc};
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use tokio::sync::{mpsc, watch};
 use ts_keys::{MachinePublicKey, NodePublicKey};
 
-use super::state_helpers::{
-    InnerState, NodeRecord, PendingHaProbe, build_wire_node, bump_revision, bump_revision_for_node,
-    cancel_stream_id, clear_ha_probe_state, elect_primary_routes,
-    reap_stale_unstreamed_ephemerals_info, recompute_derived, router_has_approved_exit_route,
+use super::{
+    state_helpers::{
+        InnerState, NodeRecord, PendingHaProbe, bump_revision, bump_revision_for_node,
+        cancel_stream_id, clear_ha_probe_state, elect_primary_routes,
+        reap_stale_unstreamed_ephemerals_info, recompute_derived, router_has_approved_exit_route,
+    },
+    wire::{WireNode, WirePeerNode},
 };
+
+type RoutesCacheKey = (usize, u64);
+type PeerWireCacheKey = (usize, u64, u64, u64, u64);
+
+#[derive(Debug, Default)]
+struct NodeDerivedCacheInner {
+    routes: Option<(RoutesCacheKey, Arc<[IpNet]>)>,
+    peer_wire: Option<(PeerWireCacheKey, WirePeerNode)>,
+}
+
+/// Interior per-node cache storing computed `approved_routes` and peer-only (`is_self == false`)
+/// pre-serialized [`WirePeerNode`]. Clones start empty so candidate records never alias live caches.
+#[derive(Debug, Default)]
+pub(crate) struct NodeDerivedCache(Mutex<NodeDerivedCacheInner>);
+
+impl Clone for NodeDerivedCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl NodeDerivedCache {
+    pub(crate) fn clear(&self) {
+        let mut g = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *g = NodeDerivedCacheInner::default();
+    }
+
+    pub(crate) fn get_or_compute_routes(
+        &self,
+        key: RoutesCacheKey,
+        compute: impl FnOnce() -> Vec<IpNet>,
+    ) -> Arc<[IpNet]> {
+        {
+            let g = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((k, ref routes)) = g.routes
+                && k == key
+            {
+                return Arc::clone(routes);
+            }
+        }
+        let computed: Arc<[IpNet]> = compute().into();
+        let mut g = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.routes = Some((key, Arc::clone(&computed)));
+        computed
+    }
+
+    fn get_or_compute_peer_wire(
+        &self,
+        key: PeerWireCacheKey,
+        compute: impl FnOnce() -> WireNode,
+    ) -> WirePeerNode {
+        {
+            let g = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((k, ref cached)) = g.peer_wire
+                && k == key
+            {
+                return cached.clone();
+            }
+        }
+        let built = WirePeerNode::from_wire_node(compute());
+        let mut g = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.peer_wire = Some((key, built.clone()));
+        built
+    }
+}
+
+fn synthesize_wire_node(inner: &InnerState, rec: &NodeRecord, is_self: bool) -> WireNode {
+    let mut addresses = vec![IpNet::V4(Ipv4Net::from(rec.ipv4))];
+    if let Some(v6) = rec.ipv6 {
+        addresses.push(IpNet::V6(Ipv6Net::from(v6)));
+    }
+
+    let mut allowed_ips = addresses.clone();
+    let mut primary_routes = Vec::new();
+    for &route in rec.candidate_approved_routes_arc(&inner.manifest).iter() {
+        if route.prefix_len() == 0 {
+            if !inner.unhealthy_routers.contains(&rec.id) && !allowed_ips.contains(&route) {
+                allowed_ips.push(route);
+            }
+        } else if inner.primary_owners.get(&route) == Some(&rec.id) {
+            if !allowed_ips.contains(&route) {
+                allowed_ips.push(route);
+            }
+            if !primary_routes.contains(&route) {
+                primary_routes.push(route);
+            }
+        }
+    }
+
+    let is_online = rec.is_online();
+    let online = if is_self { None } else { Some(is_online) };
+    let last_seen = if is_online { None } else { rec.last_seen };
+
+    let mut wire_hostinfo = rec.hostinfo.clone();
+    if !is_self {
+        wire_hostinfo.request_tags.clear();
+        wire_hostinfo
+            .routable_ips
+            .retain(|r| allowed_ips.contains(r));
+    }
+
+    WireNode {
+        id: rec.id,
+        stable_id: format!("keel-node-{}", rec.id),
+        name: format!("{}.{}.", rec.name, inner.manifest.raw.domain),
+        user: rec.user_id,
+        key: rec.node_key,
+        key_expiry: None,
+        machine: rec.effective_machine_key(),
+        disco_key: rec.disco_key,
+        addresses,
+        allowed_ips,
+        endpoints: rec.endpoints.clone(),
+        legacy_derp: rec.home_derp.map(|rid| format!("127.3.3.40:{rid}")),
+        home_derp: rec.home_derp,
+        hostinfo: wire_hostinfo,
+        created: rec.created,
+        cap: rec.cap,
+        tags: rec.tags.clone(),
+        primary_routes,
+        last_seen,
+        online,
+        machine_authorized: !rec.expired,
+        cap_map: crate::policy::node_cap_map_for_hostinfo(
+            rec.hostinfo.udp_header_mask,
+            rec.hostinfo.udp_header_mask_v2,
+            rec.hostinfo.udp_fec,
+        ),
+        expired: rec.expired,
+    }
+}
+
+fn build_self_wire_node(inner: &InnerState, rec: &NodeRecord) -> WireNode {
+    synthesize_wire_node(inner, rec, true)
+}
+
+fn build_peer_wire_node(inner: &InnerState, rec: &NodeRecord) -> WirePeerNode {
+    use std::hash::{Hash as _, Hasher as _};
+
+    let is_online = rec.is_online();
+    let effective_last_seen = if is_online { None } else { rec.last_seen };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    rec.id.hash(&mut h);
+    rec.name.hash(&mut h);
+    rec.user_id.hash(&mut h);
+    rec.node_key.to_bytes().hash(&mut h);
+    rec.effective_machine_key()
+        .map(|k| k.to_bytes())
+        .hash(&mut h);
+    rec.disco_key.map(|k| k.to_bytes()).hash(&mut h);
+    rec.ipv4.hash(&mut h);
+    rec.ipv6.hash(&mut h);
+    rec.endpoints.hash(&mut h);
+    rec.home_derp.hash(&mut h);
+    rec.cap.hash(&mut h);
+    rec.tags.hash(&mut h);
+    rec.static_approved_routes.hash(&mut h);
+    rec.advertised_routes.hash(&mut h);
+    rec.has_reported_hostinfo.hash(&mut h);
+    rec.hostinfo.hostname.hash(&mut h);
+    rec.hostinfo.routable_ips.hash(&mut h);
+    rec.hostinfo.services.len().hash(&mut h);
+    rec.hostinfo.shields_up.hash(&mut h);
+    rec.hostinfo.peer_relay.hash(&mut h);
+    rec.hostinfo.udp_header_mask.hash(&mut h);
+    rec.hostinfo.udp_header_mask_v2.hash(&mut h);
+    rec.hostinfo.udp_fec.hash(&mut h);
+    is_online.hash(&mut h);
+    rec.expired.hash(&mut h);
+    effective_last_seen.hash(&mut h);
+    let key = (
+        Arc::as_ptr(&inner.manifest) as usize,
+        inner.topology_route_gen,
+        rec.node_cache_gen,
+        rec.node_rev,
+        h.finish(),
+    );
+    rec.derived_cache
+        .get_or_compute_peer_wire(key, || synthesize_wire_node(inner, rec, false))
+}
 
 /// Reap stale unstreamed ephemeral nodes and emit per-node revisions when all removed nodes are
 /// route-less and global primary ownership is unchanged (fitting within the 32-slot single-node
@@ -67,7 +266,7 @@ pub(crate) fn build_map_response_checked_inner(
         .cloned()
         .unwrap_or_default();
 
-    let self_wire = build_wire_node(guard, me, true);
+    let self_wire = build_self_wire_node(guard, me);
     let mut peers = Vec::with_capacity(node_policy.visible_peer_ids.len());
     let mut current_visible = BTreeSet::new();
     for &pid in &node_policy.visible_peer_ids {
@@ -78,7 +277,7 @@ pub(crate) fn build_map_response_checked_inner(
             && !peer_rec.expired
         {
             current_visible.insert(pid);
-            peers.push(build_wire_node(guard, peer_rec, false));
+            peers.push(build_peer_wire_node(guard, peer_rec));
         }
     }
 
@@ -153,7 +352,7 @@ pub(crate) fn build_map_stream_update_inner(
     let prev_rev = cursor.last_observed_rev;
     cursor.last_observed_rev = guard.revision;
 
-    let self_node = (me.node_rev > prev_rev).then(|| build_wire_node(guard, me, true));
+    let self_node = (me.node_rev > prev_rev).then(|| build_self_wire_node(guard, me));
     let mut peers_changed = Vec::new();
     let mut visible_count = 0usize;
     let mut membership_changed = false;
@@ -172,7 +371,7 @@ pub(crate) fn build_map_stream_update_inner(
                     membership_changed = true;
                 }
                 if !was_visible || peer_rec.node_rev > prev_rev {
-                    peers_changed.push(build_wire_node(guard, peer_rec, false));
+                    peers_changed.push(build_peer_wire_node(guard, peer_rec));
                 }
             }
         }
@@ -263,33 +462,20 @@ pub(crate) fn tick_ha_probes_inner(
         }
     }
     if newly_unhealthy {
+        guard.topology_route_gen = guard.topology_route_gen.wrapping_add(1);
         let shifted = elect_primary_routes(guard);
         if shifted || exit_health_changed {
             bump_revision(guard, rev_tx);
         }
     }
 
-    let mut route_counts: BTreeMap<IpNet, Vec<i64>> = BTreeMap::new();
-    for rec in guard.nodes.values().filter(|n| !n.expired) {
-        for r in rec.candidate_approved_routes(&guard.manifest) {
-            route_counts.entry(r).or_default().push(rec.id);
-        }
-    }
-    let mut ha_router_ids: BTreeSet<i64> = route_counts
-        .values()
-        .filter(|owners| owners.len() >= 2)
-        .flat_map(|owners| owners.iter().copied())
+    let ha_router_ids: BTreeSet<i64> = guard
+        .ha_multi_owner_routers
+        .iter()
+        .copied()
+        .chain(guard.unhealthy_routers.iter().copied())
         .filter(|id| guard.nodes.get(id).is_some_and(NodeRecord::is_online))
         .collect();
-    for &unhealthy_id in &guard.unhealthy_routers {
-        if guard
-            .nodes
-            .get(&unhealthy_id)
-            .is_some_and(NodeRecord::is_online)
-        {
-            ha_router_ids.insert(unhealthy_id);
-        }
-    }
 
     if !ha_router_ids.is_empty() && guard.pending_ha_probes.len() < max_pending_probes {
         let probe_interval = Duration::from_secs(guard.manifest.raw.ha_probe_interval_secs);
@@ -381,6 +567,7 @@ pub(crate) fn tick_ha_probes_inner(
             drop(recompute_derived(guard));
             bump_revision(guard, rev_tx);
         } else if wedged_unhealthy {
+            guard.topology_route_gen = guard.topology_route_gen.wrapping_add(1);
             let shifted = elect_primary_routes(guard);
             if shifted || wedged_exit_changed {
                 bump_revision(guard, rev_tx);
@@ -431,6 +618,7 @@ pub(crate) fn record_ha_pong_inner(
         return false;
     };
     if guard.unhealthy_routers.remove(&probe.node_id) {
+        guard.topology_route_gen = guard.topology_route_gen.wrapping_add(1);
         tracing::info!(
             node_id = probe.node_id,
             "HA router recovered PingRequest liveness"

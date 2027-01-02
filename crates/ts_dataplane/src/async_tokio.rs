@@ -851,7 +851,7 @@ impl DataPlane {
                 .collect();
 
             dp.or_out.replace(overlay_out);
-            dp.ur_out.table = underlay_out;
+            dp.ur_out.table = underlay_out.into_iter().collect();
             dp.fallback_ur_out = fallback_underlay_out;
 
             let retried = if changed_peers.is_empty() {

@@ -1,4 +1,4 @@
-//! Packet-filter wire (`nom` `IpRange`/`SrcIp` + JSON `Ruleset`/`Map`) parser and differential
+//! Packet-filter wire (`IpRange`/`SrcIp` + JSON `Ruleset`/`Map`) parser and differential
 //! `BartFilter` vs `BTreeFilter` evaluation fuzz target.
 #![no_main]
 
@@ -6,7 +6,6 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::collections::BTreeMap;
 
 use libfuzzer_sys::fuzz_target;
-use nom::Parser as _;
 use ts_packetfilter::{
     BTreeFilter, FilterExt as _, IpProto, L4Header, PacketInfo,
     bart::BartFilter,
@@ -48,8 +47,6 @@ fn probe_equivalence(bart: &BartFilter, btree: &BTreeFilter) {
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(s) = core::str::from_utf8(data) {
-        let _ = IpRange::parser().parse_complete(s);
-        let _ = SrcIp::parser().parse_complete(s);
         let _ = IpRange::try_from(s);
         let _ = SrcIp::try_from(s);
     }

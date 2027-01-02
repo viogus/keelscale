@@ -545,6 +545,91 @@ pub struct WirePingRequest {
     pub url_is_noise: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct WirePeerNode {
+    node: std::sync::Arc<WireNode>,
+    raw_json: Option<std::sync::Arc<Box<serde_json::value::RawValue>>>,
+}
+
+impl WirePeerNode {
+    pub fn from_wire_node(node: WireNode) -> Self {
+        let raw_json = serde_json::to_string(&node)
+            .ok()
+            .and_then(|s| serde_json::value::RawValue::from_string(s).ok())
+            .map(std::sync::Arc::new);
+        Self {
+            node: std::sync::Arc::new(node),
+            raw_json,
+        }
+    }
+
+    pub fn as_arc(&self) -> &std::sync::Arc<WireNode> {
+        &self.node
+    }
+}
+
+impl std::ops::Deref for WirePeerNode {
+    type Target = WireNode;
+
+    fn deref(&self) -> &Self::Target {
+        &self.node
+    }
+}
+
+impl Serialize for WirePeerNode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.raw_json.as_deref() {
+            Some(raw) => raw.serialize(serializer),
+            None => self.node.serialize(serializer),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SharedFilterRules(
+    pub std::sync::Arc<Vec<WireFilterRule>>,
+    std::sync::Arc<std::sync::OnceLock<Option<Box<serde_json::value::RawValue>>>>,
+);
+
+impl PartialEq for SharedFilterRules {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for SharedFilterRules {}
+
+impl std::ops::Deref for SharedFilterRules {
+    type Target = Vec<WireFilterRule>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SharedFilterRules {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        if self.1.get().is_some() || std::sync::Arc::strong_count(&self.1) > 1 {
+            self.1 = std::sync::Arc::new(std::sync::OnceLock::new());
+        }
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl Serialize for SharedFilterRules {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let cached = self.1.get_or_init(|| {
+            serde_json::to_string(&*self.0)
+                .ok()
+                .and_then(|s| serde_json::value::RawValue::from_string(s).ok())
+        });
+        match cached.as_ref() {
+            Some(raw) => raw.serialize(serializer),
+            None => self.0.serialize(serializer),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct WireMapResponse {
@@ -557,9 +642,9 @@ pub struct WireMapResponse {
     #[serde(rename = "DERPMap", skip_serializing_if = "Option::is_none")]
     pub derp_map: Option<WireDerpMap>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub peers: Option<Vec<WireNode>>,
+    pub peers: Option<Vec<WirePeerNode>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub peers_changed: Option<Vec<WireNode>>,
+    pub peers_changed: Option<Vec<WirePeerNode>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peers_removed: Option<Vec<i64>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -571,7 +656,7 @@ pub struct WireMapResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub packet_filter: Option<Vec<WireFilterRule>>,
+    pub packet_filter: Option<SharedFilterRules>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub user_profiles: Vec<WireUserProfile>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -641,23 +726,60 @@ pub fn format_derp_ipv6(ip: Option<Ipv6Addr>, disabled: bool) -> Option<String> 
     }
 }
 
+thread_local! {
+    static ZSTD_ENCODER_TLS: std::cell::RefCell<(
+        Option<zrip_encode::context::CompressContext>,
+        Vec<u8>,
+    )> = const { std::cell::RefCell::new((None, Vec::new())) };
+}
+
 /// Serialize `resp` to JSON, compress with level-1 `zstd` when `compress_zstd` is requested, and
 /// prefix with the 4-byte little-endian frame length per TS2021 `/machine/map` wire framing.
 pub fn encode_map_frame(resp: &WireMapResponse, compress_zstd: bool) -> Result<Bytes, String> {
-    let raw_json =
-        serde_json::to_vec(resp).map_err(|e| format!("serialize MapResponse JSON: {e}"))?;
-    let payload = if compress_zstd {
-        zrip::compress(&raw_json[..], 1)
-            .map_err(|e| format!("zstd-compress MapResponse frame: {e}"))?
-    } else {
-        raw_json
-    };
-    let len = u32::try_from(payload.len())
-        .map_err(|_| format!("MapResponse frame too large ({} bytes)", payload.len()))?;
-    let mut out = Vec::with_capacity(4 + payload.len());
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&payload);
-    Ok(Bytes::from(out))
+    const JSON_SCRATCH_SHRINK_CAP: usize = 512 * 1024;
+    const JSON_SCRATCH_RETAIN: usize = 128 * 1024;
+
+    if !compress_zstd {
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(&[0u8; 4]);
+        serde_json::to_writer(&mut out, resp)
+            .map_err(|e| format!("serialize MapResponse JSON: {e}"))?;
+        let payload_len = out.len() - 4;
+        let len = u32::try_from(payload_len)
+            .map_err(|_| format!("MapResponse frame too large ({payload_len} bytes)"))?;
+        out[..4].copy_from_slice(&len.to_le_bytes());
+        return Ok(Bytes::from(out));
+    }
+
+    ZSTD_ENCODER_TLS.with(|tls| {
+        let mut guard = tls.borrow_mut();
+        let (ctx_slot, json_buf) = &mut *guard;
+        json_buf.clear();
+        serde_json::to_writer(&mut *json_buf, resp)
+            .map_err(|e| format!("serialize MapResponse JSON: {e}"))?;
+        let zstd_ctx = match ctx_slot {
+            Some(ctx) => ctx,
+            None => ctx_slot.insert(
+                zrip_encode::context::CompressContext::new(1)
+                    .map_err(|e| format!("init zstd CompressContext: {e}"))?,
+            ),
+        };
+        let compressed = zstd_ctx
+            .compress(json_buf)
+            .map_err(|e| format!("zstd-compress MapResponse frame: {e}"))?;
+        let len = u32::try_from(compressed.len())
+            .map_err(|_| format!("MapResponse frame too large ({} bytes)", compressed.len()))?;
+        let mut out = Vec::with_capacity(4 + compressed.len());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&compressed);
+        drop(compressed);
+        let json_len = json_buf.len();
+        json_buf.clear();
+        if json_buf.capacity() > JSON_SCRATCH_SHRINK_CAP && json_len < JSON_SCRATCH_RETAIN {
+            json_buf.shrink_to(JSON_SCRATCH_RETAIN);
+        }
+        Ok(Bytes::from(out))
+    })
 }
 
 /// Return a pre-encoded, length-prefixed TS2021 `KeepAlive` frame (`raw` or level-1 `zstd`),

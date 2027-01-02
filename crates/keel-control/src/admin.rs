@@ -531,6 +531,8 @@ fn state_node_rows(
             persist_in_flight: false,
             expired: false,
             node_rev: 1,
+            node_cache_gen: 1,
+            derived_cache: Default::default(),
         };
         used_v4.insert(rec.ipv4);
         if let Some(v6) = rec.ipv6 {

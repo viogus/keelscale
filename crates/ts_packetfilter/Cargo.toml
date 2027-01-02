@@ -22,7 +22,6 @@ static_assertions.workspace = true
 tracing.workspace = true
 
 # Optional dependencies for "serde" and "bart" modules.
-nom = { version = "8.0", optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true, features = ["raw_value"] }
 smallvec = { workspace = true, optional = true }
@@ -39,7 +38,7 @@ ts_capability = { workspace = true, features = ["node", "peer", "serde"] }
 [features]
 bart = ["dep:smallvec", "dep:ts_bart", "dep:ts_bitset"]
 checking-filter = []
-serde = ["dep:nom", "dep:serde", "dep:serde_json", "dep:ts_capability", "ipnet/serde"]
+serde = ["dep:serde", "dep:serde_json", "dep:ts_capability", "ipnet/serde"]
 serde-state = ["serde"]
 std = []
 

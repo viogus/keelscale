@@ -33,6 +33,7 @@ ts_tunnel.workspace = true
 # Unconditionally required dependencies.
 etherparse = "0.19"
 hashbrown.workspace = true
+smallvec.workspace = true
 tracing.workspace = true
 
 # Required dependencies for the async_tokio feature.

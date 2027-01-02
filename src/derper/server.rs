@@ -14,7 +14,6 @@ use std::{
     time::Duration,
 };
 
-#[cfg(test)]
 use bytes::Bytes;
 use futures::{SinkExt as _, StreamExt as _};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
@@ -690,7 +689,7 @@ impl ClientSet {
             src_entry.sent_to.insert(dst);
         }
         if let Some(handles) = chosen {
-            let _ = handles.enqueue(src, src_open_ip_bucket, is_disco, data);
+            let _ = handles.enqueue(src, src_open_ip_bucket, is_disco, Bytes::copy_from_slice(data));
             return false;
         }
 
@@ -981,18 +980,19 @@ impl DerpServerState {
         src_ctrl_tx: &mpsc::Sender<ControlFrame>,
         cache: &mut RouteCache,
         dst: NodePublicKey,
-        data: &[u8],
+        data: Bytes,
     ) -> bool {
         if data.is_empty() {
             self.metrics.record_packet_dropped();
             return false;
         }
-        let is_disco = data.len() <= MAX_PRIORITY_DISCO_BYTES && is_disco_message(data);
+        let data_len = data.len();
+        let is_disco = data_len <= MAX_PRIORITY_DISCO_BYTES && is_disco_message(&data);
         if !self.rates.check_and_debit(
             src,
             src_open_ip_bucket,
             is_disco,
-            data.len(),
+            data_len,
             std::time::Instant::now(),
         ) {
             self.metrics.record_packet_dropped();
@@ -1002,7 +1002,7 @@ impl DerpServerState {
         let cur_epoch = self.routing_epoch.load(Ordering::Acquire);
         if let Some(handles) = cache.lookup(&dst, cur_epoch) {
             if handles.enqueue(src, src_open_ip_bucket, is_disco, data) {
-                self.metrics.record_packet_relayed(data.len());
+                self.metrics.record_packet_relayed(data_len);
             } else {
                 self.metrics.record_packet_dropped();
             }
@@ -1059,7 +1059,7 @@ impl DerpServerState {
 
         if let Some(handles) = resolved {
             if handles.enqueue(src, src_open_ip_bucket, is_disco, data) {
-                self.metrics.record_packet_relayed(data.len());
+                self.metrics.record_packet_relayed(data_len);
             } else {
                 self.metrics.record_packet_dropped();
             }
@@ -1115,6 +1115,7 @@ impl DerpServerState {
             if map.len() >= PREAUTH_MAX_RATE_BUCKETS {
                 Self::evict_oldest_preauth_bucket(&mut map);
             }
+            rate::maybe_shrink_hash_map(&mut map);
         }
         let entry = map.entry(key).or_insert((burst_mt, now));
         let raw_ms = now.saturating_duration_since(entry.1).as_millis();
@@ -1580,6 +1581,7 @@ async fn handle_tcp_conn(
         ServerCodec::pre_auth(32 + 24 + MAX_CLIENT_INFO_CIPHERTEXT),
     );
     let mut fw = FramedWrite::new(wr, Codec);
+    fw.set_backpressure_boundary(MAX_WRITE_COALESCE_BYTES + ts_derp::frame::MAX_PACKET_SIZE + 64);
 
     // Keep pre-auth permits held through ClientInfo authentication under the same total
     // `handshake_deadline` so stalled clients cannot double-hold slots across two 10s timers.
@@ -2122,7 +2124,7 @@ async fn run_derp_session(
                             &ctrl_tx,
                             &mut route_cache,
                             hdr.dest,
-                            raw_payload,
+                            owned.raw_body.slice(32..),
                         );
                     }
                     if throttled {

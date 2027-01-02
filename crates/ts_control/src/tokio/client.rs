@@ -1686,7 +1686,7 @@ async fn poll_connection(
     // message. `None` when the embedder configured no cache directory, which makes the stream
     // byte-for-byte the pre-cache one.
     let cache = config.netmap_cache_dir.as_ref().map(NetmapCache::new);
-    let mut stream = core::pin::pin!(map_frames_with_watchdog(reader, watchdog));
+    let mut stream = core::pin::pin!(map_frames_with_watchdog(reader, watchdog, cache.is_some()));
     tracing::info!("netmap stream started");
     let requested_handle = session.handle.clone();
     let mut seen_substantive_frame = false;

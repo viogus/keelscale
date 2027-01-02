@@ -504,7 +504,7 @@ fn open(
     }
     let sock = UdpSocket::from_std(s.into())?;
     crate::pktinfo::enable_pktinfo(&sock, bind_addr.is_ipv6());
-    crate::sock::tune_socket_buffers(&sock);
+    crate::sock::tune_connected_socket_buffers(&sock);
     Ok(sock)
 }
 

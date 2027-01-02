@@ -24,7 +24,7 @@ pub const fn lookup(index: BaseIndex) -> impl Borrow<Bitset256> + 'static {
     // The `impl Borrow` return allows us to return either the bitset or a
     // 'static reference to one in the table independent of the "lut" flag.
     cfg_if::cfg_if! {
-        if #[cfg(feature = "lut")] {
+        if #[cfg(any(feature = "lut", feature = "lpm-lut"))] {
             &LUT[index.get() as usize]
         } else {
             lpm_entry(index.get())
@@ -45,7 +45,7 @@ const fn lpm_entry(i: u8) -> Bitset256 {
     entry
 }
 
-#[cfg(feature = "lut")]
+#[cfg(any(feature = "lut", feature = "lpm-lut"))]
 static LUT: [Bitset256; 256] = {
     let mut ret = [Bitset256::EMPTY; 256];
 

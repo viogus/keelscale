@@ -258,6 +258,10 @@ impl<F: Filter> Filter for ShieldsUpFilter<F> {
     fn blocks_transit_dst(&self, dst: IpAddr) -> bool {
         self.inner.blocks_transit_dst(dst)
     }
+
+    fn has_transit_dst_filter(&self) -> bool {
+        self.inner.has_transit_dst_filter()
+    }
 }
 
 /// Alias representing a BTreeMap-based filter.

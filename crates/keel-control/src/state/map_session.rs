@@ -597,6 +597,7 @@ impl ControlState {
             commit_map_fields_onto_live(live, cand);
             live.last_seen = Some(Utc::now());
             live.active_stream_ids.insert(stream_id);
+            live.bump_cache_gen();
             prev_online
         };
 
@@ -655,6 +656,7 @@ impl ControlState {
             && rec.active_stream_ids.remove(&stream_id)
         {
             rec.last_seen = Some(Utc::now());
+            rec.bump_cache_gen();
             if rec.active_stream_ids.is_empty() {
                 went_offline = true;
                 if rec.node_key == expected_node_key

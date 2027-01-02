@@ -9142,11 +9142,11 @@ async fn post_33064f1_pre_aead_no_sender_starvation_invalid_cache_and_post_aead_
     let mut low_order = [0u8; 32];
     low_order[0] = 1;
     let low_dk = DiscoPublicKey::from(low_order);
-    let dh_before = sock.udp_uncached_dh_bucket.lock().unwrap().0;
+    let dh_before = sock.udp_uncached_dh_bucket.millitokens();
     assert!(sock.get_or_cache_disco_box(low_dk, true, None).is_none());
     assert!(sock.get_or_cache_disco_box(low_dk, true, None).is_none());
     assert!(sock.invalid_disco_keys.lock().unwrap().contains(&low_dk));
-    assert_eq!(sock.udp_uncached_dh_bucket.lock().unwrap().0, dh_before);
+    assert_eq!(sock.udp_uncached_dh_bucket.millitokens(), dh_before);
 
     // Unbound spoofed packets from many IPs naming `peer_pub` cannot starve `peer_pub` (no sender bucket).
     let mut spoof_ok = false;
@@ -9247,8 +9247,8 @@ async fn post_35f8b10_udp_no_pre_aead_cache_per_ip_dh_inactive_derp_and_cofactor
     forged[end] ^= 0xff;
     let src_a: IpAddr = "198.51.100.20".parse().unwrap();
     let src_slot = sock.disco_src_slot(src_a);
-    let src_before = sock.udp_pre_aead_src_buckets.lock().unwrap()[src_slot];
-    let global_before = sock.udp_pre_aead_disco_bucket.lock().unwrap().0;
+    let src_before = sock.udp_pre_aead_src_buckets[src_slot].millitokens();
+    let global_before = sock.udp_pre_aead_disco_bucket.millitokens();
     assert!(sock.open_udp_disco_prechecked(&mut forged, src_a).is_none());
     for _ in 0..50 {
         assert!(
@@ -9259,12 +9259,12 @@ async fn post_35f8b10_udp_no_pre_aead_cache_per_ip_dh_inactive_derp_and_cofactor
     // Invalid-AEAD frames must not charge any shared/source disco bucket: only authenticated
     // frames reach the post-AEAD charge (post-44e71b3 audit M13).
     assert_eq!(
-        sock.udp_pre_aead_src_buckets.lock().unwrap()[src_slot],
+        sock.udp_pre_aead_src_buckets[src_slot].millitokens(),
         src_before,
         "forged pre-AEAD frames must not charge the source disco bucket"
     );
     assert_eq!(
-        sock.udp_pre_aead_disco_bucket.lock().unwrap().0,
+        sock.udp_pre_aead_disco_bucket.millitokens(),
         global_before,
         "forged pre-AEAD frames must not drain the global disco bucket"
     );
@@ -9303,7 +9303,7 @@ async fn post_35f8b10_udp_no_pre_aead_cache_per_ip_dh_inactive_derp_and_cofactor
     for _ in 0..20 {
         drop(other_sock.open_udp_disco_prechecked(&mut forged_other.clone(), src_a));
     }
-    let global_rem = other_sock.udp_uncached_dh_bucket.lock().unwrap().0;
+    let global_rem = other_sock.udp_uncached_dh_bucket.millitokens();
     assert!(
         global_rem >= 240_000,
         "single source IP drained global uncached DH bucket: {global_rem}"
@@ -9338,10 +9338,8 @@ async fn post_44e71b3_confirmed_bucket_isolation_pre_aead_box_cache_and_cofactor
     let ip: IpAddr = "198.51.100.33".parse().unwrap();
     let now = std::time::Instant::now();
     // CandidateKnown flood cannot drain ConfirmedAddr's isolated bucket.
-    {
-        let mut kb = sock.udp_pre_aead_known_buckets.lock().unwrap();
-        kb[sock.disco_src_slot(ip)] = (0, now);
-    }
+    sock.udp_pre_aead_known_buckets[sock.disco_src_slot(ip)]
+        .set_millitokens_at(0, now, sock.created_at);
     assert!(!sock.try_take_udp_pre_aead_disco_token_at(
         ip,
         peer_pub,
@@ -9365,7 +9363,7 @@ async fn post_44e71b3_confirmed_bucket_isolation_pre_aead_box_cache_and_cofactor
         sock.open_udp_disco_prechecked_with_nonce(&mut forged.clone(), from)
             .is_none()
     );
-    let dh_after_first = sock.udp_uncached_dh_bucket.lock().unwrap().0;
+    let dh_after_first = sock.udp_uncached_dh_bucket.millitokens();
     for _ in 0..10 {
         assert!(
             sock.open_udp_disco_prechecked_with_nonce(&mut forged.clone(), from)
@@ -9373,7 +9371,7 @@ async fn post_44e71b3_confirmed_bucket_isolation_pre_aead_box_cache_and_cofactor
         );
     }
     assert_eq!(
-        sock.udp_uncached_dh_bucket.lock().unwrap().0,
+        sock.udp_uncached_dh_bucket.millitokens(),
         dh_after_first
     );
     assert!(sock.disco_boxes.lock().unwrap().get(&peer_pub).is_none());
@@ -9418,7 +9416,7 @@ async fn post_8878c1c_pre_aead_source_budget_covers_known_in_paths_and_cached_de
         sock.open_udp_disco_prechecked(&mut forged.clone(), src)
             .is_none()
     );
-    let after = sock.udp_pre_verifier_src_buckets.lock().unwrap()[slot].0;
+    let after = sock.udp_pre_verifier_src_buckets[slot].millitokens();
     assert!(
         after < 128_000,
         "known-in-paths frame must charge pre-AEAD source budget"

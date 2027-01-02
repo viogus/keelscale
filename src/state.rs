@@ -1754,6 +1754,90 @@ pub(crate) fn save_state_atomic_with_replace(
     Ok(())
 }
 
+/// Read a private mode-`0600` regular file (`<= max_bytes`, single link, no symlink components)
+/// into a zeroizing buffer.
+pub(crate) fn read_secret_file_limited(
+    path: &Path,
+    max_bytes: u64,
+    label: &'static str,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    let abs_path = absolutize_checked_path(path, label)?;
+    let path = abs_path.as_path();
+    #[cfg(unix)]
+    let file = {
+        use std::os::fd::AsFd as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("/"));
+        let name = path
+            .file_name()
+            .ok_or_else(|| format!("{label} path {} has no file name", path.display()))?;
+        let dir_fd = open_verified_private_dir_fd(parent, false, false)?;
+        let file = open_regular_file_at(dir_fd.as_fd(), name)
+            .map_err(|e| format!("open {label} {}: {e}", path.display()))?;
+        let fd_meta = file
+            .metadata()
+            .map_err(|e| format!("stat {label} {}: {e}", path.display()))?;
+        if !fd_meta.is_file() {
+            return Err(format!(
+                "open {label} path {} is not a regular file",
+                path.display()
+            ));
+        }
+        let euid = crate::ipc::current_euid();
+        if fd_meta.uid() != 0 && fd_meta.uid() != euid {
+            return Err(format!(
+                "{label} file {} owned by untrusted uid {} (expected root or uid {euid})",
+                path.display(),
+                fd_meta.uid()
+            ));
+        }
+        let mode = fd_meta.permissions().mode();
+        if mode & 0o7077 != 0 {
+            return Err(format!(
+                "{label} file {} has unsafe mode {:04o}",
+                path.display(),
+                mode & 0o7777
+            ));
+        }
+        if fd_meta.nlink() != 1 {
+            return Err(format!(
+                "{label} file {} has {} hardlinks (expected 1)",
+                path.display(),
+                fd_meta.nlink()
+            ));
+        }
+        if fd_meta.len() > max_bytes {
+            return Err(format!(
+                "{label} file {} exceeds {max_bytes} byte limit",
+                path.display()
+            ));
+        }
+        file
+    };
+    #[cfg(not(unix))]
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .open(path)
+        .map_err(|e| format!("open {label} {}: {e}", path.display()))?;
+
+    let mut out = zeroize::Zeroizing::new(Vec::new());
+    let n = file
+        .take(max_bytes + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("read {label} {}: {e}", path.display()))?;
+    if n as u64 > max_bytes {
+        return Err(format!(
+            "{label} file {} exceeds {max_bytes} byte limit",
+            path.display()
+        ));
+    }
+    Ok(out)
+}
+
 /// Strictly read-only importer for Go `tailscaled.state` into `keelscale` `state.json`.
 #[cfg(test)]
 pub fn migrate_from_tailscaled_state(

@@ -93,7 +93,7 @@ impl DohEndpoint {
                 if clean.is_empty() || clean.len() > 253 || !clean.split('.').all(valid_dns_label) {
                     return None;
                 }
-                ts_http_util::tls::ServerName::try_from(clean.as_str()).ok()?;
+                rustls_pki_types::ServerName::try_from(clean.as_str()).ok()?;
                 let host_header = if port == 443 {
                     clean.clone()
                 } else {
@@ -112,7 +112,7 @@ impl DohEndpoint {
             }
             url::Host::Ipv4(v4) => {
                 let host = v4.to_string();
-                ts_http_util::tls::ServerName::try_from(host.as_str()).ok()?;
+                rustls_pki_types::ServerName::try_from(host.as_str()).ok()?;
                 let host_header = if port == 443 {
                     host.clone()
                 } else {
@@ -122,7 +122,7 @@ impl DohEndpoint {
             }
             url::Host::Ipv6(v6) => {
                 let host = v6.to_string();
-                ts_http_util::tls::ServerName::try_from(host.as_str()).ok()?;
+                rustls_pki_types::ServerName::try_from(host.as_str()).ok()?;
                 let host_header = if port == 443 {
                     format!("[{v6}]")
                 } else {

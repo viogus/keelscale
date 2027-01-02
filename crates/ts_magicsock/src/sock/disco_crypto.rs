@@ -6,7 +6,7 @@ use super::*;
 
 type DiscoBoxLookup = (Arc<ts_disco_protocol::SalsaBox>, Option<(u64, [u8; 32])>);
 
-pub(super) const SOFT_SENDER_BURST_MT: u64 = 64_000;
+pub(super) const SOFT_SENDER_BURST_MT: u32 = 64_000;
 
 impl MagicSock {
     pub(super) fn record_path_cofactor(&self, key: DiscoPublicKey) {
@@ -112,10 +112,10 @@ impl MagicSock {
         tier: Option<crate::relay::PreAeadAddrTier>,
     ) -> Option<DiscoBoxLookup> {
         use crate::relay::PreAeadAddrTier;
-        const UDP_UNCACHED_DH_GLOBAL_BURST_MT: u64 = 256_000;
-        const UDP_UNCACHED_DH_GLOBAL_REFILL_PER_SEC: u64 = 128;
-        const UDP_UNCACHED_DH_SRC_BURST_MT: u64 = 16_000;
-        const UDP_UNCACHED_DH_SRC_REFILL_PER_SEC: u64 = 8;
+        const UDP_UNCACHED_DH_GLOBAL_BURST_MT: u32 = 256_000;
+        const UDP_UNCACHED_DH_GLOBAL_REFILL_PER_SEC: u32 = 128;
+        const UDP_UNCACHED_DH_SRC_BURST_MT: u32 = 16_000;
+        const UDP_UNCACHED_DH_SRC_REFILL_PER_SEC: u32 = 8;
         const MAX_PRE_AEAD_DISCO_BOXES: usize = 1024;
         if !self.is_plausible_peer_disco_wire(&peer) {
             return None;
@@ -141,54 +141,45 @@ impl MagicSock {
         let src_slot = from_ip.map(|ip| self.disco_src_slot(ip));
         if rate_limit_uncached_udp {
             let now = Instant::now();
-            if let Some(slot) = src_slot {
-                let mut src_dh = lock(&self.udp_uncached_dh_src_buckets);
-                if !Self::refill_and_take_mt(
-                    &mut src_dh[slot],
+            if let Some(slot) = src_slot
+                && !self.udp_uncached_dh_src_buckets[slot].try_take(
                     now,
+                    self.created_at,
                     UDP_UNCACHED_DH_SRC_BURST_MT,
                     UDP_UNCACHED_DH_SRC_REFILL_PER_SEC,
-                ) {
-                    return None;
-                }
+                    1_000,
+                    0,
+                )
+            {
+                return None;
             }
             let reserve = match tier {
                 Some(PreAeadAddrTier::ConfirmedAddr) => 0,
                 Some(PreAeadAddrTier::CandidateKnown) => 32_000,
                 _ => 64_000,
             };
-            let mut dh = lock(&self.udp_uncached_dh_bucket);
-            if !Self::refill_and_take_mt_with_reserve(
-                &mut dh,
+            if !self.udp_uncached_dh_bucket.try_take(
                 now,
+                self.created_at,
                 UDP_UNCACHED_DH_GLOBAL_BURST_MT,
                 UDP_UNCACHED_DH_GLOBAL_REFILL_PER_SEC,
+                1_000,
                 reserve,
             ) {
-                drop(dh);
                 if let Some(slot) = src_slot {
-                    let mut src_dh = lock(&self.udp_uncached_dh_src_buckets);
-                    src_dh[slot].0 = src_dh[slot]
-                        .0
-                        .saturating_add(1_000)
-                        .min(UDP_UNCACHED_DH_SRC_BURST_MT);
+                    self.udp_uncached_dh_src_buckets[slot]
+                        .refund(1_000, UDP_UNCACHED_DH_SRC_BURST_MT);
                 }
                 return None;
             }
         }
         let Some(cid) = self.validate_peer_disco_key_cofactor(&peer) else {
             if rate_limit_uncached_udp {
-                let mut dh = lock(&self.udp_uncached_dh_bucket);
-                dh.0 =
-                    dh.0.saturating_add(1_000)
-                        .min(UDP_UNCACHED_DH_GLOBAL_BURST_MT);
-                drop(dh);
+                self.udp_uncached_dh_bucket
+                    .refund(1_000, UDP_UNCACHED_DH_GLOBAL_BURST_MT);
                 if let Some(slot) = src_slot {
-                    let mut src_dh = lock(&self.udp_uncached_dh_src_buckets);
-                    src_dh[slot].0 = src_dh[slot]
-                        .0
-                        .saturating_add(1_000)
-                        .min(UDP_UNCACHED_DH_SRC_BURST_MT);
+                    self.udp_uncached_dh_src_buckets[slot]
+                        .refund(1_000, UDP_UNCACHED_DH_SRC_BURST_MT);
                 }
             }
             return None;
@@ -282,28 +273,38 @@ impl MagicSock {
         tier: crate::relay::PreAeadAddrTier,
         frame_len: usize,
     ) -> bool {
-        const GLOBAL_BURST_MT: u64 = 1_024_000;
-        const GLOBAL_REFILL_PER_SEC: u64 = 512;
-        let chunks = frame_len.max(1).div_ceil(Self::MAX_RELAY_DISCO_FRAME_LEN) as u64;
-        let cost_mt = chunks.saturating_mul(1_000);
+        const SRC_BURST_MT: u32 = 128_000;
+        const SRC_REFILL_PER_SEC: u32 = 64;
+        const GLOBAL_BURST_MT: u32 = 1_024_000;
+        const GLOBAL_REFILL_PER_SEC: u32 = 512;
+        let chunks = frame_len.max(1).div_ceil(Self::MAX_RELAY_DISCO_FRAME_LEN);
+        let cost_mt = u32::try_from(chunks)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(1_000);
         let now = Instant::now();
         let slot = self.disco_src_slot(from_ip);
-        let mut buckets = lock(&self.udp_pre_verifier_src_buckets);
-        let src = &mut buckets[slot];
-        Self::refill_mt(src, now, 128_000, 64);
-        if src.0 < cost_mt {
+        if !self.udp_pre_verifier_src_buckets[slot].try_take(
+            now,
+            self.created_at,
+            SRC_BURST_MT,
+            SRC_REFILL_PER_SEC,
+            cost_mt,
+            0,
+        ) {
             return false;
         }
-        if tier == crate::relay::PreAeadAddrTier::Unknown {
-            let mut global = lock(&self.udp_pre_verifier_global_bucket);
-            Self::refill_mt(&mut global, now, GLOBAL_BURST_MT, GLOBAL_REFILL_PER_SEC);
-            if global.0 < cost_mt {
-                return false;
-            }
-            src.0 -= cost_mt;
-            global.0 -= cost_mt;
-        } else {
-            src.0 -= cost_mt;
+        if tier == crate::relay::PreAeadAddrTier::Unknown
+            && !self.udp_pre_verifier_global_bucket.try_take(
+                now,
+                self.created_at,
+                GLOBAL_BURST_MT,
+                GLOBAL_REFILL_PER_SEC,
+                cost_mt,
+                0,
+            )
+        {
+            self.udp_pre_verifier_src_buckets[slot].refund(cost_mt, SRC_BURST_MT);
+            return false;
         }
         true
     }
@@ -447,36 +448,19 @@ impl MagicSock {
         (hasher.finish() as usize) & 1023
     }
 
-    fn has_mt_at(
-        entry: &(u64, Instant),
-        now: Instant,
-        burst_mt: u64,
-        refill_per_sec: u64,
-        min_mt: u64,
-    ) -> bool {
-        let (mt, last) = *entry;
-        let mut eff = mt.min(burst_mt);
-        let elapsed_ms = now.saturating_duration_since(last).as_millis().min(60_000) as u64;
-        if elapsed_ms > 0 {
-            eff = eff
-                .saturating_add(elapsed_ms.saturating_mul(refill_per_sec))
-                .min(burst_mt);
-        }
-        eff >= min_mt
-    }
-
     /// Per-source pre-AEAD rate-limit check used before attempting speculative Disco header
     /// unmasking (and SHA-256 derivation) for datagrams arriving from unknown source addresses.
     pub(super) fn try_take_udp_pre_aead_src_unmask_token(&self, from_ip: IpAddr) -> bool {
-        const SRC_BURST_MT: u64 = 256_000;
-        const SRC_REFILL_PER_SEC: u64 = 128;
+        const SRC_BURST_MT: u32 = 256_000;
+        const SRC_REFILL_PER_SEC: u32 = 128;
         let slot = self.disco_src_slot(from_ip);
-        let mut src_buckets = lock(&self.udp_pre_aead_src_buckets);
-        Self::refill_and_take_mt(
-            &mut src_buckets[slot],
+        self.udp_pre_aead_src_buckets[slot].try_take(
             Instant::now(),
+            self.created_at,
             SRC_BURST_MT,
             SRC_REFILL_PER_SEC,
+            1_000,
+            0,
         )
     }
 
@@ -501,146 +485,136 @@ impl MagicSock {
         now: Instant,
     ) -> bool {
         use crate::relay::PreAeadAddrTier;
-        const SRC_BURST_MT: u64 = 256_000;
-        const SRC_REFILL_PER_SEC: u64 = 128;
-        const SOFT_AGG_BURST_MT: u64 = 8_192_000;
-        const SOFT_AGG_REFILL_PER_SEC: u64 = 8_192;
-        const SOFT_SENDER_REFILL_PER_SEC: u64 = 32;
-        const KNOWN_BURST_MT: u64 = 1_024_000;
-        const KNOWN_REFILL_PER_SEC: u64 = 512;
-        const PRE_AEAD_BURST_MT: u64 = 65_536_000;
-        const PRE_AEAD_REFILL_PER_SEC: u64 = 32_768;
-        const CANDIDATE_KNOWN_RESERVE_MT: u64 = 2_048_000;
-        const KNOWN_GLOBAL_RESERVE_MT: u64 = 4_096_000;
-        const UNCONTESTED_GLOBAL_RESERVE_MT: u64 = 12_288_000;
+        const SRC_BURST_MT: u32 = 256_000;
+        const SRC_REFILL_PER_SEC: u32 = 128;
+        const SOFT_AGG_BURST_MT: u32 = 8_192_000;
+        const SOFT_AGG_REFILL_PER_SEC: u32 = 8_192;
+        const SOFT_SENDER_REFILL_PER_SEC: u32 = 32;
+        const KNOWN_BURST_MT: u32 = 1_024_000;
+        const KNOWN_REFILL_PER_SEC: u32 = 512;
+        const PRE_AEAD_BURST_MT: u32 = 65_536_000;
+        const PRE_AEAD_REFILL_PER_SEC: u32 = 32_768;
+        const CANDIDATE_KNOWN_RESERVE_MT: u32 = 2_048_000;
+        const KNOWN_GLOBAL_RESERVE_MT: u32 = 4_096_000;
+        const UNCONTESTED_GLOBAL_RESERVE_MT: u32 = 12_288_000;
+        let epoch = self.created_at;
         let slot = self.disco_src_slot(from_ip);
         let sender_slot = self.disco_key_slot(&claimed_sender);
         match tier {
             PreAeadAddrTier::ConfirmedAddr => {
-                let mut confirmed_buckets = lock(&self.udp_pre_aead_confirmed_buckets);
-                if !Self::refill_and_take_mt(
-                    &mut confirmed_buckets[slot],
+                if !self.udp_pre_aead_confirmed_buckets[slot].try_take(
                     now,
+                    epoch,
                     KNOWN_BURST_MT,
                     KNOWN_REFILL_PER_SEC,
+                    1_000,
+                    0,
                 ) {
                     return false;
                 }
-                drop(confirmed_buckets);
-                let mut bucket = lock(&self.udp_pre_aead_disco_bucket);
-                Self::refill_and_take_mt(
-                    &mut bucket,
+                self.udp_pre_aead_disco_bucket.try_take(
                     now,
+                    epoch,
                     PRE_AEAD_BURST_MT,
                     PRE_AEAD_REFILL_PER_SEC,
+                    1_000,
+                    0,
                 )
             }
             PreAeadAddrTier::CandidateKnown => {
-                let mut known_buckets = lock(&self.udp_pre_aead_known_buckets);
-                if !Self::refill_and_take_mt(
-                    &mut known_buckets[slot],
+                if !self.udp_pre_aead_known_buckets[slot].try_take(
                     now,
+                    epoch,
                     KNOWN_BURST_MT,
                     KNOWN_REFILL_PER_SEC,
+                    1_000,
+                    0,
                 ) {
                     return false;
                 }
-                drop(known_buckets);
-                let mut bucket = lock(&self.udp_pre_aead_disco_bucket);
-                Self::refill_and_take_mt_with_reserve(
-                    &mut bucket,
+                self.udp_pre_aead_disco_bucket.try_take(
                     now,
+                    epoch,
                     PRE_AEAD_BURST_MT,
                     PRE_AEAD_REFILL_PER_SEC,
+                    1_000,
                     CANDIDATE_KNOWN_RESERVE_MT,
                 )
             }
             PreAeadAddrTier::Unknown => {
-                let mut src_buckets = lock(&self.udp_pre_aead_src_buckets);
-                if !Self::refill_and_take_mt(
-                    &mut src_buckets[slot],
+                if !self.udp_pre_aead_src_buckets[slot].try_take(
                     now,
+                    epoch,
                     SRC_BURST_MT,
                     SRC_REFILL_PER_SEC,
+                    1_000,
+                    0,
                 ) {
                     return false;
                 }
-                drop(src_buckets);
                 // Try uncontested global reserve first so idle/normal unadvertised traffic never
                 // drains the contested soft-reserve buckets (`Dual 2B #2`, `RT2 #3`).
-                let uncontested_ok = {
-                    let mut bucket = lock(&self.udp_pre_aead_disco_bucket);
-                    Self::refill_and_take_mt_with_reserve(
-                        &mut bucket,
+                if self.udp_pre_aead_disco_bucket.try_take(
+                    now,
+                    epoch,
+                    PRE_AEAD_BURST_MT,
+                    PRE_AEAD_REFILL_PER_SEC,
+                    1_000,
+                    UNCONTESTED_GLOBAL_RESERVE_MT,
+                ) {
+                    let _ = self.udp_pre_aead_soft_sender_buckets[sender_slot].try_take(
                         now,
-                        PRE_AEAD_BURST_MT,
-                        PRE_AEAD_REFILL_PER_SEC,
-                        UNCONTESTED_GLOBAL_RESERVE_MT,
-                    )
-                };
-                if uncontested_ok {
-                    let mut soft = lock(&self.udp_pre_aead_soft_sender_buckets);
-                    let _ = Self::refill_and_take_mt(
-                        &mut soft[sender_slot],
-                        now,
+                        epoch,
                         SOFT_SENDER_BURST_MT,
                         SOFT_SENDER_REFILL_PER_SEC,
+                        1_000,
+                        0,
                     );
                     return true;
                 }
-                let soft_agg_ready = {
-                    let soft_agg = lock(&self.udp_pre_aead_soft_agg_bucket);
-                    Self::has_mt_at(
-                        &soft_agg,
-                        now,
-                        SOFT_AGG_BURST_MT,
-                        SOFT_AGG_REFILL_PER_SEC,
-                        1_000,
-                    )
-                };
-                if !soft_agg_ready {
-                    return false;
-                }
-                let soft_sender_ready = {
-                    let soft = lock(&self.udp_pre_aead_soft_sender_buckets);
-                    Self::has_mt_at(
-                        &soft[sender_slot],
-                        now,
-                        SOFT_SENDER_BURST_MT,
-                        SOFT_SENDER_REFILL_PER_SEC,
-                        1_000,
-                    )
-                };
-                if !soft_sender_ready {
-                    return false;
-                }
-                let admitted = {
-                    let mut bucket = lock(&self.udp_pre_aead_disco_bucket);
-                    Self::refill_and_take_mt_with_reserve(
-                        &mut bucket,
-                        now,
-                        PRE_AEAD_BURST_MT,
-                        PRE_AEAD_REFILL_PER_SEC,
-                        KNOWN_GLOBAL_RESERVE_MT,
-                    )
-                };
-                if !admitted {
-                    return false;
-                }
-                let mut soft_agg = lock(&self.udp_pre_aead_soft_agg_bucket);
-                let _ = Self::refill_and_take_mt(
-                    &mut soft_agg,
+                if !self.udp_pre_aead_soft_agg_bucket.has_at(
                     now,
+                    epoch,
                     SOFT_AGG_BURST_MT,
                     SOFT_AGG_REFILL_PER_SEC,
-                );
-                drop(soft_agg);
-                let mut soft = lock(&self.udp_pre_aead_soft_sender_buckets);
-                let _ = Self::refill_and_take_mt(
-                    &mut soft[sender_slot],
+                    1_000,
+                ) {
+                    return false;
+                }
+                if !self.udp_pre_aead_soft_sender_buckets[sender_slot].has_at(
                     now,
+                    epoch,
                     SOFT_SENDER_BURST_MT,
                     SOFT_SENDER_REFILL_PER_SEC,
+                    1_000,
+                ) {
+                    return false;
+                }
+                if !self.udp_pre_aead_disco_bucket.try_take(
+                    now,
+                    epoch,
+                    PRE_AEAD_BURST_MT,
+                    PRE_AEAD_REFILL_PER_SEC,
+                    1_000,
+                    KNOWN_GLOBAL_RESERVE_MT,
+                ) {
+                    return false;
+                }
+                let _ = self.udp_pre_aead_soft_agg_bucket.try_take(
+                    now,
+                    epoch,
+                    SOFT_AGG_BURST_MT,
+                    SOFT_AGG_REFILL_PER_SEC,
+                    1_000,
+                    0,
+                );
+                let _ = self.udp_pre_aead_soft_sender_buckets[sender_slot].try_take(
+                    now,
+                    epoch,
+                    SOFT_SENDER_BURST_MT,
+                    SOFT_SENDER_REFILL_PER_SEC,
+                    1_000,
+                    0,
                 );
                 true
             }
@@ -696,8 +670,8 @@ impl MagicSock {
     pub(super) fn try_take_udp_disco_token_for(&self, sender: DiscoPublicKey) -> bool {
         const SENDER_BURST_MT: u64 = 64_000;
         const SENDER_REFILL_PER_SEC: u64 = 32;
-        const GLOBAL_BURST_MT: u64 = 2_048_000;
-        const GLOBAL_REFILL_PER_SEC: u64 = 1024;
+        const GLOBAL_BURST_MT: u32 = 2_048_000;
+        const GLOBAL_REFILL_PER_SEC: u32 = 1024;
         let now = Instant::now();
         // Key the per-sender bucket by the full public key, not its cofactor class: eight
         // torsion-equivalent keys share one cofactor id, so a noisy member could otherwise drain
@@ -720,8 +694,14 @@ impl MagicSock {
                 return false;
             }
         }
-        let mut global = lock(&self.udp_disco_bucket);
-        Self::refill_and_take_mt(&mut global, now, GLOBAL_BURST_MT, GLOBAL_REFILL_PER_SEC)
+        self.udp_disco_bucket.try_take(
+            now,
+            self.created_at,
+            GLOBAL_BURST_MT,
+            GLOBAL_REFILL_PER_SEC,
+            1_000,
+            0,
+        )
     }
 
     /// Pre-DH check + cached-box decryption for naked UDP disco frames (`[M-10]`, `[D-H01]`, `[H-13]`, `[H-06]`).

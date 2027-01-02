@@ -37,6 +37,7 @@ bytes.workspace = true
 # interface addresses as local disco candidates when IPv6 is enabled. Pure syscall wrapper — pulls
 # only `libc`/`windows-sys`, no TLS stack (verified via `cargo tree`), keeping the egress path clean.
 if-addrs = "0.15"
+portable-atomic.workspace = true
 rand.workspace = true
 ring.workspace = true
 # Underlay socket buffers (`tune_socket_buffers`) and reuse-port binding for connected per-path

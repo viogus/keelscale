@@ -1377,7 +1377,7 @@ async fn post_35f8b10_relay_exact_bound_port_and_aggregate_soft_unbound_reserve(
     let src_before = {
         let st = lock_state(&srv.inner.state);
         st.src_pre_aead_buckets[src_pre_aead_slot(&srv.inner.src_bucket_hasher, diff_port.ip())]
-            .millitokens
+            .millitokens()
     };
     srv.inner
         .handle_control_disco(&mut forged.clone(), diff_port, None, ep.vni, now)
@@ -1390,7 +1390,7 @@ async fn post_35f8b10_relay_exact_bound_port_and_aggregate_soft_unbound_reserve(
             u64::from(GLOBAL_UNCONTESTED_PRE_AEAD_RESERVE) * 1000
         );
         st.src_pre_aead_buckets[src_pre_aead_slot(&srv.inner.src_bucket_hasher, diff_port.ip())]
-            .millitokens
+            .millitokens()
     };
     assert!(src_after < src_before);
 

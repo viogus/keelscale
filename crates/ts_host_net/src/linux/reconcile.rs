@@ -5,11 +5,14 @@ mod killswitch_teardown;
 #[cfg_attr(not(any(target_os = "linux", test)), allow(unused_imports))]
 pub(super) use self::killswitch_teardown::cleanup_crash_state;
 
+use std::collections::HashSet;
+
 use super::*;
 use super::{
     PolicyRuleDelta, StagedEntry, TeardownFallback, dumped_route_to_v4_entry,
     dumped_route_to_v6_entry,
 };
+use crate::netlink::dumped_route_matches_keep_set;
 use crate::{HostRoutes, expand_routes, expand_routes_v6, valid_if_name};
 
 impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
@@ -392,17 +395,29 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
 
         let same_if_index = self.if_index == Some(if_index);
         let prev_oif = self.if_index;
+        let desired_set: HashSet<Ipv4Net> = desired.iter().copied().collect();
+        let desired_throws_set: HashSet<Ipv4Net> = desired_throws.iter().copied().collect();
+        let pre_v4_set: HashSet<(Ipv4Net, RouteAction)> = pre_v4_routes.iter().copied().collect();
+        let installed_throws_set: HashSet<Ipv4Net> =
+            self.installed_throws.iter().copied().collect();
+        let desired_v6_set: HashSet<Ipv6Net> = desired_v6.iter().copied().collect();
+        let pre_v6_set: HashSet<(Ipv6Net, RouteAction)> = pre_v6_routes.iter().copied().collect();
+        let installed_v6_set: HashSet<Ipv6Net> =
+            self.installed_routes_v6.iter().copied().collect();
+        let installed_throws_v6_set: HashSet<Ipv6Net> =
+            self.installed_throws_v6.iter().copied().collect();
+
         let mut restored_v4_routes = 0usize;
         let mut kept: Vec<Ipv4Net> = if same_if_index {
             self.installed_routes
                 .iter()
                 .copied()
                 .filter(|n| {
-                    if !desired.contains(n) {
+                    if !desired_set.contains(n) {
                         return false;
                     }
                     let present =
-                        pre_v4_routes.contains(&(*n, RouteAction::Unicast { oif: if_index }));
+                        pre_v4_set.contains(&(*n, RouteAction::Unicast { oif: if_index }));
                     if !present && table_init {
                         restored_v4_routes += 1;
                     }
@@ -412,6 +427,7 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
         } else {
             Vec::new()
         };
+        let mut kept_set: HashSet<Ipv4Net> = kept.iter().copied().collect();
         if restored_v4_routes > 0 {
             tracing::info!(
                 if_name = %routes.if_name,
@@ -437,7 +453,7 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
         // any failure leaves prior routes, crash-recovery blackholes, and `pref 5260` intact.
         let mut added_this_call: Vec<StagedEntry<Ipv4Net>> = Vec::new();
         for net in &desired {
-            if kept.contains(net) {
+            if kept_set.contains(net) {
                 continue;
             }
             if let Err(e) = self.backend.route_replace(
@@ -491,8 +507,8 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
 
         let mut added_throws: Vec<StagedEntry<Ipv4Net>> = Vec::new();
         for net in &desired_throws {
-            if self.installed_throws.contains(net)
-                && pre_v4_routes.contains(&(*net, RouteAction::Throw))
+            if installed_throws_set.contains(net)
+                && pre_v4_set.contains(&(*net, RouteAction::Throw))
             {
                 continue;
             }
@@ -552,7 +568,7 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
         if need_v6_blackhole {
             for prefix in [v6_low, v6_high] {
                 if self.installed_v6_blackholes.contains(&prefix)
-                    && pre_v6_routes.contains(&(prefix, RouteAction::Blackhole))
+                    && pre_v6_set.contains(&(prefix, RouteAction::Blackhole))
                 {
                     continue;
                 }
@@ -610,8 +626,8 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
         let mut added_v6: Vec<StagedEntry<Ipv6Net>> = Vec::new();
         for net in &desired_v6 {
             if same_if_index
-                && self.installed_routes_v6.contains(net)
-                && pre_v6_routes.contains(&(*net, RouteAction::Unicast { oif: if_index }))
+                && installed_v6_set.contains(net)
+                && pre_v6_set.contains(&(*net, RouteAction::Unicast { oif: if_index }))
             {
                 next_v6.push(*net);
                 continue;
@@ -698,8 +714,8 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
         let mut next_throws_v6: Vec<Ipv6Net> = Vec::new();
         let mut added_throws_v6: Vec<StagedEntry<Ipv6Net>> = Vec::new();
         for net in &desired_throws_v6 {
-            if self.installed_throws_v6.contains(net)
-                && pre_v6_routes.contains(&(*net, RouteAction::Throw))
+            if installed_throws_v6_set.contains(net)
+                && pre_v6_set.contains(&(*net, RouteAction::Throw))
             {
                 next_throws_v6.push(*net);
                 continue;
@@ -875,8 +891,8 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
                                     .iter()
                                     .copied()
                                     .filter(|n| {
-                                        desired_v6.contains(n)
-                                            && pre_v6_routes.contains(&(
+                                        desired_v6_set.contains(n)
+                                            && pre_v6_set.contains(&(
                                                 *n,
                                                 RouteAction::Unicast { oif: if_index },
                                             ))
@@ -1094,11 +1110,15 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
 
         // Commit new state and remove obsolete routes on the old interface index.
         let del_oif = prev_oif.unwrap_or(if_index);
-        kept.extend(added_this_call.into_iter().map(|e| e.net));
+        for entry in added_this_call {
+            kept.push(entry.net);
+            kept_set.insert(entry.net);
+        }
         let prev_pending_v4 = std::mem::take(&mut self.pending_del_routes);
+        let mut pending_del_v4_set: HashSet<(u32, Ipv4Net)> = HashSet::new();
         for (old_oif, net) in prev_pending_v4 {
-            if !kept.contains(&net)
-                && !desired_throws.contains(&net)
+            if !kept_set.contains(&net)
+                && !desired_throws_set.contains(&net)
                 && let Err(e) = self.backend.route_del(
                     KEEL_ROUTE_TABLE_ID,
                     IpPrefix::V4(net),
@@ -1106,7 +1126,7 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
                 )
             {
                 v4_del_failed = true;
-                if !self.pending_del_routes.contains(&(old_oif, net)) {
+                if pending_del_v4_set.insert((old_oif, net)) {
                     self.pending_del_routes.push((old_oif, net));
                 }
                 tracing::warn!(
@@ -1121,8 +1141,8 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
             }
         }
         for net in &self.installed_routes {
-            if !desired.contains(net)
-                && !desired_throws.contains(net)
+            if !desired_set.contains(net)
+                && !desired_throws_set.contains(net)
                 && let Err(e) = self.backend.route_del(
                     KEEL_ROUTE_TABLE_ID,
                     IpPrefix::V4(*net),
@@ -1130,7 +1150,7 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
                 )
             {
                 v4_del_failed = true;
-                if !self.pending_del_routes.contains(&(del_oif, *net)) {
+                if pending_del_v4_set.insert((del_oif, *net)) {
                     self.pending_del_routes.push((del_oif, *net));
                 }
                 tracing::warn!(
@@ -1147,14 +1167,16 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
         self.installed_routes = kept;
 
         let mut to_del_throws = std::mem::take(&mut self.pending_del_throws);
+        let mut to_del_throws_set: HashSet<Ipv4Net> = to_del_throws.iter().copied().collect();
         for net in &self.installed_throws {
-            if !to_del_throws.contains(net) {
+            if to_del_throws_set.insert(*net) {
                 to_del_throws.push(*net);
             }
         }
+        let mut pending_del_throws_set: HashSet<Ipv4Net> = HashSet::new();
         for net in to_del_throws {
-            if !desired_throws.contains(&net)
-                && !desired.contains(&net)
+            if !desired_throws_set.contains(&net)
+                && !desired_set.contains(&net)
                 && let Err(e) = self.backend.route_del(
                     KEEL_ROUTE_TABLE_ID,
                     IpPrefix::V4(net),
@@ -1162,7 +1184,7 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
                 )
             {
                 v4_del_failed = true;
-                if !self.pending_del_throws.contains(&net) {
+                if pending_del_throws_set.insert(net) {
                     self.pending_del_throws.push(net);
                 }
                 tracing::warn!(
@@ -1222,10 +1244,13 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
         }
 
         let next_routes_v6 = next_v6.clone();
+        let next_routes_v6_set: HashSet<Ipv6Net> = next_routes_v6.iter().copied().collect();
+        let next_throws_v6_set: HashSet<Ipv6Net> = next_throws_v6.iter().copied().collect();
         let prev_pending_v6 = std::mem::take(&mut self.pending_del_routes_v6);
+        let mut pending_del_v6_set: HashSet<(u32, Ipv6Net)> = HashSet::new();
         for (old_oif, net) in prev_pending_v6 {
-            if !next_routes_v6.contains(&net)
-                && !next_throws_v6.contains(&net)
+            if !next_routes_v6_set.contains(&net)
+                && !next_throws_v6_set.contains(&net)
                 && !(need_v6_blackhole && (net == v6_low || net == v6_high))
                 && let Err(e) = self.backend.route_del(
                     KEEL_ROUTE_TABLE_ID,
@@ -1234,7 +1259,7 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
                 )
             {
                 v6_del_failed = true;
-                if !self.pending_del_routes_v6.contains(&(old_oif, net)) {
+                if pending_del_v6_set.insert((old_oif, net)) {
                     self.pending_del_routes_v6.push((old_oif, net));
                 }
                 tracing::warn!(
@@ -1249,8 +1274,8 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
             }
         }
         for net in &self.installed_routes_v6 {
-            if !next_v6.contains(net)
-                && !next_throws_v6.contains(net)
+            if !next_routes_v6_set.contains(net)
+                && !next_throws_v6_set.contains(net)
                 && !(need_v6_blackhole && (*net == v6_low || *net == v6_high))
                 && let Err(e) = self.backend.route_del(
                     KEEL_ROUTE_TABLE_ID,
@@ -1259,7 +1284,7 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
                 )
             {
                 v6_del_failed = true;
-                if !self.pending_del_routes_v6.contains(&(del_oif, *net)) {
+                if pending_del_v6_set.insert((del_oif, *net)) {
                     self.pending_del_routes_v6.push((del_oif, *net));
                 }
                 tracing::warn!(
@@ -1276,14 +1301,17 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
         self.installed_routes_v6 = next_routes_v6;
 
         let mut to_del_throws_v6 = std::mem::take(&mut self.pending_del_throws_v6);
+        let mut to_del_throws_v6_set: HashSet<Ipv6Net> =
+            to_del_throws_v6.iter().copied().collect();
         for net in self.installed_throws_v6.drain(..) {
-            if !to_del_throws_v6.contains(&net) {
+            if to_del_throws_v6_set.insert(net) {
                 to_del_throws_v6.push(net);
             }
         }
+        let mut pending_del_throws_v6_set: HashSet<Ipv6Net> = HashSet::new();
         for net in to_del_throws_v6 {
-            if !next_throws_v6.contains(&net)
-                && !self.installed_routes_v6.contains(&net)
+            if !next_throws_v6_set.contains(&net)
+                && !next_routes_v6_set.contains(&net)
                 && !(need_v6_blackhole && (net == v6_low || net == v6_high))
                 && let Err(e) = self.backend.route_del(
                     KEEL_ROUTE_TABLE_ID,
@@ -1292,7 +1320,7 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
                 )
             {
                 v6_del_failed = true;
-                if !self.pending_del_throws_v6.contains(&net) {
+                if pending_del_throws_v6_set.insert(net) {
                     self.pending_del_throws_v6.push(net);
                 }
                 tracing::warn!(
@@ -1320,8 +1348,8 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
                 }
             }
             for net in to_del_bh {
-                if !self.installed_routes_v6.contains(&net)
-                    && !self.installed_throws_v6.contains(&net)
+                if !next_routes_v6_set.contains(&net)
+                    && !next_throws_v6_set.contains(&net)
                     && let Err(e) = self.backend.route_del(
                         KEEL_ROUTE_TABLE_ID,
                         IpPrefix::V6(net),
@@ -1380,9 +1408,10 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
             self.blocked_foreign_v4
                 .retain(|b| raw_v4_routes.contains(b));
         }
+        let known_v4_set: HashSet<(IpPrefix, RouteAction)> = known_v4.iter().copied().collect();
         let unblocked_foreign_v4: Vec<&DumpedRoute> = raw_v4_routes
             .iter()
-            .filter(|r| !dumped_route_matches_keep(r, &known_v4))
+            .filter(|r| !dumped_route_matches_keep_set(r, &known_v4_set))
             .collect();
         if unblocked_foreign_v4.len() <= MAX_BLOCKED_FOREIGN {
             self.blocked_foreign_v4_overflow = false;
@@ -1433,9 +1462,10 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
             for net in &pending_bh_v6_snapshot {
                 known_v6.push((IpPrefix::V6(*net), RouteAction::Blackhole));
             }
+            let known_v6_set: HashSet<(IpPrefix, RouteAction)> = known_v6.iter().copied().collect();
             let unblocked_v6: Vec<&DumpedRoute> = raw_v6
                 .iter()
-                .filter(|r| !dumped_route_matches_keep(r, &known_v6))
+                .filter(|r| !dumped_route_matches_keep_set(r, &known_v6_set))
                 .collect();
             if unblocked_v6.len() <= MAX_BLOCKED_FOREIGN {
                 self.blocked_foreign_v6_overflow = false;
@@ -1515,12 +1545,14 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
                         self.blocked_foreign_v4_overflow = false;
                     }
                     Ok(false) => {
+                        let keep_v4_set: HashSet<(IpPrefix, RouteAction)> =
+                            keep_v4.iter().copied().collect();
                         let surviving: Vec<DumpedRoute> = self
                             .backend
                             .list_table_routes(IpFamily::V4, KEEL_ROUTE_TABLE_ID)
                             .unwrap_or_else(|_| raw_v4_routes.clone())
                             .into_iter()
-                            .filter(|r| !dumped_route_matches_keep(r, &keep_v4))
+                            .filter(|r| !dumped_route_matches_keep_set(r, &keep_v4_set))
                             .collect();
                         if surviving.len() > MAX_BLOCKED_FOREIGN {
                             self.blocked_foreign_v4_overflow = true;
@@ -1548,6 +1580,8 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
                         self.blocked_foreign_v6_overflow = false;
                     }
                     Ok(false) => {
+                        let keep_v6_set: HashSet<(IpPrefix, RouteAction)> =
+                            keep_v6.iter().copied().collect();
                         let surviving: Vec<DumpedRoute> = self
                             .backend
                             .list_table_routes(IpFamily::V6, KEEL_ROUTE_TABLE_ID)
@@ -1555,7 +1589,7 @@ impl<B: NetlinkBackend, P: SysProbe> LinuxHostNetCore<B, P> {
                             .or(raw_v6_routes)
                             .unwrap_or_default()
                             .into_iter()
-                            .filter(|r| !dumped_route_matches_keep(r, &keep_v6))
+                            .filter(|r| !dumped_route_matches_keep_set(r, &keep_v6_set))
                             .collect();
                         if surviving.len() > MAX_BLOCKED_FOREIGN {
                             self.blocked_foreign_v6_overflow = true;

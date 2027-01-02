@@ -6,16 +6,16 @@ mod cli;
 mod daemon;
 mod daemon_exit_guard;
 mod daemon_socket;
+#[cfg(feature = "derper")]
 mod derper;
 mod ipc;
 mod metrics_http;
 mod resolv;
 mod state;
 
-use std::{
-    net::{IpAddr, Ipv6Addr, SocketAddr},
-    path::PathBuf,
-};
+#[cfg(feature = "derper")]
+use std::net::{IpAddr, Ipv6Addr};
+use std::{net::SocketAddr, path::PathBuf};
 
 use tracing_subscriber::{
     filter::{LevelFilter, Targets},
@@ -259,8 +259,11 @@ impl DaemonCliArgs {
     }
 }
 
+#[cfg(feature = "derper")]
 const DEFAULT_DERPER_SERVER_KEY_PATH: &str = "/var/lib/keelscale/derper.key";
+#[cfg(feature = "derper")]
 const DEFAULT_DERPER_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8443);
+#[cfg(feature = "derper")]
 const DEFAULT_DERPER_STUN_LISTEN: SocketAddr =
     SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 3478);
 
@@ -285,12 +288,14 @@ Options:
   -V, --version                      Print version
 ";
 
+#[cfg(feature = "derper")]
 #[derive(Debug, PartialEq, Eq)]
 struct DerperCliArgs {
     config: derper::DerperConfig,
     log_level: String,
 }
 
+#[cfg(feature = "derper")]
 impl DerperCliArgs {
     fn try_parse_from<I, T>(iter: I) -> Result<Self, cli::CliParseError>
     where
@@ -615,9 +620,45 @@ fn resolve_log_filter(rust_log: Option<&str>, default_level: &str) -> Targets {
     resolve_log_filter_inner(rust_log, default_level, false)
 }
 
+fn max_targets_level(filter: &Targets) -> LevelFilter {
+    let mut max_lvl = filter.default_level().unwrap_or(LevelFilter::OFF);
+    for (_, lvl) in filter {
+        if lvl > max_lvl {
+            max_lvl = lvl;
+        }
+    }
+    max_lvl
+}
+
+fn warn_if_static_log_level_clamped(
+    requested: LevelFilter,
+    static_max: LevelFilter,
+) -> Option<String> {
+    if requested > static_max {
+        Some(format!(
+            "keelscaled: note: requested log level '{requested}' exceeds compile-time max '{static_max}'; rebuild with '--features debug-logs' to enable debug/trace events"
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(feature = "derper", allow(dead_code))]
+fn disabled_derper_feature_error() -> (&'static str, i32) {
+    (
+        "error: keelscaled was built without 'derper' feature support\n",
+        2,
+    )
+}
+
 fn init_tracing(default_level: &str) {
     let rust_log = std::env::var("RUST_LOG").ok();
     let filter = resolve_log_filter_inner(rust_log.as_deref(), default_level, true);
+    let requested = max_targets_level(&filter);
+    let static_max = tracing::level_filters::STATIC_MAX_LEVEL;
+    if let Some(note) = warn_if_static_log_level_clamped(requested, static_max) {
+        eprintln!("{note}");
+    }
     drop(
         tracing_subscriber::registry()
             .with(filter)
@@ -709,6 +750,7 @@ fn build_cli_runtime() -> tokio::runtime::Runtime {
 fn build_daemon_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .thread_stack_size(DAEMON_WORKER_STACK_BYTES)
+        .max_blocking_threads(32)
         .enable_all()
         .build()
         .unwrap_or_else(|err| {
@@ -810,6 +852,7 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        #[cfg(feature = "derper")]
         DispatchMode::Derper { skip_count } => {
             #[cfg(target_os = "linux")]
             disable_transparent_hugepages();
@@ -852,6 +895,15 @@ fn main() {
                 tracing::error!(error = %err, "keelscaled derper exited with error");
                 std::process::exit(1);
             }
+        }
+        #[cfg(not(feature = "derper"))]
+        DispatchMode::Derper { .. } => {
+            let (msg, code) = disabled_derper_feature_error();
+            drop(std::io::Write::write_all(
+                &mut std::io::stderr(),
+                msg.as_bytes(),
+            ));
+            std::process::exit(code);
         }
     }
 }
@@ -927,6 +979,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "derper")]
     #[test]
     fn derper_cli_args_parse_defaults_overrides_and_errors() {
         let def = DerperCliArgs::try_parse_from([
@@ -1377,39 +1430,66 @@ mod tests {
             assert!(err.to_string().contains("--metrics-token-file"));
         }
 
-        let derp = DerperCliArgs::try_parse_from([
-            "keel-derper",
-            "--cert-path",
-            "/etc/derper/cert.pem",
-            "--key-path",
-            "/etc/derper/key.pem",
-            "--metrics-listen",
-            "[::1]:9093",
-            "--metrics-token-file",
-            "/etc/derper/metrics.token",
-            "--allow-insecure-metrics-http=true",
-        ])
-        .unwrap();
-        assert_eq!(
-            derp.config.metrics_listen,
-            Some("[::1]:9093".parse::<SocketAddr>().unwrap())
-        );
-        assert_eq!(
-            derp.config.metrics_token_file,
-            Some(PathBuf::from("/etc/derper/metrics.token"))
-        );
-        assert!(derp.config.allow_insecure_metrics_http);
+        #[cfg(feature = "derper")]
+        {
+            let derp = DerperCliArgs::try_parse_from([
+                "keel-derper",
+                "--cert-path",
+                "/etc/derper/cert.pem",
+                "--key-path",
+                "/etc/derper/key.pem",
+                "--metrics-listen",
+                "[::1]:9093",
+                "--metrics-token-file",
+                "/etc/derper/metrics.token",
+                "--allow-insecure-metrics-http=true",
+            ])
+            .unwrap();
+            assert_eq!(
+                derp.config.metrics_listen,
+                Some("[::1]:9093".parse::<SocketAddr>().unwrap())
+            );
+            assert_eq!(
+                derp.config.metrics_token_file,
+                Some(PathBuf::from("/etc/derper/metrics.token"))
+            );
+            assert!(derp.config.allow_insecure_metrics_http);
 
-        let derp_raw_err = DerperCliArgs::try_parse_from([
-            "keel-derper",
-            "--cert-path",
-            "/etc/derper/cert.pem",
-            "--key-path",
-            "/etc/derper/key.pem",
-            "--metrics-token=supersecretvalue1234",
-        ])
-        .unwrap_err();
-        assert_eq!(derp_raw_err.kind(), cli::CliErrorKind::InvalidArgs);
-        assert!(derp_raw_err.to_string().contains("--metrics-token-file"));
+            let derp_raw_err = DerperCliArgs::try_parse_from([
+                "keel-derper",
+                "--cert-path",
+                "/etc/derper/cert.pem",
+                "--key-path",
+                "/etc/derper/key.pem",
+                "--metrics-token=supersecretvalue1234",
+            ])
+            .unwrap_err();
+            assert_eq!(derp_raw_err.kind(), cli::CliErrorKind::InvalidArgs);
+            assert!(derp_raw_err.to_string().contains("--metrics-token-file"));
+        }
+    }
+
+    #[test]
+    fn warn_if_static_log_level_clamped_and_disabled_derper_exit_code() {
+        assert!(
+            warn_if_static_log_level_clamped(LevelFilter::DEBUG, LevelFilter::INFO)
+                .is_some_and(|msg| msg.contains("debug-logs"))
+        );
+        assert!(
+            warn_if_static_log_level_clamped(LevelFilter::TRACE, LevelFilter::INFO)
+                .is_some_and(|msg| msg.contains("debug-logs"))
+        );
+        assert_eq!(
+            warn_if_static_log_level_clamped(LevelFilter::INFO, LevelFilter::INFO),
+            None
+        );
+        assert_eq!(
+            warn_if_static_log_level_clamped(LevelFilter::DEBUG, LevelFilter::DEBUG),
+            None
+        );
+
+        let (msg, code) = disabled_derper_feature_error();
+        assert_eq!(code, 2);
+        assert!(msg.contains("built without 'derper' feature"));
     }
 }
