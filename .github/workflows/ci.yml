@@ -147,6 +147,8 @@ jobs:
           done
           cargo check --locked -p keelscale-engine --no-default-features --features portmapper --tests
           cargo check --locked -p keelscale-engine --no-default-features --features network-monitor --tests
+          cargo check --locked -p keelscale --no-default-features --bins --tests
+          cargo check --locked -p keelscale --no-default-features --features portmapper --bins
           cargo check --locked -p keelscale --features portmapper --tests
           cargo check --locked -p keel-control --bin keel-control
           cargo check --locked -p keel-control --bins --tests
@@ -289,9 +291,13 @@ jobs:
       - name: Install musl toolchain dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ${{ matrix.apt_pkgs }} file python3
+          sudo apt-get install -y ${{ matrix.apt_pkgs }} lld file python3
           if [ -n "${{ matrix.gnu_prefix }}" ]; then
             sudo ln -sf "/usr/bin/${{ matrix.gnu_prefix }}-ar" "/usr/local/bin/${{ matrix.arch_prefix }}-ar"
+            sudo ln -sf /usr/bin/ld.lld "/usr/local/bin/${{ matrix.gnu_prefix }}-ld.lld"
+            if [ -d "/usr/${{ matrix.gnu_prefix }}/bin" ]; then
+              sudo ln -sf /usr/bin/ld.lld "/usr/${{ matrix.gnu_prefix }}/bin/ld.lld"
+            fi
             printf '#!/bin/sh\nexec "/usr/bin/%s-gcc" -fno-stack-protector "$@"\n' "${{ matrix.gnu_prefix }}" \
               | sudo tee "/usr/local/bin/${{ matrix.arch_prefix }}-gcc" >/dev/null
             sudo chmod +x "/usr/local/bin/${{ matrix.arch_prefix }}-gcc"
@@ -634,7 +640,7 @@ jobs:
       - name: Install musl toolchain dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools musl-dev file python3
+          sudo apt-get install -y musl-tools musl-dev lld file python3
           sudo ln -sf /usr/bin/ar /usr/local/bin/x86_64-linux-musl-ar
           command -v x86_64-linux-musl-gcc >/dev/null 2>&1 || \
             sudo ln -sf /usr/bin/musl-gcc /usr/local/bin/x86_64-linux-musl-gcc

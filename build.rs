@@ -1,12 +1,12 @@
 use std::{path::Path, process::Command};
 
-fn is_gnu_or_lld_cc_driver(target: &str, target_os: &str) -> bool {
+fn resolve_cc_driver(target: &str, target_os: &str) -> String {
     let env_key = format!(
         "CARGO_TARGET_{}_LINKER",
         target.to_ascii_uppercase().replace('-', "_")
     );
     println!("cargo:rerun-if-env-changed={env_key}");
-    let linker = std::env::var(&env_key)
+    std::env::var(&env_key)
         .ok()
         .unwrap_or_else(|| match target {
             "x86_64-unknown-linux-musl" => "x86_64-linux-musl-gcc".to_string(),
@@ -17,13 +17,31 @@ fn is_gnu_or_lld_cc_driver(target: &str, target_os: &str) -> bool {
             "loongarch64-unknown-linux-musl" => "loongarch64-linux-musl-gcc".to_string(),
             _ if target_os == "freebsd" => "cc".to_string(),
             _ => String::new(),
-        });
+        })
+}
+
+fn supports_fuse_ld_lld(linker: &str) -> bool {
+    if linker.is_empty() {
+        return false;
+    }
+    Command::new(linker)
+        .args(["-fuse-ld=lld", "-Wl,--version"])
+        .output()
+        .map(|out| {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            out.status.success() && (stdout.contains("LLD") || stderr.contains("LLD"))
+        })
+        .unwrap_or(false)
+}
+
+fn is_gnu_or_lld_cc_driver(linker: &str) -> bool {
     if linker.is_empty() {
         return false;
     }
     // Probe `<cc> -Wl,--version` to confirm we are invoking a C driver backed by GNU ld or LLVM
     // LLD (both of which support `--no-eh-frame-hdr` and `INSERT AFTER .rodata;`).
-    Command::new(&linker)
+    Command::new(linker)
         .arg("-Wl,--version")
         .output()
         .map(|out| {
@@ -51,6 +69,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=scripts/linker/discard-eh-frame.ld");
     println!("cargo:rerun-if-env-changed=KEELSCALE_KEEP_EH_FRAME");
+    println!("cargo:rerun-if-env-changed=KEELSCALE_DISABLE_LLD");
     println!("cargo:rerun-if-env-changed=CARGO_PROFILE_RELEASE_PANIC");
 
     if std::env::var("KEELSCALE_KEEP_EH_FRAME").as_deref() == Ok("1")
@@ -81,7 +100,17 @@ fn main() {
     {
         return;
     }
-    if !is_gnu_or_lld_cc_driver(&target, &target_os) {
+    let linker = resolve_cc_driver(&target, &target_os);
+    let use_lld_icf = target_os == "linux"
+        && target_env == "musl"
+        && std::env::var("KEELSCALE_DISABLE_LLD").as_deref() != Ok("1")
+        && !rustflags.split('\x1f').any(|tok| tok.contains("fuse-ld="))
+        && supports_fuse_ld_lld(&linker);
+    if use_lld_icf {
+        println!("cargo:rustc-link-arg-bin=keelscaled=-fuse-ld=lld");
+        println!("cargo:rustc-link-arg-bin=keelscaled=-Wl,--icf=all");
+    }
+    if !use_lld_icf && !is_gnu_or_lld_cc_driver(&linker) {
         return;
     }
 

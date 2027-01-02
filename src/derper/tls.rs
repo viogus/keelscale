@@ -300,15 +300,6 @@ fn read_regular_limited_checked(
     Ok(std::mem::take(&mut *out))
 }
 
-pub(crate) fn read_secret_file_limited(
-    path: &Path,
-    max_bytes: u64,
-    label: &'static str,
-) -> Result<Zeroizing<Vec<u8>>, DerperError> {
-    let stamp = read_stamp(path, label)?;
-    read_private_key_limited(path, stamp, max_bytes, label).map(Zeroizing::new)
-}
-
 const NO_LEAF_EXPIRY_UNIX: i64 = i64::MIN;
 
 fn certified_key_and_expiry_from_pem(

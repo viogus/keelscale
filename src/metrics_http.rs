@@ -21,8 +21,14 @@ use tokio::{
     net::TcpListener,
     sync::{OwnedSemaphorePermit, Semaphore, watch},
 };
+#[cfg(feature = "derper")]
 use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
+
+#[cfg(feature = "derper")]
+pub(crate) type OptionalTlsAcceptor = Option<TlsAcceptor>;
+#[cfg(not(feature = "derper"))]
+pub(crate) type OptionalTlsAcceptor = Option<core::convert::Infallible>;
 
 /// Minimum length (in trimmed ASCII bytes) required for a `/metrics` Bearer token.
 pub const MIN_METRICS_TOKEN_BYTES: usize = 16;
@@ -57,6 +63,7 @@ pub(crate) fn escape_prom_label_value(raw: &str) -> String {
     out
 }
 
+#[cfg_attr(not(feature = "derper"), allow(dead_code))]
 pub(crate) fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -148,7 +155,7 @@ pub(crate) struct MetricsServerConfig {
     pub(crate) token_file: Option<PathBuf>,
     pub(crate) allow_insecure_http: bool,
     pub(crate) conflict_listen: Option<SocketAddr>,
-    pub(crate) tls_acceptor: Option<TlsAcceptor>,
+    pub(crate) tls_acceptor: OptionalTlsAcceptor,
     pub(crate) realm: &'static str,
 }
 
@@ -162,9 +169,10 @@ pub(crate) enum MetricsListenerBind {
 
 pub(crate) struct PreparedMetricsListener {
     pub(crate) bind: MetricsListenerBind,
+    #[cfg_attr(not(feature = "derper"), allow(dead_code))]
     pub(crate) bound_addr: SocketAddr,
     pub(crate) auth: Option<MetricsAuth>,
-    pub(crate) tls_acceptor: Option<TlsAcceptor>,
+    pub(crate) tls_acceptor: OptionalTlsAcceptor,
     pub(crate) realm: &'static str,
 }
 
@@ -206,6 +214,7 @@ fn bind_metrics_tcp_listener(addr: SocketAddr) -> std::io::Result<(TcpListener, 
     Ok((tokio_listener, local))
 }
 
+#[cfg_attr(not(feature = "derper"), allow(dead_code))]
 pub(crate) fn prevalidate_metrics_config(
     listen: Option<SocketAddr>,
     token_file: Option<&PathBuf>,
@@ -250,12 +259,11 @@ pub(crate) fn load_metrics_auth(
                 "both --metrics-token-file and KEEL_METRICS_TOKEN are set; using --metrics-token-file"
             );
         }
-        let bytes = crate::derper::tls::read_secret_file_limited(
+        let bytes = crate::state::read_secret_file_limited(
             token_path,
             MAX_TOKEN_FILE_BYTES,
             "metrics token",
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
         let text = std::str::from_utf8(&bytes).map_err(|_| {
             format!(
                 "metrics token file {} is not valid UTF-8",
@@ -363,7 +371,10 @@ pub(crate) fn validate_and_prepare_metrics_listener(
         None
     } else {
         match cfg.tls_acceptor.clone() {
+            #[cfg(feature = "derper")]
             Some(acc) => Some(acc),
+            #[cfg(not(feature = "derper"))]
+            Some(never) => match never {},
             None => {
                 return Err(format!(
                     "refusing unencrypted non-loopback --metrics-listen {bound_addr} without TLS"
@@ -733,6 +744,7 @@ pub(crate) async fn serve_metrics_listener(
             let _slot_guard = slot_guard;
             let serve_fut = async move {
                 match tls {
+                    #[cfg(feature = "derper")]
                     Some(acceptor) => {
                         let Ok(Ok(tls_stream)) =
                             tokio::time::timeout(METRICS_HEADER_TIMEOUT, acceptor.accept(tcp)).await
@@ -741,6 +753,8 @@ pub(crate) async fn serve_metrics_listener(
                         };
                         drop(handle_metrics_http1(tls_stream, au, realm, rd).await);
                     }
+                    #[cfg(not(feature = "derper"))]
+                    Some(never) => match never {},
                     None => {
                         drop(handle_metrics_http1(tcp, au, realm, rd).await);
                     }
@@ -1120,6 +1134,7 @@ fn parse_x509_der_time(tag: u8, bytes: &[u8]) -> Option<i64> {
 
 /// Parse the X.509 leaf certificate `notAfter` validity timestamp (Unix epoch seconds) from DER
 /// bytes without `unsafe` code or external ASN.1 dependencies.
+#[cfg_attr(not(feature = "derper"), allow(dead_code))]
 pub(crate) fn parse_x509_leaf_not_after_unix(der: &[u8]) -> Option<i64> {
     let (cert_tag, cert_body, cert_rem) = read_der_tlv(der)?;
     if cert_tag != 0x30 || !cert_rem.is_empty() {

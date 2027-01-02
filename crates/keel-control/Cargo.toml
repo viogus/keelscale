@@ -55,5 +55,9 @@ ts_derp.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[features]
+default = []
+debug-logs = ["tracing/release_max_level_debug"]
+
 [lints]
 workspace = true
