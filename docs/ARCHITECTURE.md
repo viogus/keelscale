@@ -81,8 +81,8 @@ Inside `keelscaled`, `keelscale-engine::Device` runs Tokio (`512 KiB` worker sta
 ```
 
 - **Three-Phase Lock-Free RX AEAD**: `ts_tunnel` splits receive into brief pre-check (`prepare_recv_mixed`), unlocked parallel ChaCha20-Poly1305 decryption, and single-lock replay-window commit (`commit_recv_mixed`).
-- **Bounded Memory**: Queue channel capacities and `SO_*BUFFORCE` budgets divide across active queues; `UDP_GRO` uses a `1.0 MiB` shared `GroSlotBudget` with `MSG_PEEK` lazy allocation; `ts_packet::pool` and `smoltcp::netcore::buf_pool` automatically trim idle buffers; plaintext packets are zeroized via RAII guards before pool return or drop.
-- **Tiered Release Optimization**: `lto = "fat"`, hot crypto/dataplane/packet crates at `opt-level = 3`, cold/mixed crates at `opt-level = "s"`/`"z"`, `tracing/release_max_level_debug` stripping `trace!` in release builds, and `.eh_frame` discarding on static musl.
+- **Bounded Memory**: Queue channel capacities and memory-adaptive `SO_*BUFFORCE` budgets (`min(MemTotal, cgroup) / 32`) divide across active queues; `UDP_GRO` uses a `1.0 MiB` shared `GroSlotBudget` with lazy allocation and 60s idle trim; `ts_packet::pool` and `smoltcp::netcore::buf_pool` (8-way sharded `320 B` / `2,048 B` / `65,536 B`) automatically trim idle buffers; plaintext packets are zeroized via RAII guards before pool return or drop.
+- **Tiered Release Optimization**: `lto = "fat"`, hot crypto/dataplane/packet crates at `opt-level = 3`, cold/mixed crates at `opt-level = "s"`/`"z"`, `tracing/release_max_level_info` (opt-in `debug-logs` feature) stripping `debug!`/`trace!` in release builds, and dynamic LLD `--icf=all` + `.eh_frame` discarding on static musl.
 
 ---
 
