@@ -123,6 +123,7 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
+    const UNCOALESCED_BYTES: usize = 8 * 1024;
     let metrics = crate::splice_metrics::enabled();
     if coalesce {
         let policy = if cfg!(target_vendor = "apple") {
@@ -132,9 +133,11 @@ where
         };
         copy_coalesced(overlay, host, policy, metrics).await
     } else if metrics {
-        tokio::io::copy_bidirectional(overlay, &mut Io::new(host, false, true)).await
+        let mut wrapped_host = Io::new(host, false, true);
+        copy_pooled_with_sizes(overlay, &mut wrapped_host, UNCOALESCED_BYTES, UNCOALESCED_BYTES)
+            .await
     } else {
-        tokio::io::copy_bidirectional(overlay, host).await
+        copy_pooled_with_sizes(overlay, host, UNCOALESCED_BYTES, UNCOALESCED_BYTES).await
     }
 }
 
@@ -150,13 +153,304 @@ where
 {
     let mut overlay = Io::new(overlay, policy.drain, false);
     let mut host = Io::new(host, policy.drain, metrics);
-    tokio::io::copy_bidirectional_with_sizes(
-        &mut overlay,
-        &mut host,
-        policy.overlay_bytes,
-        policy.host_bytes,
-    )
-    .await
+    copy_pooled_with_sizes(&mut overlay, &mut host, policy.overlay_bytes, policy.host_bytes).await
+}
+
+struct DirCopyBuf {
+    slab: Option<ts_netstack_smoltcp::netcore::buf_pool::PooledScratchBuf>,
+    buf_cap: usize,
+    read_done: bool,
+    need_flush: bool,
+    pos: usize,
+    cap: usize,
+    amt: u64,
+}
+
+impl DirCopyBuf {
+    const MAX_CHUNKS_PER_POLL: usize = 32;
+
+    const fn new(buf_cap: usize) -> Self {
+        Self {
+            slab: None,
+            buf_cap,
+            read_done: false,
+            need_flush: false,
+            pos: 0,
+            cap: 0,
+            amt: 0,
+        }
+    }
+
+    #[cfg(test)]
+    const fn holds_slab(&self) -> bool {
+        self.slab.is_some()
+    }
+
+    fn poll_copy<R, W>(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut reader: Pin<&mut R>,
+        mut writer: Pin<&mut W>,
+    ) -> Poll<io::Result<u64>>
+    where
+        R: AsyncRead + ?Sized,
+        W: AsyncWrite + ?Sized,
+    {
+        let mut chunks = 0usize;
+        loop {
+            if self.pos == self.cap && !self.read_done {
+                if chunks >= Self::MAX_CHUNKS_PER_POLL {
+                    self.slab = None;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                chunks += 1;
+                let buf_cap = self.buf_cap;
+                let slab = self.slab.get_or_insert_with(|| {
+                    ts_netstack_smoltcp::netcore::buf_pool::PooledScratchBuf::acquire(buf_cap)
+                });
+                let mut read_buf = ReadBuf::new(&mut slab.as_mut_slice()[..buf_cap]);
+                match reader.as_mut().poll_read(cx, &mut read_buf) {
+                    Poll::Ready(Ok(())) => {
+                        let n = read_buf.filled().len();
+                        if n == 0 {
+                            self.read_done = true;
+                            self.slab = None;
+                        } else {
+                            self.pos = 0;
+                            self.cap = n;
+                        }
+                    }
+                    Poll::Ready(Err(e)) => {
+                        self.slab = None;
+                        return Poll::Ready(Err(e));
+                    }
+                    Poll::Pending => {
+                        // Connection direction is idle with 0 buffered bytes: immediately return
+                        // the slab to `buf_pool` so idle connections hold 0 B!
+                        self.slab = None;
+                        if self.need_flush {
+                            match writer.as_mut().poll_flush(cx) {
+                                Poll::Ready(Ok(())) => self.need_flush = false,
+                                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                                Poll::Pending => return Poll::Pending,
+                            }
+                        }
+                        return Poll::Pending;
+                    }
+                }
+            }
+
+            while self.pos < self.cap {
+                let Some(slab) = self.slab.as_ref() else {
+                    unreachable!("pooled splice slab is retained whenever pos < cap");
+                };
+                match writer
+                    .as_mut()
+                    .poll_write(cx, &slab.as_slice()[self.pos..self.cap])
+                {
+                    Poll::Ready(Ok(0)) => {
+                        self.slab = None;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "write zero byte into writer",
+                        )));
+                    }
+                    Poll::Ready(Ok(written)) => {
+                        self.pos += written;
+                        self.amt += written as u64;
+                        self.need_flush = true;
+                    }
+                    Poll::Ready(Err(e)) => {
+                        self.slab = None;
+                        return Poll::Ready(Err(e));
+                    }
+                    Poll::Pending => {
+                        // Partial write pending (`pos < cap`): retain `self.slab`.
+                        return Poll::Pending;
+                    }
+                }
+            }
+
+            // If we just drained the chunk completely (`pos == cap`) and more reads aren't
+            // immediately guaranteed, keeping `self.slab` for the next loop iteration avoids
+            // lock churn during active streaming; if the next `poll_read` returns `Pending` or
+            // `EOF`, `self.slab = None` above releases it immediately.
+            if self.pos == self.cap && self.read_done {
+                self.slab = None;
+                match writer.as_mut().poll_flush(cx) {
+                    Poll::Ready(Ok(())) => {
+                        self.need_flush = false;
+                        return Poll::Ready(Ok(self.amt));
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+        }
+    }
+}
+
+enum TransferState {
+    Running(DirCopyBuf),
+    ShuttingDown(u64),
+    Done(u64),
+}
+
+impl TransferState {
+    #[cfg(test)]
+    const fn holds_slab(&self) -> bool {
+        match self {
+            Self::Running(buf) => buf.holds_slab(),
+            Self::ShuttingDown(_) | Self::Done(_) => false,
+        }
+    }
+}
+
+fn poll_one_direction<R, W>(
+    cx: &mut Context<'_>,
+    state: &mut TransferState,
+    mut reader: Pin<&mut R>,
+    mut writer: Pin<&mut W>,
+) -> Poll<io::Result<u64>>
+where
+    R: AsyncRead + ?Sized,
+    W: AsyncWrite + ?Sized,
+{
+    loop {
+        match state {
+            TransferState::Running(buf) => match buf.poll_copy(cx, reader.as_mut(), writer.as_mut())
+            {
+                Poll::Ready(Ok(amt)) => *state = TransferState::ShuttingDown(amt),
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            },
+            TransferState::ShuttingDown(amt) => {
+                let total = *amt;
+                match writer.as_mut().poll_shutdown(cx) {
+                    Poll::Ready(Ok(())) => {
+                        *state = TransferState::Done(total);
+                        return Poll::Ready(Ok(total));
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            TransferState::Done(amt) => return Poll::Ready(Ok(*amt)),
+        }
+    }
+}
+
+struct PooledBidirectionalSplice<'a, A: ?Sized, B: ?Sized> {
+    a: &'a mut A,
+    b: &'a mut B,
+    a_to_b: TransferState,
+    b_to_a: TransferState,
+    #[cfg(test)]
+    held_observer: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+impl<A, B> core::future::Future for PooledBidirectionalSplice<'_, A, B>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    type Output = io::Result<(u64, u64)>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = &mut *self;
+        let ab_res = poll_one_direction(
+            cx,
+            &mut this.a_to_b,
+            Pin::new(&mut *this.a),
+            Pin::new(&mut *this.b),
+        );
+        if let Poll::Ready(Err(e)) = ab_res {
+            this.a_to_b = TransferState::Done(0);
+            this.b_to_a = TransferState::Done(0);
+            #[cfg(test)]
+            if let Some(ref obs) = this.held_observer {
+                obs.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Poll::Ready(Err(e));
+        }
+
+        let ba_res = poll_one_direction(
+            cx,
+            &mut this.b_to_a,
+            Pin::new(&mut *this.b),
+            Pin::new(&mut *this.a),
+        );
+        if let Poll::Ready(Err(e)) = ba_res {
+            this.a_to_b = TransferState::Done(0);
+            this.b_to_a = TransferState::Done(0);
+            #[cfg(test)]
+            if let Some(ref obs) = this.held_observer {
+                obs.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Poll::Ready(Err(e));
+        }
+
+        #[cfg(test)]
+        if let Some(ref obs) = this.held_observer {
+            let held = (this.a_to_b.holds_slab() as usize) + (this.b_to_a.holds_slab() as usize);
+            obs.store(held, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        match (ab_res, ba_res) {
+            (Poll::Ready(Ok(ab)), Poll::Ready(Ok(ba))) => Poll::Ready(Ok((ab, ba))),
+            _ => Poll::Pending,
+        }
+    }
+}
+
+#[cfg(test)]
+impl<A: ?Sized, B: ?Sized> Drop for PooledBidirectionalSplice<'_, A, B> {
+    fn drop(&mut self) {
+        if let Some(ref obs) = self.held_observer {
+            obs.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+fn copy_pooled_with_sizes<'a, A, B>(
+    a: &'a mut A,
+    b: &'a mut B,
+    a_to_b_bytes: usize,
+    b_to_a_bytes: usize,
+) -> PooledBidirectionalSplice<'a, A, B>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    PooledBidirectionalSplice {
+        a,
+        b,
+        a_to_b: TransferState::Running(DirCopyBuf::new(a_to_b_bytes.max(1))),
+        b_to_a: TransferState::Running(DirCopyBuf::new(b_to_a_bytes.max(1))),
+        #[cfg(test)]
+        held_observer: None,
+    }
+}
+
+#[cfg(test)]
+fn inspectable_splice_for_test<'a, A, B>(
+    overlay: &'a mut A,
+    host: &'a mut B,
+    overlay_bytes: usize,
+    host_bytes: usize,
+) -> (
+    Pin<Box<dyn core::future::Future<Output = io::Result<(u64, u64)>> + 'a>>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+)
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let held = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut fut = copy_pooled_with_sizes(overlay, host, overlay_bytes, host_bytes);
+    fut.held_observer = Some(std::sync::Arc::clone(&held));
+    (Box::pin(fut), held)
 }
 
 #[cfg(test)]
@@ -465,5 +759,242 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pooled_splice_zero_idle_slabs_partial_writes_flush_and_half_close() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        struct ControlledPeer {
+            rx_chunks: VecDeque<Option<Vec<u8>>>, // Some(bytes) => Ready, None => Pending; empty => Pending until allow_eof
+            allow_eof: Arc<AtomicBool>,
+            tx_written: Vec<u8>,
+            tx_written_len: Arc<AtomicUsize>,
+            max_write_step: usize,
+            write_gate_pause_next: bool,
+            flushes: Arc<AtomicUsize>,
+            shutdown_done: bool,
+        }
+
+        impl AsyncRead for ControlledPeer {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                match self.rx_chunks.pop_front() {
+                    Some(Some(mut data)) => {
+                        let n = data.len().min(buf.remaining());
+                        buf.put_slice(&data[..n]);
+                        if n < data.len() {
+                            self.rx_chunks.push_front(Some(data.split_off(n)));
+                        }
+                        Poll::Ready(Ok(()))
+                    }
+                    Some(None) => Poll::Pending,
+                    None if self.allow_eof.load(Ordering::Relaxed) => Poll::Ready(Ok(())),
+                    None => Poll::Pending,
+                }
+            }
+        }
+
+        impl AsyncWrite for ControlledPeer {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.write_gate_pause_next {
+                    self.write_gate_pause_next = false;
+                    return Poll::Pending;
+                }
+                let take = buf.len().min(self.max_write_step);
+                self.tx_written.extend_from_slice(&buf[..take]);
+                self.tx_written_len.fetch_add(take, Ordering::Relaxed);
+                if take < buf.len() {
+                    self.write_gate_pause_next = true;
+                }
+                Poll::Ready(Ok(take))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.flushes.fetch_add(1, Ordering::Relaxed);
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.shutdown_done = true;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // 1. Idle connection (`Pending` on both sides): MUST hold 0 pooled slabs (`0 B`).
+        let mut idle_a = ControlledPeer {
+            rx_chunks: VecDeque::new(),
+            allow_eof: Arc::new(AtomicBool::new(false)),
+            tx_written: Vec::new(),
+            tx_written_len: Arc::new(AtomicUsize::new(0)),
+            max_write_step: usize::MAX,
+            write_gate_pause_next: false,
+            flushes: Arc::new(AtomicUsize::new(0)),
+            shutdown_done: false,
+        };
+        let mut idle_b = ControlledPeer {
+            rx_chunks: VecDeque::new(),
+            allow_eof: Arc::new(AtomicBool::new(false)),
+            tx_written: Vec::new(),
+            tx_written_len: Arc::new(AtomicUsize::new(0)),
+            max_write_step: usize::MAX,
+            write_gate_pause_next: false,
+            flushes: Arc::new(AtomicUsize::new(0)),
+            shutdown_done: false,
+        };
+        {
+            let (mut fut, held) =
+                inspectable_splice_for_test(&mut idle_a, &mut idle_b, 64 * 1024, 32 * 1024);
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                held.load(Ordering::Relaxed),
+                0,
+                "idle TCP splice must hold 0 pooled slabs while Pending on both directions"
+            );
+        }
+
+        // 2. Partial 7-byte writes + `poll_flush` before parking on reader `Pending`:
+        let payload_100k: Vec<u8> = (0..(100 * 1024 + 19)).map(|i| (i % 251) as u8).collect();
+        let b_flushes = Arc::new(AtomicUsize::new(0));
+        let b_written_len = Arc::new(AtomicUsize::new(0));
+        let b_allow_eof = Arc::new(AtomicBool::new(false));
+        let mut src_a = ControlledPeer {
+            rx_chunks: VecDeque::from([
+                Some(payload_100k[..40_000].to_vec()),
+                None, // pause reader after 40 KB
+                Some(payload_100k[40_000..].to_vec()),
+            ]),
+            allow_eof: Arc::new(AtomicBool::new(true)),
+            tx_written: Vec::new(),
+            tx_written_len: Arc::new(AtomicUsize::new(0)),
+            max_write_step: usize::MAX,
+            write_gate_pause_next: false,
+            flushes: Arc::new(AtomicUsize::new(0)),
+            shutdown_done: false,
+        };
+        let mut dst_b = ControlledPeer {
+            rx_chunks: VecDeque::new(),
+            allow_eof: Arc::clone(&b_allow_eof),
+            tx_written: Vec::new(),
+            tx_written_len: Arc::clone(&b_written_len),
+            max_write_step: 7,
+            write_gate_pause_next: false,
+            flushes: Arc::clone(&b_flushes),
+            shutdown_done: false,
+        };
+        {
+            let (mut fut, held) =
+                inspectable_splice_for_test(&mut src_a, &mut dst_b, 64 * 1024, 32 * 1024);
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                held.load(Ordering::Relaxed),
+                1,
+                "pooled slab must remain retained while partial write (pos < cap) is pending"
+            );
+            while b_written_len.load(Ordering::Relaxed) < 40_000 {
+                assert!(fut.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(
+                held.load(Ordering::Relaxed),
+                0,
+                "once chunk is fully written and reader returns Pending, slab must return to pool"
+            );
+            assert!(
+                b_flushes.load(Ordering::Relaxed) > 0,
+                "writer.poll_flush must be driven before parking on reader Pending"
+            );
+            b_allow_eof.store(true, Ordering::Relaxed);
+            loop {
+                if let Poll::Ready(res) = fut.as_mut().poll(&mut cx) {
+                    let (ab, ba) = res.unwrap();
+                    assert_eq!(ab, payload_100k.len() as u64);
+                    assert_eq!(ba, 0);
+                    break;
+                }
+            }
+        }
+        assert_eq!(dst_b.tx_written, payload_100k);
+        assert!(dst_b.shutdown_done);
+
+        // 3. Unidirectional `FIN` half-close: A sends 32 B + FIN immediately while B streams 160 KiB back.
+        let (mut client, mut overlay_side) = tokio::io::duplex(4096);
+        let (mut host_side, mut server) = tokio::io::duplex(4096);
+        let reply_160k: Vec<u8> = (0..(160 * 1024)).map(|i| ((i * 11) % 253) as u8).collect();
+        let expected_reply = reply_160k.clone();
+        let srv_task = tokio::spawn(async move {
+            let mut req = Vec::new();
+            server.read_to_end(&mut req).await.unwrap();
+            assert_eq!(req, b"GET /stream HTTP/1.0\r\n\r\n12345678");
+            server.write_all(&reply_160k).await.unwrap();
+            server.shutdown().await.unwrap();
+        });
+        let cli_task = tokio::spawn(async move {
+            client
+                .write_all(b"GET /stream HTTP/1.0\r\n\r\n12345678")
+                .await
+                .unwrap();
+            client.shutdown().await.unwrap();
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            resp
+        });
+        let (ab, ba) = copy(&mut overlay_side, &mut host_side, true).await.unwrap();
+        srv_task.await.unwrap();
+        let got_resp = cli_task.await.unwrap();
+        assert_eq!(ab, 32);
+        assert_eq!(ba, 160 * 1024);
+        assert_eq!(got_resp, expected_reply);
+
+        // 4. Mid-flight abort / future drop returns retained slab cleanly to `buf_pool`:
+        let _ = ts_netstack_smoltcp::netcore::buf_pool::trim_idle(std::time::Duration::ZERO);
+        let mut abort_a = ControlledPeer {
+            rx_chunks: VecDeque::from([Some(vec![0x5Au8; 1024])]),
+            allow_eof: Arc::new(AtomicBool::new(false)),
+            tx_written: Vec::new(),
+            tx_written_len: Arc::new(AtomicUsize::new(0)),
+            max_write_step: usize::MAX,
+            write_gate_pause_next: false,
+            flushes: Arc::new(AtomicUsize::new(0)),
+            shutdown_done: false,
+        };
+        let mut abort_b = ControlledPeer {
+            rx_chunks: VecDeque::new(),
+            allow_eof: Arc::new(AtomicBool::new(false)),
+            tx_written: Vec::new(),
+            tx_written_len: Arc::new(AtomicUsize::new(0)),
+            max_write_step: 4,
+            write_gate_pause_next: false,
+            flushes: Arc::new(AtomicUsize::new(0)),
+            shutdown_done: false,
+        };
+        let (mut abort_fut, abort_held) =
+            inspectable_splice_for_test(&mut abort_a, &mut abort_b, 64 * 1024, 32 * 1024);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(abort_fut.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(abort_held.load(Ordering::Relaxed), 1);
+        drop(abort_fut);
+        assert_eq!(abort_held.load(Ordering::Relaxed), 0);
+        assert!(
+            ts_netstack_smoltcp::netcore::buf_pool::maybe_trim_idle(
+                std::time::Duration::from_secs(30)
+            )
+            .is_some(),
+            "dropping mid-flight splice future must return its leased slab to buf_pool"
+        );
     }
 }

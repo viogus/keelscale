@@ -179,6 +179,14 @@ mod std_pool {
     }
 
     #[inline]
+    pub(super) fn release_bytes_mut(mut slab: BytesMut, tag: Option<PoolTag>) {
+        slab.clear();
+        if let Some(tag) = tag {
+            return_handle(slab, tag);
+        }
+    }
+
+    #[inline]
     fn return_handle(slab: BytesMut, tag: PoolTag) {
         let max_slots = tag.tier.max_slots_per_shard();
         let p = pool();
@@ -353,6 +361,47 @@ pub(crate) fn freeze_pooled_bytes_mut(slab: BytesMut, tag: Option<PoolTag>) -> B
     {
         let _ = tag;
         slab.freeze()
+    }
+}
+
+/// RAII mutable scratch buffer leased on demand from the sharded slab pool (`320 B` / `2 KiB` /
+/// `64 KiB` tiers) and automatically cleared and returned to its originating shard on [`Drop`].
+pub struct PooledScratchBuf {
+    buf: BytesMut,
+    tag: Option<PoolTag>,
+}
+
+impl PooledScratchBuf {
+    /// Lease a zero-initialized scratch buffer of exact length `len`.
+    #[inline]
+    pub fn acquire(len: usize) -> Self {
+        let (mut buf, tag) = acquire_pooled_bytes_mut(len);
+        buf.resize(len, 0);
+        Self { buf, tag }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf
+    }
+}
+
+impl Drop for PooledScratchBuf {
+    fn drop(&mut self) {
+        let slab = core::mem::take(&mut self.buf);
+        #[cfg(feature = "std")]
+        {
+            std_pool::release_bytes_mut(slab, self.tag.take());
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            drop((slab, self.tag.take()));
+        }
     }
 }
 
