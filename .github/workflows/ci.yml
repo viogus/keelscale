@@ -148,9 +148,13 @@ jobs:
           cargo check --locked -p keelscale-engine --no-default-features --features portmapper --tests
           cargo check --locked -p keelscale-engine --no-default-features --features network-monitor --tests
           cargo check --locked -p keelscale --no-default-features --bins --tests
+          cargo check --locked -p keelscale --no-default-features --features slim-logs --bins
           cargo check --locked -p keelscale --no-default-features --features portmapper --bins
+          cargo check --locked -p keelscale --no-default-features --features derper,debug-logs --bins --tests
+          KEELSCALE_ALLOW_INSECURE_BUILD=1 cargo check --locked -p keelscale --no-default-features --features derper,e2e-insecure,portmapper --bins
           cargo check --locked -p keelscale --features portmapper --tests
           cargo check --locked -p keel-control --bin keel-control
+          cargo check --locked -p keel-control --no-default-features --features debug-logs --bins --tests
           cargo check --locked -p keel-control --bins --tests
           cargo check --locked -p keelscale_control -p keelscale_derp --no-default-features
           cargo check --locked -p keelscale_packet -p keelscale_transport -p keelscale_netstack_smoltcp --no-default-features
@@ -340,6 +344,7 @@ jobs:
           echo "keelscaled File: $INFO"
           echo "$INFO" | grep -q "ELF ${{ matrix.elf_bits }}-bit"
           echo "$INFO" | grep -q 'static'
+          ! echo "$INFO" | grep -q 'interpreter '
           rm -rf dist
           mkdir -p dist
           cp -f "$BIN" "dist/keelscaled-${{ matrix.target }}"
@@ -354,6 +359,7 @@ jobs:
             echo "keel-control File: $CTL_INFO"
             echo "$CTL_INFO" | grep -q "ELF ${{ matrix.elf_bits }}-bit"
             echo "$CTL_INFO" | grep -q 'static'
+            ! echo "$CTL_INFO" | grep -q 'interpreter '
             cp -f "$CTL_BIN" "dist/keel-control-${{ matrix.target }}"
             chmod +x "dist/keel-control-${{ matrix.target }}"
           fi
@@ -659,7 +665,7 @@ jobs:
         env:
           KEELSCALE_ALLOW_INSECURE_BUILD: "1"
         run: |
-          cargo build --locked --release --target x86_64-unknown-linux-musl -p keelscale --bin keelscaled --features e2e-insecure,portmapper
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p keelscale --bin keelscaled --no-default-features --features derper,e2e-insecure,portmapper
           cargo build --locked --release --target x86_64-unknown-linux-musl -p keel-control --bin keel-control
           install -D "target/x86_64-unknown-linux-musl/release/keelscaled" "$RUNNER_TEMP/e2e/keelscaled"
           install -D "target/x86_64-unknown-linux-musl/release/keel-control" "$RUNNER_TEMP/e2e/keel-control"

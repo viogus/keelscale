@@ -80,7 +80,7 @@ smoltcp = { version = "0.14", default-features = false }
 thiserror = { version = "2", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros"] }
 tokio-util = { version = "0.7", default-features = false }
-tracing = { version = "0.1", default-features = false, features = ["attributes", "release_max_level_info"] }
+tracing = { version = "0.1", default-features = false, features = ["attributes", "release_max_level_debug"] }
 tracing-test = "0.2"
 url = { version = "2", default-features = false }
 x25519-dalek = { version = "2.0.1", default-features = false, features = ["alloc", "getrandom", "reusable_secrets", "static_secrets", "zeroize"] }
@@ -252,13 +252,17 @@ ring.workspace = true
 libc = "0.2"
 
 [features]
-default = ["derper"]
+default = ["derper", "slim-logs"]
 derper = [
     "dep:crypto_box",
     "dep:tokio-rustls",
     "dep:ts_derp",
     "dep:ts_disco_protocol",
 ]
+# Clamp release compile-time tracing ceiling to INFO (strips debug!/trace! call sites).
+# Omit via `--no-default-features` (e.g. `--no-default-features --features derper,debug-logs`)
+# when building release binaries that must retain `debug!` events.
+slim-logs = ["tracing/release_max_level_info"]
 debug-logs = ["tracing/release_max_level_debug"]
 portmapper = ["keelscale-engine/portmapper"]
 # TEST BUILDS ONLY. Lets the daemon fetch the control key over plain HTTP so the offline end-to-end

@@ -56,7 +56,8 @@ ts_derp.workspace = true
 libc = "0.2"
 
 [features]
-default = []
+default = ["slim-logs"]
+slim-logs = ["tracing/release_max_level_info"]
 debug-logs = ["tracing/release_max_level_debug"]
 
 [lints]

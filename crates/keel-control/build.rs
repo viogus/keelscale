@@ -55,6 +55,14 @@ fn is_gnu_or_lld_cc_driver(linker: &str) -> bool {
 }
 
 fn main() {
+    if std::env::var_os("CARGO_FEATURE_DEBUG_LOGS").is_some()
+        && std::env::var_os("CARGO_FEATURE_SLIM_LOGS").is_some()
+    {
+        panic!(
+            "feature `debug-logs` cannot raise tracing's release ceiling while default feature `slim-logs` (`tracing/release_max_level_info`) is active; pass `--no-default-features --features debug-logs`"
+        );
+    }
+
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../scripts/linker/discard-eh-frame.ld");
     println!("cargo:rerun-if-env-changed=KEELSCALE_KEEP_EH_FRAME");
@@ -84,6 +92,8 @@ fn main() {
     {
         return;
     }
+    let target_features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    let is_crt_static = target_features.split(',').any(|f| f == "crt-static");
     let linker = resolve_cc_driver(&target, &target_os);
     let use_lld_icf = target_os == "linux"
         && target_env == "musl"
@@ -93,6 +103,9 @@ fn main() {
     if use_lld_icf {
         println!("cargo:rustc-link-arg-bin=keel-control=-fuse-ld=lld");
         println!("cargo:rustc-link-arg-bin=keel-control=-Wl,--icf=all");
+        if is_crt_static {
+            println!("cargo:rustc-link-arg-bin=keel-control=-Wl,--no-dynamic-linker");
+        }
     }
     if !use_lld_icf && !is_gnu_or_lld_cc_driver(&linker) {
         return;

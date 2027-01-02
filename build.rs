@@ -65,6 +65,13 @@ fn main() {
             "refusing to build with test-only feature `e2e-insecure` without KEELSCALE_ALLOW_INSECURE_BUILD=1 (never pass --all-features for production builds)"
         );
     }
+    if std::env::var_os("CARGO_FEATURE_DEBUG_LOGS").is_some()
+        && std::env::var_os("CARGO_FEATURE_SLIM_LOGS").is_some()
+    {
+        panic!(
+            "feature `debug-logs` (and `e2e-insecure`) cannot raise tracing's release ceiling while default feature `slim-logs` (`tracing/release_max_level_info`) is active; pass `--no-default-features` (e.g. `--no-default-features --features derper,debug-logs`)"
+        );
+    }
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=scripts/linker/discard-eh-frame.ld");
@@ -100,6 +107,8 @@ fn main() {
     {
         return;
     }
+    let target_features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    let is_crt_static = target_features.split(',').any(|f| f == "crt-static");
     let linker = resolve_cc_driver(&target, &target_os);
     let use_lld_icf = target_os == "linux"
         && target_env == "musl"
@@ -109,6 +118,13 @@ fn main() {
     if use_lld_icf {
         println!("cargo:rustc-link-arg-bin=keelscaled=-fuse-ld=lld");
         println!("cargo:rustc-link-arg-bin=keelscaled=-Wl,--icf=all");
+        if is_crt_static {
+            // Debian/Ubuntu `musl-gcc.specs` prepends `-dynamic-linker /lib/ld-musl-*.so.1`
+            // without `--no-dynamic-linker` under non-PIE `-static` (e.g. aarch64). GNU ld.bfd
+            // ignores `-dynamic-linker` under `-static`, whereas `ld.lld` emits `PT_INTERP`
+            // unless `--no-dynamic-linker` clears it.
+            println!("cargo:rustc-link-arg-bin=keelscaled=-Wl,--no-dynamic-linker");
+        }
     }
     if !use_lld_icf && !is_gnu_or_lld_cc_driver(&linker) {
         return;

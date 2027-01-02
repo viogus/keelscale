@@ -441,7 +441,7 @@ impl MagicSock {
             .insert(nonce, now)
     }
 
-    fn disco_key_slot(&self, key: &DiscoPublicKey) -> usize {
+    pub(super) fn disco_key_slot(&self, key: &DiscoPublicKey) -> usize {
         use std::hash::{BuildHasher as _, Hasher as _};
         let mut hasher = self.disco_src_hasher.build_hasher();
         hasher.write(&key.to_bytes());

@@ -636,7 +636,7 @@ fn warn_if_static_log_level_clamped(
 ) -> Option<String> {
     if requested > static_max {
         Some(format!(
-            "keelscaled: note: requested log level '{requested}' exceeds compile-time max '{static_max}'; rebuild with '--features debug-logs' to enable debug/trace events"
+            "keelscaled: note: requested log level '{requested}' exceeds compile-time max '{static_max}'; rebuild with '--no-default-features --features derper,debug-logs' to enable debug events"
         ))
     } else {
         None
@@ -1491,5 +1491,24 @@ mod tests {
         let (msg, code) = disabled_derper_feature_error();
         assert_eq!(code, 2);
         assert!(msg.contains("built without 'derper' feature"));
+    }
+
+    #[test]
+    fn release_static_max_level_respects_debug_logs_feature() {
+        if !cfg!(debug_assertions) {
+            if cfg!(feature = "slim-logs") {
+                assert_eq!(
+                    tracing::level_filters::STATIC_MAX_LEVEL,
+                    LevelFilter::INFO,
+                    "slim-logs feature must clamp STATIC_MAX_LEVEL to INFO"
+                );
+            } else {
+                assert_eq!(
+                    tracing::level_filters::STATIC_MAX_LEVEL,
+                    LevelFilter::DEBUG,
+                    "omitting slim-logs (e.g. --no-default-features --features debug-logs) must keep STATIC_MAX_LEVEL == DEBUG in release profile"
+                );
+            }
+        }
     }
 }

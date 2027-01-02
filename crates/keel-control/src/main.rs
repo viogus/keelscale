@@ -101,15 +101,26 @@ fn max_targets_level(filter: &Targets) -> LevelFilter {
     max_lvl
 }
 
+fn warn_if_static_log_level_clamped(
+    requested: LevelFilter,
+    static_max: LevelFilter,
+) -> Option<String> {
+    if requested > static_max {
+        Some(format!(
+            "keel-control: note: requested log level '{requested}' exceeds compile-time max '{static_max}'; rebuild with '--no-default-features --features debug-logs' to enable debug events"
+        ))
+    } else {
+        None
+    }
+}
+
 fn init_tracing(default_level: &str) {
     let rust_log = std::env::var("RUST_LOG").ok();
     let filter = resolve_log_filter(rust_log.as_deref(), default_level);
     let requested = max_targets_level(&filter);
     let static_max = tracing::level_filters::STATIC_MAX_LEVEL;
-    if requested > static_max {
-        eprintln!(
-            "keel-control: note: requested log level '{requested}' exceeds compile-time max '{static_max}'; rebuild with '--features debug-logs' to enable debug/trace events"
-        );
+    if let Some(note) = warn_if_static_log_level_clamped(requested, static_max) {
+        eprintln!("{note}");
     }
     drop(
         tracing_subscriber::registry()
@@ -349,6 +360,34 @@ fn main() {
                     drop(std::io::stderr().write_all(format!("error: {err}\n").as_bytes()));
                     std::process::exit(1);
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warn_if_static_log_level_clamped_recommends_no_default_features_debug_logs() {
+        assert!(
+            warn_if_static_log_level_clamped(LevelFilter::DEBUG, LevelFilter::INFO)
+                .is_some_and(|msg| msg.contains("--no-default-features --features debug-logs"))
+        );
+        assert_eq!(
+            warn_if_static_log_level_clamped(LevelFilter::INFO, LevelFilter::INFO),
+            None
+        );
+        assert_eq!(
+            warn_if_static_log_level_clamped(LevelFilter::DEBUG, LevelFilter::DEBUG),
+            None
+        );
+        if !cfg!(debug_assertions) {
+            if cfg!(feature = "slim-logs") {
+                assert_eq!(tracing::level_filters::STATIC_MAX_LEVEL, LevelFilter::INFO);
+            } else {
+                assert_eq!(tracing::level_filters::STATIC_MAX_LEVEL, LevelFilter::DEBUG);
             }
         }
     }

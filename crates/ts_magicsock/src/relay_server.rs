@@ -59,6 +59,7 @@ use ports::{
 /// last outer `Arc<UdpRelayServer>` always runs `Drop` and releases all UDP ports immediately.
 struct UdpRelayServerInner {
     sockets: Vec<RelaySocketSlot>,
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
     gro_budget: Arc<crate::receive_batch::GroSlotBudget>,
     enable_ipv6: bool,
     our_disco: DiscoPrivateKey,
@@ -302,9 +303,11 @@ impl UdpRelayServer {
         let our_disco_pub = our_disco.public_key();
         let our_disco_cofactor_id = ts_keys::x25519_cofactor_id(&our_disco_pub.to_bytes());
         let num_sockets = sockets.len();
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
         let gro_budget = crate::receive_batch::GroSlotBudget::new(num_sockets);
         let inner = Arc::new(UdpRelayServerInner {
             sockets,
+            #[cfg(any(target_vendor = "apple", target_os = "linux"))]
             gro_budget,
             enable_ipv6,
             our_disco,

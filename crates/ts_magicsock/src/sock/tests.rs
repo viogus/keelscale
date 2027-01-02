@@ -8398,20 +8398,34 @@ async fn h03_m12_m14_spoofed_0x09_preserves_pending_alloc_and_stun_filters_poiso
 async fn d_h01_h02_m04_unauth_disco_flood_never_starves_peer_and_ipv6_imds_rejected() {
     let our_disco = DiscoPrivateKey::random();
     let our_node = ts_keys::NodePrivateKey::random().public_key();
-    let honest_disco = DiscoPrivateKey::random();
-    let honest_pub = honest_disco.public_key();
-    let honest_node = ts_keys::NodePrivateKey::random().public_key();
     let noisy_disco = DiscoPrivateKey::random();
     let noisy_pub = noisy_disco.public_key();
     let noisy_node = ts_keys::NodePrivateKey::random().public_key();
 
-    let verifier: BindingVerifier = Arc::new(move |d, _n| *d == honest_pub || *d == noisy_pub);
     let mut sock = MagicSock::bind("0.0.0.0:0".parse().unwrap(), our_disco.clone(), our_node)
         .await
-        .unwrap()
+        .unwrap();
+    // Pick an honest peer key and source IP that do not collide with `noisy_disco` / `198.51.100.2`
+    // in the fixed 1024-slot SipHash rate-limit tables (`1/1024` birthday collision under random seeds).
+    let (honest_disco, honest_pub) = std::iter::repeat_with(|| {
+        let sk = DiscoPrivateKey::random();
+        let pk = sk.public_key();
+        (sk, pk)
+    })
+    .find(|(_, pk)| *pk != noisy_pub && sock.disco_key_slot(pk) != sock.disco_key_slot(&noisy_pub))
+    .unwrap();
+    let honest_node = ts_keys::NodePrivateKey::random().public_key();
+    let verifier: BindingVerifier = Arc::new(move |d, _n| *d == honest_pub || *d == noisy_pub);
+    sock = sock
         .with_binding_verifier(verifier)
         .with_member_verifier(Arc::new(move |d| *d == honest_pub || *d == noisy_pub));
     sock.enable_ipv6 = true;
+
+    let noisy_ip: IpAddr = "198.51.100.2".parse().unwrap();
+    let honest_ip: IpAddr = (3..=254u8)
+        .map(|host| IpAddr::from([198, 51, 100, host]))
+        .find(|&ip| sock.disco_src_slot(ip) != sock.disco_src_slot(noisy_ip))
+        .unwrap();
 
     // [D-H01] 2,500 unauthenticated off-tailnet `TS💬` frames + 200 frames from `noisy_disco`
     // MUST NOT starve `honest_disco`!
@@ -8431,7 +8445,7 @@ async fn d_h01_h02_m04_unauth_disco_flood_never_starves_peer_and_ipv6_imds_rejec
     for i in 0..200u8 {
         let mut spam =
             disco::seal_ping(&noisy_disco, noisy_node, &our_disco.public_key(), [i; 12]).unwrap();
-        drop(sock.open_udp_disco_prechecked(&mut spam, "198.51.100.2".parse().unwrap()));
+        drop(sock.open_udp_disco_prechecked(&mut spam, noisy_ip));
     }
 
     let mut honest_ping = disco::seal_ping(
@@ -8443,7 +8457,7 @@ async fn d_h01_h02_m04_unauth_disco_flood_never_starves_peer_and_ipv6_imds_rejec
     .unwrap();
     assert!(
         matches!(
-            sock.open_udp_disco_prechecked(&mut honest_ping, "198.51.100.3".parse().unwrap()),
+            sock.open_udp_disco_prechecked(&mut honest_ping, honest_ip),
             Some(Inbound::Ping { sender, .. }) if sender == honest_pub
         ),
         "unauthenticated + single-peer floods must never starve another honest peer's Disco"
@@ -8503,6 +8517,11 @@ async fn h02_m12_l07a_spoofed_sender_pub_never_drains_disco_buckets_and_bind_ans
     // [H-02] Part A: 400 forged direct UDP Disco frames spoofing `sender_pub = peer_pub` with
     // invalid AEAD tags must fail `open_with_box` BEFORE debiting `udp_disco_sender_buckets` or
     // `udp_disco_bucket`.
+    let flood_src_ip: IpAddr = "198.51.100.4".parse().unwrap();
+    let genuine_src_ip: IpAddr = (5..=254u8)
+        .map(|host| IpAddr::from([198, 51, 100, host]))
+        .find(|&ip| sock.disco_src_slot(ip) != sock.disco_src_slot(flood_src_ip))
+        .unwrap();
     for i in 0..400u16 {
         let mut forged = disco::seal_ping(
             &fx.peer,
@@ -8514,7 +8533,7 @@ async fn h02_m12_l07a_spoofed_sender_pub_never_drains_disco_buckets_and_bind_ans
         let last = forged.len() - 1;
         forged[last] ^= 0x5A;
         assert!(
-            sock.open_udp_disco_prechecked(&mut forged, "198.51.100.4".parse().unwrap())
+            sock.open_udp_disco_prechecked(&mut forged, flood_src_ip)
                 .is_none()
         );
     }
@@ -8522,7 +8541,7 @@ async fn h02_m12_l07a_spoofed_sender_pub_never_drains_disco_buckets_and_bind_ans
         disco::seal_ping(&fx.peer, fx.peer_node, &our_disco.public_key(), [0x99; 12]).unwrap();
     assert!(
         matches!(
-            sock.open_udp_disco_prechecked(&mut genuine_direct, "198.51.100.5".parse().unwrap()),
+            sock.open_udp_disco_prechecked(&mut genuine_direct, genuine_src_ip),
             Some(Inbound::Ping { sender, .. }) if sender == peer_pub
         ),
         "spoofed direct UDP sender_pub flood must not drain peer or global Disco buckets"
@@ -9308,9 +9327,13 @@ async fn post_35f8b10_udp_no_pre_aead_cache_per_ip_dh_inactive_derp_and_cofactor
         global_rem >= 240_000,
         "single source IP drained global uncached DH bucket: {global_rem}"
     );
+    let distinct_src: IpAddr = (21..=254u8)
+        .map(|host| IpAddr::from([198, 51, 100, host]))
+        .find(|&ip| other_sock.disco_src_slot(ip) != other_sock.disco_src_slot(src_a))
+        .unwrap();
     assert!(
         other_sock
-            .get_or_cache_disco_box(other_pub, true, Some("198.51.100.21".parse().unwrap()))
+            .get_or_cache_disco_box(other_pub, true, Some(distinct_src))
             .is_some()
     );
 

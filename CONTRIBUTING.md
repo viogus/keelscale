@@ -35,7 +35,7 @@ Thank you for contributing to Keelscale!
    ```
 5. **End-to-End Verification**: Before sending changes affecting routing, DNS, DERP, or control negotiation, run the Docker E2E suite:
    ```sh
-   KEELSCALE_ALLOW_INSECURE_BUILD=1 cargo build --release --locked --target x86_64-unknown-linux-musl -p keelscale --bin keelscaled --features e2e-insecure
+   KEELSCALE_ALLOW_INSECURE_BUILD=1 cargo build --release --locked --target x86_64-unknown-linux-musl -p keelscale --bin keelscaled --no-default-features --features derper,e2e-insecure
    cargo build --release --locked --target x86_64-unknown-linux-musl -p keel-control --bin keel-control
    KEELSCALED_BIN=target/x86_64-unknown-linux-musl/release/keelscaled \
      KEEL_CONTROL_BIN=target/x86_64-unknown-linux-musl/release/keel-control \
