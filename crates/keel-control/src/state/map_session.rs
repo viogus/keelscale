@@ -587,6 +587,9 @@ impl ControlState {
         guard.next_stream_id = guard.next_stream_id.wrapping_add(1);
         let was_online = {
             let Some(live) = guard.nodes.get_mut(&node_id) else {
+                let wake_ha = crate::state_ha::needs_ha_tick_inner(&guard);
+                drop(guard);
+                self.notify_ha_if_needed(wake_ha);
                 return Err(MapReject::Unauthorized);
             };
             live.persist_in_flight = false;
@@ -594,9 +597,15 @@ impl ControlState {
                 || live.expired
                 || !verify_machine_key(live, client_machine_key)
             {
+                let wake_ha = crate::state_ha::needs_ha_tick_inner(&guard);
+                drop(guard);
+                self.notify_ha_if_needed(wake_ha);
                 return Err(MapReject::Unauthorized);
             }
             if live.active_stream_ids.len() >= HARD_MAX_INFLIGHT_STREAMS_PER_NODE {
+                let wake_ha = crate::state_ha::needs_ha_tick_inner(&guard);
+                drop(guard);
+                self.notify_ha_if_needed(wake_ha);
                 return Err(MapReject::TooManyStreams);
             }
             if cand.candidate_approved_routes(&post_manifest)

@@ -179,6 +179,8 @@ impl UpperHex for Packet {
 
 const RX_FLAG_IS_RELAY: u8 = 1 << 0;
 const RX_FLAG_HAS_LOCAL_V4: u8 = 1 << 1;
+const RX_FLOWINFO_HI_SHIFT: u8 = 4;
+const MAX_INLINE_V6_FLOWINFO: u32 = 0x0FFF_FFFF;
 
 #[derive(Clone)]
 enum PackedUdpRx {
@@ -188,8 +190,9 @@ enum PackedUdpRx {
         local_ip: [u8; 4],
     },
     V6NoLocal {
-        scope_id: u32,
         src_ip: [u8; 16],
+        scope_id: [u8; 4],
+        flowinfo_lo: [u8; 3],
     },
     Boxed(Box<(SocketAddr, Option<IpAddr>, bool)>),
 }
@@ -292,12 +295,23 @@ impl PacketMut {
                     .then(|| IpAddr::V4(Ipv4Addr::from(*local_ip)));
                 Some((src, lip, is_relay))
             }
-            PackedUdpRx::V6NoLocal { scope_id, src_ip } => {
+            PackedUdpRx::V6NoLocal {
+                src_ip,
+                scope_id,
+                flowinfo_lo,
+            } => {
+                let flow_hi = u32::from(self.rx_flags >> RX_FLOWINFO_HI_SHIFT);
+                let flowinfo = u32::from_le_bytes([
+                    flowinfo_lo[0],
+                    flowinfo_lo[1],
+                    flowinfo_lo[2],
+                    0,
+                ]) | (flow_hi << 24);
                 let src = SocketAddr::V6(SocketAddrV6::new(
                     Ipv6Addr::from(*src_ip),
                     self.rx_port,
-                    0,
-                    *scope_id,
+                    flowinfo,
+                    u32::from_le_bytes(*scope_id),
                 ));
                 Some((src, None, is_relay))
             }
@@ -332,12 +346,14 @@ impl PacketMut {
                     local_ip: l4.octets(),
                 };
             }
-            (SocketAddr::V6(s6), None) if s6.flowinfo() == 0 => {
+            (SocketAddr::V6(s6), None) if s6.flowinfo() <= MAX_INLINE_V6_FLOWINFO => {
+                let fb = s6.flowinfo().to_le_bytes();
                 self.rx_port = s6.port();
-                self.rx_flags = relay_bit;
+                self.rx_flags = relay_bit | ((fb[3] & 0x0F) << RX_FLOWINFO_HI_SHIFT);
                 self.udp_rx = PackedUdpRx::V6NoLocal {
-                    scope_id: s6.scope_id(),
                     src_ip: s6.ip().octets(),
+                    scope_id: s6.scope_id().to_le_bytes(),
+                    flowinfo_lo: [fb[0], fb[1], fb[2]],
                 };
             }
             (a, lip) => {
@@ -366,6 +382,11 @@ impl PacketMut {
     /// active payload.
     pub fn headroom(&self) -> usize {
         self.hr()
+    }
+
+    #[cfg(test)]
+    fn is_udp_rx_boxed_for_test(&self) -> bool {
+        matches!(self.udp_rx, PackedUdpRx::Boxed(_))
     }
 
     /// Unwraps the full backing [`BytesMut`] (including any leading headroom) for buffer reuse.
@@ -1040,25 +1061,52 @@ mod tests {
         assert_eq!(big.udp_rx_src(), Some((v4_src, v4_lip, true)));
         assert_eq!(big.direct_udp_src(), None);
 
-        // IPv6 link-local with non-zero `flowinfo` and `scope_id` (`local_ip = None`, inline).
+        // IPv6 link-local with flowinfo == 0 and non-zero `scope_id` (`local_ip = None`, inline).
+        let v6_zero_flow = SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+            41641,
+            0,
+            7,
+        ));
+        big.set_udp_rx_src(Some((v6_zero_flow, None, false)));
+        assert!(!big.is_udp_rx_boxed_for_test());
+        assert_eq!(big.udp_rx_src(), Some((v6_zero_flow, None, false)));
+
+        // IPv6 link-local with non-zero RFC 8200 / RFC 6437 `flowinfo` and `scope_id`
+        // (`local_ip = None`, MUST remain inline without `Boxed` heap allocation).
         let v6_ll = SocketAddr::V6(SocketAddrV6::new(
             Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
             41641,
-            0x0001_2345,
+            0x000F_2345,
             7,
         ));
         big.set_udp_rx_src(Some((v6_ll, None, false)));
+        assert!(
+            !big.is_udp_rx_boxed_for_test(),
+            "IPv6 UDP RX with 20..28-bit flowinfo and local_ip=None must stay inline (0 heap allocs)"
+        );
         let (got_src, got_lip, got_relay) = big.udp_rx_src().expect("v6 link-local rx_src");
         assert_eq!(got_src, v6_ll);
         assert_eq!(got_lip, None);
         assert!(!got_relay);
         if let SocketAddr::V6(s6) = got_src {
             assert_eq!(s6.scope_id(), 7);
-            assert_eq!(s6.flowinfo(), 0x0001_2345);
+            assert_eq!(s6.flowinfo(), 0x000F_2345);
         } else {
             panic!("expected SocketAddr::V6");
         }
         assert_eq!(big.direct_udp_src(), Some((v6_ll, None)));
+
+        // Synthetic >28-bit `flowinfo` and `Some(local_ip)` fall back cleanly to `Boxed`.
+        let v6_high_flow = SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 9),
+            41641,
+            0xF123_4567,
+            7,
+        ));
+        big.set_udp_rx_src(Some((v6_high_flow, None, true)));
+        assert!(big.is_udp_rx_boxed_for_test());
+        assert_eq!(big.udp_rx_src(), Some((v6_high_flow, None, true)));
 
         // IPv6 with `Some(local_ip)` (boxed fallback) + Clone fidelity.
         let v6_lip = Some(IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 2)));

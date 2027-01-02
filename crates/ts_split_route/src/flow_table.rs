@@ -234,11 +234,28 @@ pub struct StickyFlowTable {
 }
 
 impl StickyFlowTable {
+    /// Maximum 48-bit `16 µs` tick value (~142.8 years of continuous monotonic table uptime;
+    /// saturates cleanly beyond that bound).
     const MAX_TICK_48: u64 = (1u64 << 48) - 1;
 
     #[inline]
-    fn duration_to_ticks_16us(d: Duration) -> u64 {
+    fn duration_to_floor_ticks_16us(d: Duration) -> u64 {
         let ticks = d.as_micros() >> 4;
+        if ticks > u128::from(Self::MAX_TICK_48) {
+            Self::MAX_TICK_48
+        } else {
+            ticks as u64
+        }
+    }
+
+    /// Convert configured `idle_ttl` to `16 µs` ticks, rounding any positive sub-`16 µs` duration
+    /// up to `>= 1` tick so non-zero TTLs never expire immediately at insertion instant `t0`.
+    #[inline]
+    fn idle_ttl_to_ticks_16us(d: Duration) -> u64 {
+        if d.is_zero() {
+            return 0;
+        }
+        let ticks = (d.as_micros().saturating_add(15) >> 4).max(1);
         if ticks > u128::from(Self::MAX_TICK_48) {
             Self::MAX_TICK_48
         } else {
@@ -248,12 +265,15 @@ impl StickyFlowTable {
 
     #[inline]
     fn tick_at(&self, now: Instant) -> u64 {
-        Self::duration_to_ticks_16us(now.saturating_duration_since(self.epoch))
+        Self::duration_to_floor_ticks_16us(now.saturating_duration_since(self.epoch))
     }
 
-    fn ensure_allocated(&mut self) {
+    fn ensure_allocated(&mut self, first_now: Instant) {
         if !self.slots.is_empty() {
             return;
+        }
+        if first_now < self.epoch {
+            self.epoch = first_now;
         }
         let cap = self.max_capacity as usize;
         let bucket_len = (cap.saturating_mul(2)).next_power_of_two().max(4);
@@ -282,7 +302,7 @@ impl StickyFlowTable {
             buckets: Box::new([]),
             hasher: RandomState::new(),
             epoch: Instant::now(),
-            idle_ttl_ticks: Self::duration_to_ticks_16us(idle_ttl),
+            idle_ttl_ticks: Self::idle_ttl_to_ticks_16us(idle_ttl),
             idle_ttl,
             max_capacity: cap,
             len: 0,
@@ -360,7 +380,7 @@ impl StickyFlowTable {
         policy_gen: u64,
         now: Instant,
     ) {
-        self.ensure_allocated();
+        self.ensure_allocated(now);
         let now_tick = self.tick_at(now);
         if let Some(bucket_pos) = self.find_bucket(&key) {
             let slot_idx = self.buckets[bucket_pos];
@@ -789,5 +809,24 @@ mod tests {
         );
         // Sub-10ms TTL expiry (+7 ms >= 5 ms after the +2 ms lookup refresh).
         assert_eq!(tbl.lookup(&k_v6, t0 + Duration::from_millis(8)), None);
+    }
+
+    #[test]
+    fn sub_16us_nonzero_idle_ttl_keeps_flow_alive_at_insertion_instant_and_zero_ttl_expires() {
+        let t0 = Instant::now();
+        let k = make_key(1, 443);
+
+        let mut short_tbl = StickyFlowTable::with_capacity_and_ttl(16, Duration::from_micros(5));
+        short_tbl.insert(k, SplitDecision::Exit(PeerId(3)), 1, t0);
+        assert_eq!(
+            short_tbl.lookup(&k, t0),
+            Some(SplitDecision::Exit(PeerId(3))),
+            "positive <16us idle_ttl must round up to >=1 tick so flow does not expire at t0"
+        );
+        assert_eq!(short_tbl.lookup(&k, t0 + Duration::from_micros(32)), None);
+
+        let mut zero_tbl = StickyFlowTable::with_capacity_and_ttl(16, Duration::ZERO);
+        zero_tbl.insert(k, SplitDecision::Exit(PeerId(3)), 1, t0);
+        assert_eq!(zero_tbl.lookup(&k, t0), None);
     }
 }

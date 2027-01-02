@@ -354,7 +354,7 @@ impl ControlState {
         drop(guard);
         if let Err(err) = self.persist_candidate_state(&snap) {
             let mut notify_auth_keys = false;
-            if let Some(id) = existing_id {
+            let wake_ha = if let Some(id) = existing_id {
                 let mut rb = self.lock_inner();
                 if let Some(digest) = newly_inserted_digest.as_deref() {
                     rb.consumed_bootstrap_digests.remove(digest);
@@ -374,26 +374,34 @@ impl ControlState {
                     bump_revision(&mut rb, &self.rev_tx);
                     notify_auth_keys = true;
                 }
+                crate::state_ha::needs_ha_tick_inner(&rb)
             } else {
                 let mut rb = self.lock_inner();
                 if let Some(digest) = newly_inserted_digest.as_deref() {
                     rb.consumed_bootstrap_digests.remove(digest);
                 }
-            }
+                crate::state_ha::needs_ha_tick_inner(&rb)
+            };
             if notify_auth_keys {
                 self.auth_keys_notify.notify_one();
+                self.revocation_wake.notify_one();
             }
+            self.notify_ha_if_needed(wake_ha);
             return Err(err);
         }
         let guard = self.lock_inner();
         Ok(guard)
     }
     fn best_effort_restore_persisted_state(&self, guard: MutexGuard<'_, InnerState>) {
+        let wake_ha = crate::state_ha::needs_ha_tick_inner(&guard);
         if self.state_path.is_none() {
+            drop(guard);
+            self.notify_ha_if_needed(wake_ha);
             return;
         }
         let snap = build_persisted_state(&guard);
         drop(guard);
+        self.notify_ha_if_needed(wake_ha);
         drop(self.persist_candidate_state(&snap));
     }
 

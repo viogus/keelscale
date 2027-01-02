@@ -200,7 +200,10 @@ impl DirCopyBuf {
         loop {
             if self.pos == self.cap && !self.read_done {
                 if chunks >= Self::MAX_CHUNKS_PER_POLL {
-                    self.slab = None;
+                    // Cooperative budget yield during active streaming: retain `self.slab` across
+                    // the immediate self-wake so high-throughput streams avoid pool mutex + memset
+                    // churn; if the next poll finds the reader idle (`Pending`), `self.slab` is
+                    // released there immediately.
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
@@ -999,5 +1002,89 @@ mod tests {
             .is_some(),
             "dropping mid-flight splice future must return its leased slab to buf_pool"
         );
+    }
+
+    #[tokio::test]
+    async fn pooled_splice_retains_slab_across_cooperative_budget_yield_and_releases_on_idle() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        struct BurstPeer {
+            ready_chunks_remaining: usize,
+            tx_bytes: usize,
+        }
+        impl AsyncRead for BurstPeer {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.ready_chunks_remaining > 0 {
+                    self.ready_chunks_remaining -= 1;
+                    let n = buf.remaining().min(1024);
+                    buf.put_slice(&[0x42u8; 1024][..n]);
+                    Poll::Ready(Ok(()))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+        impl AsyncWrite for BurstPeer {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.tx_bytes += buf.len();
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let woke = Arc::new(AtomicBool::new(false));
+        let mut a = BurstPeer {
+            ready_chunks_remaining: 40, // > DirCopyBuf::MAX_CHUNKS_PER_POLL (32)
+            tx_bytes: 0,
+        };
+        let mut b = BurstPeer {
+            ready_chunks_remaining: 0,
+            tx_bytes: 0,
+        };
+        struct FlagWaker(Arc<AtomicBool>);
+        impl std::task::Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let waker = Waker::from(Arc::new(FlagWaker(Arc::clone(&woke))));
+        let mut cx = Context::from_waker(&waker);
+        let (mut fut, held) = inspectable_splice_for_test(&mut a, &mut b, 64 * 1024, 32 * 1024);
+
+        // First poll hits `MAX_CHUNKS_PER_POLL` (32 chunks) and yields cooperatively via self-wake:
+        // stream is actively transferring, so it MUST retain `self.slab` instead of churning pool + memset.
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        assert!(woke.load(Ordering::Acquire));
+        assert_eq!(
+            held.load(Ordering::Relaxed),
+            1,
+            "cooperative MAX_CHUNKS_PER_POLL yield must retain active slab without pool/memset churn"
+        );
+
+        // Second poll drains remaining 8 chunks and hits actual reader `Poll::Pending`: MUST release slab!
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            held.load(Ordering::Relaxed),
+            0,
+            "once burst finishes and reader returns Pending, slab must return to buf_pool"
+        );
+        drop(fut);
+        assert_eq!(b.tx_bytes, 40 * 1024);
     }
 }

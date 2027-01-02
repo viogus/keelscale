@@ -1048,6 +1048,10 @@ impl ControlState {
                 }
                 if did_persist {
                     self.best_effort_restore_persisted_state(guard);
+                } else {
+                    let wake_ha = crate::state_ha::needs_ha_tick_inner(&guard);
+                    drop(guard);
+                    self.notify_ha_if_needed(wake_ha);
                 }
                 return (
                     WireRegisterResponse::rejected(

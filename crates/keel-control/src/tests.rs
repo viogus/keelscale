@@ -5463,3 +5463,85 @@ async fn merged_map_stream_guardian_sleeps_idle_and_reaps_cancelled_zero_window_
     );
     drop(unpolled_body);
 }
+
+#[tokio::test]
+async fn persist_rollback_and_post_persist_error_wake_ha_and_revocation_notifiers() {
+    let tmp = TempControlDir::new("res05-persist-rollback-wake");
+    let state_file = tmp.path().join("control-state.json");
+    let ephem_secret = "res05-rb-ephem-secret";
+    let durable_secret = "res05-rb-durable-secret";
+    let sha_hex = |sec: &str| {
+        let d = digest(&SHA256, sec.as_bytes());
+        let mut s = String::with_capacity(64);
+        for b in d.as_ref() {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    };
+
+    let manifest_raw = format!(
+        r#"{{
+          "domain": "rb.keel.test",
+          "users": [{{ "id": 1, "login_name": "ops@keel.test" }}],
+          "nodes": [],
+          "bootstrap_keys": [
+            {{ "name": "eph", "key_sha256": "{}", "tags": ["tag:router"], "ephemeral": true, "reusable": true }},
+            {{ "name": "dur", "key_sha256": "{}", "tags": ["tag:router"], "ephemeral": false, "reusable": true }}
+          ],
+          "acls": [{{ "src": ["*"], "dst": ["*:*"] }}]
+        }}"#,
+        sha_hex(ephem_secret),
+        sha_hex(durable_secret),
+    );
+    let manifest = TailnetManifest::parse_and_validate(&manifest_raw).unwrap();
+    let state =
+        crate::state::ControlState::new_with_state_file(manifest, None, Some(state_file.clone()))
+            .unwrap();
+
+    // 1. Onboard unstreamed ephemeral node `E`, then sabotage `state_file` with a directory and
+    //    attempt to promote `E` to durable (`ephemeral: false`) via `/machine/register`:
+    //    `persist_override_with_rollback` fails and purges `E` — MUST notify `revocation_wake`!
+    let node_e = NodeState::generate();
+    let (resp1, _) = state
+        .handle_register_async(
+            node_e.machine_keys.public,
+            crate::wire::WireRegisterRequest {
+                version: 109,
+                node_key: Some(node_e.node_keys.public),
+                auth: Some(crate::wire::WireRegisterAuth {
+                    auth_key: ephem_secret.to_string(),
+                }),
+                ephemeral: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(resp1.machine_authorized);
+
+    fs::create_dir(&state_file).unwrap();
+    let rev_waiter = state.revocation_wake_notifier().notified();
+    tokio::pin!(rev_waiter);
+    rev_waiter.as_mut().enable();
+
+    let rotated = NodeState::generate();
+    let (resp_fail, _) = state
+        .handle_register_async(
+            node_e.machine_keys.public,
+            crate::wire::WireRegisterRequest {
+                version: 109,
+                node_key: Some(rotated.node_keys.public),
+                old_node_key: Some(node_e.node_keys.public),
+                auth: Some(crate::wire::WireRegisterAuth {
+                    auth_key: durable_secret.to_string(),
+                }),
+                ephemeral: false,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(!resp_fail.machine_authorized);
+    tokio::time::timeout(Duration::from_millis(100), rev_waiter)
+        .await
+        .expect("purging unstreamed ephemeral on persist rollback must notify revocation_wake");
+}
