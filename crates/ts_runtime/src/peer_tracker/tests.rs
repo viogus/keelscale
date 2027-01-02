@@ -3265,7 +3265,7 @@ async fn peer_db_clone_shares_node_arcs_and_pure_peer_seen_change_skips_publish(
 
     // Pure `PeerSeenChange` (channel D): updates `last_seen` & `peer_watch` without broadcasting `PeerState`.
     let mut watch_rx = tracker.ask(WatchNetmap).await.unwrap();
-    let _ = watch_rx.borrow_and_update();
+    drop(watch_rx.borrow_and_update());
     env.publish(Arc::new(ts_control::StateUpdate {
         from_cache: false,
         peer_seen_change: std::collections::BTreeMap::from([(n1.id, true)]),

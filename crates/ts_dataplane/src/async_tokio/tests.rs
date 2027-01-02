@@ -9,7 +9,7 @@ fn no_scheduled_event_parks_without_spurious_timer_wakeups() {
         .build()
         .expect("no-timer tokio runtime");
     let _enter = rt.enter();
-    let mut fut = Box::pin(sleep_until_event(None));
+    let mut fut = core::pin::pin!(sleep_until_event(None));
     let waker = core::task::Waker::noop();
     let mut cx = core::task::Context::from_waker(waker);
 
@@ -36,7 +36,7 @@ async fn near_event_is_honored_exactly() {
 async fn far_event_is_honored_not_clamped() {
     let now = tokio::time::Instant::now();
     let far = now + core::time::Duration::from_secs(3600);
-    let mut fut = Box::pin(sleep_until_event(Some(far)));
+    let mut fut = core::pin::pin!(sleep_until_event(Some(far)));
     let waker = core::task::Waker::noop();
     let mut cx = core::task::Context::from_waker(waker);
 
@@ -52,7 +52,7 @@ async fn far_event_is_honored_not_clamped() {
 async fn keepalive_in_25s_sleeps_to_the_deadline_not_the_floor() {
     let now = tokio::time::Instant::now();
     let keepalive_due = now + core::time::Duration::from_secs(25);
-    let mut fut = Box::pin(sleep_until_event(Some(keepalive_due)));
+    let mut fut = core::pin::pin!(sleep_until_event(Some(keepalive_due)));
     let waker = core::task::Waker::noop();
     let mut cx = core::task::Context::from_waker(waker);
 
