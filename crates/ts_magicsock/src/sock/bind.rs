@@ -1151,6 +1151,86 @@ pub(super) fn effective_socket_buffer_cap_bytes(
     scaled.max(MIN_SOCKET_BUFFER_FLOOR).min(base_cap)
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_cgroup_limit(raw: &str) -> Option<u64> {
+    let t = raw.trim();
+    if t.is_empty() || t == "max" {
+        return None;
+    }
+    let val = t.parse::<u64>().ok()?;
+    // Linux cgroup v1 uses `PAGE_COUNTER_MAX * PAGE_SIZE` (~`0x7FFF_FFFF_FFFF_F000`) when unlimited.
+    (val > 0 && val < (1u64 << 60)).then_some(val)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn detect_cgroup_memory_max_with(
+    proc_self_cgroup: Option<&str>,
+    read_file: impl Fn(&str) -> Option<String>,
+) -> Option<u64> {
+    let fold_min = |acc: &mut Option<u64>, path: &str| {
+        if let Some(val) = read_file(path).and_then(|s| parse_cgroup_limit(&s)) {
+            *acc = Some(acc.map_or(val, |cur| cur.min(val)));
+        }
+    };
+    let walk_ancestors = |acc: &mut Option<u64>, mount_root: &str, file_name: &str, raw_rel: &str| {
+        let trimmed = raw_rel.trim().strip_suffix(" (deleted)").unwrap_or(raw_rel.trim());
+        let rel = trimmed.trim_matches('/');
+        if rel.is_empty() {
+            return;
+        }
+        let mut segs = Vec::new();
+        for seg in rel.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return;
+            }
+            segs.push(seg);
+        }
+        let mut prefix = String::from(mount_root);
+        for seg in segs {
+            prefix.push('/');
+            prefix.push_str(seg);
+            let candidate = format!("{prefix}/{file_name}");
+            fold_min(acc, &candidate);
+        }
+    };
+
+    let mut min_limit = None;
+    fold_min(&mut min_limit, "/sys/fs/cgroup/memory.max");
+    fold_min(
+        &mut min_limit,
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    );
+
+    if let Some(cgroup_text) = proc_self_cgroup {
+        for line in cgroup_text.lines() {
+            let mut parts = line.splitn(3, ':');
+            let Some(_hier_id) = parts.next() else {
+                continue;
+            };
+            let Some(controllers) = parts.next() else {
+                continue;
+            };
+            let Some(rel_path) = parts.next() else {
+                continue;
+            };
+            if controllers.is_empty() {
+                walk_ancestors(&mut min_limit, "/sys/fs/cgroup", "memory.max", rel_path);
+            } else if controllers.split(',').any(|c| c == "memory") {
+                walk_ancestors(
+                    &mut min_limit,
+                    "/sys/fs/cgroup/memory",
+                    "memory.limit_in_bytes",
+                    rel_path,
+                );
+            }
+        }
+    }
+    min_limit
+}
+
 #[cfg(target_os = "linux")]
 fn detect_linux_mem_limits() -> (Option<u64>, Option<u64>) {
     static CACHE: std::sync::OnceLock<(Option<u64>, Option<u64>)> = std::sync::OnceLock::new();
@@ -1164,23 +1244,10 @@ fn detect_linux_mem_limits() -> (Option<u64>, Option<u64>) {
                     kb_str.parse::<u64>().ok()?.checked_mul(1024)
                 })
             });
-        let parse_cgroup_limit = |raw: &str| -> Option<u64> {
-            let t = raw.trim();
-            if t.is_empty() || t == "max" {
-                return None;
-            }
-            let val = t.parse::<u64>().ok()?;
-            // Linux cgroup v1 uses `PAGE_COUNTER_MAX * PAGE_SIZE` (~`0x7FFF_FFFF_FFFF_F000`) when unlimited.
-            (val > 0 && val < (1u64 << 60)).then_some(val)
-        };
-        let cgroup_max = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
-            .ok()
-            .and_then(|s| parse_cgroup_limit(&s))
-            .or_else(|| {
-                std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
-                    .ok()
-                    .and_then(|s| parse_cgroup_limit(&s))
-            });
+        let proc_cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();
+        let cgroup_max = detect_cgroup_memory_max_with(proc_cgroup.as_deref(), |p| {
+            std::fs::read_to_string(p).ok()
+        });
         (mem_total, cgroup_max)
     })
 }
@@ -1323,5 +1390,62 @@ mod bind_cap_tests {
             per_64m * 8 <= (2 << 20),
             "8 queues on 64 MiB router must not exceed 2 MiB aggregate cap (got {per_64m} B/sock)"
         );
+    }
+
+    #[test]
+    fn cgroup_memory_max_resolves_proc_self_cgroup_slice_for_host_cgroupns() {
+        // 1. cgroup v2 `cgroupns=host` / systemd service unit with `MemoryMax=128M`:
+        // root `/sys/fs/cgroup/memory.max` is `"max"`, actual limit is in leaf slice.
+        let v2_host = detect_cgroup_memory_max_with(
+            Some("0::/system.slice/keelscaled.service\n"),
+            |path| match path {
+                "/sys/fs/cgroup/memory.max" => Some("max\n".to_string()),
+                "/sys/fs/cgroup/system.slice/memory.max" => Some("max\n".to_string()),
+                "/sys/fs/cgroup/system.slice/keelscaled.service/memory.max" => {
+                    Some("134217728\n".to_string())
+                }
+                _ => None,
+            },
+        );
+        assert_eq!(v2_host, Some(128 << 20));
+
+        // 2. cgroup v2 hierarchical parent slice limit (`system.slice` capped at 256 MiB, leaf `"max"`).
+        let v2_parent = detect_cgroup_memory_max_with(
+            Some("0::/system.slice/keelscaled.service\n"),
+            |path| match path {
+                "/sys/fs/cgroup/memory.max" => Some("max\n".to_string()),
+                "/sys/fs/cgroup/system.slice/memory.max" => Some("268435456\n".to_string()),
+                "/sys/fs/cgroup/system.slice/keelscaled.service/memory.max" => {
+                    Some("max\n".to_string())
+                }
+                _ => None,
+            },
+        );
+        assert_eq!(v2_parent, Some(256 << 20));
+
+        // 3. cgroup v1 `cgroupns=host`: `5:cpu,memory:/docker/ctr1`.
+        let v1_host = detect_cgroup_memory_max_with(
+            Some("11:pids:/docker/ctr1\n5:cpu,memory:/docker/ctr1\n"),
+            |path| match path {
+                "/sys/fs/cgroup/memory/memory.limit_in_bytes" => {
+                    Some("9223372036854771712\n".to_string())
+                }
+                "/sys/fs/cgroup/memory/docker/ctr1/memory.limit_in_bytes" => {
+                    Some("67108864\n".to_string())
+                }
+                _ => None,
+            },
+        );
+        assert_eq!(v1_host, Some(64 << 20));
+
+        // 4. `cgroupns=private` container where `/sys/fs/cgroup/memory.max` itself holds the limit.
+        let v2_private = detect_cgroup_memory_max_with(
+            Some("0::/docker/ctr1\n"),
+            |path| match path {
+                "/sys/fs/cgroup/memory.max" => Some("67108864\n".to_string()),
+                _ => None,
+            },
+        );
+        assert_eq!(v2_private, Some(64 << 20));
     }
 }

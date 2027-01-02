@@ -14,9 +14,6 @@ use portable_atomic::{AtomicU64, Ordering};
 /// clock read (`delta = 0`), leaving up to `~2.17 years` of forward elapsed ticks unsigned.
 const BACKWARD_SKEW_GUARD_TICKS: u32 = 1 << 20;
 
-/// Cap single-step catch-up ticks (`60 s` = `3_750` ticks) when advancing partial buckets.
-const MAX_CATCHUP_TICKS: u32 = 3_750;
-
 /// Lock-free 64-bit token bucket packing `(millitokens: u32) << 32 | (tick_16ms: u32)`.
 #[derive(Debug)]
 pub(crate) struct PackedTokenBucket {
@@ -96,12 +93,7 @@ impl PackedTokenBucket {
         let eff_mt = u64::from(clamped_cur)
             .saturating_add(added_mt)
             .min(u64::from(burst_mt)) as u32;
-        let next_tick = if eff_mt >= burst_mt || raw_diff >= MAX_CATCHUP_TICKS {
-            now_tick
-        } else {
-            last_tick.wrapping_add(raw_diff)
-        };
-        (eff_mt, next_tick)
+        (eff_mt, now_tick)
     }
 
     /// Read-only check whether at least `min_mt` millitokens are available at `now`.
@@ -225,5 +217,21 @@ mod tests {
         let t_65_days = epoch + Duration::from_secs(65 * 86_400);
         assert!(bucket.try_take(t_65_days, epoch, 16_000, 8, 1_000, 0));
         assert_eq!(bucket.millitokens(), 15_000);
+    }
+
+    #[test]
+    fn compute_refilled_advances_tick_to_now_tick_for_partial_and_full_refills() {
+        // Partial refill across wraparound boundary (`u32::MAX - 2 -> 3`, `raw_diff = 6` ticks):
+        // `added_mt = 6 * 16 * 10 = 960`, `eff_mt = 1_960 < burst_mt (16_000)`, `next_tick == 3`.
+        let (eff_partial, tick_partial) =
+            PackedTokenBucket::compute_refilled(1_000, u32::MAX - 2, 3, 16_000, 10);
+        assert_eq!(eff_partial, 1_960);
+        assert_eq!(tick_partial, 3);
+
+        // Full saturation refill (`eff_mt == burst_mt`, `next_tick == now_tick`).
+        let (eff_full, tick_full) =
+            PackedTokenBucket::compute_refilled(1_000, 10, 5_000, 16_000, 10);
+        assert_eq!(eff_full, 16_000);
+        assert_eq!(tick_full, 5_000);
     }
 }

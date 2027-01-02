@@ -1270,35 +1270,40 @@ pub(super) fn filter_inbound_from_peer_with_caps_at_gen_flags(
         let bytes = packet.as_ref();
         if !snap_is_lockdown {
             if let Some(dst) = fast_inbound_tcp_non_syn_dst(bytes) {
-                if snap_has_transit_dst && filter.blocks_transit_dst(dst) {
-                    if let Some(c) = acl_drops {
-                        c.fetch_add(1, Ordering::Relaxed);
+                if snap_has_transit_dst {
+                    batch_flow_guard = None;
+                    if filter.blocks_transit_dst(dst) {
+                        if let Some(c) = acl_drops {
+                            c.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return false;
                     }
-                    return false;
                 }
                 return true;
             }
             if let Some((src_ep, dst_ep)) = fast_inbound_udp_endpoints(bytes) {
-                if snap_has_transit_dst && filter.blocks_transit_dst(dst_ep.ip()) {
-                    batch_flow_guard = None;
-                    record_inbound_acl_drop(
-                        filter,
-                        peer_id,
-                        IpProto::UDP,
-                        src_ep,
-                        dst_ep,
-                        ts_packetfilter::L4Header::Unknown,
-                        reject_cfg,
-                        harvest,
-                        acl_drops,
-                        last_acl_drop_log_ms,
-                        acl_drop_log,
-                        snap_is_lockdown,
-                    );
-                    return false;
-                }
                 if last_admitted_udp == Some((src_ep, dst_ep)) {
                     return true;
+                }
+                if snap_has_transit_dst {
+                    batch_flow_guard = None;
+                    if filter.blocks_transit_dst(dst_ep.ip()) {
+                        record_inbound_acl_drop(
+                            filter,
+                            peer_id,
+                            IpProto::UDP,
+                            src_ep,
+                            dst_ep,
+                            ts_packetfilter::L4Header::Unknown,
+                            reject_cfg,
+                            harvest,
+                            acl_drops,
+                            last_acl_drop_log_ms,
+                            acl_drop_log,
+                            snap_is_lockdown,
+                        );
+                        return false;
+                    }
                 }
                 if !flow_gen_stale {
                     if batch_flow_guard.is_none() {
@@ -2001,5 +2006,100 @@ mod fast_udp_tests {
                 "IPv6 outbound_udp_or_sctp_flow must reject bogus udp_len={bad_udp_len}"
             );
         }
+    }
+
+    #[test]
+    fn inbound_fast_paths_release_batch_flow_guard_before_blocks_transit_dst() {
+        use std::sync::atomic::AtomicBool;
+
+        struct LeafLockCheckingTransitFilter {
+            flows: flowtrack::FlowCache,
+            saw_locked_during_transit_check: AtomicBool,
+        }
+
+        impl ts_packetfilter::Filter for LeafLockCheckingTransitFilter {
+            fn match_for(
+                &self,
+                _info: &ts_packetfilter::PacketInfo,
+                _caps: ts_packetfilter::filter::CapIter,
+            ) -> Option<&str> {
+                Some("allow-all")
+            }
+
+            fn is_lockdown(&self) -> bool {
+                false
+            }
+
+            fn has_transit_dst_filter(&self) -> bool {
+                true
+            }
+
+            fn blocks_transit_dst(&self, dst: std::net::IpAddr) -> bool {
+                if !self.flows.is_unlocked_for_test() {
+                    self.saw_locked_during_transit_check
+                        .store(true, Ordering::Relaxed);
+                }
+                dst == std::net::IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 169, 254))
+            }
+        }
+
+        let mut flows = flowtrack::FlowCache::default();
+        let src1: std::net::SocketAddr = "100.64.0.1:443".parse().unwrap();
+        let dst1: std::net::SocketAddr = "100.64.0.2:53000".parse().unwrap();
+        let dst3: std::net::SocketAddr = "100.64.0.2:53002".parse().unwrap();
+        flows.record_outbound(IpProto::UDP, dst1, src1);
+        flows.record_outbound(IpProto::UDP, dst3, src1);
+
+        // Packet 1: tracked UDP flow (acquires `batch_flow_guard`).
+        let udp1 = build_ipv4_udp([100, 64, 0, 1], [100, 64, 0, 2], 443, 53000, b"one", 0, None, 0);
+        // Packet 2: TCP non-SYN ACK (`flags = ACK = 0x10`) checking `blocks_transit_dst`.
+        let mut tcp_ack = vec![0u8; 40];
+        tcp_ack[0] = 0x45;
+        tcp_ack[2..4].copy_from_slice(&40u16.to_be_bytes());
+        tcp_ack[8] = 64;
+        tcp_ack[9] = 6; // TCP
+        tcp_ack[12..16].copy_from_slice(&[100, 64, 0, 1]);
+        tcp_ack[16..20].copy_from_slice(&[8, 8, 8, 8]);
+        tcp_ack[20..22].copy_from_slice(&443u16.to_be_bytes());
+        tcp_ack[22..24].copy_from_slice(&50000u16.to_be_bytes());
+        tcp_ack[32] = 0x50; // data offset = 20B
+        tcp_ack[33] = 0x10; // ACK (non-SYN)
+        // Packet 3: distinct tracked UDP flow (`acquires batch_flow_guard` again), followed by
+        // Packet 4: different UDP tuple triggering `blocks_transit_dst`.
+        let udp3 = build_ipv4_udp([100, 64, 0, 1], [100, 64, 0, 2], 443, 53002, b"three", 0, None, 0);
+        let udp4 = build_ipv4_udp([100, 64, 0, 1], [1, 1, 1, 1], 443, 53001, b"four", 0, None, 0);
+
+        let filter = LeafLockCheckingTransitFilter {
+            flows: flows.clone(),
+            saw_locked_during_transit_check: AtomicBool::new(false),
+        };
+        let mut batch = vec![
+            PacketMut::from(udp1.as_slice()),
+            PacketMut::from(tcp_ack.as_slice()),
+            PacketMut::from(udp3.as_slice()),
+            PacketMut::from(udp4.as_slice()),
+        ];
+        let mut harvest = InboundHarvest::default();
+        filter_inbound_from_peer_with_caps_at_gen_flags(
+            &filter,
+            false,
+            true,
+            &flows,
+            Some(flows.current_generation()),
+            None,
+            PeerId(1),
+            &mut batch,
+            RejectConfig::default(),
+            &mut harvest,
+            None,
+            None,
+            None,
+            Instant::now(),
+        );
+        assert_eq!(batch.len(), 4);
+        assert!(
+            !filter.saw_locked_during_transit_check.load(Ordering::Relaxed),
+            "FlowCache lock must be released before calling filter.blocks_transit_dst"
+        );
     }
 }
