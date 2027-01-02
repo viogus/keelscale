@@ -520,13 +520,25 @@ impl ControlState {
     /// Expire timed-out HA router probes (triggering immediate `PrimaryRoutes` failover), reap
     /// stale unstreamed `ephemeral` registrations, and dispatch fresh `PingRequest` probe IDs.
     pub fn tick_ha_probes(&self) {
+        self.tick_ha_probes_with_wake(true);
+    }
+
+    /// Variant of [`Self::tick_ha_probes`] called from the HA maintenance loop right before
+    /// `evict_unauthorized`, skipping a redundant self-notification on `revocation_wake`.
+    pub(crate) fn tick_ha_probes_for_ha_loop(&self) {
+        self.tick_ha_probes_with_wake(false);
+    }
+
+    fn tick_ha_probes_with_wake(&self, notify_revocation: bool) {
         let reaped = {
             let mut guard = self.lock_inner();
             tick_ha_probes_inner(&mut guard, &self.rev_tx, &self.rng, MAX_PENDING_HA_PROBES)
         };
         if reaped {
             self.auth_keys_notify.notify_one();
-            self.revocation_wake.notify_one();
+            if notify_revocation {
+                self.revocation_wake.notify_one();
+            }
         }
     }
 

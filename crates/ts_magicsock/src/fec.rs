@@ -741,11 +741,10 @@ impl FecDecoder {
             }
         }
 
+        let slot_idx = self.find_or_alloc_slot(hdr.block_id, hdr.k, hdr.m, touch)?;
         if hdr.m == 2 && self.s1_ring.is_none() {
             self.s1_ring = Some(Box::new([[0u8; MAX_PROTECTED_LEN]; FEC_DECODER_RING_SIZE]));
         }
-
-        let slot_idx = self.find_or_alloc_slot(hdr.block_id, hdr.k, hdr.m, touch)?;
         let data_mask = (1u16 << hdr.k) - 1;
         let idx = usize::from(hdr.shard_idx);
         let bit = 1u16 << idx;
@@ -949,6 +948,23 @@ impl FecDecoder {
                 self.scratch.rec_b[t] = vb;
             }
 
+            let len_a = usize::from(u16::from_be_bytes([
+                self.scratch.rec_a[0],
+                self.scratch.rec_a[1],
+            ]));
+            let len_b = usize::from(u16::from_be_bytes([
+                self.scratch.rec_b[0],
+                self.scratch.rec_b[1],
+            ]));
+            if len_a == 0
+                || len_a > p0_len
+                || len_a > MAX_FEC_SHARD_LEN
+                || len_b == 0
+                || len_b > p0_len
+                || len_b > MAX_FEC_SHARD_LEN
+            {
+                return;
+            }
             self.commit_recovered_shard(slot_idx, a, p0_len, false, emit);
             self.commit_recovered_shard(slot_idx, b, p0_len, true, emit);
         }

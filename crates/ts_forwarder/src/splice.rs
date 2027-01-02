@@ -461,11 +461,14 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::VecDeque, task::Waker};
+    use std::{collections::VecDeque, sync::Mutex, task::Waker};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    /// Serializes direct inspections of the process-global `buf_pool` across forwarder splice tests.
+    static TEST_FORWARDER_POOL_LOCK: Mutex<()> = Mutex::new(());
 
     enum Read {
         Data(Vec<u8>),
@@ -967,6 +970,9 @@ mod tests {
         assert_eq!(got_resp, expected_reply);
 
         // 4. Mid-flight abort / future drop returns retained slab cleanly to `buf_pool`:
+        let _pool_guard = TEST_FORWARDER_POOL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = ts_netstack_smoltcp::netcore::buf_pool::trim_idle(std::time::Duration::ZERO);
         let mut abort_a = ControlledPeer {
             rx_chunks: VecDeque::from([Some(vec![0x5Au8; 1024])]),

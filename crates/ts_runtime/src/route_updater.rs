@@ -1269,4 +1269,111 @@ mod tests {
         assert!(snap2.peers.contains_key("tokyo"));
         assert!(!snap2.peers.contains_key("osaka"));
     }
+
+    #[tokio::test]
+    async fn liveness_only_online_change_fails_over_auto_exit_node_end_to_end() {
+        use crate::{
+            actor::Spawn as _,
+            dataplane::DataplaneActor,
+            env::{Env, ForwarderConfig},
+            peer_tracker::PeerTracker,
+        };
+
+        let keys = ts_keys::NodeState::generate();
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let fwd_cfg = ForwarderConfig {
+            exit_node: Some(ts_control::ExitNodeSelector::Auto),
+            ..ForwarderConfig::from_control_config(&ts_control::Config::default())
+        };
+        let (env, pref_cells) = Env::new_with_runtime_txs(keys, sd_rx, fwd_cfg);
+
+        let dp = DataplaneActor::spawn(env.clone());
+        let (_home_tx, home_rx) = watch::channel(None);
+        let mderp = Multiderp::spawn((env.clone(), dp.clone(), home_rx.clone()));
+        let direct = DirectManager::spawn((env.clone(), dp.clone(), mderp.clone()));
+        let tracker = PeerTracker::spawn(env.clone());
+        let (active_exit_tx, mut active_exit_rx) = watch::channel(None);
+        let (_sr_tx, sr_rx) = watch::channel(None);
+        let _updater = RouteUpdater::spawn((
+            mderp,
+            direct,
+            env.clone(),
+            OverlayTransportId(0),
+            OverlayTransportId(1),
+            active_exit_tx,
+            pref_cells.auto_exit,
+            home_rx,
+            sr_rx,
+            false,
+        ));
+        drop(tracker.ask(crate::peer_tracker::AllPeers).await.unwrap());
+        tokio::task::yield_now().await;
+
+        let mut self_node = split_router_node();
+        self_node.id = 100;
+        self_node.stable_id = ts_control::StableNodeId("self-node".to_string());
+        self_node.tailnet = Some("ts.net".to_string());
+        self_node.accepted_routes.clear();
+
+        let mk_exit = |id: i64, sid: &str, v4_last: u8, key_byte: u8| {
+            let mut n = split_router_node();
+            n.id = id;
+            n.stable_id = ts_control::StableNodeId(sid.to_string());
+            n.hostname = sid.to_string();
+            n.tailnet = Some("ts.net".to_string());
+            n.node_key = ts_keys::NodePrivateKey::from([key_byte; 32]).public_key();
+            n.disco_key = Some(ts_keys::DiscoPrivateKey::from([key_byte ^ 0x5A; 32]).public_key());
+            let v4: ipnet::Ipv4Net = format!("100.64.0.{v4_last}/32").parse().unwrap();
+            n.tailnet_address.ipv4 = v4;
+            n.addresses = vec![ipnet::IpNet::V4(v4)];
+            n.accepted_routes = vec![
+                ipnet::IpNet::V4(v4),
+                "0.0.0.0/0".parse().unwrap(),
+                "::/0".parse().unwrap(),
+            ];
+            n.online = Some(true);
+            n
+        };
+        let exit_a = mk_exit(201, "exit-a", 21, 0x61);
+        let exit_b = mk_exit(202, "exit-b", 22, 0x62);
+
+        env.publish(Arc::new(ts_control::StateUpdate {
+            from_cache: false,
+            new_map_session: true,
+            node: Some(self_node),
+            peer_update: Some(ts_control::PeerUpdate::Full(vec![
+                exit_a.clone(),
+                exit_b.clone(),
+            ])),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while active_exit_rx.borrow().as_ref() != Some(&exit_a.stable_id) {
+                active_exit_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("Auto selector must initially pick online exit-a");
+
+        // Flip `exit-a` offline via standalone `OnlineChange` (`PeerState { liveness_only: true }`):
+        // `RouteUpdater` MUST immediately fail over `active_exit_rx` to `exit-b`!
+        env.publish(Arc::new(ts_control::StateUpdate {
+            from_cache: false,
+            online_change: std::collections::BTreeMap::from([(exit_a.id, false)]),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while active_exit_rx.borrow().as_ref() != Some(&exit_b.stable_id) {
+                active_exit_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("liveness_only OnlineChange must fail over ExitNodeSelector::Auto from exit-a to exit-b");
+    }
 }

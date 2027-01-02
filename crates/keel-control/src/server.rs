@@ -1471,6 +1471,7 @@ fn spawn_map_stream_guardian(
     done: Arc<std::sync::atomic::AtomicBool>,
     cancel_reap_delay: Duration,
     drain_check_interval: Duration,
+    stall_timeout: Duration,
     #[cfg(test)] loop_ticks: Option<Arc<std::sync::atomic::AtomicUsize>>,
 ) {
     tokio::spawn(async move {
@@ -1540,7 +1541,7 @@ fn spawn_map_stream_guardian(
                     } else if cur != last_seen {
                         last_seen = cur;
                         stall_since = Some(tokio::time::Instant::now());
-                    } else if stall_since.is_some_and(|t| t.elapsed() >= H2_DRAIN_STALL_TIMEOUT) {
+                    } else if stall_since.is_some_and(|t| t.elapsed() >= stall_timeout) {
                         tracker.force_close_conn();
                         return;
                     }
@@ -1642,6 +1643,7 @@ fn build_map_stream_body(
         active_stream_guard,
         MAP_CANCEL_REAP_TIMEOUT,
         MAP_DRAIN_CHECK_INTERVAL,
+        H2_DRAIN_STALL_TIMEOUT,
         #[cfg(test)]
         None,
     )
@@ -1675,6 +1677,41 @@ pub(crate) fn build_map_stream_body_for_test(
         active_stream_guard,
         cancel_reap_delay,
         drain_check_interval,
+        H2_DRAIN_STALL_TIMEOUT,
+        loop_ticks,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_map_stream_body_with_stall_for_test(
+    state: Arc<ControlState>,
+    guard: MapSessionGuard,
+    ping_rx: mpsc::Receiver<String>,
+    rev_rx: watch::Receiver<u64>,
+    shutdown_rx: watch::Receiver<bool>,
+    compress_zstd: bool,
+    want_keepalive: bool,
+    tracker: Arc<ConnAuthTracker>,
+    active_stream_guard: ActiveMapStreamGuard,
+    cancel_reap_delay: Duration,
+    drain_check_interval: Duration,
+    stall_timeout: Duration,
+    loop_ticks: Option<Arc<std::sync::atomic::AtomicUsize>>,
+) -> RpcBody {
+    build_map_stream_body_inner(
+        state,
+        guard,
+        ping_rx,
+        rev_rx,
+        shutdown_rx,
+        compress_zstd,
+        want_keepalive,
+        tracker,
+        active_stream_guard,
+        cancel_reap_delay,
+        drain_check_interval,
+        stall_timeout,
         loop_ticks,
     )
 }
@@ -1692,6 +1729,7 @@ fn build_map_stream_body_inner(
     active_stream_guard: ActiveMapStreamGuard,
     cancel_reap_delay: Duration,
     drain_check_interval: Duration,
+    stall_timeout: Duration,
     #[cfg(test)] loop_ticks: Option<Arc<std::sync::atomic::AtomicUsize>>,
 ) -> RpcBody {
     let mut keepalive = tokio::time::interval_at(
@@ -1716,6 +1754,7 @@ fn build_map_stream_body_inner(
         Arc::clone(&done),
         cancel_reap_delay,
         drain_check_interval,
+        stall_timeout,
         #[cfg(test)]
         loop_ticks,
     );

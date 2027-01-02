@@ -5545,3 +5545,140 @@ async fn persist_rollback_and_post_persist_error_wake_ha_and_revocation_notifier
         .await
         .expect("purging unstreamed ephemeral on persist rollback must notify revocation_wake");
 }
+
+#[tokio::test]
+async fn ha_loop_tick_skips_redundant_self_revocation_wake_and_guardian_reaps_stalled_chunk_drain() {
+    use http_body_util::BodyExt as _;
+    use std::sync::Arc;
+
+    let n1 = NodeState::generate();
+    let ephem_secret = "res05-minor-ephem-secret";
+    let ephem_sha = {
+        let d = digest(&SHA256, ephem_secret.as_bytes());
+        let mut s = String::with_capacity(64);
+        for b in d.as_ref() {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    };
+    let manifest_raw = format!(
+        r#"{{
+          "domain": "minor.keel.test",
+          "users": [{{ "id": 1, "login_name": "ops@keel.test" }}],
+          "nodes": [
+            {{
+              "id": 1,
+              "name": "r1",
+              "user": "ops@keel.test",
+              "node_key": "{}",
+              "machine_key": "{}",
+              "ipv4": "100.64.0.1",
+              "tags": ["tag:router"]
+            }}
+          ],
+          "bootstrap_keys": [
+            {{ "name": "eph", "key_sha256": "{ephem_sha}", "tags": ["tag:router"], "ephemeral": true, "reusable": true }}
+          ],
+          "acls": [{{ "src": ["*"], "dst": ["*:*"] }}]
+        }}"#,
+        n1.node_keys.public, n1.machine_keys.public,
+    );
+    let manifest = TailnetManifest::parse_and_validate(&manifest_raw).unwrap();
+    let state = crate::state::ControlState::new(manifest, None).unwrap();
+
+    // 1. Reaping a stale unstreamed ephemeral from inside the HA loop (`tick_ha_probes_for_ha_loop`)
+    //    must NOT self-notify `revocation_wake` (since the HA loop calls `evict_unauthorized` on
+    //    the very next line), whereas external `tick_ha_probes()` still notifies `revocation_wake`.
+    let dyn_eph = NodeState::generate();
+    let (reg_resp, _) = state
+        .handle_register_async(
+            dyn_eph.machine_keys.public,
+            crate::wire::WireRegisterRequest {
+                version: 109,
+                node_key: Some(dyn_eph.node_keys.public),
+                auth: Some(crate::wire::WireRegisterAuth {
+                    auth_key: ephem_secret.to_string(),
+                }),
+                ephemeral: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(reg_resp.machine_authorized);
+    {
+        let mut inner = state.lock_inner();
+        let eid = *inner.key_to_id.get(&dyn_eph.node_keys.public).unwrap();
+        let rec = inner.nodes.get_mut(&eid).unwrap();
+        rec.created -= chrono::Duration::seconds(120);
+        rec.last_seen = None;
+    }
+    let rev_waiter = state.revocation_wake_notifier().notified();
+    tokio::pin!(rev_waiter);
+    rev_waiter.as_mut().enable();
+    state.tick_ha_probes_for_ha_loop();
+    assert!(!state.needs_ha_tick());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), rev_waiter)
+            .await
+            .is_err(),
+        "tick_ha_probes_for_ha_loop must not emit redundant self revocation_wake"
+    );
+
+    // 2. Active chunk-drain stall (`drain_active == true` -> `stall_timeout` force-close):
+    //    Poll the initial map frame chunk so `chunk_map_frame` flips `drain_active = true` and
+    //    wakes `drain_notify`, then leave `body` unpolled past `stall_timeout` (`60ms`) without
+    //    cancelling the session -> guardian MUST call `force_close_conn()`.
+    let (guard, ping_rx, rev_rx) = state
+        .open_map_session_async(
+            n1.machine_keys.public,
+            crate::wire::WireMapRequest {
+                version: 109,
+                node_key: Some(n1.node_keys.public),
+                disco_key: Some(n1.disco_keys.public),
+                stream: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let pools = crate::server::ConnectionPools::new();
+    let (unauth_slot, _unauth_cancel) = pools
+        .preauth_pool
+        .try_acquire(IpAddr::V4(Ipv4Addr::LOCALHOST), &pools.preauth_ip_limiter)
+        .unwrap();
+    let (authed_cancel_tx, _authed_cancel_rx) = watch::channel(false);
+    let tracker = crate::admission::ConnAuthTracker::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        n1.machine_keys.public,
+        unauth_slot,
+        authed_cancel_tx,
+        &pools,
+    );
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let active_guard = tracker.enter_map_stream();
+    let mut body = crate::server::build_map_stream_body_with_stall_for_test(
+        Arc::clone(&state),
+        guard,
+        ping_rx,
+        rev_rx,
+        shutdown_rx,
+        false,
+        false,
+        Arc::clone(&tracker),
+        active_guard,
+        Duration::from_millis(60),
+        Duration::from_millis(15),
+        Duration::from_millis(55),
+        None,
+    );
+    let first_chunk = body.frame().await.expect("initial map chunk").unwrap();
+    assert!(first_chunk.is_data());
+    assert!(!tracker.is_force_closed());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        tracker.is_force_closed(),
+        "stalled active chunk drain must trigger guardian force_close_conn after stall_timeout"
+    );
+    drop(body);
+}

@@ -518,7 +518,7 @@ pub(crate) fn spawn_control_server_with_drain_timeout(
                     () = &mut rev_notified => {}
                 }
             }
-            ha_state.tick_ha_probes();
+            ha_state.tick_ha_probes_for_ha_loop();
             ha_machine_limiter.evict_unauthorized(|mk, tier| {
                 ha_state.has_active_authorized_machine_for_tier(mk, tier)
             });

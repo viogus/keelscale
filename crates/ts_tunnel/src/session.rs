@@ -1823,5 +1823,57 @@ mod tests {
             audit[0].0 && audit[0].1.len() == 256 && audit[0].1.iter().all(|&b| b == 0),
             "swapped Phase-C-rejected 256B plaintext must be completely zeroized"
         );
+
+        // Exercise `precheck_bucket` + `open_slot` + `accept_bucket` (mixed-peer Phase A/B/C path):
+        let recv_bucket = ReceiveSession::new(key, id, now);
+        let mut bucket_pkts = vec![
+            valid[0].clone(),
+            valid[0].clone(),
+            PacketMut::from(&[0xEEu8; 7]),
+            valid[1].clone(),
+        ];
+        let mut bucket_states = Vec::new();
+        let (cands, _) = recv_bucket.precheck_bucket(&mut bucket_pkts, &mut bucket_states);
+        assert_eq!(cands, 3);
+        for (pkt, st) in bucket_pkts.iter_mut().zip(bucket_states.iter_mut()) {
+            recv_bucket.open_slot(st, pkt);
+        }
+        ZEROIZE_AUDIT_LOG.with(|log| *log.borrow_mut() = Some(Vec::new()));
+        recv_bucket.accept_bucket(&mut bucket_pkts, &mut bucket_states);
+        assert_eq!(bucket_pkts.len(), 2);
+        let bucket_audit = ZEROIZE_AUDIT_LOG.with(|log| log.borrow_mut().take().unwrap());
+        assert_eq!(
+            bucket_audit.len(),
+            1,
+            "accept_bucket must zeroize ONLY Phase-C-rejected plaintext and skip Phase-A REJECT"
+        );
+        assert!(bucket_audit[0].0 && bucket_audit[0].1.iter().all(|&b| b == 0));
+
+        // Exercise `recv.decrypt` above the 36 KiB multi-core `decrypt_parallel_with_state`
+        // threshold with BOTH an intra-batch duplicate plaintext AND a Phase-A `REJECT` packet:
+        let par_send = TransmitSession::new(key, id, now);
+        let mut par_recv = ReceiveSession::new(key, id, now);
+        let count = if cfg!(miri) { 4 } else { 36 };
+        let mut par_pkts: Vec<PacketMut> = (0..count)
+            .map(|_| {
+                let mut p = PacketMut::with_space(32, 1280, 32);
+                p.as_mut().fill(0x5C);
+                p
+            })
+            .collect();
+        assert_eq!(par_send.encrypt_slice(&mut par_pkts), count);
+        let dup_plain = par_pkts[0].clone();
+        par_pkts.insert(1, dup_plain);
+        par_pkts.insert(2, PacketMut::from(&[0xEEu8; 7]));
+        ZEROIZE_AUDIT_LOG.with(|log| *log.borrow_mut() = Some(Vec::new()));
+        let par_out = par_recv.decrypt(par_pkts);
+        assert_eq!(par_out.len(), count);
+        let par_audit = ZEROIZE_AUDIT_LOG.with(|log| log.borrow_mut().take().unwrap());
+        assert_eq!(
+            par_audit.len(),
+            1,
+            "parallel decrypt must zeroize ONLY Phase-C-rejected plaintext and skip Phase-A REJECT"
+        );
+        assert!(par_audit[0].0 && par_audit[0].1.iter().all(|&b| b == 0));
     }
 }

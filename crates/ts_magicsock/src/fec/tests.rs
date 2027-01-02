@@ -1092,3 +1092,65 @@
             }
         }
     }
+
+#[test]
+fn conflicting_m2_shard_on_active_m1_block_skips_s1_alloc_and_corrupt_dual_parity_is_atomic() {
+    // 1. Conflicting `m == 2` packet targeting an active `m == 1` block MUST fail with
+    //    `ConflictingBlockParams` BEFORE lazily allocating the `~11.5 KiB` `s1_ring`.
+    let mut enc_m1 = FecEncoder::new(4, 1).unwrap();
+    let mut wires_m1 = Vec::new();
+    enc_m1
+        .encode(&[0x33u8; 64], |w| wires_m1.push(w.to_vec()))
+        .unwrap();
+    let mut dec = FecDecoder::new();
+    let heap_before = dec.heap_bytes_for_test();
+    assert!(heap_before <= 16 * 1024);
+    dec.decode(&wires_m1[0], |_, _| {}).unwrap();
+    assert_eq!(dec.heap_bytes_for_test(), heap_before);
+
+    // Craft a conflicting `m = 2, k = 4` shard for the SAME active `block_id = 0`.
+    let mut bad_m2 = vec![FEC_MAGIC[0], FEC_MAGIC[1], 0, 0, 1, (4 << 4) | 2, 0, 64];
+    bad_m2.extend_from_slice(&[0x44u8; 64]);
+    assert_eq!(
+        dec.decode(&bad_m2, |_, _| {}),
+        Err(FecError::ConflictingBlockParams)
+    );
+    assert_eq!(
+        dec.heap_bytes_for_test(),
+        heap_before,
+        "conflicting m=2 shard on active m=1 block must not allocate lazy s1_ring"
+    );
+
+    // 2. Dual erasure (`missing_count == 2`) where corrupted parity bytes solve `rec_a` to a
+    //    valid `orig_len = 64` and `rec_b` to an out-of-range `orig_len = 0xFF40`:
+    //    `try_recover` MUST pre-validate both headers and emit 0 shards rather than partially
+    //    committing/emitting `rec_a`.
+    let mut enc_m2 = FecEncoder::new(4, 2).unwrap();
+    let mut wires_m2 = Vec::new();
+    for s in 0..4u8 {
+        enc_m2
+            .encode(&[0x10 + s; 64], |w| wires_m2.push(w.to_vec()))
+            .unwrap();
+    }
+    assert_eq!(wires_m2.len(), 6);
+    let mut p0_corrupt = wires_m2[4].clone();
+    let mut p1_corrupt = wires_m2[5].clone();
+    // Perturb `rec_b`'s high `orig_len` byte by `0xFF` while leaving `rec_a`'s `orig_len` untouched (`64`).
+    p0_corrupt[8] ^= 0xFF;
+    p1_corrupt[8] ^= gf_mul(0xFF, PARITY1_COEFF[1]);
+
+    let mut dec2 = FecDecoder::new();
+    let mut recovered_emitted = 0usize;
+    for w in [&wires_m2[2], &wires_m2[3], &p0_corrupt, &p1_corrupt] {
+        dec2.decode(w, |meta, _| {
+            if meta.recovered {
+                recovered_emitted += 1;
+            }
+        })
+        .unwrap();
+    }
+    assert_eq!(
+        recovered_emitted, 0,
+        "corrupted dual-erasure parity pair must reject atomically without emitting rec_a"
+    );
+}
