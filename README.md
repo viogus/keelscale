@@ -55,14 +55,14 @@ cargo test --locked -p keelscale --bins --tests
 cargo test --locked -p keel-control --bins --tests
 cargo test --locked -p keelscale_tunnel --features ring-aead
 
-# Static Linux musl release binaries
+# Static Linux musl release binaries (pass --no-default-features --features slim-logs on keelscale for slim router builds without embedded keel-derper)
 cargo build --release --locked -p keelscale --bin keelscaled --target x86_64-unknown-linux-musl
 cargo build --release --locked -p keel-control --bin keel-control --target x86_64-unknown-linux-musl
 
 # OpenWrt .apk / .ipk packaging from a prebuilt musl binary
 sh scripts/package-openwrt.sh \
   --bin target/aarch64-unknown-linux-musl/release/keelscaled \
-  --arch aarch64_cortex-a53 --version 0.9.14 --release 1 --out-dir dist
+  --arch aarch64_cortex-a53 --version 0.9.15 --release 1 --out-dir dist
 ```
 
 ### Run a Node

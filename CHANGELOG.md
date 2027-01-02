@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.15] - 2027-01-02
+
+### Performance & Memory
+- **Single-cache-line `64 B` `PacketMut` & WireGuard Phase-C `REJECT` zeroize bypass (`crates/ts_packet`, `crates/ts_tunnel`, `crates/ts_dataplane`)**:
+  - Packed `PacketMut` from `96 B` (`1.5` cache lines) to `64 B` (`1` cache line, compile-time asserted) with zero heap allocations on both IPv4 and IPv6 UDP RX by storing 28-bit IPv6 `flowinfo` (`flowinfo_lo: [u8; 3]` + top 4 bits in `rx_flags`) and `scope_id` inline (`PackedUdpRx::V6NoLocal`), cutting packet-batch metadata footprint by `33%` and accelerating `dp_inbound_batch64` (`-3.8%`, `850.1 ns -> 818.2 ns`, `0` allocs) and `dp_outbound_batch64` (`-2.3%`, `823.3 ns -> 804.2 ns`, `0` allocs).
+  - Synchronized `states.swap` across `ReceiveSession::commit_recv_mixed` Phase-C compaction so pre-AEAD `PackedSlotState::REJECT` ciphertexts skip redundant `zeroize_one_pkt` passes while all AEAD-opened plaintexts (including Phase-C anti-replay rejects and disappeared-peer batches) remain 100% zeroized before pool return or drop.
+- **O(N) `keel-control` netmap builder (`3.9x` faster), reusable zstd TLS & zero-idle-wakeup event loops (`crates/keel-control`, `crates/ts_runtime`, `crates/ts_dataplane`)**:
+  - Replaced per-subscriber netmap cloning and intermediate `serde_json::Value` trees in `keel-control` with precomputed `Arc<CachedManifestDerived>` / `Arc<PeerWireEntry>` templates, ABA-safe monotonic `(manifest_id, generation)` cache keys, and bounded thread-local `ZSTD_ENCODER_TLS` (`shrink_to(64 KiB)` on both success and error paths), cutting 100-peer full netmap generation by **`-74.5%`** (`269.6 µs -> 69.1 µs`) and 100-peer delta broadcast by **`-36.6%`** (`7.31 µs -> 4.65 µs`).
+  - Converted `PeerDb` to copy-on-write `Arc<Node>`, silenced pure `PeerSeenChange` delta wakeups while fast-pathing `PeerState { liveness_only: true }` in `RouteUpdater` (preserving immediate `ExitNodeSelector::Auto` health failover), and replaced periodic `1s`/`5s`/`60s` polling ticks across `keel-control` (revocation/expiry + HA probe loops), `RouteUpdater`, and `DataPlane` (`next_reap_deadline`) with exact-deadline `Notify`-driven sleeps (`0` idle CPU wakeups/sec).
+- **Incremental GF(256) syndrome `FecDecoder` (`-88%` RAM/peer), lazy `64 B` `StickyFlowTable` (`832 KiB -> 0 B`), on-demand pooled TCP splice & adaptive socket/GRO caps (`crates/ts_magicsock`, `crates/ts_split_route`, `crates/ts_forwarder`, `crates/ts_netstack_smoltcp`, `crates/ts_derp`)**:
+  - Replaced `FecDecoder`'s raw `8 x 1,504 B` per-block shard matrix (`~134 KiB/peer`) with incremental GF(256) parity-check syndrome accumulators (`s0` + post-admission lazy/eager `s1_ring` and atomic `m == 2` dual-parity header validation), shrinking active FEC decoder memory by **`-88%`** (`~15.2 KiB/peer`).
+  - Deferred `StickyFlowTable` (`8,192` slots) allocation until first split-route flow insertion (`832 KiB -> 0 B` when unused) and packed `FlowSlot` from `104 B` to `64 B` (`16 µs`-tick monotonic epoch with ceiling sub-`16 µs` TTL quantization, `-38.5%` active RAM).
+  - Replaced `tokio::io::copy_bidirectional_with_sizes` (`2 x 16 KiB` permanently resident per idle TCP forwarder connection) with safe `#![forbid(unsafe_code)]` `PooledBidirectionalSplice` leasing buffers on demand from `ts_netstack_smoltcp::netcore::buf_pool` (8-way sharded 3-tier (`320 B` / `2,048 B` / `65,536 B`)) (`0 B` idle per-connection buffer footprint while retaining active slab leases across cooperative yields).
+  - Added hierarchical cgroup-v1/v2-aware (`min(MemTotal, cgroup) / 32`) adaptive `SO_*BUFFORCE` socket caps, lazy `1.0 MiB`-budgeted `UDP_GRO` buffers with `60s` idle reclamation, packed `AtomicU64` GSO token bucket, unfragmented UDP dataplane fast path, `ExitNodeLanFilter` hot-path specialization, single-lookup `FlowTable` `Entry` path, and zero-copy `Bytes` broadcast with `WriteVectored` coalescing in `keel-derper`.
+
+### Binary Size
+- **Release binary slimming (`-295.8 KiB` / `-4.58%` default `keelscaled`, `-475.4 KiB` / `-7.37%` `--no-default-features --features slim-logs`) (`Cargo.toml`, `src/`, `crates/ts_bart`, `crates/ts_packetfilter`, `crates/ts_host_net`)**:
+  - Removed the external `nom` parser dependency from `ts_packetfilter`, replaced `ts_bart` static `allot`/`rank` lookup tables with compact bit operations, dropped `curve25519-dalek` `precomputed-tables` while keeping `opt-level = 2` on `curve25519-dalek`/`x25519-dalek` (`71.0 µs` X25519 keygen+DH, `0` allocs), decoupled cold CLI `clap` paths, set default release log ceiling to `tracing/release_max_level_info` via default-on `slim-logs` (omitted under `--no-default-features --features ...,debug-logs`), gated embedded `keel-derper` behind default-on `derper` feature for slim router builds, and enabled dynamic LLD `--icf=all` + `--no-dynamic-linker` + `.eh_frame` stripping on static Linux musl targets.
+
+### Added
+- **`dinit` service manager support for DERP relays (`scripts/deploy-fleet.sh`, `scripts/sync-derp-keys.sh`, `scripts/test-deploy-fleet-derp.sh`)**:
+  - Added Chimera Linux / `dinit` service supervision, `derp-recv-cert` reload hooks, and host-architecture-guarded binary validation across `deploy-fleet.sh` and `sync-derp-keys.sh`.
+
+### Fixed
+- **Standalone `keel-control` package build without workspace feature unification (`crates/ts_control`, `crates/keel-control`)**:
+  - Gated `ts_control::control_dialer` on `#[cfg(feature = "async_tokio")]` so standalone `cargo build --release --locked -p keel-control --bin keel-control` compiles cleanly without pulling `ts_control/async_tokio` into the coordination server binary.
+- **Control-plane HA/revocation wakeups on persistence rollback & hierarchical cgroup v2 `memory.max` detection (`crates/keel-control`, `crates/ts_magicsock`)**:
+  - Signaled `revocation_wake` and `ha_wake` across `persist_override_with_rollback`, `best_effort_restore_persisted_state`, and post-persist registration error paths so rolled-back node expiry deadlines re-arm event-driven timers immediately; walked ancestor cgroup v2 `memory.max` files when leaf cgroups report `max`.
+
 ## [0.9.14] - 2027-01-02
 
 ### Security

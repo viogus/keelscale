@@ -10,7 +10,7 @@ For cryptographic review details, see [docs/CRYPTO_AUDIT.md](CRYPTO_AUDIT.md). F
 
 Keelscale separates edge nodes from the coordination server into two static executables:
 
-- **`keelscaled`** (root `keelscale` crate): BusyBox-style `argv[0]` dispatch for `keelscaled` (daemon), `keel` (single-threaded CLI), and `keel-derper` (DERP v2 + STUN relay).
+- **`keelscaled`** (root `keelscale` crate): BusyBox-style `argv[0]` dispatch for `keelscaled` (daemon), `keel` (single-threaded CLI), and `keel-derper` (DERP v2 + STUN relay, default-on `derper` Cargo feature; omitted in `--no-default-features` slim router builds).
 - **`keel-control`** (`crates/keel-control`): Standalone stateless, zero-database GitOps TS2021 (`Noise_IK` + HTTP/2) coordination server (`serve`, `check`, `export-headscale`, manifest admin).
 
 | Layer | Crates | Responsibility |
@@ -56,10 +56,10 @@ Inside `keelscaled`, `keelscale-engine::Device` runs Tokio (`512 KiB` worker sta
 ```
 
 - **`ControlRunner`**: Maintains the `Noise_IK` + HTTP/2 long-poll stream with jittered backoff, incremental `MapResponse` delta application, and key-expiry reauth gating.
-- **`PeerTracker`**: Owns active netmap peers, compiles live `BartFilter` + `ExitNodeLanFilter` + `ShieldsUpFilter` snapshots, and serves lock-free peer lookups for co-located `keel-derper` and CLI queries.
+- **`PeerTracker`**: Owns active netmap peers via copy-on-write `Arc<Node>` (`PeerDb`), skips ACL/route rebuilds on pure `PeerSeenChange` / `PeerState { liveness_only: true }` updates (while preserving immediate `ExitNodeSelector::Auto` failover), compiles live `BartFilter` + `ExitNodeLanFilter` + `ShieldsUpFilter` snapshots, and serves lock-free peer lookups for co-located `keel-derper` and CLI queries.
 - **`DirectManager` & `Multiderp`**: Drives STUN discovery, Disco hole punching, built-in multi-port Geneve `PeerRelay` (with `UDP_SEGMENT`/`UDP_GRO` batching and sub-second dead-hub failover), ephemeral UDP port hopping, PMTU blackhole detection, `1.5–2.5s` all-UDP blackhole fallback to TCP-TLS `:443` with DERP region rotation, and staggered `FrameType::Restarting` reconnects.
-- **`DataplaneActor` & `TunActor`**: Runs lock-split TX/RX 128-packet batching across `1..=8` Linux `IFF_MULTI_QUEUE` TUN queues (`KEEL_TUN_QUEUES`) and `SO_REUSEPORT` UDP queues (`KEEL_UDP_QUEUES`), with zero-alloc TCP `SYN`/`SYN+ACK` MSS clamping and an interactive express lane (DNS/ICMP/SYN/pure-ACK).
-- **`ForwarderActor`**: Lazily instantiates `1..=8` flow-hashed `smoltcp + ts_forwarder` shards only when userspace networking or SNAT subnet/exit-node forwarding is used, backed by sparse bitset `PortGate` tables and idle-trimmed buffer pools.
+- **`DataplaneActor` & `TunActor`**: Runs lock-split TX/RX 128-packet batching across `1..=8` Linux `IFF_MULTI_QUEUE` TUN queues (`KEEL_TUN_QUEUES`) and `SO_REUSEPORT` UDP queues (`KEEL_UDP_QUEUES`), with zero-alloc TCP `SYN`/`SYN+ACK` MSS clamping, an interactive express lane (DNS/ICMP/SYN/pure-ACK), and exact-deadline event-driven idle timers (`0` idle CPU wakeups/sec across dataplane, `RouteUpdater`, and `keel-control`).
+- **`ForwarderActor`**: Lazily instantiates `1..=8` flow-hashed `smoltcp + ts_forwarder` shards only when userspace networking or SNAT subnet/exit-node forwarding is used, backed by sparse bitset `PortGate` tables and on-demand pooled `PooledBidirectionalSplice` TCP buffers (`0 B` idle per-connection buffer footprint).
 
 ---
 
@@ -80,9 +80,9 @@ Inside `keelscaled`, `keelscale-engine::Device` runs Tokio (`512 KiB` worker sta
                                                                   └─ down_dispatcher (DERP / idle trim)
 ```
 
-- **Three-Phase Lock-Free RX AEAD**: `ts_tunnel` splits receive into brief pre-check (`prepare_recv_mixed`), unlocked parallel ChaCha20-Poly1305 decryption, and single-lock replay-window commit (`commit_recv_mixed`).
-- **Bounded Memory**: Queue channel capacities and memory-adaptive `SO_*BUFFORCE` budgets (`min(MemTotal, cgroup) / 32`) divide across active queues; `UDP_GRO` uses a `1.0 MiB` shared `GroSlotBudget` with lazy allocation and 60s idle trim; `ts_packet::pool` and `smoltcp::netcore::buf_pool` (8-way sharded `320 B` / `2,048 B` / `65,536 B`) automatically trim idle buffers; plaintext packets are zeroized via RAII guards before pool return or drop.
-- **Tiered Release Optimization**: `lto = "fat"`, hot crypto/dataplane/packet crates at `opt-level = 3`, cold/mixed crates at `opt-level = "s"`/`"z"`, `tracing/release_max_level_info` (opt-in `debug-logs` feature) stripping `debug!`/`trace!` in release builds, and dynamic LLD `--icf=all` + `.eh_frame` discarding on static musl.
+- **Three-Phase Lock-Free RX AEAD**: `ts_tunnel` splits receive into brief pre-check (`prepare_recv_mixed`), unlocked parallel ChaCha20-Poly1305 decryption, and single-lock replay-window commit (`commit_recv_mixed`), synchronizing slot states across compaction so pre-AEAD `REJECT` ciphertexts skip redundant zeroization while all AEAD-opened plaintexts are unconditionally zeroized.
+- **Bounded Memory**: Single-cache-line `64 B` `PacketMut` stores IPv4 and 28-bit-`flowinfo` IPv6 RX metadata inline (`0` heap allocs); queue channel capacities and hierarchical cgroup-aware `SO_*BUFFORCE` budgets (`min(MemTotal, cgroup) / 32`) divide across active queues; `UDP_GRO` uses a `1.0 MiB` shared `GroSlotBudget` with lazy allocation and 60s idle trim; active FEC decoding uses incremental GF(256) syndromes (`~15.2 KiB/peer`, `-88%` RAM) and `--route-policy` uses a lazy `64 B`-slot `StickyFlowTable` (`0 B` when inactive); `ts_packet::pool` and `smoltcp::netcore::buf_pool` (8-way sharded `320 B` / `2,048 B` / `65,536 B`) automatically trim idle buffers; plaintext packets are zeroized via RAII guards before pool return or drop.
+- **Tiered Release Optimization**: `lto = "fat"`, hot crypto/dataplane/packet crates at `opt-level = 3`, cold/mixed crates at `opt-level = "s"`/`"z"`, default-on `slim-logs` (`tracing/release_max_level_info`; omit via `--no-default-features --features ...,debug-logs` to retain `debug!` events in release builds) stripping `debug!`/`trace!` in release builds, and dynamic LLD `--icf=all` + `--no-dynamic-linker` + `.eh_frame` discarding on static musl.
 
 ---
 
