@@ -179,7 +179,7 @@ impl IpFamily {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum IpPrefix {
     V4(Ipv4Net),
     V6(Ipv6Net),
@@ -207,7 +207,7 @@ impl IpPrefix {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum RouteAction {
     Unicast { oif: u32 },
     Throw,
@@ -310,40 +310,83 @@ pub(crate) struct DumpedRoute {
     pub(crate) has_extra_nexthop: bool,
 }
 
-/// Returns `true` iff a dumped kernel route matches one of Keelscale's active `keep` entries.
-pub(crate) fn dumped_route_matches_keep(
-    route: &DumpedRoute,
-    keep: &[(IpPrefix, RouteAction)],
-) -> bool {
+/// Convert a clean Keelscale-compatible [`DumpedRoute`] into its exact `(IpPrefix, RouteAction)`
+/// lookup key, or `None` if the route carries gateway/source/TOS/metric/extra-nexthop attributes
+/// or non-truncated host bits.
+pub(crate) fn dumped_route_to_keep_key(route: &DumpedRoute) -> Option<(IpPrefix, RouteAction)> {
     if route.src_len != 0 || route.tos != 0 || route.gateway.is_some() || route.has_extra_nexthop {
-        return false;
+        return None;
     }
     let default_metric = match route.family {
         IpFamily::V4 => matches!(route.priority, None | Some(0)),
         IpFamily::V6 => matches!(route.priority, None | Some(IP6_RT_PRIO_USER)),
     };
     if !default_metric {
-        return false;
+        return None;
     }
-    keep.iter().any(|(prefix, action)| {
-        if prefix.family() != route.family {
-            return false;
-        }
-        let (plen, dst_bytes) = prefix.truncated_dst_bytes();
-        if route.dst_len != plen {
-            return false;
-        }
-        if plen > 0 && route.dst.as_deref() != Some(dst_bytes.as_slice()) {
-            return false;
-        }
-        match action {
-            RouteAction::Unicast { oif } => {
-                route.route_type == RTN_UNICAST && route.oif == Some(*oif)
+    let action = match route.route_type {
+        RTN_UNICAST => RouteAction::Unicast { oif: route.oif? },
+        RTN_THROW => RouteAction::Throw,
+        RTN_BLACKHOLE => RouteAction::Blackhole,
+        _ => return None,
+    };
+    let prefix = match route.family {
+        IpFamily::V4 => {
+            if route.dst_len > 32 {
+                return None;
             }
-            RouteAction::Throw => route.route_type == RTN_THROW,
-            RouteAction::Blackhole => route.route_type == RTN_BLACKHOLE,
+            let bytes: [u8; 4] = if route.dst_len == 0 {
+                [0; 4]
+            } else {
+                route.dst.as_deref()?.try_into().ok()?
+            };
+            let net = Ipv4Net::new(core::net::Ipv4Addr::from(bytes), route.dst_len)
+                .ok()?
+                .trunc();
+            if route.dst_len > 0 && net.addr().octets() != bytes {
+                return None;
+            }
+            IpPrefix::V4(net)
         }
-    })
+        IpFamily::V6 => {
+            if route.dst_len > 128 {
+                return None;
+            }
+            let bytes: [u8; 16] = if route.dst_len == 0 {
+                [0; 16]
+            } else {
+                route.dst.as_deref()?.try_into().ok()?
+            };
+            let net = Ipv6Net::new(core::net::Ipv6Addr::from(bytes), route.dst_len)
+                .ok()?
+                .trunc();
+            if route.dst_len > 0 && net.addr().octets() != bytes {
+                return None;
+            }
+            IpPrefix::V6(net)
+        }
+    };
+    Some((prefix, action))
+}
+
+/// Returns `true` iff a dumped kernel route matches one of Keelscale's active `keep` entries.
+pub(crate) fn dumped_route_matches_keep(
+    route: &DumpedRoute,
+    keep: &[(IpPrefix, RouteAction)],
+) -> bool {
+    let Some(key) = dumped_route_to_keep_key(route) else {
+        return false;
+    };
+    keep.contains(&key)
+}
+
+/// `O(1)` `HashSet` variant of [`dumped_route_matches_keep`] for large route tables (`PERF-10`).
+#[inline]
+pub(crate) fn dumped_route_matches_keep_set(
+    route: &DumpedRoute,
+    keep_set: &std::collections::HashSet<(IpPrefix, RouteAction)>,
+) -> bool {
+    dumped_route_to_keep_key(route).is_some_and(|key| keep_set.contains(&key))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

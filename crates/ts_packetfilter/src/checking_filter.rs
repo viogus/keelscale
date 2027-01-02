@@ -62,6 +62,10 @@ where
     fn blocks_transit_dst(&self, dst: core::net::IpAddr) -> bool {
         self.0.blocks_transit_dst(dst)
     }
+
+    fn has_transit_dst_filter(&self) -> bool {
+        self.0.has_transit_dst_filter()
+    }
 }
 
 impl<Primary, Checked> FilterStorage for CheckingFilter<Primary, Checked>

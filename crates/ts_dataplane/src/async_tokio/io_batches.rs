@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     sync::{Arc, atomic::Ordering},
     time::Instant,
 };
@@ -15,7 +14,7 @@ use super::{
 };
 use crate::{
     DataplaneSnap, FastInboundResult, FastOutboundResult, FastOverlayIn, FastUnderlayOut,
-    InlineAuthUdpPeers, InlinePeers,
+    InlineAuthUdpPeers, InlinePeers, RawPeerPackets,
 };
 
 pub(super) fn coalesce_same_peer_underlay(
@@ -174,7 +173,7 @@ impl Drop for DeferredTsmpGuard {
 struct InboundOutputsGuard {
     active: bool,
     inbound_res: FastInboundResult,
-    raw_to_peers: HashMap<ts_tunnel::PeerId, Vec<PacketMut>>,
+    raw_to_peers: RawPeerPackets,
     deferred_tsmp: Option<crate::DeferredInboundTsmp>,
 }
 
@@ -182,7 +181,7 @@ impl InboundOutputsGuard {
     #[inline]
     fn new(
         inbound_res: FastInboundResult,
-        raw_to_peers: HashMap<ts_tunnel::PeerId, Vec<PacketMut>>,
+        raw_to_peers: RawPeerPackets,
         deferred_tsmp: Option<crate::DeferredInboundTsmp>,
     ) -> Self {
         Self {
@@ -202,7 +201,7 @@ impl InboundOutputsGuard {
         self.inbound_res.rejected_flows.clear();
         self.inbound_res.handshake_responded_peers.clear();
         self.inbound_res.authenticated_udp_peers = InlineAuthUdpPeers::Empty;
-        for (_, pkts) in self.raw_to_peers.drain() {
+        for (_, pkts) in self.raw_to_peers.drain(..) {
             ts_packet::pool::recycle_packet_vec(pkts);
         }
         if let Some(def) = self.deferred_tsmp.take() {

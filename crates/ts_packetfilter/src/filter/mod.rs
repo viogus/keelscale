@@ -54,6 +54,13 @@ pub trait Filter {
     fn blocks_transit_dst(&self, _dst: core::net::IpAddr) -> bool {
         false
     }
+
+    /// Whether this filter (or any wrapped inner filter) implements a non-trivial
+    /// [`Self::blocks_transit_dst`] check. Cached on `DataplaneSnap` so non-exit-node dataplanes
+    /// pay zero per-packet virtual dispatch on established TCP/UDP fast paths (`PERF-04`).
+    fn has_transit_dst_filter(&self) -> bool {
+        false
+    }
 }
 
 /// A type that can store packet filters organized by named key.
@@ -112,6 +119,10 @@ where
     fn blocks_transit_dst(&self, dst: core::net::IpAddr) -> bool {
         (*self).blocks_transit_dst(dst)
     }
+
+    fn has_transit_dst_filter(&self) -> bool {
+        (*self).has_transit_dst_filter()
+    }
 }
 
 impl<T> Filter for &mut T
@@ -132,6 +143,10 @@ where
 
     fn blocks_transit_dst(&self, dst: core::net::IpAddr) -> bool {
         (**self).blocks_transit_dst(dst)
+    }
+
+    fn has_transit_dst_filter(&self) -> bool {
+        (**self).has_transit_dst_filter()
     }
 }
 
@@ -158,6 +173,10 @@ where
     fn blocks_transit_dst(&self, dst: core::net::IpAddr) -> bool {
         (**self).blocks_transit_dst(dst)
     }
+
+    fn has_transit_dst_filter(&self) -> bool {
+        (**self).has_transit_dst_filter()
+    }
 }
 
 impl<T> Filter for alloc::sync::Arc<T>
@@ -182,6 +201,10 @@ where
 
     fn blocks_transit_dst(&self, dst: core::net::IpAddr) -> bool {
         (**self).blocks_transit_dst(dst)
+    }
+
+    fn has_transit_dst_filter(&self) -> bool {
+        (**self).has_transit_dst_filter()
     }
 }
 

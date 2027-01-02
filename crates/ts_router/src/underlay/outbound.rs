@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use hashbrown::HashMap as FastHashMap;
 use ts_packet::{PacketMut, pool::recycle_packet_vec};
 use ts_transport::{PeerId, UnderlayTransportId};
 
@@ -9,7 +10,7 @@ use ts_transport::{PeerId, UnderlayTransportId};
 #[derive(Clone, Default)]
 pub struct Router {
     /// The transport to use for sending to each wireguard peer.
-    pub table: HashMap<PeerId, UnderlayTransportId>,
+    pub table: FastHashMap<PeerId, UnderlayTransportId>,
 }
 
 /// The outcome of routing packets.

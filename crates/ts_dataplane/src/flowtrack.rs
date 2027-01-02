@@ -235,6 +235,7 @@ impl FlowCache {
         self.record_outbound_classified_at(proto, src, dst, is_self_origin, Instant::now());
     }
 
+    #[cfg(test)]
     pub(crate) fn record_outbound_classified_at(
         &mut self,
         proto: IpProto,
@@ -439,11 +440,23 @@ impl LruPool {
         if max_per_remote_ip.is_some() {
             self.track_remote_counts = true;
         }
-        if let Some(&idx) = self.by_tuple.get(&tuple) {
-            if let Some(node) = self.nodes[idx].as_mut() {
-                node.last_seen = now;
+        if self.by_tuple.contains_key(&tuple)
+            && let Some(&idx) = self.by_tuple.get(&tuple)
+        {
+            let needs_touch = match self.nodes[idx] {
+                Some(node) => {
+                    now.saturating_duration_since(node.last_seen) >= Duration::from_secs(1)
+                        || (self.head != Some(idx)
+                            && (self.tail == Some(idx) || self.by_tuple.len() * 2 > max_entries))
+                }
+                None => true,
+            };
+            if needs_touch {
+                if let Some(node) = self.nodes[idx].as_mut() {
+                    node.last_seen = now;
+                }
+                self.touch_mru(idx);
             }
-            self.touch_mru(idx);
             return;
         }
 
@@ -480,7 +493,7 @@ impl LruPool {
     }
 
     /// Go `lru.Cache.Get`: report whether `tuple` is present and within [`FLOW_IDLE_TTL`], moving
-    /// it to the front if it is.
+    /// it to the front if it is (coalescing sub-second timestamp/MRU writes when not near eviction).
     fn get_at(&mut self, tuple: &Tuple, now: Instant) -> bool {
         let Some(&idx) = self.by_tuple.get(tuple) else {
             return false;
@@ -488,14 +501,25 @@ impl LruPool {
         let Some(node) = self.nodes[idx] else {
             return false;
         };
-        if now.saturating_duration_since(node.last_seen) > FLOW_IDLE_TTL {
+        let elapsed = now.saturating_duration_since(node.last_seen);
+        if elapsed > FLOW_IDLE_TTL {
             self.remove_index(idx);
             return false;
         }
-        if let Some(node) = self.nodes[idx].as_mut() {
-            node.last_seen = now;
+        let max_cap = if self.track_remote_counts {
+            SELF_LRU_MAX
+        } else {
+            LRU_MAX
+        };
+        if elapsed >= Duration::from_secs(1)
+            || (self.head != Some(idx)
+                && (self.tail == Some(idx) || self.by_tuple.len() * 2 > max_cap))
+        {
+            if let Some(node) = self.nodes[idx].as_mut() {
+                node.last_seen = now;
+            }
+            self.touch_mru(idx);
         }
-        self.touch_mru(idx);
         true
     }
 }

@@ -1318,6 +1318,7 @@ dependencies = [
  "keelscale_split_route",
  "keelscale_transport",
  "keelscale_tunnel",
+ "smallvec",
  "tokio",
  "tracing",
  "tracing-test",
@@ -1551,6 +1552,7 @@ dependencies = [
 name = "keelscale_router"
 version = "0.9.14"
 dependencies = [
+ "hashbrown 0.17.1",
  "keelscale_bart",
  "keelscale_packet",
  "keelscale_split_route",

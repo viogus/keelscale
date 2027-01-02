@@ -20,6 +20,7 @@ ts_packet = { workspace = true, features = ["std"] }
 ts_split_route.workspace = true
 ts_transport.workspace = true
 
+hashbrown.workspace = true
 tracing.workspace = true
 
 [lints]

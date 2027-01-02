@@ -116,18 +116,22 @@ pub struct ExitNodeLanFilter<F> {
 }
 
 impl<F: Filter> ExitNodeLanFilter<F> {
+    #[inline]
     fn is_blocked_dst(&self, dst: IpAddr) -> bool {
         let canonical = canonicalize_ip(dst);
-        if self.self_addrs.contains(&dst) || self.self_addrs.contains(&canonical) {
+        if !is_host_lan_or_special(canonical) {
             return false;
         }
-        if is_host_lan_or_special(canonical) {
-            let exempted = self.exempt_prefixes.iter().any(|pfx| {
-                pfx.prefix_len() > 0 && (pfx.contains(&dst) || pfx.contains(&canonical))
-            });
-            return !exempted;
+        if self.self_addrs.contains(&dst)
+            || (canonical != dst && self.self_addrs.contains(&canonical))
+        {
+            return false;
         }
-        false
+        let exempted = self.exempt_prefixes.iter().any(|pfx| {
+            pfx.prefix_len() > 0
+                && (pfx.contains(&dst) || (canonical != dst && pfx.contains(&canonical)))
+        });
+        !exempted
     }
 }
 
@@ -157,6 +161,10 @@ impl<F: Filter> Filter for ExitNodeLanFilter<F> {
             return true;
         }
         self.inner.blocks_transit_dst(dst)
+    }
+
+    fn has_transit_dst_filter(&self) -> bool {
+        true
     }
 }
 
@@ -358,5 +366,70 @@ mod tests {
         }
         // Adjacent non-WireServer public IPv4 remains allowed.
         assert!(!is_host_lan_or_special("168.63.129.17".parse().unwrap()));
+    }
+
+    #[test]
+    fn has_transit_dst_filter_and_short_circuit_parity() {
+        let plain = AllowAll;
+        assert!(!plain.has_transit_dst_filter());
+
+        let exit_f = ExitNodeLanFilter {
+            inner: AllowAll,
+            self_addrs: alloc::vec![
+                "100.64.0.1".parse().unwrap(),
+                "192.168.1.1".parse().unwrap(),
+            ],
+            exempt_prefixes: alloc::vec!["192.168.10.0/24".parse().unwrap()],
+        };
+        assert!(exit_f.has_transit_dst_filter());
+
+        let shielded_plain = ShieldsUpFilter {
+            inner: AllowAll,
+            self_addrs: alloc::vec!["100.64.0.1".parse().unwrap()],
+        };
+        assert!(!shielded_plain.has_transit_dst_filter());
+
+        let shielded_exit = ShieldsUpFilter {
+            inner: exit_f.clone(),
+            self_addrs: alloc::vec!["100.64.0.1".parse().unwrap()],
+        };
+        assert!(shielded_exit.has_transit_dst_filter());
+
+        #[cfg(feature = "checking-filter")]
+        {
+            let checking_exit = crate::CheckingFilter(exit_f.clone(), AllowAll);
+            assert!(checking_exit.has_transit_dst_filter());
+        }
+
+        let boxed: alloc::boxed::Box<dyn Filter> = alloc::boxed::Box::new(shielded_exit);
+        assert!(boxed.has_transit_dst_filter());
+        let arced: alloc::sync::Arc<dyn Filter> = alloc::sync::Arc::new(exit_f.clone());
+        assert!(arced.has_transit_dst_filter());
+
+        // Short-circuit parity across public IPv4/IPv6, NAT64, 6to4, v4-mapped, self_addrs, and exempt_prefixes.
+        let cases = [
+            ("1.1.1.1", false),
+            ("8.8.8.8", false),
+            ("2606:4700:4700::1111", false),
+            ("2002:0808:0808::1", false),
+            ("64:ff9b::a00:1", true),
+            ("2002:0a00:0001::1", true),
+            ("::ffff:10.0.0.1", true),
+            ("100.64.0.1", false),
+            ("::ffff:100.64.0.1", false),
+            ("192.168.1.1", false),
+            ("::ffff:192.168.1.1", false),
+            ("192.168.10.42", false),
+            ("::ffff:192.168.10.42", false),
+            ("192.168.11.42", true),
+        ];
+        for (raw, expected_blocked) in cases {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert_eq!(
+                exit_f.blocks_transit_dst(ip),
+                expected_blocked,
+                "blocks_transit_dst mismatch for {raw}"
+            );
+        }
     }
 }

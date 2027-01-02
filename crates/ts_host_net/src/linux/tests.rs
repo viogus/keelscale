@@ -6382,3 +6382,92 @@ fn post_e7ead44_linux_has_active_exit_killswitch_v6_unsupported_and_list_rules_e
     assert!(core2.exit_killswitch_armed);
     assert!(core2.rules_v4_installed);
 }
+
+#[test]
+fn reconcile_500_routes_preserves_exact_netlink_order_and_rollback() {
+    let backend = FakeBackend::with_iface("keel0", 7);
+    let mut core = LinuxHostNetCore::new(
+        backend.clone(),
+        StaticProbe {
+            kernel_v6: true,
+            iface_v6: true,
+        },
+    );
+
+    let make_v4 = |idx: u16| -> Ipv4Net {
+        let hi = (idx >> 8) as u8;
+        let lo = (idx & 0xff) as u8;
+        Ipv4Net::new(Ipv4Addr::new(100, 65 + hi, lo, 1), 32).unwrap()
+    };
+    let make_v6 = |idx: u16| -> Ipv6Net {
+        Ipv6Net::new(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 1, idx), 128).unwrap()
+    };
+
+    let initial_v4: Vec<Ipv4Net> = (0..500u16).map(make_v4).collect();
+    let initial_v6: Vec<Ipv6Net> = (0..100u16).map(make_v6).collect();
+    let r1 = HostRoutes {
+        if_name: "keel0".to_owned(),
+        self_v4: "100.64.0.1/32".parse().unwrap(),
+        self_v6: Some("fd7a:115c:a1e0::1/128".parse().unwrap()),
+        routed: initial_v4.clone(),
+        routed_v6: initial_v6.clone(),
+        local_subnets: vec![],
+        local_subnets_v6: vec![],
+        exit_node_configured: false,
+        exit_node_allow_lan_access: false,
+    };
+    core.apply_routes(&r1).unwrap();
+
+    // Update: keep 250..500, add 500..750, drop 0..250 -> verify deterministic FIFO add & del order.
+    backend.clear_ops();
+    let next_v4: Vec<Ipv4Net> = (250..750u16).map(make_v4).collect();
+    let next_v6: Vec<Ipv6Net> = (50..150u16).map(make_v6).collect();
+    let r2 = HostRoutes {
+        routed: next_v4.clone(),
+        routed_v6: next_v6.clone(),
+        ..r1.clone()
+    };
+    core.apply_routes(&r2).unwrap();
+
+    let ops = backend.ops();
+    let added_v4: Vec<Ipv4Net> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::RouteReplace(5280, IpPrefix::V4(net), RouteAction::Unicast { oif: 7 }) => {
+                Some(*net)
+            }
+            _ => None,
+        })
+        .collect();
+    let expected_added_v4: Vec<Ipv4Net> = (500..750u16).map(make_v4).collect();
+    assert_eq!(added_v4, expected_added_v4, "added IPv4 routes must preserve exact FIFO order");
+
+    let deleted_v4: Vec<Ipv4Net> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::RouteDel(5280, IpPrefix::V4(net), RouteAction::Unicast { oif: 7 }) => Some(*net),
+            _ => None,
+        })
+        .collect();
+    let expected_deleted_v4: Vec<Ipv4Net> = (0..250u16).map(make_v4).collect();
+    assert_eq!(deleted_v4, expected_deleted_v4, "deleted IPv4 routes must preserve exact FIFO order");
+
+    // Mid-apply failure at route #820 rolls back staged routes 750..820 and preserves 250..750 intact.
+    let fail_target = make_v4(820);
+    backend.0.lock().unwrap().fail_route_replace =
+        Some(Box::new(move |_, p, _| *p == IpPrefix::V4(fail_target)));
+    let r3 = HostRoutes {
+        routed: (250..900u16).map(make_v4).collect(),
+        ..r2.clone()
+    };
+    assert!(core.apply_routes(&r3).is_err());
+    backend.0.lock().unwrap().fail_route_replace = None;
+
+    let live = backend.routes_in_table(5280);
+    for idx in 250..750u16 {
+        assert!(live.contains(&(IpPrefix::V4(make_v4(idx)), RouteAction::Unicast { oif: 7 })));
+    }
+    for idx in 750..821u16 {
+        assert!(!live.contains(&(IpPrefix::V4(make_v4(idx)), RouteAction::Unicast { oif: 7 })));
+    }
+}
