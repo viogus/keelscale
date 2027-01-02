@@ -31,24 +31,202 @@ pub struct FlowKey {
     pub proto: u8,
 }
 
+const SLOT_OCCUPIED: u8 = 1 << 0;
+const SLOT_SRC_V6: u8 = 1 << 1;
+const SLOT_DST_V6: u8 = 1 << 2;
+const SLOT_DECISION_SHIFT: u8 = 3;
+const SLOT_DECISION_MASK: u8 = 0b11 << SLOT_DECISION_SHIFT;
+
+/// Exact 64-byte (single cache line) flow-table slot using 48-bit `16 µs` relative ticks
+/// (~142.8-year span, sub-millisecond TTL accuracy) and packed `SplitDecision` + IPv4/IPv6 bytes.
 #[derive(Debug, Clone, Copy)]
 struct FlowSlot {
-    occupied: bool,
-    key: FlowKey,
-    decision: SplitDecision,
     policy_gen: u64,
-    last_seen: Instant,
+    decision_peer: u32,
     prev: u32,
     next: u32,
+    src_port: u16,
+    dst_port: u16,
+    src_ip: [u8; 16],
+    dst_ip: [u8; 16],
+    last_seen_ticks_le: [u8; 6],
+    proto: u8,
+    flags: u8,
+}
+
+const _: [(); 64] = [(); core::mem::size_of::<FlowSlot>()];
+
+impl FlowSlot {
+    #[inline]
+    const fn empty_linked(next_free: u32) -> Self {
+        Self {
+            policy_gen: 0,
+            decision_peer: 0,
+            prev: NONE_IDX,
+            next: next_free,
+            src_port: 0,
+            dst_port: 0,
+            src_ip: [0; 16],
+            dst_ip: [0; 16],
+            last_seen_ticks_le: [0; 6],
+            proto: 0,
+            flags: 0,
+        }
+    }
+
+    #[inline]
+    const fn is_occupied(&self) -> bool {
+        (self.flags & SLOT_OCCUPIED) != 0
+    }
+
+    #[inline]
+    fn clear_occupied(&mut self) {
+        self.flags &= !SLOT_OCCUPIED;
+    }
+
+    #[inline]
+    fn encode_ip(ip: IpAddr) -> ([u8; 16], bool) {
+        match ip {
+            IpAddr::V4(v4) => {
+                let mut b = [0u8; 16];
+                b[..4].copy_from_slice(&v4.octets());
+                (b, false)
+            }
+            IpAddr::V6(v6) => (v6.octets(), true),
+        }
+    }
+
+    #[inline]
+    fn decode_ip(bytes: &[u8; 16], is_v6: bool) -> IpAddr {
+        if is_v6 {
+            IpAddr::V6(core::net::Ipv6Addr::from(*bytes))
+        } else {
+            IpAddr::V4(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]))
+        }
+    }
+
+    #[inline]
+    fn encode_decision(decision: SplitDecision) -> (u8, u32) {
+        match decision {
+            SplitDecision::Exit(pid) => (0 << SLOT_DECISION_SHIFT, pid.0),
+            SplitDecision::Direct => (1 << SLOT_DECISION_SHIFT, 0),
+            SplitDecision::Block => (2 << SLOT_DECISION_SHIFT, 0),
+            SplitDecision::DefaultRoute => (3 << SLOT_DECISION_SHIFT, 0),
+        }
+    }
+
+    #[inline]
+    fn decision(&self) -> SplitDecision {
+        match (self.flags & SLOT_DECISION_MASK) >> SLOT_DECISION_SHIFT {
+            0 => SplitDecision::Exit(ts_transport::PeerId(self.decision_peer)),
+            1 => SplitDecision::Direct,
+            2 => SplitDecision::Block,
+            _ => SplitDecision::DefaultRoute,
+        }
+    }
+
+    #[inline]
+    fn set_decision(&mut self, decision: SplitDecision) {
+        let (bits, peer) = Self::encode_decision(decision);
+        self.flags = (self.flags & !SLOT_DECISION_MASK) | bits;
+        self.decision_peer = peer;
+    }
+
+    #[inline]
+    fn key(&self) -> FlowKey {
+        FlowKey {
+            src_ip: Self::decode_ip(&self.src_ip, (self.flags & SLOT_SRC_V6) != 0),
+            dst_ip: Self::decode_ip(&self.dst_ip, (self.flags & SLOT_DST_V6) != 0),
+            src_port: self.src_port,
+            dst_port: self.dst_port,
+            proto: self.proto,
+        }
+    }
+
+    #[inline]
+    fn matches_key(&self, key: &FlowKey) -> bool {
+        if !self.is_occupied()
+            || self.src_port != key.src_port
+            || self.dst_port != key.dst_port
+            || self.proto != key.proto
+        {
+            return false;
+        }
+        let src_ok = match (key.src_ip, (self.flags & SLOT_SRC_V6) != 0) {
+            (IpAddr::V4(v4), false) => self.src_ip[..4] == v4.octets(),
+            (IpAddr::V6(v6), true) => self.src_ip == v6.octets(),
+            _ => false,
+        };
+        if !src_ok {
+            return false;
+        }
+        match (key.dst_ip, (self.flags & SLOT_DST_V6) != 0) {
+            (IpAddr::V4(v4), false) => self.dst_ip[..4] == v4.octets(),
+            (IpAddr::V6(v6), true) => self.dst_ip == v6.octets(),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn pack_tick(tick: u64) -> [u8; 6] {
+        let b = tick.to_le_bytes();
+        [b[0], b[1], b[2], b[3], b[4], b[5]]
+    }
+
+    #[inline]
+    fn last_seen_tick(&self) -> u64 {
+        let b = self.last_seen_ticks_le;
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], 0, 0])
+    }
+
+    #[inline]
+    fn set_last_seen_tick(&mut self, tick: u64) {
+        self.last_seen_ticks_le = Self::pack_tick(tick);
+    }
+
+    #[inline]
+    fn new_occupied(
+        key: FlowKey,
+        decision: SplitDecision,
+        policy_gen: u64,
+        last_seen_tick: u64,
+    ) -> Self {
+        let (src_ip, src_v6) = Self::encode_ip(key.src_ip);
+        let (dst_ip, dst_v6) = Self::encode_ip(key.dst_ip);
+        let (dec_bits, decision_peer) = Self::encode_decision(decision);
+        let mut flags = SLOT_OCCUPIED | dec_bits;
+        if src_v6 {
+            flags |= SLOT_SRC_V6;
+        }
+        if dst_v6 {
+            flags |= SLOT_DST_V6;
+        }
+        Self {
+            policy_gen,
+            decision_peer,
+            prev: NONE_IDX,
+            next: NONE_IDX,
+            src_port: key.src_port,
+            dst_port: key.dst_port,
+            src_ip,
+            dst_ip,
+            last_seen_ticks_le: Self::pack_tick(last_seen_tick),
+            proto: key.proto,
+            flags,
+        }
+    }
 }
 
 /// Fixed-capacity, generation-fenced 5-tuple sticky flow slab with O(1) lookup,
-/// idle TTL expiry, bounded LRU eviction, and zero steady-state heap allocations.
+/// idle TTL expiry, bounded LRU eviction, lazy initial allocation, and zero steady-state heap allocations.
 pub struct StickyFlowTable {
     slots: Box<[FlowSlot]>,
     buckets: Box<[u32]>,
     hasher: RandomState,
+    epoch: Instant,
+    idle_ttl_ticks: u64,
     idle_ttl: Duration,
+    max_capacity: u32,
     len: usize,
     free_head: u32,
     lru_head: u32,
@@ -56,49 +234,59 @@ pub struct StickyFlowTable {
 }
 
 impl StickyFlowTable {
+    const MAX_TICK_48: u64 = (1u64 << 48) - 1;
+
+    #[inline]
+    fn duration_to_ticks_16us(d: Duration) -> u64 {
+        let ticks = d.as_micros() >> 4;
+        if ticks > u128::from(Self::MAX_TICK_48) {
+            Self::MAX_TICK_48
+        } else {
+            ticks as u64
+        }
+    }
+
+    #[inline]
+    fn tick_at(&self, now: Instant) -> u64 {
+        Self::duration_to_ticks_16us(now.saturating_duration_since(self.epoch))
+    }
+
+    fn ensure_allocated(&mut self) {
+        if !self.slots.is_empty() {
+            return;
+        }
+        let cap = self.max_capacity as usize;
+        let bucket_len = (cap.saturating_mul(2)).next_power_of_two().max(4);
+        let mut slots = Vec::with_capacity(cap);
+        for i in 0..cap {
+            let next_free = if i + 1 < cap { (i + 1) as u32 } else { NONE_IDX };
+            slots.push(FlowSlot::empty_linked(next_free));
+        }
+        self.slots = slots.into_boxed_slice();
+        self.buckets = vec![NONE_IDX; bucket_len].into_boxed_slice();
+        self.free_head = 0;
+    }
+
     /// Create a sticky flow table with [`MAX_STICKY_FLOWS`] capacity and
     /// [`DEFAULT_FLOW_IDLE_TTL`] idle timeout.
     pub fn new() -> Self {
         Self::with_capacity_and_ttl(MAX_STICKY_FLOWS, DEFAULT_FLOW_IDLE_TTL)
     }
 
-    /// Create a sticky flow table with pre-allocated fixed `capacity` (`>= 1`)
-    /// and `idle_ttl`. No heap allocations occur after construction.
+    /// Create a sticky flow table with bounded `capacity` (`>= 1`) and `idle_ttl`.
+    /// Backing slabs allocate lazily on the first [`Self::insert`], and zero heap allocations occur thereafter.
     pub fn with_capacity_and_ttl(capacity: usize, idle_ttl: Duration) -> Self {
-        let cap = capacity.clamp(1, (u32::MAX - 1) as usize);
-        let bucket_len = (cap.saturating_mul(2)).next_power_of_two().max(4);
-        let now = Instant::now();
-        let empty_key = FlowKey {
-            src_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            dst_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            src_port: 0,
-            dst_port: 0,
-            proto: 0,
-        };
-
-        let mut slots = Vec::with_capacity(cap);
-        for i in 0..cap {
-            let next_free = if i + 1 < cap { (i + 1) as u32 } else { NONE_IDX };
-            slots.push(FlowSlot {
-                occupied: false,
-                key: empty_key,
-                decision: SplitDecision::DefaultRoute,
-                policy_gen: 0,
-                last_seen: now,
-                prev: NONE_IDX,
-                next: next_free,
-            });
-        }
-
-        let buckets = vec![NONE_IDX; bucket_len].into_boxed_slice();
-
+        let cap = capacity.clamp(1, (u32::MAX - 1) as usize) as u32;
         Self {
-            slots: slots.into_boxed_slice(),
-            buckets,
+            slots: Box::new([]),
+            buckets: Box::new([]),
             hasher: RandomState::new(),
+            epoch: Instant::now(),
+            idle_ttl_ticks: Self::duration_to_ticks_16us(idle_ttl),
             idle_ttl,
+            max_capacity: cap,
             len: 0,
-            free_head: 0,
+            free_head: NONE_IDX,
             lru_head: NONE_IDX,
             lru_tail: NONE_IDX,
         }
@@ -116,6 +304,11 @@ impl StickyFlowTable {
 
     #[inline]
     pub fn capacity(&self) -> usize {
+        self.max_capacity as usize
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocated_slots_for_test(&self) -> usize {
         self.slots.len()
     }
 
@@ -132,18 +325,22 @@ impl StickyFlowTable {
 
     /// O(1) zero-alloc lookup returning `(SplitDecision, policy_gen)`.
     pub fn lookup_entry(&mut self, key: &FlowKey, now: Instant) -> Option<(SplitDecision, u64)> {
+        if self.slots.is_empty() {
+            return None;
+        }
         let bucket_pos = self.find_bucket(key)?;
         let slot_idx = self.buckets[bucket_pos];
         let slot = self.slots[slot_idx as usize];
+        let now_tick = self.tick_at(now);
 
-        if self.is_expired(slot.last_seen, now) {
+        if self.is_expired_ticks(slot.last_seen_tick(), now_tick) {
             self.remove_slot_at_bucket(bucket_pos, slot_idx);
             return None;
         }
 
-        self.slots[slot_idx as usize].last_seen = now;
+        self.slots[slot_idx as usize].set_last_seen_tick(now_tick);
         self.lru_move_to_head(slot_idx);
-        Some((slot.decision, slot.policy_gen))
+        Some((slot.decision(), slot.policy_gen))
     }
 
     /// Refresh an existing non-expired flow's `last_seen` timestamp without
@@ -155,7 +352,7 @@ impl StickyFlowTable {
     /// Pin `key` to `decision` at `policy_gen`. If `key` already exists, its
     /// decision, generation, and timestamp are updated in place. If the table is
     /// at capacity, the least-recently-used (oldest idle) flow is evicted in O(1)
-    /// with zero heap allocations.
+    /// with zero steady-state heap allocations.
     pub fn insert(
         &mut self,
         key: FlowKey,
@@ -163,12 +360,14 @@ impl StickyFlowTable {
         policy_gen: u64,
         now: Instant,
     ) {
+        self.ensure_allocated();
+        let now_tick = self.tick_at(now);
         if let Some(bucket_pos) = self.find_bucket(&key) {
             let slot_idx = self.buckets[bucket_pos];
             let slot = &mut self.slots[slot_idx as usize];
-            slot.decision = decision;
+            slot.set_decision(decision);
             slot.policy_gen = policy_gen;
-            slot.last_seen = now;
+            slot.set_last_seen_tick(now_tick);
             self.lru_move_to_head(slot_idx);
             return;
         }
@@ -184,7 +383,7 @@ impl StickyFlowTable {
             // Table is full: evict LRU tail and reuse its slot (net len delta = 0).
             let victim = self.lru_tail;
             debug_assert!(victim != NONE_IDX);
-            let victim_key = self.slots[victim as usize].key;
+            let victim_key = self.slots[victim as usize].key();
             if let Some(victim_bucket) = self.find_bucket(&victim_key) {
                 self.remove_bucket_at(victim_bucket);
             }
@@ -192,15 +391,8 @@ impl StickyFlowTable {
             victim
         };
 
-        self.slots[slot_idx as usize] = FlowSlot {
-            occupied: true,
-            key,
-            decision,
-            policy_gen,
-            last_seen: now,
-            prev: NONE_IDX,
-            next: NONE_IDX,
-        };
+        self.slots[slot_idx as usize] =
+            FlowSlot::new_occupied(key, decision, policy_gen, now_tick);
 
         self.insert_bucket(slot_idx, &key);
         self.lru_push_head(slot_idx);
@@ -208,9 +400,12 @@ impl StickyFlowTable {
 
     /// Explicitly remove a flow by key.
     pub fn remove(&mut self, key: &FlowKey) -> Option<SplitDecision> {
+        if self.slots.is_empty() {
+            return None;
+        }
         let bucket_pos = self.find_bucket(key)?;
         let slot_idx = self.buckets[bucket_pos];
-        let decision = self.slots[slot_idx as usize].decision;
+        let decision = self.slots[slot_idx as usize].decision();
         self.remove_slot_at_bucket(bucket_pos, slot_idx);
         Some(decision)
     }
@@ -218,14 +413,18 @@ impl StickyFlowTable {
     /// Purge all flows whose idle duration at `now` is `>= idle_ttl`.
     /// Walks from the LRU tail so it visits only expired entries + 1.
     pub fn purge_expired(&mut self, now: Instant) -> usize {
+        if self.slots.is_empty() {
+            return 0;
+        }
+        let now_tick = self.tick_at(now);
         let mut purged = 0;
         while self.lru_tail != NONE_IDX {
             let tail = self.lru_tail;
             let slot = self.slots[tail as usize];
-            if !self.is_expired(slot.last_seen, now) {
+            if !self.is_expired_ticks(slot.last_seen_tick(), now_tick) {
                 break;
             }
-            let key = slot.key;
+            let key = slot.key();
             if let Some(bucket_pos) = self.find_bucket(&key) {
                 self.remove_slot_at_bucket(bucket_pos, tail);
             } else {
@@ -248,7 +447,7 @@ impl StickyFlowTable {
         let cap = self.slots.len();
         for i in 0..cap {
             let next_free = if i + 1 < cap { (i + 1) as u32 } else { NONE_IDX };
-            self.slots[i].occupied = false;
+            self.slots[i].clear_occupied();
             self.slots[i].prev = NONE_IDX;
             self.slots[i].next = next_free;
         }
@@ -260,8 +459,8 @@ impl StickyFlowTable {
     }
 
     #[inline]
-    fn is_expired(&self, last_seen: Instant, now: Instant) -> bool {
-        now.saturating_duration_since(last_seen) >= self.idle_ttl
+    fn is_expired_ticks(&self, last_seen_tick: u64, now_tick: u64) -> bool {
+        now_tick.saturating_sub(last_seen_tick) >= self.idle_ttl_ticks
     }
 
     #[inline]
@@ -279,7 +478,7 @@ impl StickyFlowTable {
                 return None;
             }
             let slot = &self.slots[slot_idx as usize];
-            if slot.occupied && slot.key == *key {
+            if slot.matches_key(key) {
                 return Some(pos);
             }
             pos = (pos + 1) & mask;
@@ -305,7 +504,7 @@ impl StickyFlowTable {
                 self.buckets[hole] = NONE_IDX;
                 return;
             }
-            let ideal = self.bucket_index(&self.slots[slot_idx as usize].key);
+            let ideal = self.bucket_index(&self.slots[slot_idx as usize].key());
             let dist_hole = hole.wrapping_sub(ideal) & mask;
             let dist_scan = scan.wrapping_sub(ideal) & mask;
             if dist_hole < dist_scan {
@@ -324,7 +523,7 @@ impl StickyFlowTable {
 
     fn release_slot(&mut self, slot_idx: u32) {
         let slot = &mut self.slots[slot_idx as usize];
-        slot.occupied = false;
+        slot.clear_occupied();
         slot.prev = NONE_IDX;
         slot.next = self.free_head;
         self.free_head = slot_idx;
@@ -555,5 +754,40 @@ mod tests {
             table.clear();
             assert!(table.is_empty());
         }
+    }
+
+    #[test]
+    fn sticky_flow_table_starts_unallocated_and_packs_flow_slot_within_64b() {
+        assert!(
+            core::mem::size_of::<FlowSlot>() <= 64,
+            "FlowSlot must fit within one 64-byte cache line, got {} B",
+            core::mem::size_of::<FlowSlot>()
+        );
+        let mut tbl = StickyFlowTable::with_capacity_and_ttl(512, Duration::from_millis(5));
+        assert_eq!(tbl.capacity(), 512);
+        assert_eq!(
+            tbl.allocated_slots_for_test(),
+            0,
+            "StickyFlowTable must not allocate slots/buckets before first insert"
+        );
+        let t0 = Instant::now();
+        let k_v6 = FlowKey {
+            src_ip: "fd7a:115c:a1e0::1".parse().unwrap(),
+            dst_ip: "2001:4860:4860::8888".parse().unwrap(),
+            src_port: 53000,
+            dst_port: 443,
+            proto: 17,
+        };
+        assert_eq!(tbl.lookup(&k_v6, t0), None);
+        assert_eq!(tbl.allocated_slots_for_test(), 0);
+
+        tbl.insert(k_v6, SplitDecision::Exit(PeerId(7)), 42, t0);
+        assert_eq!(tbl.allocated_slots_for_test(), 512);
+        assert_eq!(
+            tbl.lookup_entry(&k_v6, t0 + Duration::from_millis(2)),
+            Some((SplitDecision::Exit(PeerId(7)), 42))
+        );
+        // Sub-10ms TTL expiry (+7 ms >= 5 ms after the +2 ms lookup refresh).
+        assert_eq!(tbl.lookup(&k_v6, t0 + Duration::from_millis(8)), None);
     }
 }

@@ -311,6 +311,33 @@ pub(crate) fn zeroize_and_recycle_tail(packets: &mut Vec<PacketMut>, from: usize
     }
 }
 
+/// Zeroize and recycle trailing packets `packets[from..]` using aligned `states[from..]`: skips
+/// `zeroize_one_pkt` **strictly and exclusively** for untouched wire-ciphertext packets rejected
+/// in Phase A (`PackedSlotState::REJECT`), while zeroizing all Phase-B-opened buffers (`AUTH_FAILED`
+/// and Phase-C replay/revocation drops).
+#[inline]
+pub(crate) fn zeroize_and_recycle_tail_with_states(
+    packets: &mut Vec<PacketMut>,
+    states: &[PackedSlotState],
+    from: usize,
+) {
+    if from < packets.len() {
+        debug_assert_eq!(packets.len(), states.len());
+        for (idx, pkt) in packets[from..].iter_mut().enumerate() {
+            let st = states
+                .get(from + idx)
+                .copied()
+                .unwrap_or(PackedSlotState::AUTH_FAILED);
+            if st.0 == PackedSlotState::REJECT.0 {
+                pkt.truncate(0);
+            } else {
+                zeroize_one_pkt(pkt);
+            }
+        }
+        ts_packet::pool::recycle_batch(packets.drain(from..));
+    }
+}
+
 /// Established session that can only send.
 pub struct TransmitSession {
     cipher: TransportCipher,
@@ -692,34 +719,41 @@ impl ReceiveSession {
         // Phase C (brief `self.inner` lock): atomic check-and-commit ReplayWindow in batch order.
         let mut write = 0usize;
         {
-            let states: &[PackedSlotState] = if len <= INLINE_STATES {
-                &stack_states[..len]
+            let states: &mut [PackedSlotState] = if len <= INLINE_STATES {
+                &mut stack_states[..len]
             } else {
-                &scratch[..len]
+                &mut scratch[..len]
             };
+            {
+                let mut win_state = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !self.is_revoked() {
+                    for read in 0..states.len() {
+                        let st = states[read];
+                        if Self::accept_opened_with_window(&mut win_state.window, st) {
+                            if write != read {
+                                packets.swap(write, read);
+                                states.swap(write, read);
+                            }
+                            write += 1;
+                        }
+                    }
+                }
+            }
+            zeroize_and_recycle_tail_with_states(&mut packets, states, write);
+        }
+        if !scratch.is_empty() && scratch.capacity() <= MAX_RETAINED_SCRATCH_STATES {
+            scratch.clear();
             let mut win_state = self
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !self.is_revoked() {
-                for (read, &st) in states.iter().enumerate() {
-                    if Self::accept_opened_with_window(&mut win_state.window, st) {
-                        if write != read {
-                            packets.swap(write, read);
-                        }
-                        write += 1;
-                    }
-                }
-            }
-            if !scratch.is_empty() && scratch.capacity() <= MAX_RETAINED_SCRATCH_STATES {
-                scratch.clear();
-                if win_state.scratch_states.is_empty() {
-                    win_state.scratch_states = scratch;
-                }
+            if win_state.scratch_states.is_empty() {
+                win_state.scratch_states = scratch;
             }
         }
-
-        zeroize_and_recycle_tail(&mut packets, write);
         if self.is_revoked() {
             zeroize_and_recycle_vec(packets);
             return Vec::new();
@@ -868,23 +902,25 @@ impl ReceiveSession {
     pub(crate) fn accept_bucket(
         &self,
         packets: &mut Vec<PacketMut>,
-        bucket_states: &[PackedSlotState],
+        bucket_states: &mut [PackedSlotState],
     ) {
         let mut state = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut write = 0usize;
-        for (read, &st) in bucket_states.iter().enumerate() {
+        for read in 0..bucket_states.len() {
+            let st = bucket_states[read];
             if Self::accept_opened_with_window(&mut state.window, st) {
                 if write != read {
                     packets.swap(write, read);
+                    bucket_states.swap(write, read);
                 }
                 write += 1;
             }
         }
         drop(state);
-        zeroize_and_recycle_tail(packets, write);
+        zeroize_and_recycle_tail_with_states(packets, bucket_states, write);
     }
 
     fn decrypt_parallel_with_state(
@@ -944,19 +980,21 @@ impl ReceiveSession {
         // Phase C (sequential): atomically check-and-set ReplayWindow (catches intra-batch
         // duplicate counters), compact verified plaintexts, and recycle rejected/failed buffers.
         let mut write = 0usize;
-        for (read, &state) in states.iter().enumerate() {
+        for read in 0..states.len() {
+            let state = states[read];
             if Self::accept_opened_with_window(&mut win_state.window, state) {
                 if write != read {
                     packets.swap(write, read);
+                    states.swap(write, read);
                 }
                 write += 1;
             }
         }
+        zeroize_and_recycle_tail_with_states(&mut packets, states, write);
         scratch.clear();
         if scratch.capacity() <= MAX_RETAINED_SCRATCH_STATES {
             win_state.scratch_states = scratch;
         }
-        zeroize_and_recycle_tail(&mut packets, write);
         packets
     }
 
@@ -1735,5 +1773,55 @@ mod tests {
         let par_audit = ZEROIZE_AUDIT_LOG.with(|log| log.borrow_mut().take().unwrap());
         assert_eq!(par_audit.len(), 1);
         assert!(par_audit[0].1.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn phase_c_rejected_plaintext_still_zeroized_after_compaction_swap_while_phase_a_reject_skips()
+    {
+        let now = Instant::now();
+        let key = [0x51u8; 32];
+        let id = SessionId::from(99);
+        let send = TransmitSession::new(key, id, now);
+        let recv = ReceiveSession::new(key, id, now);
+
+        let make_plain = |fill: u8| {
+            let mut p = PacketMut::with_space(32, 256, 32);
+            p.as_mut().fill(fill);
+            p
+        };
+        let mut valid = vec![make_plain(0xAA), make_plain(0xBB)];
+        assert_eq!(send.encrypt_slice(&mut valid), 2);
+        let pkt0 = valid[0].clone();
+        // Slot 1: intra-batch duplicate of counter 0 -> passes Phase A, opens to LIVE PLAINTEXT
+        // `0xAA` in Phase B, then rejected in Phase C and swapped into tail when slot 3 compacts!
+        let pkt1_dup_plaintext = valid[0].clone();
+        // Slot 2: bogus truncated header -> rejected in Phase A (`PackedSlotState::REJECT`,
+        // untouched non-zero wire bytes that never entered AEAD open).
+        let pkt2_phase_a_reject = PacketMut::from(&[0xEEu8; 7]);
+        // Slot 3: valid counter 1 -> accepted in Phase C (`write = 1 != read = 3` -> swaps with slot 1!).
+        let pkt3 = valid[1].clone();
+
+        ZEROIZE_AUDIT_LOG.with(|log| *log.borrow_mut() = Some(Vec::new()));
+        let out = recv.decrypt_shared(vec![
+            pkt0,
+            pkt1_dup_plaintext,
+            pkt2_phase_a_reject,
+            pkt3,
+        ]);
+        assert_eq!(out.len(), 2);
+        assert!(out[0].as_ref().iter().all(|&b| b == 0xAA));
+        assert!(out[1].as_ref().iter().all(|&b| b == 0xBB));
+
+        let audit = ZEROIZE_AUDIT_LOG.with(|log| log.borrow_mut().take().unwrap());
+        assert_eq!(
+            audit.len(),
+            1,
+            "must zeroize ONLY the 1 Phase-C-rejected plaintext packet (skipping Phase-A REJECT); got {} zeroize calls",
+            audit.len()
+        );
+        assert!(
+            audit[0].0 && audit[0].1.len() == 256 && audit[0].1.iter().all(|&b| b == 0),
+            "swapped Phase-C-rejected 256B plaintext must be completely zeroized"
+        );
     }
 }

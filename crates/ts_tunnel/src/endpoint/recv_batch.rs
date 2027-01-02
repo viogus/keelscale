@@ -1019,15 +1019,23 @@ impl Endpoint {
                     pkt_count,
                     ..
                 } => {
-                    let bucket_states = &slot_states[state_offset..state_offset + pkt_count];
+                    let bucket_states = &mut slot_states[state_offset..state_offset + pkt_count];
                     let Some(peer) = self.peers.get_mut(&target_peer_id) else {
-                        ts_packet::pool::recycle_batch(packets.drain(..));
+                        crate::session::zeroize_and_recycle_tail_with_states(
+                            packets,
+                            bucket_states,
+                            0,
+                        );
                         continue;
                     };
                     if let Some(recv_sess) = peer.session.get_recv_arc_at(*session_id, now) {
                         recv_sess.accept_bucket(packets, bucket_states);
                     } else {
-                        ts_packet::pool::recycle_batch(packets.drain(..));
+                        crate::session::zeroize_and_recycle_tail_with_states(
+                            packets,
+                            bucket_states,
+                            0,
+                        );
                     }
                     if !packets.is_empty() {
                         let accepted = core::mem::take(packets);

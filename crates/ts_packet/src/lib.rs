@@ -18,10 +18,10 @@ pub mod pool;
 /// TSMP (Tailscale Message Protocol, IP proto 99) message parsing.
 pub mod tsmp;
 
-use alloc::{borrow::ToOwned, string::String, vec::Vec};
+use alloc::{borrow::ToOwned, boxed::Box, string::String, vec::Vec};
 use core::{
     fmt::{self, LowerHex, UpperHex},
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     ops::{Index, IndexMut},
     slice::{Iter, IterMut, SliceIndex},
 };
@@ -177,6 +177,23 @@ impl UpperHex for Packet {
     }
 }
 
+const RX_FLAG_IS_RELAY: u8 = 1 << 0;
+const RX_FLAG_HAS_LOCAL_V4: u8 = 1 << 1;
+
+#[derive(Clone)]
+enum PackedUdpRx {
+    None,
+    V4 {
+        src_ip: [u8; 4],
+        local_ip: [u8; 4],
+    },
+    V6NoLocal {
+        scope_id: u32,
+        src_ip: [u8; 16],
+    },
+    Boxed(Box<(SocketAddr, Option<IpAddr>, bool)>),
+}
+
 /// A mutable, contiguous, growable sequence of bytes, specialized for networking applications.
 ///
 /// Maintains a leading `headroom` offset inside `contents` so outer headers (WireGuard, Geneve)
@@ -187,13 +204,37 @@ pub struct PacketMut {
     /// The backing buffer for this packet: `[0..headroom]` holds reserved leading space and
     /// `[headroom..]` holds the active payload bytes.
     contents: BytesMut,
-    headroom: usize,
-    /// Underlay UDP `(source, local_ip, is_relay)` tagged on inbound direct-UDP (`is_relay = false`)
-    /// or Geneve `PeerRelay` (`is_relay = true`) datagrams for post-AEAD confirmation.
-    udp_rx_src: Option<(core::net::SocketAddr, Option<core::net::IpAddr>, bool)>,
+    udp_rx: PackedUdpRx,
+    headroom: u32,
+    rx_port: u16,
+    rx_flags: u8,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: [(); 64] = [(); core::mem::size_of::<PacketMut>()];
+
 impl PacketMut {
+    #[inline]
+    const fn hr(&self) -> usize {
+        self.headroom as usize
+    }
+
+    #[inline]
+    fn to_hr(headroom: usize) -> u32 {
+        u32::try_from(headroom).expect("PacketMut headroom exceeds u32::MAX")
+    }
+
+    #[inline]
+    const fn from_raw_parts(contents: BytesMut, headroom: u32) -> Self {
+        Self {
+            contents,
+            udp_rx: PackedUdpRx::None,
+            headroom,
+            rx_port: 0,
+            rx_flags: 0,
+        }
+    }
+
     /// Constructs a new [PacketMut] and allocates an underlying buffer of the given `size` on the
     /// heap. The newly-allocated underlying buffer is filled with zero bytes (`0u8`).
     ///
@@ -207,32 +248,21 @@ impl PacketMut {
     /// assert_eq!(pkt.as_ref(), &[0, 0, 0, 0, 42]);
     /// ```
     pub fn new(size: usize) -> Self {
-        Self {
-            contents: BytesMut::zeroed(size),
-            headroom: 0,
-            udp_rx_src: None,
-        }
+        Self::from_raw_parts(BytesMut::zeroed(size), 0)
     }
 
     /// Constructs a [PacketMut] of active `len` bytes with at least `headroom` leading bytes and
     /// `tailroom` trailing capacity reserved in a single allocation.
     pub fn with_space(headroom: usize, len: usize, tailroom: usize) -> Self {
+        let hr32 = Self::to_hr(headroom);
         let mut contents = BytesMut::with_capacity(headroom + len + tailroom);
         contents.resize(headroom + len, 0);
-        Self {
-            contents,
-            headroom,
-            udp_rx_src: None,
-        }
+        Self::from_raw_parts(contents, hr32)
     }
 
     /// Wraps an already-populated [`BytesMut`] with zero leading headroom.
     pub fn from_bytes_mut(contents: BytesMut) -> Self {
-        Self {
-            contents,
-            headroom: 0,
-            udp_rx_src: None,
-        }
+        Self::from_raw_parts(contents, 0)
     }
 
     /// Wraps an already-populated [`BytesMut`] whose leading `headroom` bytes are reserved ahead
@@ -247,49 +277,95 @@ impl PacketMut {
             "headroom {headroom} exceeds buffer len {}",
             contents.len()
         );
-        Self {
-            contents,
-            headroom,
-            udp_rx_src: None,
-        }
+        Self::from_raw_parts(contents, Self::to_hr(headroom))
     }
 
     /// Returns the underlay UDP `(source, local_ip, is_relay)` tagged on inbound packets, if any.
     #[inline]
-    pub fn udp_rx_src(&self) -> Option<(core::net::SocketAddr, Option<core::net::IpAddr>, bool)> {
-        self.udp_rx_src
+    pub fn udp_rx_src(&self) -> Option<(SocketAddr, Option<IpAddr>, bool)> {
+        let is_relay = (self.rx_flags & RX_FLAG_IS_RELAY) != 0;
+        match &self.udp_rx {
+            PackedUdpRx::None => None,
+            PackedUdpRx::V4 { src_ip, local_ip } => {
+                let src = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(*src_ip), self.rx_port));
+                let lip = ((self.rx_flags & RX_FLAG_HAS_LOCAL_V4) != 0)
+                    .then(|| IpAddr::V4(Ipv4Addr::from(*local_ip)));
+                Some((src, lip, is_relay))
+            }
+            PackedUdpRx::V6NoLocal { scope_id, src_ip } => {
+                let src = SocketAddr::V6(SocketAddrV6::new(
+                    Ipv6Addr::from(*src_ip),
+                    self.rx_port,
+                    0,
+                    *scope_id,
+                ));
+                Some((src, None, is_relay))
+            }
+            PackedUdpRx::Boxed(boxed) => Some(**boxed),
+        }
     }
 
     /// Tags (or clears) the underlay UDP `(source, local_ip, is_relay)` for post-AEAD confirmation.
     #[inline]
-    pub fn set_udp_rx_src(
-        &mut self,
-        src: Option<(core::net::SocketAddr, Option<core::net::IpAddr>, bool)>,
-    ) {
-        self.udp_rx_src = src;
+    pub fn set_udp_rx_src(&mut self, src: Option<(SocketAddr, Option<IpAddr>, bool)>) {
+        let Some((addr, local_ip, is_relay)) = src else {
+            self.rx_port = 0;
+            self.rx_flags = 0;
+            self.udp_rx = PackedUdpRx::None;
+            return;
+        };
+        let relay_bit = if is_relay { RX_FLAG_IS_RELAY } else { 0 };
+        match (addr, local_ip) {
+            (SocketAddr::V4(s4), None) => {
+                self.rx_port = s4.port();
+                self.rx_flags = relay_bit;
+                self.udp_rx = PackedUdpRx::V4 {
+                    src_ip: s4.ip().octets(),
+                    local_ip: [0; 4],
+                };
+            }
+            (SocketAddr::V4(s4), Some(IpAddr::V4(l4))) => {
+                self.rx_port = s4.port();
+                self.rx_flags = relay_bit | RX_FLAG_HAS_LOCAL_V4;
+                self.udp_rx = PackedUdpRx::V4 {
+                    src_ip: s4.ip().octets(),
+                    local_ip: l4.octets(),
+                };
+            }
+            (SocketAddr::V6(s6), None) if s6.flowinfo() == 0 => {
+                self.rx_port = s6.port();
+                self.rx_flags = relay_bit;
+                self.udp_rx = PackedUdpRx::V6NoLocal {
+                    scope_id: s6.scope_id(),
+                    src_ip: s6.ip().octets(),
+                };
+            }
+            (a, lip) => {
+                self.rx_port = 0;
+                self.rx_flags = 0;
+                self.udp_rx = PackedUdpRx::Boxed(Box::new((a, lip, is_relay)));
+            }
+        }
     }
 
     /// Returns the direct-UDP `(source, local_ip)` tagged on inbound `silent_disco` packets, if any.
     #[inline]
-    pub fn direct_udp_src(&self) -> Option<(core::net::SocketAddr, Option<core::net::IpAddr>)> {
-        self.udp_rx_src
+    pub fn direct_udp_src(&self) -> Option<(SocketAddr, Option<IpAddr>)> {
+        self.udp_rx_src()
             .filter(|&(_, _, is_relay)| !is_relay)
             .map(|(src, lip, _)| (src, lip))
     }
 
     /// Tags (or clears) the direct-UDP `(source, local_ip)` for inbound `silent_disco` confirmation.
     #[inline]
-    pub fn set_direct_udp_src(
-        &mut self,
-        src: Option<(core::net::SocketAddr, Option<core::net::IpAddr>)>,
-    ) {
-        self.udp_rx_src = src.map(|(s, l)| (s, l, false));
+    pub fn set_direct_udp_src(&mut self, src: Option<(SocketAddr, Option<IpAddr>)>) {
+        self.set_udp_rx_src(src.map(|(s, l)| (s, l, false)));
     }
 
     /// Returns the number of reserved leading headroom bytes currently available ahead of the
     /// active payload.
     pub fn headroom(&self) -> usize {
-        self.headroom
+        self.hr()
     }
 
     /// Unwraps the full backing [`BytesMut`] (including any leading headroom) for buffer reuse.
@@ -311,11 +387,7 @@ impl PacketMut {
     /// assert_eq!(pkt.capacity(), 5);
     /// ```
     pub fn with_capacity(size: usize) -> Self {
-        Self {
-            contents: BytesMut::with_capacity(size),
-            headroom: 0,
-            udp_rx_src: None,
-        }
+        Self::from_raw_parts(BytesMut::with_capacity(size), 0)
     }
 
     /// Returns the number of contiguous bytes the underlying buffer can hold without reallocating.
@@ -328,7 +400,7 @@ impl PacketMut {
     /// assert_eq!(pkt.capacity(), 3);
     /// ```
     pub fn capacity(&self) -> usize {
-        self.contents.capacity().saturating_sub(self.headroom)
+        self.contents.capacity().saturating_sub(self.hr())
     }
 
     /// Appends the given bytes to the end of this [`PacketMut`]. The underlying buffer is
@@ -361,16 +433,17 @@ impl PacketMut {
     /// Add the given number of zero bytes to the front of this `[PacketMut]`. Uses reserved
     /// headroom in O(1) when available, otherwise shifts and grows the underlying buffer.
     pub fn grow_front(&mut self, len: usize) {
-        if len <= self.headroom {
-            self.headroom -= len;
-            self.contents[self.headroom..self.headroom + len].fill(0);
+        let hr = self.hr();
+        if len <= hr {
+            let new_hr = hr - len;
+            self.headroom = Self::to_hr(new_hr);
+            self.contents[new_hr..new_hr + len].fill(0);
             return;
         }
-        let shift = len - self.headroom;
+        let shift = len - hr;
         let active_len = self.len();
         self.contents.resize(self.contents.len() + shift, 0);
-        self.contents
-            .copy_within(self.headroom..self.headroom + active_len, len);
+        self.contents.copy_within(hr..hr + active_len, len);
         self.headroom = 0;
         self.contents[..len].fill(0);
     }
@@ -380,16 +453,17 @@ impl PacketMut {
     #[inline]
     pub fn extend_front_from_slice(&mut self, slice: &[u8]) {
         let len = slice.len();
-        if len <= self.headroom {
-            self.headroom -= len;
-            self.contents[self.headroom..self.headroom + len].copy_from_slice(slice);
+        let hr = self.hr();
+        if len <= hr {
+            let new_hr = hr - len;
+            self.headroom = Self::to_hr(new_hr);
+            self.contents[new_hr..new_hr + len].copy_from_slice(slice);
             return;
         }
-        let shift = len - self.headroom;
+        let shift = len - hr;
         let active_len = self.len();
         self.contents.resize(self.contents.len() + shift, 0);
-        self.contents
-            .copy_within(self.headroom..self.headroom + active_len, len);
+        self.contents.copy_within(hr..hr + active_len, len);
         self.headroom = 0;
         self.contents[..len].copy_from_slice(slice);
     }
@@ -435,8 +509,9 @@ impl PacketMut {
     /// th.join().unwrap();
     /// ```
     pub fn freeze(mut self) -> Packet {
-        if self.headroom > 0 {
-            self.contents.advance(self.headroom);
+        let hr = self.hr();
+        if hr > 0 {
+            self.contents.advance(hr);
         }
         Packet {
             contents: self.contents.freeze(),
@@ -497,7 +572,7 @@ impl PacketMut {
     /// assert_eq!(pkt.len(), 3);
     /// ```
     pub fn len(&self) -> usize {
-        self.contents.len() - self.headroom
+        self.contents.len() - self.hr()
     }
 
     /// Removes the last `count` bytes from the end of this [`PacketMut`], leaving
@@ -513,7 +588,7 @@ impl PacketMut {
     /// ```
     pub fn truncate(&mut self, count: usize) {
         if count < self.len() {
-            self.contents.truncate(self.headroom + count);
+            self.contents.truncate(self.hr() + count);
         }
     }
 
@@ -537,7 +612,7 @@ impl PacketMut {
             "truncate_front count {count} out of bounds for len {}",
             self.len()
         );
-        self.headroom += count;
+        self.headroom = Self::to_hr(self.hr() + count);
     }
 
     /// Splits the [`PacketMut`] into two at the given index.
@@ -564,11 +639,7 @@ impl PacketMut {
             "split_off index {at} out of bounds for len {}",
             self.len()
         );
-        Self {
-            contents: self.contents.split_off(self.headroom + at),
-            headroom: 0,
-            udp_rx_src: None,
-        }
+        Self::from_raw_parts(self.contents.split_off(self.hr() + at), 0)
     }
 
     /// Splits the [`PacketMut`] into two at the given index.
@@ -595,15 +666,12 @@ impl PacketMut {
             "split_to index {at} out of bounds for len {}",
             self.len()
         );
-        if self.headroom > 0 {
-            self.contents.advance(self.headroom);
+        let hr = self.hr();
+        if hr > 0 {
+            self.contents.advance(hr);
             self.headroom = 0;
         }
-        Self {
-            contents: self.contents.split_to(at),
-            headroom: 0,
-            udp_rx_src: None,
-        }
+        Self::from_raw_parts(self.contents.split_to(at), 0)
     }
 
     fn get_ip_family(&self) -> Option<u8> {
@@ -677,13 +745,14 @@ impl Ord for PacketMut {
 
 impl AsMut<[u8]> for PacketMut {
     fn as_mut(&mut self) -> &mut [u8] {
-        &mut self.contents[self.headroom..]
+        let hr = self.hr();
+        &mut self.contents[hr..]
     }
 }
 
 impl AsRef<[u8]> for PacketMut {
     fn as_ref(&self) -> &[u8] {
-        &self.contents[self.headroom..]
+        &self.contents[self.hr()..]
     }
 }
 
@@ -736,41 +805,25 @@ impl crypto_box::aead::Buffer for PacketMut {
 
 impl From<&[u8]> for PacketMut {
     fn from(value: &[u8]) -> Self {
-        Self {
-            contents: BytesMut::from(value),
-            headroom: 0,
-            udp_rx_src: None,
-        }
+        Self::from_raw_parts(BytesMut::from(value), 0)
     }
 }
 
 impl<const N: usize> From<&[u8; N]> for PacketMut {
     fn from(value: &[u8; N]) -> Self {
-        Self {
-            contents: BytesMut::from(value.as_ref()),
-            headroom: 0,
-            udp_rx_src: None,
-        }
+        Self::from_raw_parts(BytesMut::from(value.as_ref()), 0)
     }
 }
 
 impl From<Vec<u8>> for PacketMut {
     fn from(value: Vec<u8>) -> Self {
-        Self {
-            contents: BytesMut::from(value.as_slice()),
-            headroom: 0,
-            udp_rx_src: None,
-        }
+        Self::from_raw_parts(BytesMut::from(value.as_slice()), 0)
     }
 }
 
 impl From<BytesMut> for PacketMut {
     fn from(value: BytesMut) -> Self {
-        Self {
-            contents: value,
-            headroom: 0,
-            udp_rx_src: None,
-        }
+        Self::from_raw_parts(value, 0)
     }
 }
 
@@ -959,5 +1012,60 @@ mod tests {
         assert_eq!(left.as_ref(), b"a");
         assert_eq!(split_base.as_ref(), b"b");
         assert_eq!(split_base.freeze().as_ref(), b"b");
+    }
+
+    #[test]
+    fn packet_mut_fits_64b_cache_line_handles_large_headroom_and_preserves_v6_scope_id() {
+        use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            core::mem::size_of::<PacketMut>(),
+            64,
+            "PacketMut must fit in one 64-byte cache line on 64-bit targets"
+        );
+
+        // Headroom > u16::MAX (`66_000 > 65_535`) must never overflow or panic.
+        let mut big = PacketMut::new(70_000);
+        big[66_000] = 0x5A;
+        bytes::Buf::advance(&mut big, 66_000);
+        assert_eq!(big.headroom(), 66_000);
+        assert_eq!(big.len(), 4_000);
+        assert_eq!(big[0], 0x5A);
+
+        // IPv4 with local_ip + relay flag.
+        let v4_src = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(100, 64, 0, 1), 41641));
+        let v4_lip = Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)));
+        big.set_udp_rx_src(Some((v4_src, v4_lip, true)));
+        assert_eq!(big.udp_rx_src(), Some((v4_src, v4_lip, true)));
+        assert_eq!(big.direct_udp_src(), None);
+
+        // IPv6 link-local with non-zero `flowinfo` and `scope_id` (`local_ip = None`, inline).
+        let v6_ll = SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+            41641,
+            0x0001_2345,
+            7,
+        ));
+        big.set_udp_rx_src(Some((v6_ll, None, false)));
+        let (got_src, got_lip, got_relay) = big.udp_rx_src().expect("v6 link-local rx_src");
+        assert_eq!(got_src, v6_ll);
+        assert_eq!(got_lip, None);
+        assert!(!got_relay);
+        if let SocketAddr::V6(s6) = got_src {
+            assert_eq!(s6.scope_id(), 7);
+            assert_eq!(s6.flowinfo(), 0x0001_2345);
+        } else {
+            panic!("expected SocketAddr::V6");
+        }
+        assert_eq!(big.direct_udp_src(), Some((v6_ll, None)));
+
+        // IPv6 with `Some(local_ip)` (boxed fallback) + Clone fidelity.
+        let v6_lip = Some(IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 2)));
+        big.set_udp_rx_src(Some((v6_ll, v6_lip, true)));
+        let cloned = big.clone();
+        assert_eq!(cloned.udp_rx_src(), Some((v6_ll, v6_lip, true)));
+        big.set_udp_rx_src(None);
+        assert_eq!(big.udp_rx_src(), None);
     }
 }
