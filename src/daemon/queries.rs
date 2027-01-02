@@ -231,7 +231,7 @@ pub(super) async fn build_status(ctx: &Arc<DaemonCtx>) -> Result<StatusPayload, 
                 udp_fec: prefs_snapshot
                     .udp_fec
                     .clone()
-                    .unwrap_or_else(|| "off".to_string()),
+                    .unwrap_or_else(|| "auto".to_string()),
                 route_policy: prefs_snapshot.route_policy,
             });
         };
@@ -298,7 +298,7 @@ pub(super) async fn build_status(ctx: &Arc<DaemonCtx>) -> Result<StatusPayload, 
         relay_cost_permille: prefs_snapshot.relay_cost_permille,
         allow_private_relay_addrs: prefs_snapshot.allow_private_relay_addrs,
         port_hop_interval_secs: prefs_snapshot.port_hop_interval_secs,
-        udp_fec: prefs_snapshot.udp_fec.unwrap_or_else(|| "off".to_string()),
+        udp_fec: prefs_snapshot.udp_fec.unwrap_or_else(|| "auto".to_string()),
         route_policy: prefs_snapshot.route_policy,
     })
 }

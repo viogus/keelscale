@@ -180,7 +180,7 @@ impl From<PersistedPrefsWire> for PersistedPrefs {
             },
             udp_fec: w.udp_fec.as_deref().and_then(|s| {
                 match s.parse::<keelscale_engine::FecMode>().ok()? {
-                    keelscale_engine::FecMode::Off => None,
+                    keelscale_engine::FecMode::Auto => None,
                     mode => Some(mode.as_str().to_string()),
                 }
             }),

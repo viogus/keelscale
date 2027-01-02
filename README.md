@@ -17,10 +17,10 @@ Keelscale ships two static executables so edge routers never pay the size or dep
 
 ### Key Capabilities
 - **Userspace WireGuard Data Plane**: `ring::aead` (transport, handshake, and cookie AEAD via `ring-aead`), multi-queue Linux TUN (`IFF_MULTI_QUEUE` + `IFF_VNET_HDR` GSO/GRO), `SO_REUSEPORT` multi-queue UDP, LIFO zeroizing packet pools, and zero-allocation steady-state hot paths (`sh scripts/ci-bench.sh`).
-- **NAT Traversal, Built-In Peer Relay & Private DERP**: Direct UDP hole punching, built-in multi-port Geneve UDP Peer Relay (`--relay-server-ports`, compatible with `tailscale.com/cap/relay`), embedded DERP v2 + STUN (`keel-derper`), outer PMTU blackhole detection + TCP MSS clamping, and `1.5–2.5s` all-UDP blackhole fallback to TCP-TLS `:443`.
+- **NAT Traversal, Built-In Peer Relay & Private DERP**: Direct UDP hole punching, built-in multi-port Geneve UDP Peer Relay (`--relay-server-ports`, compatible with `tailscale.com/cap/relay`), embedded DERP v2 + STUN (`keel-derper`), make-before-break ephemeral UDP port hopping on link degradation, congestion-safe `--udp-fec auto` (GF(256) micro-window FEC, dormant with zero memory/overhead unless `RTT >= 60 ms` and `2% <= loss <= 8%`), outer PMTU blackhole detection + TCP MSS clamping, and `1.5–2.5s` all-UDP blackhole fallback to TCP-TLS `:443`.
 - **Host Networking & DNS**: Pure-Rust Linux `AF_NETLINK` policy routing (`table 5280`, `SO_MARK = 0x90000` loop prevention, sub-second tamper self-healing), FreeBSD `/dev/tun` + multi-FIB support, split-DNS (`systemd-resolved`, OpenWrt `dnsmasq`), RFC 8484 encrypted DoH, and default Exit-Node host-LAN isolation (`--exit-node-allow-host-lan=false`).
 - **Security & Observability**: `0600` atomic state/key files (`O_NOFOLLOW`), bidirectional `SO_PEERCRED` Unix IPC, `BartFilter` ACLs, zero-PII Prometheus `/metrics` (`keelscaled`, `keel-control`, `keel-derper`), and 18 `libFuzzer` + ASan / Miri / Wycheproof gates.
-- **Experimental Features (Off by Default)**: Negotiated `--udp-fec <off|auto|on>` (GF(256) micro-window FEC, defaults to `off` with zero overhead) and `--route-policy <PATH>` (multi-exit JSONC split-routing engine, inactive unless configured).
+- **Experimental Features (Off by Default)**: `--route-policy <PATH>` (multi-exit JSONC split-routing engine, inactive unless configured) and Cargo feature `portmapper` (UPnP/NAT-PMP/PCP).
 
 ---
 

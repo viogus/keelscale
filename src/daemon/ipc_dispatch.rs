@@ -471,7 +471,7 @@ fn apply_common_pref_patch(
     }
     if let Some(fec) = parsed.udp_fec {
         next.udp_fec = match fec {
-            keelscale_engine::FecMode::Off => None,
+            keelscale_engine::FecMode::Auto => None,
             mode => Some(mode.as_str().to_string()),
         };
     }

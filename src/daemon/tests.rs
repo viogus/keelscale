@@ -2535,14 +2535,14 @@ async fn daemon_ipc_validates_and_persists_udp_fec_and_wires_engine_config() {
         shutdown_rx: sd_rx,
     });
 
-    // Default status reports `udp_fec == "off"`.
+    // Default status reports `udp_fec == "auto"`.
     let IpcResponse::Ok(init_payload) = dispatch_request(&ctx, IpcRequest::Status).await else {
         panic!("expected Ok status payload");
     };
     let ResponsePayload::Status(init_st) = *init_payload else {
         panic!("expected Status payload");
     };
-    assert_eq!(init_st.udp_fec, "off");
+    assert_eq!(init_st.udp_fec, "auto");
 
     // Raw IPC validation MUST reject invalid `--udp-fec` strings.
     for bad in ["", "yes", "true", "bogus"] {
@@ -2560,30 +2560,31 @@ async fn daemon_ipc_validates_and_persists_udp_fec_and_wires_engine_config() {
         );
     }
 
-    // Valid `"auto"` persists, surfaces in StatusPayload, and wires into engine Config without rebuild.
-    let IpcResponse::Ok(auto_payload) = dispatch_request(
+    // Valid `"off"` persists explicitly (since `"auto"` is default), surfaces in StatusPayload,
+    // and wires into engine Config without rebuild.
+    let IpcResponse::Ok(off_payload) = dispatch_request(
         &ctx,
         IpcRequest::Set(SetParams {
-            udp_fec: Some("auto".to_string()),
+            udp_fec: Some("off".to_string()),
             ..SetParams::default()
         }),
     )
     .await
     else {
-        panic!("expected Ok status payload for udp_fec=auto");
+        panic!("expected Ok status payload for udp_fec=off");
     };
-    let ResponsePayload::Status(auto_st) = *auto_payload else {
+    let ResponsePayload::Status(off_st) = *off_payload else {
         panic!("expected Status payload");
     };
-    assert_eq!(auto_st.udp_fec, "auto");
+    assert_eq!(off_st.udp_fec, "off");
     let disk = load_or_init_state(&dir).unwrap();
-    assert_eq!(disk.prefs.udp_fec.as_deref(), Some("auto"));
+    assert_eq!(disk.prefs.udp_fec.as_deref(), Some("off"));
     assert!(
         !prefs_need_rebuild(&PersistedPrefs::default(), &disk.prefs),
         "changing udp_fec must take the live hot-update path, not device rebuild"
     );
     let engine_cfg = build_engine_config(&ctx.args, &disk.keys, &disk.prefs).unwrap();
-    assert_eq!(engine_cfg.udp_fec.as_deref(), Some("auto"));
+    assert_eq!(engine_cfg.udp_fec.as_deref(), Some("off"));
 
     // Valid `"on"` updates state and StatusPayload.
     let IpcResponse::Ok(on_payload) = dispatch_request(
@@ -2602,26 +2603,26 @@ async fn daemon_ipc_validates_and_persists_udp_fec_and_wires_engine_config() {
     };
     assert_eq!(on_st.udp_fec, "on");
 
-    // `"off"` resets to default and omits `udp_fec` from `state.json`.
-    let IpcResponse::Ok(off_payload) = dispatch_request(
+    // `"auto"` resets to default and omits `udp_fec` from `state.json`.
+    let IpcResponse::Ok(auto_payload) = dispatch_request(
         &ctx,
         IpcRequest::Set(SetParams {
-            udp_fec: Some("off".to_string()),
+            udp_fec: Some("auto".to_string()),
             ..SetParams::default()
         }),
     )
     .await
     else {
-        panic!("expected Ok status payload for udp_fec=off");
+        panic!("expected Ok status payload for udp_fec=auto");
     };
-    let ResponsePayload::Status(off_st) = *off_payload else {
+    let ResponsePayload::Status(auto_st) = *auto_payload else {
         panic!("expected Status payload");
     };
-    assert_eq!(off_st.udp_fec, "off");
+    assert_eq!(auto_st.udp_fec, "auto");
     let raw_state = std::fs::read_to_string(state_file_path(&dir)).unwrap();
     assert!(
         !raw_state.contains("udp_fec"),
-        "off udp_fec must be omitted from state.json: {raw_state}"
+        "default auto udp_fec must be omitted from state.json: {raw_state}"
     );
 
     drop(std::fs::remove_dir_all(&dir));

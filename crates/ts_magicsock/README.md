@@ -14,7 +14,7 @@ Direct UDP underlay transport, NAT traversal (Disco/STUN), built-in Geneve UDP P
   - **Full-Payload Outer PMTU Probing (`src/path/mtu.rs`)**: Scales padded Disco probes to `(tun_mtu + 40).clamp(1200, 1452)` to catch carrier/PPPoE MTU blackholes and fail over cleanly.
   - **Negotiated UDP Header Masking (`src/header_mask.rs`)**: Advertises `keelscale.io/cap/udp-header-mask-v2` (X25519 DH-keyed directional `(tx, rx)` HKDF-SHA256 keys, `!Copy`, `ZeroizeOnDrop`, offloaded outside mutexes) alongside `v1` with hitless `v2 -> v1 -> cleartext` RX fallback across WireGuard, Geneve, Disco, and FEC headers.
   - **TCP-TLS `:443` Fast Fallback (`src/path/tcp_fallback.rs`)**: Detects all-UDP blackholes in `1.5–2.5s` during active TX (zero false triggers on idle peers), rotates stalled DERP regions, and runs bounded `15s -> 30s -> 60s` UDP recovery probes.
-  - **Experimental GF(256) Micro-Window FEC & `<= 12 ms` Jitter Reorder (`src/fec.rs`, `src/reorder.rs`)**: Off by default (`--udp-fec off`, zero memory/overhead). When negotiated via `keelscale.io/cap/udp-fec` (`auto` or `on`), wraps shards in a DH-keyed directional HMAC-SHA256 envelope with `block_id` sliding anti-replay and two-packet far-jump resync protection.
+  - **Congestion-Safe GF(256) Micro-Window FEC & `<= 12 ms` Jitter Reorder (`src/fec.rs`, `src/reorder.rs`)**: Defaults to `--udp-fec auto` (dormant with zero memory/overhead when `RTT < 60 ms` or `loss < 2%`, and automatically reclaims ~175 KiB/peer buffers after `60s` idle). When negotiated via `keelscale.io/cap/udp-fec`, wraps shards in a DH-keyed directional HMAC-SHA256 envelope with `block_id` sliding anti-replay and two-packet far-jump resync protection.
 
 ## Anti-Leak Posture
 
