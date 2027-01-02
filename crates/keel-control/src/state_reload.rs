@@ -161,6 +161,8 @@ impl ControlState {
                 persist_in_flight: false,
                 expired: false,
                 node_rev: 1,
+                node_cache_gen: 1,
+                derived_cache: Default::default(),
             };
             used_v4.insert(rec.ipv4);
             if let Some(v6) = rec.ipv6 {
@@ -272,6 +274,7 @@ impl ControlState {
             dyn_rec.user_id = bk.user_id;
             dyn_rec.ephemeral |= bk.ephemeral;
             dyn_rec.persist_in_flight = false;
+            dyn_rec.bump_cache_gen();
             let rem_approved = MAX_TOTAL_DYNAMIC_ADVERTISED_ROUTES.saturating_sub(total_dyn_routes);
             if dyn_rec.expired {
                 dyn_rec.advertised_routes.clear();
@@ -427,6 +430,7 @@ impl ControlState {
         guard.nodes = new_nodes;
         guard.key_to_id = new_key_to_id;
         guard.compiled_policy = candidate_policy;
+        guard.topology_route_gen = guard.topology_route_gen.wrapping_add(1);
         if persist_candidate.is_some() {
             drop(recompute_derived(&mut guard));
         } else {

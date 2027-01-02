@@ -14,6 +14,7 @@ fn decode_with_policy(
     max_body_len: usize,
     allow_unknown: bool,
     required_type: Option<FrameType>,
+    compact_oversized_small_frames: bool,
     consecutive_unknown: &mut usize,
     unknown_frame_debt: &mut usize,
     unknown_byte_debt: &mut usize,
@@ -111,7 +112,14 @@ fn decode_with_policy(
         tracing::trace!(header_len, post_header_len, full_packet_len, ?header);
 
         src.advance(header_len);
-        let raw_body = src.split_to(body_len).freeze();
+        let raw_body =
+            if compact_oversized_small_frames && src.capacity() > 16 * 1024 && body_len < 2048 {
+                let compact = bytes::Bytes::copy_from_slice(&src[..body_len]);
+                src.advance(body_len);
+                compact
+            } else {
+                src.split_to(body_len).freeze()
+            };
         *consecutive_unknown = 0;
         if matches!(header.typ, FrameType::RecvPacket | FrameType::SendPacket) {
             *unknown_frame_debt = unknown_frame_debt.saturating_sub(1);
@@ -250,6 +258,7 @@ impl tokio_util::codec::Decoder for Codec {
             crate::frame::MAX_RECV_FRAME_SIZE,
             true,
             None,
+            false,
             &mut self.consecutive_unknown,
             &mut self.unknown_frame_debt,
             &mut self.unknown_byte_debt,
@@ -290,6 +299,7 @@ impl tokio_util::codec::Decoder for ServerCodec {
                 self.max_body_len,
                 false,
                 Some(FrameType::ClientInfo),
+                true,
                 &mut self.consecutive_unknown,
                 &mut self.unknown_frame_debt,
                 &mut self.unknown_byte_debt,
@@ -305,6 +315,7 @@ impl tokio_util::codec::Decoder for ServerCodec {
                 self.max_body_len,
                 true,
                 None,
+                true,
                 &mut self.consecutive_unknown,
                 &mut self.unknown_frame_debt,
                 &mut self.unknown_byte_debt,
@@ -596,6 +607,49 @@ mod tests {
         assert!(
             rejected,
             "interleaved unknown frames must exceed session debt"
+        );
+    }
+
+    #[test]
+    fn server_codec_compacts_small_frame_from_64kib_buffer() {
+        use tokio_util::codec::Decoder as _;
+
+        let mut sc = super::ServerCodec::pre_auth(4152);
+        sc.enter_established();
+
+        // 1. Oversized (> 16 KiB) FramedRead buffer carrying a small (< 2048 B) SendPacket:
+        //    must copy into a compact allocation so queued packets cannot pin 64 KiB slabs.
+        let mut big_buf = BytesMut::with_capacity(64 * 1024);
+        let big_start = big_buf.as_ptr() as usize;
+        let big_end = big_start + big_buf.capacity();
+        put_frame(&mut big_buf, FrameType::SendPacket as u8, &[0x5a; 64]);
+
+        let small_frame = sc
+            .decode(&mut big_buf)
+            .expect("decode ok")
+            .expect("small SendPacket");
+        let small_ptr = small_frame.raw_body.as_ptr() as usize;
+        assert_eq!(small_frame.raw_body.as_ref(), &[0x5a; 64]);
+        assert!(
+            !(big_start..big_end).contains(&small_ptr),
+            "64 B frame decoded from 64 KiB BytesMut must not pin the 64 KiB backing slab"
+        );
+
+        // 2. Normal 8 KiB FramedRead buffer carrying a 1400 B MTU SendPacket:
+        //    must stay zero-copy inside the original slab.
+        let mut normal_buf = BytesMut::with_capacity(8 * 1024);
+        let norm_start = normal_buf.as_ptr() as usize;
+        let norm_end = norm_start + normal_buf.capacity();
+        put_frame(&mut normal_buf, FrameType::SendPacket as u8, &[0x3c; 1400]);
+
+        let mtu_frame = sc
+            .decode(&mut normal_buf)
+            .expect("decode ok")
+            .expect("mtu SendPacket");
+        let mtu_ptr = mtu_frame.raw_body.as_ptr() as usize;
+        assert!(
+            (norm_start..norm_end).contains(&mtu_ptr),
+            "1400 B MTU frame in 8 KiB buffer must remain zero-copy"
         );
     }
 }

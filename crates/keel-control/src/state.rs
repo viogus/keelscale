@@ -173,6 +173,8 @@ impl ControlState {
                 persist_in_flight: false,
                 expired: false,
                 node_rev: 1,
+                node_cache_gen: 1,
+                derived_cache: Default::default(),
             };
             used_v4.insert(rec.ipv4);
             if let Some(v6) = rec.ipv6 {
@@ -207,6 +209,8 @@ impl ControlState {
             key_to_id,
             compiled_policy: CompiledTailnetPolicy::default(),
             primary_owners: BTreeMap::new(),
+            ha_multi_owner_routers: Vec::new(),
+            topology_route_gen: 1,
             unhealthy_routers: HashSet::new(),
             pending_ha_probes: HashMap::new(),
             last_ha_probe_sent: HashMap::new(),

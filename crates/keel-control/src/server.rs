@@ -1429,15 +1429,33 @@ async fn handle_noise_h2_request(
     }
 }
 
+fn compression_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static COMPRESSION_SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    COMPRESSION_SEM.get_or_init(|| {
+        let hw = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4);
+        Arc::new(tokio::sync::Semaphore::new(hw.clamp(2, 16)))
+    })
+}
+
 async fn encode_map_frame_async(
     resp: WireMapResponse,
     compress_zstd: bool,
 ) -> Result<Bytes, String> {
     let large_peer_list = resp.peers.as_ref().is_some_and(|p| p.len() >= 16);
     if compress_zstd && large_peer_list {
-        tokio::task::spawn_blocking(move || encode_map_frame(&resp, true))
+        let permit = Arc::clone(compression_semaphore())
+            .acquire_owned()
             .await
-            .map_err(|e| format!("map frame encoder worker failed: {e}"))?
+            .map_err(|_| "map frame compression semaphore closed".to_string())?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            encode_map_frame(&resp, true)
+        })
+        .await
+        .map_err(|e| format!("map frame encoder worker failed: {e}"))?
     } else {
         encode_map_frame(&resp, compress_zstd)
     }

@@ -12,7 +12,7 @@ use ts_packetfilter::FilterExt as _;
 
 use super::{
     manifest::ValidatedManifest,
-    wire::{WireCapGrant, WireDstPort, WireFilterRule, WirePortRange},
+    wire::{SharedFilterRules, WireCapGrant, WireDstPort, WireFilterRule, WirePortRange},
 };
 
 const PROTO_ICMPV4: i32 = 1;
@@ -111,7 +111,7 @@ impl PolicyNode {
 #[derive(Debug, Clone, Default)]
 pub struct CompiledNodePolicy {
     pub visible_peer_ids: BTreeSet<i64>,
-    pub packet_filter: Vec<WireFilterRule>,
+    pub packet_filter: SharedFilterRules,
 }
 
 /// Full tailnet policy compilation artifact across all currently active nodes.

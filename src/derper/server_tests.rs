@@ -409,7 +409,7 @@ async fn writer_coalesces_queued_burst_into_fewer_flushes_preserving_frame_order
             .try_send(super::OutboundPacket {
                 src: sender,
                 data: bytes::Bytes::from(vec![i; 256]),
-                _slots: Vec::new(),
+                _slots: Default::default(),
             })
             .expect("enqueue data");
     }
@@ -504,33 +504,68 @@ fn route_cache_hits_without_write_lock_and_invalidates_immediately_on_revocation
     let mut cache = super::RouteCache::default();
 
     // Packet #1 to B populates `sent_to` and `cache`, routing to preferred `B1`.
-    assert!(!state.route_packet_cached(src_a, None, &ctrl_a, &mut cache, dst_b, b"p1"));
+    assert!(!state.route_packet_cached(
+        src_a,
+        None,
+        &ctrl_a,
+        &mut cache,
+        dst_b,
+        bytes::Bytes::from_static(b"p1"),
+    ));
     assert_eq!(rxb1.try_recv().expect("B1 got p1").data.as_ref(), b"p1");
     assert!(rxb2.try_recv().is_err());
 
     // Packet #1 to C populates `sent_to(C)` and `cache(C)`.
-    assert!(!state.route_packet_cached(src_a, None, &ctrl_a, &mut cache, dst_c, b"c1"));
+    assert!(!state.route_packet_cached(
+        src_a,
+        None,
+        &ctrl_a,
+        &mut cache,
+        dst_c,
+        bytes::Bytes::from_static(b"c1"),
+    ));
     assert_eq!(rxc.try_recv().expect("C got c1").data.as_ref(), b"c1");
 
     // Subsequent cached hit to `dst_c` succeeds while a concurrent reader holds `clients.read()`
     // (proving zero write-lock acquisition on steady-state cache hits).
     {
         let _concurrent_read = state.clients.read();
-        assert!(!state.route_packet_cached(src_a, None, &ctrl_a, &mut cache, dst_c, b"c2"));
+        assert!(!state.route_packet_cached(
+            src_a,
+            None,
+            &ctrl_a,
+            &mut cache,
+            dst_c,
+            bytes::Bytes::from_static(b"c2"),
+        ));
     }
     assert_eq!(rxc.try_recv().expect("C got c2").data.as_ref(), b"c2");
     assert!(cache.hits() >= 1);
 
     // Flip `B2` to preferred: bumps `routing_epoch`, so next packet immediately routes to `B2`.
     state.set_client_preferred(dst_b, 11, true);
-    assert!(!state.route_packet_cached(src_a, None, &ctrl_a, &mut cache, dst_b, b"p2"));
+    assert!(!state.route_packet_cached(
+        src_a,
+        None,
+        &ctrl_a,
+        &mut cache,
+        dst_b,
+        bytes::Bytes::from_static(b"p2"),
+    ));
     assert!(rxb1.try_recv().is_err(), "stale B1 must not receive p2");
     assert_eq!(rxb2.try_recv().expect("B2 got p2").data.as_ref(), b"p2");
 
     // Simulate `SIGHUP` revocation via `evict_keys(&[dst_b])`: bumps `routing_epoch` and marks B
     // evicted even before B's session task runs `unregister`, so packet #3 is dropped immediately.
     assert_eq!(state.evict_keys(&[dst_b], "revoked"), 2);
-    assert!(!state.route_packet_cached(src_a, None, &ctrl_a, &mut cache, dst_b, b"p3"));
+    assert!(!state.route_packet_cached(
+        src_a,
+        None,
+        &ctrl_a,
+        &mut cache,
+        dst_b,
+        bytes::Bytes::from_static(b"p3"),
+    ));
     assert!(rxb1.try_recv().is_err(), "revoked B1 must not receive p3");
     assert!(rxb2.try_recv().is_err(), "revoked B2 must not receive p3");
 
@@ -540,4 +575,70 @@ fn route_cache_hits_without_write_lock_and_invalidates_immediately_on_revocation
         super::ControlFrame::PeerGone { key, .. } => assert_eq!(key, src_a),
         other => panic!("unexpected control frame: {other:?}"),
     }
+}
+
+#[test]
+fn inflight_batch_guard_rejects_partial_cap_without_leaking_counts() {
+    use std::net::{IpAddr, Ipv6Addr};
+    use tokio::sync::mpsc;
+    use ts_keys::NodeState;
+
+    use super::rate::{InflightKey, InflightTracker, TargetHandles};
+
+    let tracker = InflightTracker::new();
+    let src = NodeState::generate().node_keys.public;
+    let ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0x1234, 1, 0, 0, 0, 1));
+    let s48 = [0x20, 0x01, 0x0d, 0xb8, 0x12, 0x34];
+
+    // Saturate key #3 (`OpenS48`) at cap = 2 while leaving `Sender` at 0 and `OpenIp` at 1.
+    let g_s48_1 = tracker
+        .try_acquire_batch(&[(InflightKey::OpenS48(s48), 2)])
+        .expect("s48 slot 1");
+    let g_ip_and_s48_2 = tracker
+        .try_acquire_batch(&[(InflightKey::OpenIp(ip), 2), (InflightKey::OpenS48(s48), 2)])
+        .expect("ip slot 1 + s48 slot 2");
+
+    // Batch acquire across all 3 keys must fail atomically on key #3 without leaking counts on #1/#2.
+    assert!(
+        tracker
+            .try_acquire_batch(&[
+                (InflightKey::Sender(src), 2),
+                (InflightKey::OpenIp(ip), 2),
+                (InflightKey::OpenS48(s48), 2),
+            ])
+            .is_none(),
+        "batch acquire must reject when third key is at cap"
+    );
+
+    // Prove zero count leaked onto `Sender(src)` (both cap=2 slots remain acquirable) or `OpenIp(ip)`.
+    let s1 = tracker
+        .try_acquire_batch(&[(InflightKey::Sender(src), 2)])
+        .expect("sender slot 1 must not have leaked");
+    let s2 = tracker
+        .try_acquire_batch(&[
+            (InflightKey::Sender(src), 2),
+            (InflightKey::OpenIp(ip), 2),
+        ])
+        .expect("sender slot 2 + ip slot 2 must not have leaked");
+    drop((s1, s2, g_s48_1, g_ip_and_s48_2));
+    assert_eq!(tracker.len_for_test(), 0);
+
+    // Verify TargetHandles::enqueue forwards `Bytes` zero-copy without reallocating payload bytes.
+    let (send_tx, mut send_rx) = mpsc::channel(4);
+    let (disco_tx, _disco_rx) = mpsc::channel(4);
+    let handles = TargetHandles {
+        send_tx,
+        data_inflight: InflightTracker::new(),
+        disco_tx,
+        disco_inflight: InflightTracker::new(),
+    };
+    let payload = bytes::Bytes::from(vec![0x42u8; 128]);
+    let expected_ptr = payload.as_ptr();
+    assert!(handles.enqueue(src, Some((ip, Some(s48))), false, payload));
+    let queued = send_rx.try_recv().expect("queued packet");
+    assert_eq!(
+        queued.data.as_ptr(),
+        expected_ptr,
+        "TargetHandles::enqueue must preserve Bytes backing pointer without copying"
+    );
 }

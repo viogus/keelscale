@@ -750,6 +750,7 @@ fn build_cli_runtime() -> tokio::runtime::Runtime {
 fn build_daemon_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .thread_stack_size(DAEMON_WORKER_STACK_BYTES)
+        .max_blocking_threads(32)
         .enable_all()
         .build()
         .unwrap_or_else(|err| {

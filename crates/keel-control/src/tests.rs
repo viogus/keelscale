@@ -4758,3 +4758,233 @@ fn udp_fec_capability_propagates_to_wire_node_cap_map() {
         "v0.9.12 peer must NOT receive keelscale.io/cap/udp-fec in CapMap"
     );
 }
+
+#[test]
+fn peer_wire_cache_isolates_is_self_fields_and_invalidates_on_ha_failover() {
+    use std::{collections::BTreeSet, sync::Arc, time::Duration};
+
+    let r1 = NodeState::generate();
+    let r2 = NodeState::generate();
+    let peer3 = NodeState::generate();
+    let hujson = format!(
+        r#"{{
+            "domain": "ha-cache.example.net",
+            "ipv4_pool": "100.64.0.0/24",
+            "users": [{{ "id": 1, "login_name": "ops@example.net" }}],
+            "tagOwners": {{ "tag:router": ["ops@example.net"] }},
+            "nodes": [
+                {{
+                    "id": 1,
+                    "name": "router-1",
+                    "node_key": "{}",
+                    "machine_key": "{}",
+                    "ipv4": "100.64.0.1",
+                    "tags": ["tag:router"],
+                    "approved_routes": ["10.99.0.0/24"]
+                }},
+                {{
+                    "id": 2,
+                    "name": "router-2",
+                    "node_key": "{}",
+                    "machine_key": "{}",
+                    "ipv4": "100.64.0.2",
+                    "tags": ["tag:router"],
+                    "approved_routes": ["10.99.0.0/24"]
+                }},
+                {{
+                    "id": 3,
+                    "name": "client-3",
+                    "node_key": "{}",
+                    "machine_key": "{}",
+                    "ipv4": "100.64.0.3"
+                }}
+            ],
+            "acls": [{{ "action": "accept", "src": ["*"], "dst": ["*:*"] }}]
+        }}"#,
+        r1.node_keys.public,
+        r1.machine_keys.public,
+        r2.node_keys.public,
+        r2.machine_keys.public,
+        peer3.node_keys.public,
+        peer3.machine_keys.public,
+    );
+    let manifest = TailnetManifest::parse_and_validate(&hujson).expect("valid manifest");
+    let state = super::state::ControlState::new(manifest, None).expect("state");
+
+    // Both HA routers advertise approved 10.99.0.0/24, while router-1 ALSO sends private
+    // `request_tags` and unapproved `10.250.0.0/24` in `Hostinfo.RoutableIPs`.
+    let approved_pfx: ipnet::IpNet = "10.99.0.0/24".parse().unwrap();
+    let unapproved_pfx: ipnet::IpNet = "10.250.0.0/24".parse().unwrap();
+    state
+        .apply_map_update(
+            r1.machine_keys.public,
+            &super::wire::WireMapRequest {
+                version: 125,
+                node_key: Some(r1.node_keys.public),
+                hostinfo: Some(super::wire::WireHostInfo {
+                    request_tags: vec!["tag:secret-req".to_string()],
+                    routable_ips: vec![approved_pfx, unapproved_pfx],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("r1 update");
+    state
+        .apply_map_update(
+            r2.machine_keys.public,
+            &super::wire::WireMapRequest {
+                version: 125,
+                node_key: Some(r2.node_keys.public),
+                hostinfo: Some(super::wire::WireHostInfo {
+                    routable_ips: vec![approved_pfx],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("r2 update");
+
+    // Bring both routers online so router-1 is elected primary for 10.99.0.0/24.
+    let (_s1, _p1, _rv1) = state
+        .open_map_session(
+            r1.machine_keys.public,
+            &super::wire::WireMapRequest {
+                version: 125,
+                node_key: Some(r1.node_keys.public),
+                stream: true,
+                ..Default::default()
+            },
+        )
+        .expect("r1 stream");
+    let (_s2, _p2, _rv2) = state
+        .open_map_session(
+            r2.machine_keys.public,
+            &super::wire::WireMapRequest {
+                version: 125,
+                node_key: Some(r2.node_keys.public),
+                stream: true,
+                ..Default::default()
+            },
+        )
+        .expect("r2 stream");
+
+    // Populate peer wire cache via client-3 (`is_self == false`) twice and verify Arc reuse.
+    let mut seen3_a = BTreeSet::new();
+    let resp3_a = state
+        .build_map_response_for(3, &mut seen3_a)
+        .expect("resp3_a");
+    let mut seen3_b = BTreeSet::new();
+    let resp3_b = state
+        .build_map_response_for(3, &mut seen3_b)
+        .expect("resp3_b");
+    let r1_peer_a = resp3_a
+        .peers
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|p| p.id == 1)
+        .unwrap();
+    let r1_peer_b = resp3_b
+        .peers
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|p| p.id == 1)
+        .unwrap();
+    assert!(
+        Arc::ptr_eq(r1_peer_a.as_arc(), r1_peer_b.as_arc()),
+        "peer wire cache must reuse the same Arc<WireNode> across recipients when state is unchanged"
+    );
+    assert!(
+        Arc::ptr_eq(
+            &resp3_a.packet_filter.as_ref().unwrap().0,
+            &resp3_b.packet_filter.as_ref().unwrap().0
+        ),
+        "CompiledNodePolicy::packet_filter must share Arc<Vec<WireFilterRule>> without deep-cloning"
+    );
+
+    // Encode both `resp3_a` (peer view of router-1) and `resp1` (self view of router-1) to wire JSON
+    // and verify `is_self` fields never cross-contaminate via cached RawValue.
+    let frame3_a = super::wire::encode_map_frame(&resp3_a, false).expect("frame3_a");
+    let json3_a: serde_json::Value = serde_json::from_slice(&frame3_a[4..]).expect("json3_a");
+    let peer_r1_json = json3_a["Peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["ID"] == 1)
+        .unwrap();
+    assert!(
+        peer_r1_json["Hostinfo"].get("RequestTags").is_none(),
+        "is_self == false peer JSON must strip RequestTags"
+    );
+    assert_eq!(
+        peer_r1_json["Hostinfo"]["RoutableIPs"],
+        serde_json::json!(["10.99.0.0/24"]),
+        "is_self == false peer JSON must strip unapproved RoutableIPs"
+    );
+    assert_eq!(
+        peer_r1_json["PrimaryRoutes"],
+        serde_json::json!(["10.99.0.0/24"])
+    );
+
+    let mut seen1 = BTreeSet::new();
+    let resp1 = state.build_map_response_for(1, &mut seen1).expect("resp1");
+    let frame1 = super::wire::encode_map_frame(&resp1, false).expect("frame1");
+    let json1: serde_json::Value = serde_json::from_slice(&frame1[4..]).expect("json1");
+    assert_eq!(
+        json1["Node"]["Hostinfo"]["RequestTags"],
+        serde_json::json!(["tag:secret-req"]),
+        "is_self == true self Node JSON must retain RequestTags"
+    );
+    assert_eq!(
+        json1["Node"]["Hostinfo"]["RoutableIPs"],
+        serde_json::json!(["10.99.0.0/24", "10.250.0.0/24"]),
+        "is_self == true self Node JSON must retain self-reported RoutableIPs"
+    );
+
+    // Trigger HA PrimaryRoutes failover from router-1 to router-2 via an expired HA probe
+    // WITHOUT mutating router-1 or router-2's NodeRecord fields directly.
+    {
+        let mut g = state.lock_inner();
+        g.pending_ha_probes.insert(
+            "expired-r1-probe".to_string(),
+            super::state_helpers::PendingHaProbe {
+                node_id: 1,
+                deadline: std::time::Instant::now() - Duration::from_secs(1),
+            },
+        );
+    }
+    state.tick_ha_probes();
+
+    // Verify peer wire cache invalidated automatically on HA failover (`topology_route_gen`).
+    let mut seen3_post = BTreeSet::new();
+    let resp3_post = state
+        .build_map_response_for(3, &mut seen3_post)
+        .expect("resp3_post");
+    let frame3_post = super::wire::encode_map_frame(&resp3_post, false).expect("frame3_post");
+    let json3_post: serde_json::Value =
+        serde_json::from_slice(&frame3_post[4..]).expect("json3_post");
+    let post_peers = json3_post["Peers"].as_array().unwrap();
+    let post_r1 = post_peers.iter().find(|p| p["ID"] == 1).unwrap();
+    let post_r2 = post_peers.iter().find(|p| p["ID"] == 2).unwrap();
+    assert!(
+        post_r1.get("PrimaryRoutes").is_none(),
+        "failed-over router-1 cached peer JSON must drop PrimaryRoutes immediately"
+    );
+    assert_eq!(
+        post_r1["AllowedIPs"],
+        serde_json::json!(["100.64.0.1/32"]),
+        "failed-over router-1 cached peer JSON must drop 10.99.0.0/24 from AllowedIPs"
+    );
+    assert_eq!(
+        post_r2["PrimaryRoutes"],
+        serde_json::json!(["10.99.0.0/24"]),
+        "promoted router-2 cached peer JSON must advertise PrimaryRoutes immediately"
+    );
+    assert_eq!(
+        post_r2["AllowedIPs"],
+        serde_json::json!(["100.64.0.2/32", "10.99.0.0/24"]),
+        "promoted router-2 cached peer JSON must include 10.99.0.0/24 in AllowedIPs"
+    );
+}

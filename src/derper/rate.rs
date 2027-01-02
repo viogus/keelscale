@@ -104,18 +104,28 @@ pub(super) fn refill_and_take_disco_tx(
     )
 }
 
+pub(super) fn maybe_shrink_hash_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    if map.capacity() > MAX_DISCO_RATE_ENTRIES && map.len() < map.capacity() / 4 {
+        map.shrink_to(map.len().max(1_024));
+    }
+}
+
 pub(super) fn prune_rate_map<K: Copy + Eq + std::hash::Hash>(
     map: &mut HashMap<K, (u64, std::time::Instant)>,
     key: &K,
+    now: std::time::Instant,
 ) {
-    if !map.contains_key(key)
-        && map.len() >= MAX_DISCO_RATE_ENTRIES
-        && let Some(oldest) = map
-            .iter()
-            .min_by_key(|(_, (_, last))| *last)
-            .map(|(&k, _)| k)
-    {
-        map.remove(&oldest);
+    if !map.contains_key(key) && map.len() >= MAX_DISCO_RATE_ENTRIES {
+        map.retain(|_, (_, last)| now.saturating_duration_since(*last) < Duration::from_secs(120));
+        if map.len() >= MAX_DISCO_RATE_ENTRIES
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (_, last))| *last)
+                .map(|(&k, _)| k)
+        {
+            map.remove(&oldest);
+        }
+        maybe_shrink_hash_map(map);
     }
 }
 
@@ -137,52 +147,89 @@ impl InflightTracker {
         })
     }
 
-    pub(super) fn try_acquire(
+    pub(super) fn try_acquire_batch(
         self: &Arc<Self>,
-        key: InflightKey,
-        cap: u8,
-    ) -> Option<InflightSlotGuard> {
+        specs: &[(InflightKey, u8)],
+    ) -> Option<InflightBatchGuard> {
+        debug_assert!(specs.len() <= 3);
+        if specs.len() > 3 {
+            return None;
+        }
         let mut counts = self
             .counts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cur = counts.get(&key).copied().unwrap_or(0);
-        if cur >= cap {
-            return None;
+        for (idx, &(key, cap)) in specs.iter().enumerate() {
+            let pending_dup = specs[..idx]
+                .iter()
+                .filter(|&&(prev_k, _)| prev_k == key)
+                .count() as u8;
+            let cur = counts
+                .get(&key)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(pending_dup);
+            if cur >= cap {
+                return None;
+            }
         }
-        counts.insert(key, cur.saturating_add(1));
-        Some(InflightSlotGuard {
-            tracker: Arc::clone(self),
-            key,
+        let mut keys = [None; 3];
+        for (idx, &(key, _)) in specs.iter().enumerate() {
+            let cur = counts.get(&key).copied().unwrap_or(0);
+            counts.insert(key, cur.saturating_add(1));
+            keys[idx] = Some(key);
+        }
+        Some(InflightBatchGuard {
+            tracker: Some(Arc::clone(self)),
+            keys,
+            len: specs.len() as u8,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn len_for_test(&self) -> usize {
+        self.counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 }
 
-pub(super) struct InflightSlotGuard {
-    tracker: Arc<InflightTracker>,
-    key: InflightKey,
+#[derive(Default)]
+pub(super) struct InflightBatchGuard {
+    tracker: Option<Arc<InflightTracker>>,
+    keys: [Option<InflightKey>; 3],
+    len: u8,
 }
 
-impl Drop for InflightSlotGuard {
+impl Drop for InflightBatchGuard {
     fn drop(&mut self) {
-        let mut counts = self
-            .tracker
+        if self.len == 0 {
+            return;
+        }
+        let Some(ref tracker) = self.tracker else {
+            return;
+        };
+        let mut counts = tracker
             .counts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cnt) = counts.get_mut(&self.key) {
-            *cnt = cnt.saturating_sub(1);
-            if *cnt == 0 {
-                counts.remove(&self.key);
+        for key in self.keys[..usize::from(self.len)].iter().flatten() {
+            if let Some(cnt) = counts.get_mut(key) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    counts.remove(key);
+                }
             }
         }
+        maybe_shrink_hash_map(&mut counts);
     }
 }
 
 pub(super) struct OutboundPacket {
     pub(super) src: NodePublicKey,
     pub(super) data: Bytes,
-    pub(super) _slots: Vec<InflightSlotGuard>,
+    pub(super) _slots: InflightBatchGuard,
 }
 
 #[derive(Debug)]
@@ -209,7 +256,7 @@ impl TargetHandles {
         src: NodePublicKey,
         src_open_ip_bucket: Option<(IpAddr, Option<[u8; 6]>)>,
         is_disco: bool,
-        data: &[u8],
+        data: Bytes,
     ) -> bool {
         let (tx, tracker, sender_cap, open_origin_cap) = if is_disco {
             (
@@ -226,32 +273,20 @@ impl TargetHandles {
                 MAX_OPEN_ORIGIN_DATA_INFLIGHT,
             )
         };
-        let mut slots = Vec::with_capacity(3);
-        let Some(sender_slot) = tracker.try_acquire(InflightKey::Sender(src), sender_cap) else {
-            return false;
-        };
-        slots.push(sender_slot);
+        let mut specs = [(InflightKey::Sender(src), sender_cap); 3];
+        let mut spec_len = 1usize;
         if let Some((ip_b, opt_s48)) = src_open_ip_bucket {
-            let Some(ip_slot) = tracker.try_acquire(InflightKey::OpenIp(ip_b), open_origin_cap)
-            else {
-                return false;
-            };
-            slots.push(ip_slot);
+            specs[spec_len] = (InflightKey::OpenIp(ip_b), open_origin_cap);
+            spec_len += 1;
             if let Some(s48) = opt_s48 {
-                let Some(s48_slot) =
-                    tracker.try_acquire(InflightKey::OpenS48(s48), open_origin_cap)
-                else {
-                    return false;
-                };
-                slots.push(s48_slot);
+                specs[spec_len] = (InflightKey::OpenS48(s48), open_origin_cap);
+                spec_len += 1;
             }
         }
-        tx.try_send(OutboundPacket {
-            src,
-            data: Bytes::copy_from_slice(data),
-            _slots: slots,
-        })
-        .is_ok()
+        let Some(_slots) = tracker.try_acquire_batch(&specs[..spec_len]) else {
+            return false;
+        };
+        tx.try_send(OutboundPacket { src, data, _slots }).is_ok()
     }
 }
 
@@ -380,7 +415,7 @@ impl ShardedRateTable {
         if is_disco {
             if let Some((ip_bucket, opt_s48)) = src_open_ip_bucket {
                 if let Some(s48) = opt_s48 {
-                    prune_rate_map(&mut shard.disco_s48_rates, &s48);
+                    prune_rate_map(&mut shard.disco_s48_rates, &s48, now);
                     let s48_st = shard
                         .disco_s48_rates
                         .entry(s48)
@@ -395,7 +430,7 @@ impl ShardedRateTable {
                         return false;
                     }
                 }
-                prune_rate_map(&mut shard.disco_ip_rates, &ip_bucket);
+                prune_rate_map(&mut shard.disco_ip_rates, &ip_bucket, now);
                 let ip_st = shard
                     .disco_ip_rates
                     .entry(ip_bucket)
@@ -410,7 +445,7 @@ impl ShardedRateTable {
                     return false;
                 }
             }
-            prune_rate_map(&mut shard.disco_sender_rates, &src);
+            prune_rate_map(&mut shard.disco_sender_rates, &src, now);
             let src_st = shard
                 .disco_sender_rates
                 .entry(src)
@@ -442,7 +477,7 @@ impl ShardedRateTable {
                 .max(DERP_DATA_MIN_FRAME_BYTES);
             if let Some((ip_bucket, opt_s48)) = src_open_ip_bucket {
                 if let Some(s48) = opt_s48 {
-                    prune_rate_map(&mut shard.data_s48_rates, &s48);
+                    prune_rate_map(&mut shard.data_s48_rates, &s48, now);
                     let s48_st = shard
                         .data_s48_rates
                         .entry(s48)
@@ -457,7 +492,7 @@ impl ShardedRateTable {
                         return false;
                     }
                 }
-                prune_rate_map(&mut shard.data_ip_rates, &ip_bucket);
+                prune_rate_map(&mut shard.data_ip_rates, &ip_bucket, now);
                 let ip_st = shard
                     .data_ip_rates
                     .entry(ip_bucket)
@@ -472,7 +507,7 @@ impl ShardedRateTable {
                     return false;
                 }
             }
-            prune_rate_map(&mut shard.data_sender_rates, &src);
+            prune_rate_map(&mut shard.data_sender_rates, &src, now);
             let src_st = shard
                 .data_sender_rates
                 .entry(src)

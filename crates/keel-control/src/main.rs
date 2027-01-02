@@ -140,8 +140,12 @@ where
 }
 
 fn build_server_runtime() -> tokio::runtime::Runtime {
+    let hw_threads = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4);
     tokio::runtime::Builder::new_multi_thread()
         .thread_stack_size(SERVER_WORKER_STACK_BYTES)
+        .max_blocking_threads(hw_threads.clamp(4, 32) + 8)
         .enable_all()
         .build()
         .unwrap_or_else(|err| {

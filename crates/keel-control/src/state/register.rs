@@ -1243,6 +1243,8 @@ impl ControlState {
             persist_in_flight: false,
             expired: false,
             node_rev: 1,
+            node_cache_gen: 1,
+            derived_cache: Default::default(),
         };
         if let Some(hi) = req.hostinfo {
             let manifest = Arc::clone(&guard.manifest);

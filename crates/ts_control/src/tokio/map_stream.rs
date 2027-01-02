@@ -5,7 +5,6 @@ use futures_util::Stream;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use ts_control_serde::{MapRequest, MapResponse, PingRequest};
 use ts_http_util::{BytesBody, ClientExt, Http2, ResponseExt};
-use ts_packet::PacketMut;
 use ts_packetfilter as pf;
 use ts_packetfilter::serde_state as pf_state;
 use url::Url;
@@ -374,8 +373,9 @@ pub fn map_stream(
 pub(super) fn map_frames_with_watchdog(
     reader: impl AsyncRead + Unpin,
     watchdog: &MapPollWatchdog,
+    retain_raw_frames: bool,
 ) -> impl Stream<Item = (StateUpdate, alloc::vec::Vec<u8>)> {
-    map_frames_inner(reader, Some(watchdog))
+    map_frames_inner(reader, Some(watchdog), retain_raw_frames)
 }
 
 #[cfg(test)]
@@ -395,7 +395,8 @@ fn map_stream_inner(
 ) -> impl Stream<Item = StateUpdate> {
     use futures_util::StreamExt as _;
 
-    map_frames_inner(reader, watchdog).then(move |(update, decoded)| {
+    let retain_raw = cache.is_some();
+    map_frames_inner(reader, watchdog, retain_raw).then(move |(update, decoded)| {
         let cache = cache.clone();
         async move {
             if let Some(cache) = cache.as_ref() {
@@ -429,15 +430,24 @@ async fn read_exact_observed(
 fn map_frames_inner(
     reader: impl AsyncRead + Unpin,
     watchdog: Option<&MapPollWatchdog>,
+    retain_raw_frames: bool,
 ) -> impl Stream<Item = (StateUpdate, alloc::vec::Vec<u8>)> {
-    // One zstd context per map poll: its decoder tables and buffers are reused across frames.
+    const RAW_BUF_SHRINK_CAP: usize = 65_536;
+    const RAW_BUF_SMALL_FRAME: usize = 16_384;
+    const DECODE_SCRATCH_SHRINK_CAP: usize = 512 * 1024;
+    const DECODE_SCRATCH_RETAIN: usize = 256 * 1024;
+
+    // One zstd context and reusable read/decode buffers per map poll across frames.
     futures_util::stream::unfold(
         (
             reader,
             watchdog,
+            retain_raw_frames,
             zrip_decode::context::DecompressContext::new(),
+            alloc::vec::Vec::<u8>::new(),
+            alloc::vec::Vec::<u8>::new(),
         ),
-        async |(mut reader, watchdog, mut zstd)| {
+        async |(mut reader, watchdog, retain_raw_frames, mut zstd, mut raw_buf, mut decode_scratch)| {
             // One deadline for the complete response: a late prefix must not extend the body wait.
             let deadline = tokio::time::Instant::now() + MAP_READ_WATCHDOG;
             // Watchdog the length read: this is where the stream idles between frames, so a silently
@@ -483,17 +493,18 @@ fn map_frames_inner(
                 return None;
             }
 
-            let mut buf = PacketMut::new(msg_len as usize);
+            let frame_len = msg_len as usize;
+            raw_buf.resize(frame_len, 0);
             tracing::trace!(?msg_len, "reading netmap");
 
             // Watchdog the body read too: once the length is in, the body should follow promptly. A
             // stall here (announced length, body never delivered) is the same dead-connection signal.
             if let Some(watchdog) = watchdog {
-                watchdog.reading_frame_part(FramePart::Body, msg_len as usize);
+                watchdog.reading_frame_part(FramePart::Body, frame_len);
             }
             match tokio::time::timeout_at(
                 deadline,
-                read_exact_observed(&mut reader, buf.as_mut(), watchdog),
+                read_exact_observed(&mut reader, &mut raw_buf, watchdog),
             )
             .await
             {
@@ -519,22 +530,48 @@ fn map_frames_inner(
                 watchdog.processing_frame();
             }
 
-            // We advertise `Compress = "zstd"` on every map request, so control frames each `MapResponse`
-            // as an independent zstd frame (Go `control/controlclient/direct.go` does the same and
-            // unconditionally `zstdframe.AppendDecode`s the reply). Decompress before deserializing,
-            // bounding the decompressed size against a zstd bomb. A frame that is NOT zstd-framed (a
-            // control plane that ignored our `Compress` request and replied uncompressed) is parsed
-            // as-is — graceful degradation, never a silent stall, at no wire-fingerprint cost (the
-            // request is byte-identical to Go's either way). A malformed/oversized zstd frame ends the
-            // stream (`None`) so the caller reconnects, mirroring the other frame-read failure paths.
-            let decoded = decompress_frame(&mut zstd, buf.as_ref())?;
+            if !decompress_frame_into(&mut zstd, &raw_buf, &mut decode_scratch) {
+                return None;
+            }
+            raw_buf.clear();
+            if raw_buf.capacity() > RAW_BUF_SHRINK_CAP && frame_len < RAW_BUF_SMALL_FRAME {
+                raw_buf.shrink_to(RAW_BUF_SHRINK_CAP);
+            }
 
-            let update = state_update_from_frame(&decoded)?;
+            let update = state_update_from_frame(&decode_scratch)?;
+            let decoded_len = decode_scratch.len();
+            let raw_for_cache = if retain_raw_frames
+                && update
+                    .node
+                    .as_ref()
+                    .is_some_and(|n| super::netmap_cache::netmap_caching_enabled(&n.cap_map))
+            {
+                decode_scratch.clone()
+            } else {
+                alloc::vec::Vec::new()
+            };
+            decode_scratch.clear();
+            if decode_scratch.capacity() > DECODE_SCRATCH_SHRINK_CAP
+                && decoded_len < DECODE_SCRATCH_RETAIN
+            {
+                decode_scratch.shrink_to(DECODE_SCRATCH_RETAIN);
+            }
+
             if let Some(watchdog) = watchdog {
                 watchdog.frame_received();
             }
 
-            Some(((update, decoded), (reader, watchdog, zstd)))
+            Some((
+                (update, raw_for_cache),
+                (
+                    reader,
+                    watchdog,
+                    retain_raw_frames,
+                    zstd,
+                    raw_buf,
+                    decode_scratch,
+                ),
+            ))
         },
     )
 }
