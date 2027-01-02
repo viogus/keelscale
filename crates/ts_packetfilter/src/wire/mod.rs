@@ -11,7 +11,7 @@ pub use dst_port::DstPort;
 pub(crate) use filter_rule::FilterRuleSeed;
 pub use filter_rule::{AppRule, FilterRule, NetworkRule};
 pub use ip_proto::IpProto;
-pub use ip_range::IpRange;
+pub use ip_range::{IpRange, WireParseError};
 pub use srcip::SrcIp;
 
 /// A set of packet filtering rules that is named by a specific key.

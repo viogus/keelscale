@@ -7,14 +7,19 @@ use core::{
 };
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use nom::{
-    Finish, IResult, Parser,
-    branch::alt,
-    bytes::is_not,
-    character::char,
-    combinator::{all_consuming, rest, value},
-    sequence::separated_pair,
-};
+
+/// Error returned when parsing a wire [`IpRange`] or [`SrcIp`][crate::wire::SrcIp] selector fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireParseError;
+
+impl Display for WireParseError {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        f.write_str("invalid packet filter IP range or capability selector")
+    }
+}
+
+impl core::error::Error for WireParseError {}
 
 /// A range of IPs in the various formats in which they might appear.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -35,16 +40,6 @@ impl IpRange {
             Self::Prefix(pfx) => pfx.contains(ip),
             Self::Range(range) => range.contains(ip),
         }
-    }
-
-    /// Return a [`nom::Parser`] for an `IpRange`, which can parse it from a string in
-    /// the format in which it appears in a `MapResponse`.
-    ///
-    /// The [`Display`] impl for this type roundtrips with the parser.
-    #[inline]
-    pub fn parser<'a>()
-    -> impl Parser<&'a str, Output = Self, Error = nom::error::Error<&'a str>> + 'static {
-        alt((parse_wildcard, parse_range, parse_prefix))
     }
 
     /// Iterate all prefixes covered by this `IpRange`.
@@ -138,38 +133,39 @@ impl From<IpNet> for IpRange {
     }
 }
 
-impl<'a> TryFrom<&'a str> for IpRange {
-    type Error = nom::error::Error<&'a str>;
+impl FromStr for IpRange {
+    type Err = WireParseError;
 
-    fn try_from(s: &'a str) -> Result<Self, Self::Error> {
-        let (_, val) = all_consuming(Self::parser()).parse_complete(s).finish()?;
-        Ok(val)
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s == "*" {
+            return Ok(Self::Wildcard);
+        }
+        if let Some((lhs, rhs)) = s.split_once('-') {
+            if lhs.is_empty() {
+                return Err(WireParseError);
+            }
+            let x = IpAddr::from_str(lhs).map_err(|_| WireParseError)?;
+            let y = IpAddr::from_str(rhs).map_err(|_| WireParseError)?;
+            if x.is_ipv4() != y.is_ipv4() || x > y {
+                return Err(WireParseError);
+            }
+            return Ok(Self::Range(RangeInclusive::new(x, y)));
+        }
+        let net = IpNet::from_str(s)
+            .or_else(|_| IpAddr::from_str(s).map(IpNet::from))
+            .map_err(|_| WireParseError)?;
+        Ok(Self::Prefix(net.trunc()))
     }
 }
 
-#[inline]
-fn parse_wildcard(s: &str) -> IResult<&str, IpRange> {
-    all_consuming(value(IpRange::Wildcard, char('*'))).parse_complete(s)
-}
+impl TryFrom<&str> for IpRange {
+    type Error = WireParseError;
 
-fn parse_range(s: &str) -> IResult<&str, IpRange> {
-    separated_pair(
-        is_not("-").map_res(IpAddr::from_str),
-        char('-'),
-        rest.map_res(IpAddr::from_str),
-    )
-    .map_opt(|(x, y)| (x.is_ipv4() == y.is_ipv4() && x <= y).then_some((x, y)))
-    .map(|(x, y)| IpRange::Range(RangeInclusive::new(x, y)))
-    .parse_complete(s)
-}
-
-fn parse_prefix(s: &str) -> IResult<&str, IpRange> {
-    alt((
-        rest.map_res(IpNet::from_str),
-        rest.map_res(IpAddr::from_str).map(IpNet::from),
-    ))
-    .map(|n| IpRange::Prefix(n.trunc()))
-    .parse_complete(s)
+    #[inline]
+    fn try_from(s: &str) -> Result<Self, Self::Error> {
+        Self::from_str(s)
+    }
 }
 
 impl serde::Serialize for IpRange {
@@ -188,12 +184,10 @@ impl<'de> serde::Deserialize<'de> for IpRange {
     where
         D: serde::Deserializer<'de>,
     {
-        use alloc::string::ToString;
-
         use serde::de::Error;
 
         <&'de str>::deserialize(deserializer)
-            .and_then(|s| IpRange::try_from(s).map_err(|e| Error::custom(e.to_string())))
+            .and_then(|s| IpRange::try_from(s).map_err(Error::custom))
     }
 }
 
@@ -245,6 +239,18 @@ mod test {
     #[test]
     fn rejects_reversed_range() {
         assert!(IpRange::try_from("10.0.0.2-10.0.0.1").is_err());
+    }
+
+    #[test]
+    fn from_str_truncates_host_bits_and_rejects_whitespace() {
+        let _: Option<WireParseError> = None;
+        assert_eq!(
+            "10.0.0.5/8".parse::<IpRange>().unwrap(),
+            IpRange::Prefix("10.0.0.0/8".parse().unwrap())
+        );
+        assert!(" 10.0.0.0/8".parse::<IpRange>().is_err());
+        assert!("10.0.0.0/8 ".parse::<IpRange>().is_err());
+        assert!("1.2.3.4-5.6.7.8-9".parse::<IpRange>().is_err());
     }
 
     #[test]

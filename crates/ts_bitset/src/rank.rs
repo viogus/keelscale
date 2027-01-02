@@ -41,10 +41,28 @@ impl Bitset256 {
     /// ```
     #[inline]
     pub const fn rank256(&self, i: usize) -> usize {
-        let mut mask = Self::rank_mask256(i);
+        self.rank256_fast(i)
+    }
 
-        mask.intersect_inplace(self);
-        mask.count_ones()
+    /// Branch-minimal register prefix popcount over `[u64; 4]` (zero `.rodata` table loads).
+    #[inline]
+    pub const fn rank256_fast(&self, i: usize) -> usize {
+        if i >= 255 {
+            return self.count_ones();
+        }
+        let w = i >> 6;
+        let mask = u64::MAX >> (63 - (i & 63));
+        let mut acc = (self.0[w] & mask).count_ones();
+        if w >= 1 {
+            acc += self.0[0].count_ones();
+        }
+        if w >= 2 {
+            acc += self.0[1].count_ones();
+        }
+        if w == 3 {
+            acc += self.0[2].count_ones();
+        }
+        acc as usize
     }
 
     /// Return the bitset with all bits up to and including bit `n` set.
@@ -52,6 +70,7 @@ impl Bitset256 {
     /// another bitset.
     ///
     /// Uses a lookup-table if the `lut` feature is enabled.
+    #[allow(dead_code)]
     #[inline]
     pub(super) const fn rank_mask256(n: usize) -> Self {
         cfg_if::cfg_if! {
@@ -189,5 +208,21 @@ mod test {
 
         let all_bits = Bitset256::FULL;
         assert_eq!(256, all_bits.rank256(usize::MAX));
+    }
+
+    #[test]
+    fn rank256_fast_prefix_popcnt_matches_all_indices() {
+        let sparse = Bitset256::EMPTY.with_bits(&[0, 1, 63, 64, 127, 128, 191, 192, 254, 255]);
+        let alternating = Bitset256::from([
+            0x5555_5555_5555_5555,
+            0xAAAA_AAAA_AAAA_AAAA,
+            0xF0F0_F0F0_F0F0_F0F0,
+            0x0F0F_0F0F_0F0F_0F0F,
+        ]);
+        for set in [Bitset256::EMPTY, Bitset256::FULL, sparse, alternating] {
+            for idx in (0..=260).chain(core::iter::once(usize::MAX)) {
+                assert_eq!(set.rank(idx), set.rank256_fast(idx), "idx={idx}");
+            }
+        }
     }
 }

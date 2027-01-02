@@ -46,6 +46,14 @@ pub struct Bitset<const N_WORDS: usize>(
     [u64; N_WORDS],
 );
 
+impl<const N_WORDS: usize> Bitset<N_WORDS> {
+    /// Construct a [`Bitset`] directly from its underlying `u64` words in a `const` context.
+    #[inline]
+    pub const fn from_words(words: [u64; N_WORDS]) -> Self {
+        Self(words)
+    }
+}
+
 impl<const N_WORDS: usize> Default for Bitset<N_WORDS> {
     fn default() -> Self {
         Self([0; N_WORDS])

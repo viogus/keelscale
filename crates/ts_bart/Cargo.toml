@@ -29,10 +29,14 @@ static_assertions.workspace = true
 smallvec = { workspace = true, optional = true, features = ["const_new", "const_generics", "union"] }
 
 [features]
-default = ["lut"]
+default = ["lpm-lut"]
 
-# Enable generation of lookup tables for runtime efficiency; currently costs 32KiB.
-lut = ["ts_bitset/lut"]
+# Keep only the 8 KiB hot-path LPM table enabled by default; `allot` and `rank256` use
+# zero-table closed-form register operations unless full `lut` is explicitly requested.
+lpm-lut = []
+
+# Enable generation of all 32 KiB lookup tables.
+lut = ["lpm-lut", "ts_bitset/lut"]
 
 # Support `smallvec` as a backing array type.
 smallvec = [

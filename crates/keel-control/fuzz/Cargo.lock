@@ -597,7 +597,6 @@ dependencies = [
  "pin-project-lite",
  "smallvec",
  "tokio",
- "want",
 ]
 
 [[package]]
@@ -658,16 +657,6 @@ dependencies = [
 [[package]]
 name = "idna_adapter"
 version = "1.2.2"
-
-[[package]]
-name = "if-addrs"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0a05c691e1fae256cf7013d99dad472dc52d5543322761f83ec8d47eab40d2b"
-dependencies = [
- "libc",
- "windows-sys 0.61.2",
-]
 
 [[package]]
 name = "indexmap"
@@ -872,7 +861,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "zeroize",
- "zrip",
+ "zrip-encode",
 ]
 
 [[package]]
@@ -925,11 +914,9 @@ dependencies = [
  "chrono",
  "futures-util",
  "ipnet",
- "keelscale_bitset",
  "keelscale_capability",
  "keelscale_control_serde",
  "keelscale_derp",
- "keelscale_http_util",
  "keelscale_keys",
  "keelscale_packet",
  "keelscale_packetfilter",
@@ -937,6 +924,7 @@ dependencies = [
  "noise-protocol",
  "pin-project-lite",
  "ring",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "static_assertions",
@@ -948,8 +936,6 @@ dependencies = [
  "x25519-dalek",
  "zerocopy",
  "zeroize",
- "zrip-core",
- "zrip-decode",
 ]
 
 [[package]]
@@ -973,58 +959,9 @@ dependencies = [
 name = "keelscale_derp"
 version = "0.9.14"
 dependencies = [
- "bytes",
- "crypto_box",
- "futures",
  "hex",
- "keelscale_http_util",
- "keelscale_keys",
- "keelscale_packet",
- "keelscale_transport",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-util",
  "tracing",
  "url",
- "zerocopy",
-]
-
-[[package]]
-name = "keelscale_host_net"
-version = "0.9.14"
-dependencies = [
- "if-addrs",
- "ipnet",
- "libc",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "keelscale_http_util"
-version = "0.9.14"
-dependencies = [
- "bytes",
- "futures",
- "http",
- "http-body-util",
- "httparse",
- "hyper",
- "hyper-util",
- "keelscale_host_net",
- "libc",
- "ring",
- "socket2",
- "subtle",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tracing",
- "url",
- "webpki-roots",
 ]
 
 [[package]]
@@ -1059,19 +996,11 @@ dependencies = [
  "keelscale_bart",
  "keelscale_bitset",
  "keelscale_capability",
- "nom",
  "serde",
  "serde_json",
  "smallvec",
  "static_assertions",
  "tracing",
-]
-
-[[package]]
-name = "keelscale_transport"
-version = "0.9.14"
-dependencies = [
- "keelscale_packet",
 ]
 
 [[package]]
@@ -1126,15 +1055,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0f226274a278d3d465c891db37e9a300e754f5344a33a62a2a8cd1cdadffb93a"
 dependencies = [
  "arrayvec",
-]
-
-[[package]]
-name = "nom"
-version = "8.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df9761775871bdef83bee530e60050f7e54b1105350d6884eb0fb4f46c2f9405"
-dependencies = [
- "memchr",
 ]
 
 [[package]]
@@ -1689,7 +1609,6 @@ dependencies = [
  "futures-sink",
  "libc",
  "pin-project-lite",
- "slab",
  "tokio",
 ]
 
@@ -1734,12 +1653,6 @@ dependencies = [
  "thread_local",
  "tracing-core",
 ]
-
-[[package]]
-name = "try-lock"
-version = "0.2.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "typenum"
@@ -1795,15 +1708,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "want"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec4cdd0dd910afe868b7ef477227d8d538b46b3075031afee8a9f2acb0a2ed0b"
-dependencies = [
- "try-lock",
-]
-
-[[package]]
 name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1852,15 +1756,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c4e0100b01e9f0d03189a92b96772a1fb998639d981193d7dbab487302513441"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "webpki-roots"
-version = "1.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
-dependencies = [
- "rustls-pki-types",
 ]
 
 [[package]]
@@ -2063,30 +1958,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8848ee67ecc8aedbaf3e4122217aff892639231befc6a1b58d29fff4c2cabaa"
 
 [[package]]
-name = "zrip"
-version = "0.8.24"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "775d70b6c8bde01e916d487f389e04604615e77f240b5cb2037a294cd2825a1f"
-dependencies = [
- "zrip-core",
- "zrip-decode",
- "zrip-encode",
-]
-
-[[package]]
 name = "zrip-core"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db06410c7e9e46ee4d19659df21cda5fb815684f41c78fcffa7e29768a132434"
-
-[[package]]
-name = "zrip-decode"
-version = "0.8.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eea49d58814bb6cdc323bb328c3d8a67b7e39f848490610735d0ced28dd48e5b"
-dependencies = [
- "zrip-core",
-]
 
 [[package]]
 name = "zrip-encode"
