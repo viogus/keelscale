@@ -5072,3 +5072,189 @@ fn shared_filter_rules_clone_before_serialize_and_large_peers_changed_offload() 
         "16+ peers_changed delta frame must offload zstd compression behind COMPRESSION_SEM"
     );
 }
+
+#[test]
+fn peer_wire_cache_invalidates_on_all_hostinfo_fields() {
+    use std::collections::BTreeSet;
+
+    use super::{
+        state::ControlState,
+        wire::{WireHostInfo, WireNetInfo, WireService},
+    };
+
+    let n1 = NodeState::generate();
+    let n2 = NodeState::generate();
+    let manifest_raw = format!(
+        r#"{{
+          "domain": "cache-hi.keel.internal",
+          "users": [{{ "id": 1, "login_name": "ops@example.com" }}],
+          "nodes": [
+            {{ "id": 1, "name": "node-a", "user": "ops@example.com", "node_key": "{}", "ipv4": "100.64.0.1" }},
+            {{ "id": 2, "name": "node-b", "user": "ops@example.com", "node_key": "{}", "ipv4": "100.64.0.2" }}
+          ],
+          "acls": [{{ "src": ["*"], "dst": ["*:*"] }}]
+        }}"#,
+        n1.node_keys.public, n2.node_keys.public
+    );
+    let validated = TailnetManifest::parse_and_validate(&manifest_raw).unwrap();
+    let state = ControlState::new(validated, None).unwrap();
+
+    // Seed node 2 with 1 service on port 80 and initial OS/IPNVersion/NetInfo, then populate cache.
+    {
+        let mut inner = state.lock_inner();
+        let rec2 = inner.nodes.get_mut(&2).unwrap();
+        rec2.has_reported_hostinfo = true;
+        rec2.hostinfo = WireHostInfo {
+            ipn_version: "0.9.10".to_string(),
+            os: "linux".to_string(),
+            os_version: "6.6".to_string(),
+            services: vec![WireService {
+                proto: "tcp".to_string(),
+                port: 80,
+                description: "http".to_string(),
+            }],
+            net_info: Some(WireNetInfo {
+                preferred_derp: Some(1),
+                working_udp: Some(false),
+                mapping_varies_by_dest_ip: Some(true),
+            }),
+            ..Default::default()
+        };
+    }
+    let mut seen = BTreeSet::new();
+    let first = state.build_map_response_for(1, &mut seen).unwrap();
+    let first_peer: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&first.peers.unwrap()[0]).unwrap()).unwrap();
+    assert_eq!(first_peer["Hostinfo"]["OS"], "linux");
+    assert_eq!(first_peer["Hostinfo"]["Services"][0]["Port"], 80);
+
+    // Directly mutate `os`, `ipn_version`, `os_version`, `net_info`, and `services[0]` (keeping
+    // `services.len() == 1`) WITHOUT calling `bump_cache_gen()`.
+    {
+        let mut inner = state.lock_inner();
+        let rec2 = inner.nodes.get_mut(&2).unwrap();
+        rec2.hostinfo.ipn_version = "0.9.14".to_string();
+        rec2.hostinfo.os = "freebsd".to_string();
+        rec2.hostinfo.os_version = "14.2".to_string();
+        rec2.hostinfo.services[0].port = 8443;
+        rec2.hostinfo.services[0].description = "https".to_string();
+        rec2.hostinfo.net_info = Some(WireNetInfo {
+            preferred_derp: Some(9),
+            working_udp: Some(true),
+            mapping_varies_by_dest_ip: Some(false),
+        });
+    }
+    let mut seen2 = BTreeSet::new();
+    let second = state.build_map_response_for(1, &mut seen2).unwrap();
+    let second_peer: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&second.peers.unwrap()[0]).unwrap()).unwrap();
+    assert_eq!(second_peer["Hostinfo"]["IPNVersion"], "0.9.14");
+    assert_eq!(second_peer["Hostinfo"]["OS"], "freebsd");
+    assert_eq!(second_peer["Hostinfo"]["OSVersion"], "14.2");
+    assert_eq!(second_peer["Hostinfo"]["Services"][0]["Port"], 8443);
+    assert_eq!(second_peer["Hostinfo"]["NetInfo"]["PreferredDERP"], 9);
+}
+
+#[test]
+fn routes_cache_key_prevents_in_place_manifest_pointer_aba_collision() {
+    use super::state::ControlState;
+
+    let n1 = NodeState::generate();
+    let m1_raw = format!(
+        r#"{{
+          "domain": "aba.keel.internal",
+          "users": [{{ "id": 1, "login_name": "ops@example.com" }}],
+          "nodes": [
+            {{ "id": 1, "name": "gw", "user": "ops@example.com", "node_key": "{}", "ipv4": "100.64.0.1", "tags": ["tag:router"] }}
+          ],
+          "acls": [{{ "src": ["*"], "dst": ["*:*"] }}]
+        }}"#,
+        n1.node_keys.public
+    );
+    let m2_raw = format!(
+        r#"{{
+          "domain": "aba.keel.internal",
+          "users": [{{ "id": 1, "login_name": "ops@example.com" }}],
+          "nodes": [
+            {{ "id": 1, "name": "gw", "user": "ops@example.com", "node_key": "{}", "ipv4": "100.64.0.1", "tags": ["tag:router"] }}
+          ],
+          "auto_approvers": {{ "exit_node": ["tag:router"] }},
+          "acls": [{{ "src": ["*"], "dst": ["*:*"] }}]
+        }}"#,
+        n1.node_keys.public
+    );
+    let m1 = TailnetManifest::parse_and_validate(&m1_raw).unwrap();
+    let m2 = TailnetManifest::parse_and_validate(&m2_raw).unwrap();
+
+    let state = ControlState::new(m1.clone(), None).unwrap();
+    {
+        let mut inner = state.lock_inner();
+        let rec = inner.nodes.get_mut(&1).unwrap();
+        rec.has_reported_hostinfo = true;
+        rec.advertised_routes = ["0.0.0.0/0".parse().unwrap()].into_iter().collect();
+    }
+
+    let mut boxed_manifest = Box::new(m1);
+    let addr_before = std::ptr::from_ref(&*boxed_manifest) as usize;
+    {
+        let inner = state.lock_inner();
+        let rec = inner.nodes.get(&1).unwrap();
+        assert!(
+            rec.candidate_approved_routes(&boxed_manifest).is_empty(),
+            "without autoApprovers, 0.0.0.0/0 must not be approved"
+        );
+    }
+
+    // Overwrite `ValidatedManifest` in-place at the EXACT same memory address (simulating ABA reuse).
+    *boxed_manifest = m2;
+    let addr_after = std::ptr::from_ref(&*boxed_manifest) as usize;
+    assert_eq!(addr_before, addr_after);
+
+    let inner = state.lock_inner();
+    let rec = inner.nodes.get(&1).unwrap();
+    assert_eq!(
+        rec.candidate_approved_routes(&boxed_manifest),
+        vec!["0.0.0.0/0".parse::<ipnet::IpNet>().unwrap()],
+        "monotonic manifest_id must invalidate routes cache even when manifest memory address is reused"
+    );
+}
+
+#[test]
+fn encode_zstd_json_frame_clears_and_shrinks_oversized_tls_scratch_on_serialize_error() {
+    struct OversizedPayload(String);
+    impl serde::Serialize for OversizedPayload {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_str(&self.0)
+        }
+    }
+
+    struct FailingAfterPartialWrite;
+    impl serde::Serialize for FailingAfterPartialWrite {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeSeq as _;
+            let mut seq = serializer.serialize_seq(Some(2))?;
+            seq.serialize_element(&"sensitive-partial-json-token")?;
+            Err(serde::ser::Error::custom("injected serialize failure"))
+        }
+    }
+
+    // Grow current thread's `ZSTD_ENCODER_TLS` scratch buffer well past `512 KiB`.
+    let big = OversizedPayload("x".repeat(700 * 1024));
+    assert!(super::wire::encode_zstd_json_frame(&big).is_ok());
+    let (len_after_big, cap_after_big) = super::wire::zstd_tls_scratch_stats_for_test();
+    assert_eq!(len_after_big, 0);
+    assert!(cap_after_big > 512 * 1024);
+
+    // Trigger an early `serde_json::to_writer` error: TLS scratch MUST clear partial bytes and
+    // shrink back to `<= 128 KiB` instead of pinning `> 512 KiB` forever on this thread.
+    assert!(super::wire::encode_zstd_json_frame(&FailingAfterPartialWrite).is_err());
+    let (len_after_err, cap_after_err) = super::wire::zstd_tls_scratch_stats_for_test();
+    assert_eq!(
+        len_after_err, 0,
+        "partial JSON bytes must be cleared from TLS scratch on error"
+    );
+    assert!(
+        cap_after_err <= 128 * 1024,
+        "oversized TLS scratch buffer must shrink on error path (got {cap_after_err} B)"
+    );
+}

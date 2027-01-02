@@ -227,7 +227,7 @@ impl NodeRecord {
         routes
     }
 
-    fn routes_cache_key(&self, manifest: &ValidatedManifest) -> (usize, u64) {
+    fn routes_cache_key(&self, manifest: &ValidatedManifest) -> (u64, u64) {
         use std::hash::{Hash as _, Hasher as _};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.node_cache_gen.hash(&mut h);
@@ -243,7 +243,7 @@ impl NodeRecord {
         for r in manifest.raw.route_approvals_for_owner(&self.node_key) {
             r.hash(&mut h);
         }
-        (std::ptr::from_ref(manifest) as usize, h.finish())
+        (manifest.manifest_id, h.finish())
     }
 
     pub(crate) fn candidate_approved_routes_arc(

@@ -490,6 +490,38 @@ fn run_ci_gate() {
             assert_eq!(allocs, 0, "tunnel_multipeer16x4_1280 must remain zero-alloc");
         }
     }
+
+    // 4. Zero-alloc X25519 basepoint key derivation + variable-base Diffie-Hellman without
+    //    `precomputed-tables` (`SIZE-04`, `max_allocs = 0`).
+    {
+        let ops = ((200.0 * scale).round() as usize).max(64);
+        let peer_secret = x25519_dalek::StaticSecret::from([0x5Au8; 32]);
+        let peer_pub = x25519_dalek::PublicKey::from(&peer_secret);
+        let warm_sk = x25519_dalek::StaticSecret::from([0x33u8; 32]);
+        black_box(x25519_dalek::PublicKey::from(&warm_sk));
+        black_box(warm_sk.diffie_hellman(&peer_pub));
+
+        ALLOCATIONS.store(0, Ordering::Relaxed);
+        ALLOC_BYTES.store(0, Ordering::Relaxed);
+        let t0 = Instant::now();
+        for i in 0..ops {
+            let mut raw = [0xA5u8; 32];
+            raw[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            let sk = x25519_dalek::StaticSecret::from(black_box(raw));
+            let pk = x25519_dalek::PublicKey::from(&sk);
+            let shared = sk.diffie_hellman(black_box(&peer_pub));
+            black_box((pk, shared));
+        }
+        let ns_per_op = t0.elapsed().as_secs_f64() * 1e9 / (ops as f64);
+        let allocs = ALLOCATIONS.load(Ordering::Relaxed);
+        let bytes = ALLOC_BYTES.load(Ordering::Relaxed);
+        println!(
+            "BENCH_METRIC case=tunnel_x25519_keygen_dh ns_per_op={ns_per_op:.2} ops={ops} allocs={allocs} alloc_bytes={bytes} max_allocs=0"
+        );
+        if check_alloc {
+            assert_eq!(allocs, 0, "tunnel_x25519_keygen_dh must remain zero-alloc");
+        }
+    }
 }
 
 fn main() {

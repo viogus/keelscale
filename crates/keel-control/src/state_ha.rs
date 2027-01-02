@@ -21,8 +21,8 @@ use super::{
     wire::{WireNode, WirePeerNode},
 };
 
-type RoutesCacheKey = (usize, u64);
-type PeerWireCacheKey = (usize, u64, u64, u64, u64);
+type RoutesCacheKey = (u64, u64);
+type PeerWireCacheKey = (u64, u64, u64, u64, u64);
 
 #[derive(Debug, Default)]
 struct NodeDerivedCacheInner {
@@ -194,9 +194,14 @@ fn build_peer_wire_node(inner: &InnerState, rec: &NodeRecord) -> WirePeerNode {
     rec.static_approved_routes.hash(&mut h);
     rec.advertised_routes.hash(&mut h);
     rec.has_reported_hostinfo.hash(&mut h);
+    rec.created.hash(&mut h);
+    rec.hostinfo.ipn_version.hash(&mut h);
+    rec.hostinfo.os.hash(&mut h);
+    rec.hostinfo.os_version.hash(&mut h);
     rec.hostinfo.hostname.hash(&mut h);
     rec.hostinfo.routable_ips.hash(&mut h);
-    rec.hostinfo.services.len().hash(&mut h);
+    rec.hostinfo.services.hash(&mut h);
+    rec.hostinfo.net_info.hash(&mut h);
     rec.hostinfo.shields_up.hash(&mut h);
     rec.hostinfo.peer_relay.hash(&mut h);
     rec.hostinfo.udp_header_mask.hash(&mut h);
@@ -206,7 +211,7 @@ fn build_peer_wire_node(inner: &InnerState, rec: &NodeRecord) -> WirePeerNode {
     rec.expired.hash(&mut h);
     effective_last_seen.hash(&mut h);
     let key = (
-        Arc::as_ptr(&inner.manifest) as usize,
+        inner.manifest.manifest_id,
         inner.topology_route_gen,
         rec.node_cache_gen,
         rec.node_rev,
