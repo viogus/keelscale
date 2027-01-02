@@ -1515,6 +1515,187 @@ async fn unauthenticated_post_upgrade_noise_flood_cannot_starve_registered_nodes
 }
 
 #[tokio::test]
+async fn authenticated_noise_h2_session_survives_post_upgrade_auth_deadline() {
+    let dir = TempControlDir::new("authed-h2-survives-deadline");
+    let manifest_path = dir.path().join("tailnet.hujson");
+    let noise_key_path = dir.path().join("control-noise.key");
+    let node_a = NodeState::generate();
+    let node_b = NodeState::generate();
+
+    let hujson = format!(
+        r#"{{
+            "domain": "deadline.example.net",
+            "ipv4_pool": "100.64.0.0/24",
+            "users": [{{ "id": 1, "login_name": "admin@example.net" }}],
+            "tagOwners": {{ "tag:prod": ["admin@example.net"] }},
+            "nodes": [
+                {{
+                    "id": 1,
+                    "name": "node-a",
+                    "node_key": "{}",
+                    "machine_key": "{}",
+                    "ipv4": "100.64.0.1",
+                    "tags": ["tag:prod"]
+                }},
+                {{
+                    "id": 2,
+                    "name": "node-b",
+                    "node_key": "{}",
+                    "machine_key": "{}",
+                    "ipv4": "100.64.0.2",
+                    "tags": ["tag:prod"]
+                }}
+            ],
+            "derp_map": {{
+                "omit_default_regions": true,
+                "regions": [{{
+                    "region_id": 999,
+                    "region_code": "local",
+                    "region_name": "Local Test DERP",
+                    "nodes": [{{ "name": "999a", "hostname": "127.0.0.1", "ipv4": "127.0.0.1", "disable_ipv6": true }}]
+                }}]
+            }},
+            "acls": [{{ "action": "accept", "src": ["*"], "dst": ["*:*"] }}]
+        }}"#,
+        node_a.node_keys.public,
+        node_a.machine_keys.public,
+        node_b.node_keys.public,
+        node_b.machine_keys.public,
+    );
+    fs::write(&manifest_path, &hujson).unwrap();
+
+    let handle = spawn_control_server(ControlConfig {
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        listen_v4_fallback: false,
+        manifest_path,
+        noise_key_path,
+        state_path: None,
+        tls_cert_and_key: None,
+        allow_insecure_http: true,
+        authorized_keys_out: None,
+        derper_pid_file: None,
+        public_url: None,
+        metrics_listen: None,
+        metrics_token_file: None,
+    })
+    .expect("spawn control server");
+    let server_url: url::Url = format!("http://{}/", handle.bound_addr).parse().unwrap();
+
+    // 1. Connect authenticated `node_a` and confirm initial netmap arrives.
+    let cfg_a = ts_control::Config {
+        server_url: server_url.clone(),
+        hostname: Some("node-a".to_string()),
+        allow_http_key_fetch: true,
+        ..ts_control::Config::default()
+    };
+    let (tx_a, _) = watch::channel(None);
+    let (_client_a, stream_a) = AsyncControlClient::connect(&cfg_a, &node_a, None, tx_a)
+        .await
+        .expect("node_a connects and authenticates");
+    let mut stream_a = core::pin::pin!(stream_a);
+    let first = tokio::time::timeout(Duration::from_secs(3), stream_a.next())
+        .await
+        .expect("node_a initial netmap timeout")
+        .expect("node_a initial netmap");
+    assert_eq!(
+        first.node.as_ref().unwrap().tailnet_address.ipv4.addr(),
+        Ipv4Addr::new(100, 64, 0, 1)
+    );
+
+    // 2. Open a raw post-101 upgraded Noise_IK connection that never sends an inner RPC.
+    let cap_ver = ts_capability::CapabilityVersion::CURRENT;
+    let prologue = format!("Tailscale Control Protocol v{}", u16::from(cap_ver));
+    let random_mk = ts_keys::MachineKeyPair::new();
+    let (_unauth_hs, unauth_b64) = ts_control::noise::Handshake::initialize(
+        &prologue,
+        &random_mk.private,
+        &handle.control_public_key,
+        cap_ver,
+    )
+    .expect("init unauth noise handshake");
+    let mut unauth_tcp = TcpStream::connect(handle.bound_addr)
+        .await
+        .expect("connect unauth raw socket");
+    let req = format!(
+        "POST /ts2021 HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: tailscale-control-protocol\r\nX-Tailscale-Handshake: {unauth_b64}\r\n\r\n"
+    );
+    unauth_tcp
+        .write_all(req.as_bytes())
+        .await
+        .expect("write unauth upgrade request");
+    let mut resp = Vec::new();
+    let mut tmp = [0u8; 256];
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !resp.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = unauth_tcp.read(&mut tmp).await.expect("read upgrade response");
+            assert!(n > 0, "unauth upgrade closed before HTTP 101");
+            resp.extend_from_slice(&tmp[..n]);
+        }
+    })
+    .await
+    .expect("read HTTP 101 upgrade headers");
+    assert!(
+        resp.starts_with(b"HTTP/1.1 101"),
+        "expected HTTP 101 Switching Protocols, got: {:?}",
+        String::from_utf8_lossy(&resp)
+    );
+
+    // 3. Wait past POST_UPGRADE_AUTH_TIMEOUT (5s): authenticated stream must stay open (no EOF).
+    let deadline =
+        tokio::time::Instant::now() + super::server::POST_UPGRADE_AUTH_TIMEOUT + Duration::from_millis(600);
+    loop {
+        match tokio::time::timeout_at(deadline, stream_a.next()).await {
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("authenticated Noise HTTP/2 map stream closed before auth deadline elapsed"),
+            Err(_) => break,
+        }
+    }
+    assert!(
+        handle.session_sem.available_permits() < super::server::MAX_ACTIVE_NOISE_SESSIONS,
+        "authenticated H2 session must still hold a session_sem permit past POST_UPGRADE_AUTH_TIMEOUT"
+    );
+
+    // 4. Connect `node_b` after the deadline and verify `node_a`'s existing stream receives a live update.
+    let cfg_b = ts_control::Config {
+        server_url,
+        hostname: Some("node-b".to_string()),
+        allow_http_key_fetch: true,
+        ..ts_control::Config::default()
+    };
+    let (tx_b, _) = watch::channel(None);
+    let (_client_b, _stream_b) = AsyncControlClient::connect(&cfg_b, &node_b, None, tx_b)
+        .await
+        .expect("node_b connects after auth deadline");
+    let update = tokio::time::timeout(Duration::from_secs(3), stream_a.next())
+        .await
+        .expect("node_a live update after auth deadline timeout");
+    assert!(
+        update.is_some(),
+        "node_a existing stream must stay alive and deliver updates after node_b joins"
+    );
+
+    // 5. Unauthenticated raw post-101 socket must be closed by the server shortly after the deadline.
+    let unauth_closed = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut buf = [0u8; 256];
+        loop {
+            match unauth_tcp.read(&mut buf).await {
+                Ok(0) | Err(_) => return true,
+                Ok(_) => continue,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        unauth_closed,
+        "unauthenticated post-101 Noise HTTP/2 session must still be evicted after POST_UPGRADE_AUTH_TIMEOUT"
+    );
+
+    let _ = handle.shutdown_tx.send(true);
+    drop(tokio::time::timeout(Duration::from_secs(5), handle.join).await);
+}
+
+#[tokio::test]
 async fn per_node_map_stream_cap_evicts_stale_streams_and_enforces_hard_ceiling() {
     let n1 = NodeState::generate();
     let hujson = format!(

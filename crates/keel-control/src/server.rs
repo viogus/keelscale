@@ -478,6 +478,7 @@ async fn handle_outer_stream<S>(
     tokio::pin!(conn_fut);
     let auth_deadline = tokio::time::sleep(POST_UPGRADE_AUTH_TIMEOUT);
     tokio::pin!(auth_deadline);
+    let mut auth_checked = false;
     let mut idle_tick = tokio::time::interval(Duration::from_secs(15));
     idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut graceful_initiated = false;
@@ -504,9 +505,12 @@ async fn handle_outer_stream<S>(
                 tracing::debug!(%peer_ip, %client_machine_key, "closed Noise HTTP/2 session on machine eviction or repeated auth failure");
                 break;
             }
-            () = &mut auth_deadline, if !auth_tracker.is_authed() => {
-                tracing::debug!(%peer_ip, "closing unauthenticated post-101 Noise HTTP/2 session after deadline");
-                break;
+            () = &mut auth_deadline, if !auth_checked && !auth_tracker.is_authed() => {
+                auth_checked = true;
+                if !auth_tracker.is_authed() {
+                    tracing::debug!(%peer_ip, "closing unauthenticated post-101 Noise HTTP/2 session after deadline");
+                    break;
+                }
             }
             _ = idle_tick.tick() => {
                 if auth_tracker.is_streamless_idle(Duration::from_secs(60)) {
