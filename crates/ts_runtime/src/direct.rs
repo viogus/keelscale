@@ -1005,8 +1005,8 @@ impl Actor for DirectManager {
         };
 
         {
-            let hook_sock = sock.clone();
-            let hook_db = peer_db.clone();
+            let hook_sock = Arc::downgrade(&sock);
+            let hook_db = Arc::downgrade(&peer_db);
             let hook_live = live_self_node_seen.clone();
             *env.auth_udp_rx_hook
                 .lock()
@@ -1015,6 +1015,11 @@ impl Actor for DirectManager {
                     if !hook_live.load(Ordering::Acquire) {
                         return;
                     }
+                    let (Some(hook_sock), Some(hook_db)) =
+                        (hook_sock.upgrade(), hook_db.upgrade())
+                    else {
+                        return;
+                    };
                     let db = poisoned_read(&hook_db);
                     let Some(db_ref) = db.as_ref() else {
                         return;

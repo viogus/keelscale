@@ -97,6 +97,14 @@ pub struct RouteUpdater {
     split_route_rx: watch::Receiver<Option<Arc<ts_split_route::SplitRouteRuntime>>>,
     /// Peer names last pushed into `split_route_rx`, used to remove stale peers cleanly.
     synced_split_peers: HashSet<String>,
+    /// Periodic / event-driven route-recompute background loop; aborted on [`Drop`].
+    recompute_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RouteUpdater {
+    fn drop(&mut self) {
+        self.recompute_task.abort();
+    }
 }
 
 /// Self-message asking the route updater to recompute routes from cached state.
@@ -152,30 +160,77 @@ impl Actor for RouteUpdater {
         };
         let direct_sock = direct.ask(direct::SockHandle).await.ok().flatten();
 
-        // Wake immediately whenever disco/DERP path state changes (`direct_path_changed`), and
-        // only arm periodic RTT polling (`RECOMPUTE_INTERVAL`) while `SplitRouteRuntime` or
+        // Wake immediately whenever disco/DERP path state changes (`direct_path_changed`), when
+        // `exit_node` / `split_route` transitions enable RTT polling, or on runtime `shutdown`,
+        // and only arm periodic RTT polling (`RECOMPUTE_INTERVAL`) while `SplitRouteRuntime` or
         // `ExitNodeSelector::Auto` actively consumes smoothed UDP RTT telemetry (`RES-05`).
+        // Never capture `Env` here: holding `Env` across an idle park would retain `env.bus` and
+        // `env.auth_udp_rx_hook` after `Runtime` shutdown.
         let weak = actor_ref.downgrade();
         let direct_path_changed = env.direct_path_changed.clone();
-        let env_for_loop = env.clone();
-        let split_rx_for_loop = split_route_rx.clone();
-        tokio::spawn(async move {
+        let mut exit_rx = env.exit_node_rx.clone();
+        let mut split_rx = split_route_rx.clone();
+        let mut shutdown_rx = env.shutdown.clone();
+        let recompute_task = tokio::spawn(async move {
+            let mut exit_open = true;
+            let mut split_open = true;
             loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
                 let notified = direct_path_changed.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                let needs_periodic_rtt = split_rx_for_loop.borrow().is_some()
+                let needs_periodic_rtt = split_rx.borrow().is_some()
                     || matches!(
-                        env_for_loop.exit_node(),
+                        *exit_rx.borrow(),
                         Some(ts_control::ExitNodeSelector::Auto)
                     );
                 if needs_periodic_rtt {
                     tokio::select! {
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                            continue;
+                        }
+                        res = exit_rx.changed(), if exit_open => {
+                            if res.is_err() {
+                                exit_open = false;
+                            }
+                            continue;
+                        }
+                        res = split_rx.changed(), if split_open => {
+                            if res.is_err() {
+                                split_open = false;
+                            }
+                            continue;
+                        }
                         _ = tokio::time::sleep(RECOMPUTE_INTERVAL) => {}
                         _ = &mut notified => {}
                     }
                 } else {
-                    notified.await;
+                    tokio::select! {
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                            continue;
+                        }
+                        res = exit_rx.changed(), if exit_open => {
+                            if res.is_err() {
+                                exit_open = false;
+                            }
+                            continue;
+                        }
+                        res = split_rx.changed(), if split_open => {
+                            if res.is_err() {
+                                split_open = false;
+                            }
+                            continue;
+                        }
+                        _ = &mut notified => {}
+                    }
                 }
                 let Some(aref) = weak.upgrade() else {
                     break;
@@ -207,6 +262,7 @@ impl Actor for RouteUpdater {
             home_region_rx,
             split_route_rx,
             synced_split_peers: HashSet::new(),
+            recompute_task,
         })
     }
 }
@@ -1375,5 +1431,77 @@ mod tests {
         })
         .await
         .expect("liveness_only OnlineChange must fail over ExitNodeSelector::Auto from exit-a to exit-b");
+    }
+
+    #[tokio::test]
+    async fn parked_route_updater_releases_magicsock_and_env_on_shutdown() {
+        use crate::{
+            actor::Spawn as _,
+            dataplane::DataplaneActor,
+            env::{Env, ForwarderConfig},
+        };
+
+        let keys = ts_keys::NodeState::generate();
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let fwd_cfg = ForwarderConfig::from_control_config(&ts_control::Config::default());
+        let (env, pref_cells) = Env::new_with_runtime_txs(keys, sd_rx, fwd_cfg);
+        let crate::env::RuntimePrefCells {
+            auto_exit,
+            exit_node: exit_node_tx,
+            ..
+        } = pref_cells;
+
+        let dp = DataplaneActor::spawn(env.clone());
+        let (_home_tx, home_rx) = watch::channel(None);
+        let mderp = Multiderp::spawn((env.clone(), dp.clone(), home_rx.clone()));
+        let direct = DirectManager::spawn((env.clone(), dp.clone(), mderp.clone()));
+        let (active_exit_tx, _active_exit_rx) = watch::channel(None);
+        let (sr_tx, sr_rx) = watch::channel(None);
+        let updater = RouteUpdater::spawn((
+            mderp.clone(),
+            direct.clone(),
+            env.clone(),
+            OverlayTransportId(0),
+            OverlayTransportId(1),
+            active_exit_tx,
+            auto_exit,
+            home_rx,
+            sr_rx,
+            false,
+        ));
+
+        let sock_arc = direct
+            .ask(direct::SockHandle)
+            .await
+            .expect("DirectManager alive")
+            .expect("MagicSock bound");
+        let weak_sock = Arc::downgrade(&sock_arc);
+        drop(sock_arc);
+        let weak_hook = Arc::downgrade(&env.auth_udp_rx_hook);
+        tokio::task::yield_now().await;
+
+        sd_tx.send_replace(true);
+        let bus = env.bus.clone();
+        drop((env, exit_node_tx, sr_tx));
+        let _ = updater.stop_gracefully().await;
+        let _ = direct.stop_gracefully().await;
+        let _ = mderp.stop_gracefully().await;
+        let _ = dp.stop_gracefully().await;
+        let _ = bus.stop_gracefully().await;
+        updater.wait_for_shutdown().await;
+        direct.wait_for_shutdown().await;
+        mderp.wait_for_shutdown().await;
+        dp.wait_for_shutdown().await;
+        bus.wait_for_shutdown().await;
+        drop((updater, direct, mderp, dp, bus));
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while weak_sock.upgrade().is_some() || weak_hook.upgrade().is_some() {
+                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("parked RouteUpdater background loop must exit on shutdown and drop MagicSock + Env (no UDP socket FD leak across keel down/up)");
     }
 }
