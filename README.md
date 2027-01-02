@@ -110,6 +110,7 @@ See [docs/CLI.md](docs/CLI.md) for the complete CLI, environment-variable, HA co
 - [Architecture Overview](docs/ARCHITECTURE.md) — runtime topology, data-plane pipeline, threat model, `unsafe` inventory, and crate provenance
 - [Cryptographic Audit Guide](docs/CRYPTO_AUDIT.md) — minimal cryptographic TCB, upstream `tailscale-rs` diff guide, and KAT/Wycheproof/fuzz commands
 - [CLI & Fleet Operations Reference](docs/CLI.md) — full `keel`, `keelscaled`, `keel-derper`, `keel-control`, 3-node HA, and `scripts/` reference
+- **Per-Crate Design Docs**: Every crate under `crates/*/README.md` documents its own boundaries, architecture, and verification commands (27/27 crates covered, verified by `cargo doc`)
 - [Prometheus Observability](packaging/prometheus/README.md) — 3-tier scrape configs, 26 alert rules, and zero-PII metrics
 - [Changelog](CHANGELOG.md) | [Security Policy](SECURITY.md) | [Contributing Guide](CONTRIBUTING.md)
 

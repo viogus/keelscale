@@ -1,50 +1,27 @@
 # ts_magicsock
 
-A direct (disco) UDP underlay transport for the Tailscale runtime — the pure-Rust
-equivalent of Go's `magicsock`.
+Direct UDP underlay transport, NAT traversal (Disco/STUN), built-in Geneve UDP Peer Relay, negotiated UDP header masking, TCP-TLS `:443` fast fallback, and optional micro-window FEC for Keelscale (Cargo package `keelscale_magicsock`).
 
-It is the second implementation of `ts_transport::UnderlayTransport` alongside DERP. Where
-DERP relays WireGuard datagrams over a TCP connection to a relay server, `ts_magicsock`
-carries them directly over UDP to a peer's reachable endpoint. It uses the Tailscale
-[disco protocol](../ts_disco_protocol) to discover, confirm, and select which endpoint is
-reachable (NAT "hole punching" / path selection).
+## Architecture
 
-A single bound UDP port carries both disco control traffic and WireGuard data; the two are
-demultiplexed by the disco magic prefix. On Linux, `MagicSock::bind_with_queues` can bind
-`1..=8` `SO_REUSEPORT` UDP sockets sharing that single `(IP, port)` (without `SO_REUSEADDR`),
-serialized by a network-namespace and effective-UID-scoped abstract `AF_UNIX` lock
-(`\0keelscale-udp-port:{euid}:{port}`) with lazy 0-byte `MSG_PEEK | MSG_DONTWAIT` `UDP_GRO`
-allocation, an adaptive `1.0 MiB`-capped `GroSlotBudget` (`<= 16` aggregate `64 KiB` slots),
-and `14 MiB`-capped aggregate kernel socket buffers.
+- **Multi-Queue `SO_REUSEPORT` UDP (`src/sock.rs`, `src/sock/bind.rs`, `src/sock/io.rs`, `src/sock/io_tx.rs`, `src/batch.rs`)**:
+  - Binds `1..=8` same-port UDP sockets on Linux serialized by a netns + `euid`-scoped abstract `AF_UNIX` `PortLockGuard`, with lazy 0-byte `MSG_PEEK` `UDP_GRO` allocation, a `1.0 MiB` shared `GroSlotBudget`, sticky `IP_PKTINFO`/`IP_RECVDSTADDR` replies, `recvmmsg`/`sendmmsg`, and scatter-gather `UDP_SEGMENT` (GSO) batching.
+  - **Adaptive GSO (`src/path/gso.rs`)**: Dynamically caps GSO burst size (`64 KiB` healthy -> `12 KiB` degraded) with shallow token-bucket pacing and closed-loop peer-RX-progress blackhole fallback to `sendmmsg`.
+- **Built-In Multi-Port Geneve UDP Peer Relay (`src/relay_server.rs`, `src/relay_server/alloc.rs`, `src/relay.rs`, `src/relay/failover.rs`)**:
+  - Supports `--relay-server-ports` pools up to `8` ports with 3-way Disco `0x04 -> 0x05 -> 0x06` bind handshakes, per-`addr_port` ECMP scoring (`12 ms` hysteresis), batch-local RX mask-key caching, scatter-gather masked `sendmmsg` TX, and `200–450 ms` dead-hub / dead-port fast failover.
+- **Carrier-UDP-QoS Defenses**:
+  - **Make-Before-Break Port Hopping (`src/sock/port_hop.rs`)**: Rotates ephemeral UDP ports while retaining up to 2 retiring socket groups in a `5s` data-only drain window (zero in-flight packet loss), paired with `±20%` keepalive/discovery jitter.
+  - **Full-Payload Outer PMTU Probing (`src/path/mtu.rs`)**: Scales padded Disco probes to `(tun_mtu + 40).clamp(1200, 1452)` to catch carrier/PPPoE MTU blackholes and fail over cleanly.
+  - **Negotiated UDP Header Masking (`src/header_mask.rs`)**: Advertises `keelscale.io/cap/udp-header-mask-v2` (X25519 DH-keyed directional `(tx, rx)` HKDF-SHA256 keys, `!Copy`, `ZeroizeOnDrop`, offloaded outside mutexes) alongside `v1` with hitless `v2 -> v1 -> cleartext` RX fallback across WireGuard, Geneve, Disco, and FEC headers.
+  - **TCP-TLS `:443` Fast Fallback (`src/path/tcp_fallback.rs`)**: Detects all-UDP blackholes in `1.5–2.5s` during active TX (zero false triggers on idle peers), rotates stalled DERP regions, and runs bounded `15s -> 30s -> 60s` UDP recovery probes.
+  - **Experimental GF(256) Micro-Window FEC & `<= 12 ms` Jitter Reorder (`src/fec.rs`, `src/reorder.rs`)**: Off by default (`--udp-fec off`, zero memory/overhead). When negotiated via `keelscale.io/cap/udp-fec` (`auto` or `on`), wraps shards in a DH-keyed directional HMAC-SHA256 envelope with `block_id` sliding anti-replay and two-packet far-jump resync protection.
 
-It also implements both the **Geneve UDP Peer Relay client and server** (`UdpRelayServer`):
-when a peer offers a UDP relay endpoint in a `CallMeMaybeVia`, `ts_magicsock` runs the 3-way
-`0x04 -> 0x05 -> 0x06` Geneve bind handshake and carries WireGuard/Disco data through the
-relay with scatter-gather `UDP_SEGMENT` (GSO) send coalescing, bounded `UDP_GRO` receive
-splitting (`MAX_GRO_SEGMENTS_PER_SLOT = 128`), per-batch source-validation caching, and
-multi-queue TX socket affinity (`send_relay_datagram_on_queue`). Quality/cost path scoring
-(`PathPolicy`) selects dynamically across confirmed direct paths, parallel 2-hop `PeerRelay`
-slots, and DERP fallback.
+## Anti-Leak Posture
 
-## Anti-leak posture
+The bound UDP port group is the sole permitted egress path for direct and `PeerRelay` traffic. When neither a direct path nor a confirmed relay path is trusted, `MagicSock` returns `Error::NoPath` rather than dialing the host network directly, keeping traffic safely on DERP.
 
-The one bound UDP port (or its same-port `SO_REUSEPORT` socket group) is the **only** permitted
-egress path for this transport — the peer-relay leg included; it uses the same marked underlay
-socket group with a Geneve header in front. When neither a direct path nor a confirmed relay path
-exists for a peer — or a previously-confirmed path's trust expires — `MagicSock` refuses to send
-(`Error::NoPath`) rather than dialing the host network as a silent fallback. The route layer keeps
-such peers on DERP. This is what keeps the real origin IP from leaking when direct connectivity is
-unavailable.
+## Verification
 
-A relay server learns our public address, but so does any peer we disco-ping: relay addresses are
-peer-supplied and pass through the same `is_pingable_candidate` sanitizer a `CallMeMaybe` endpoint
-does, and the announcing peer must be a current netmap member. The relay endpoint must also have
-been allocated for exactly this pair of disco keys, so a peer cannot point us at an endpoint that
-is not ours.
-
-## Status
-
-Both the transport and runtime integration are implemented:
-
-- **`ts_magicsock`**: disco ping/pong send/recv over `1..=8` same-port UDP sockets (`recvmmsg`/`sendmmsg`, `UDP_GRO`/`UDP_SEGMENT`, sticky `PKTINFO`, `euid`-scoped `PortLockGuard`, `rebind_gap`-fenced atomic group rebind), built-in Geneve `UdpRelayServer`, rolling 8-probe EWMA RTT/loss/cost path scoring, and `DirectTransport` implementing `UnderlayTransport` keyed on the peer's disco key.
-- **`ts_runtime` (`direct.rs` / `control_runner.rs`)**: STUN reflexive-address discovery over the bound socket group, `CallMeMaybe` / `CallMeMaybeVia` and `0x08`/`0x09` relay allocation over DERP, `0..M` parallel `run_direct_rx_queue` pumps, DERP <-> PeerRelay <-> direct hot upgrade/downgrade, and advertising local endpoints in control `MapRequest`s.
+```sh
+cargo test --locked -p keelscale_magicsock --lib -- --test-threads=1
+```

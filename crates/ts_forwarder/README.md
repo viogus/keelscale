@@ -1,20 +1,16 @@
 # ts_forwarder
 
-Inbound subnet-router / exit-node forwarding dataplane (`#[forbid(unsafe_code)]`).
+Flow-hashed userspace TCP/UDP forwarder for subnet routing and exit-node traffic (Cargo package `keelscale_forwarder`, `#![forbid(unsafe_code)]`).
 
-Accepts flows on `1..=8` lazily instantiated, flow-hashed overlay (any-IP)
-`smoltcp` netstack shards (`ShardedForwarder` + `FragShardDispatcher`,
-co-locating IPv4 fragments per flow after `PortGate` admission and enforcing
-two-tier `PortBudgetState` per-source distinct-port and cross-shard listener
-slot caps), classifies each destination against an advertised [`RouteTable`]
-(subnet route vs. exit-node default route), and splices the decrypted stream to
-a real OS socket through a [`RealDialer`] using `CopyPolicy::LINUX_TUNED`
-(`splice`, `batch`, and `targeted_replay`) and 16-datagram pooled UDP reply
-bursts.
+## Architecture
 
-Fail-closed and anti-leak by construction: [`DirectDialer`] *structurally*
-refuses exit-node egress (the refusal is a type, not a runtime flag), so the
-real origin IP can never leak via an accidental direct dial; explicit
-exit-node egress is the separate, opt-in [`HostExitDialer`]. Unclassified,
-refused, timed-out, and over-capacity flows are dropped, never dialed. IPv4
-only on the tailnet (binds `0.0.0.0`, never `::`).
+- **Type-Level Exit-Node Isolation (`src/dialer.rs`)**: Separates `DirectDialer` (structurally refuses `0.0.0.0/0` exit-node flows) from opt-in `HostExitDialer` (activated only when `--advertise-exit-node=true`), enforcing SSRF guards across RFC1918, loopback, link-local, CGNAT, cloud metadata (`169.254.169.254`), Azure WireServer (`168.63.129.16`), and host interface IPs, with `SO_MARK = 0x90000` loop prevention on outbound sockets.
+- **Sparse Bitset `PortGate` (`src/port_gate.rs`)**: Replaces dense 65,536-slot arrays with an `8 KiB` open-port bitset (`Box<[u64; 1024]>`) plus a sparse `HashMap<u16, Slot>` bounded by `max_active` (`>98%` RAM reduction per shard on OpenWrt routers) while enforcing per-source and cross-shard port/slot budgets.
+- **Zero-Wakeup Idle Timers (`src/udp.rs`, `src/all_port.rs`)**: Guards `tokio::time::interval` reap branches in `tokio::select!` with `if !flows.is_empty()` / `if !ports.is_empty()` / `if !listeners.is_empty()` so idle forwarders cause zero background CPU wakeups.
+- **Linux Tuned Forwarding**: Uses `CopyPolicy::LINUX_TUNED` (`splice`, batching, selective `targeted_replay`) and pooled UDP reply bursts.
+
+## Verification
+
+```sh
+cargo test --locked -p keelscale_forwarder --lib
+```
