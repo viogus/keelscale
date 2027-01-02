@@ -6,6 +6,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.14] - 2027-01-02
+
+### Security
+- **DH-keyed directional UDP header masking (`keelscale.io/cap/udp-header-mask-v2`) (`crates/ts_capability`, `crates/ts_control*`, `crates/keel-control`, `crates/ts_magicsock`, `crates/ts_runtime`)**:
+  - Upgraded header masking from public-key-only `v1` to X25519 Diffie-Hellman directional `(tx, rx)` keys (`HeaderMaskKeyPair`, `!Copy`, `ZeroizeOnDrop`, offloaded outside hot-path mutexes) so passive on-path DPI observers cannot derive mask keys from cleartext Disco public keys, while keeping 100% hitless `v2 -> v1 -> cleartext` rolling-upgrade fallback with `v0.9.12`/`v0.9.13` peers.
+- **Exit-Node host-LAN & key hygiene hardening (`crates/ts_packetfilter`, `crates/ts_keys`, `crates/ts_magicsock`, `crates/keel-control`)**:
+  - Blocked Azure WireServer (`168.63.129.16`) across direct IPv4, IPv4-mapped IPv6, NAT64, and 6to4 encodings in `ExitNodeLanFilter`.
+  - Switched `ts_keys` private-key `PartialEq` to `subtle::ConstantTimeEq`, wrapped private-key `Serialize` hex strings in pre-allocated `Zeroizing`, and zeroized `FecAuthKey::derive_directional` and `keel-control` preauth key intermediates.
+
+### Performance & Memory
+- **Masked `PeerRelay` batching & `ts_packet::pool` zero-heap batching (`crates/ts_magicsock`, `crates/ts_packet`)**:
+  - Added batch-local `last_mask_key` caching in `UdpRelayServer::handle_datagram_batch_on` (reducing masked RX mutex locks from 384/batch to 1/batch), restored scatter-gather `sendmmsg` batching on masked `PeerRelay` TX (`send_per_pkt_prefixed_batch`), and switched masked WG TX batching to single-lock `acquire_raw_batch`.
+  - Eliminated temporary per-batch heap `Vec` allocations in `ts_packet::pool::{acquire_batch_with_space, recycle_batch}` and throttled `PoolTier::Reject` idle trims (`5s`).
+- **OpenWrt RAM slimming (~12.5 MiB saved) & O(1) split-route LRU (`crates/ts_forwarder`, `crates/ts_netstack_smoltcp`, `crates/ts_split_route`)**:
+  - Replaced dense `2 MiB/shard` `PortGate` arrays (`8 MiB` across 4 shards) with an `8 KiB` bitset + sparse `HashMap` (`>98%` RAM reduction), added idle slab reclamation (`buf_pool::maybe_trim_idle`, reclaiming `~4.6 MiB` when idle), and silenced idle `ts_forwarder` timers.
+  - Replaced O(N) `VecDeque` LRU scans in `DomainIpCache` and `EcsDomainCache` with O(1) intrusive doubly-linked slabs, eliminated per-flow hostname cloning in `SplitRouteRuntime::decide_flow`, enforced Unix `O_NOFOLLOW | O_NONBLOCK` + atomic `0600` ECS cache persistence, and added defensive policy size caps (`MAX_POLICY_RULES`, `MAX_POLICY_GROUPS`, `MAX_POLICY_ASSERTS`).
+- **Static binary slimming (`Cargo.toml`, `crates/keel-control`, `crates/ts_tunnel`)**:
+  - Unified WireGuard handshake and `CookieReply` XChaCha20-Poly1305 AEAD onto `ring::aead` (standard HChaCha20 + `ring::aead::CHACHA20_POLY1305`, verified against RFC draft KAT and full Wycheproof XChaCha20Poly1305 vectors) under `ring-aead`, tuned cold/mixed crates (`keelscale_magicsock`, `etherparse`, `mio`, `socket2`) to `opt-level = "s"`, enabled `tracing/release_max_level_debug`, and dropped unused `ts_control/async_tokio` from non-dev `keel-control` dependencies.
+
+### Reliability & Maintainability
+- **TCP-443 DERP rotation, DERP `Restarting` backoff & graceful `keel-control` drain (`crates/ts_magicsock`, `crates/ts_derp`, `crates/ts_runtime`, `crates/keel-control`, `crates/keelscale-engine`, `src/`)**:
+  - Wired `Tcp443FallbackState::active_derp_region` into `RouteUpdater`/`Multiderp`/`Direct` data-plane routing (firing even during all-UDP blackholes without reflexive endpoints), prevented `drive_fast` from starving TCP-443 UDP recovery probes, and added `KeelscaledTcp443FastFallbackBurst` alert rule (26 rules total).
+  - Honored DERP `FrameType::Restarting` with `[100 ms, 60 s]` clamped staggered reconnects; added bounded `3s` `JoinSet` graceful drain on `keel-control` shutdown; enforced `state.version == STATE_VERSION` in `load_state_file`; added parent-directory `fsync` in `keelscale-engine/src/state_file.rs`; and added `±20%` jitter to boot and control-runner retry loops.
+- **Code health & documentation consolidation (`docs/`, `.github/workflows/ci.yml`)**:
+  - Split the 5 largest near-ceiling files (`relay_server.rs`, `admission.rs`, `sock/io.rs`, `direct.rs`, `src/daemon.rs`) into focused submodules (`<= 1,777` lines each) and tightened CI `check-rs-line-limit.sh` to `--max 2400`.
+  - Consolidated `README.md` (`45 KB -> 7 KB`) and `docs/ARCHITECTURE.md` (`63 KB -> 14 KB`), added `docs/CLI.md` and `docs/CRYPTO_AUDIT.md`, and removed scratch planning files from `docs/superpowers/`.
+
 ## [0.9.13] - 2027-01-02
 
 ### Added
