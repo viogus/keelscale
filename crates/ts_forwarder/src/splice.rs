@@ -434,13 +434,16 @@ where
 }
 
 #[cfg(test)]
+type BoxedSpliceFuture<'a> = Pin<Box<dyn core::future::Future<Output = io::Result<(u64, u64)>> + 'a>>;
+
+#[cfg(test)]
 fn inspectable_splice_for_test<'a, A, B>(
     overlay: &'a mut A,
     host: &'a mut B,
     overlay_bytes: usize,
     host_bytes: usize,
 ) -> (
-    Pin<Box<dyn core::future::Future<Output = io::Result<(u64, u64)>> + 'a>>,
+    BoxedSpliceFuture<'a>,
     std::sync::Arc<std::sync::atomic::AtomicUsize>,
 )
 where
